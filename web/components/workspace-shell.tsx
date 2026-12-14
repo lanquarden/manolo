@@ -10,7 +10,7 @@ import { Chat } from "@/components/chat";
 import { Button } from "@/components/ui/button";
 import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
 import {
-  ACTIVITY_SECTION, BLUEPRINT_PARAM, capabilitiesLink, capabilitiesTarget, CAPABILITIES_SECTION,
+  ACTIVITY_SECTION, BLUEPRINT_PARAM, capabilitiesLink, capabilitiesTarget, CAPABILITIES_SECTION, INBOX_SECTION,
   REVISION_PARAM, SECTION_PARAM, sectionTarget, TASKS_SECTION,
 } from "@/app/capabilities-target";
 import { inboxKey, inboxLinkRequest, INBOX_LINK_EVENT } from "@/app/inbox-target";
@@ -116,7 +116,7 @@ function setTheme(value: string) {
 
 export function WorkspaceShell() {
   const [view, setView] = useState<View>("chat");
-  // The card a link named (`/?inbox=task:<taskId>`). It is shell state because the tab the owner is on is: the link opens
+  // The card a link named (`/?inbox=task:<itemId>`). It is shell state because the tab the owner is on is: the link opens
   // the Inbox, and the panel only has to say whether it holds that row. What is tracked is exactly what the address bar
   // says, including *nothing*: a URL without a link clears the target, so going back to `/` cannot leave the tab naming a row
   // no address names. `nav` is what makes a repeat link a new request - a sender that asks for the same key again pressed
@@ -355,6 +355,14 @@ export function WorkspaceShell() {
         if (section !== CAPABILITIES_SECTION) {
           setCapabilitiesRequest((current) => (current.blueprint === undefined && current.revision === undefined ? current : { nav: current.nav }));
         }
+        return;
+      }
+      // The Inbox tab's own section: `/?section=inbox` shows the queue and names no card, which is the one link a surface
+      // outside this workspace may write (see `messaging.md#inbox-decisions-over-chat`).
+      if (section === INBOX_SECTION) {
+        setRetained((current) => (current.inbox ? current : { ...current, inbox: true }));
+        setView("inbox");
+        setCapabilitiesRequest((current) => (current.blueprint === undefined && current.revision === undefined ? current : { nav: current.nav }));
         return;
       }
       if (section === ACTIVITY_SECTION || section === TASKS_SECTION) {

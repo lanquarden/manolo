@@ -4,7 +4,9 @@ relaySecret: manolo-relay
 relayStorage: 1Gi
 storageClassName: longhorn
 # Public origin of the relay, e.g. https://manolo.example.com. Needed for MCP OAuth: the authorization server redirects
-# the owner's browser to <publicUrl>/mcp/oauth/callback, which forwards the code to the agent's worker.
+# the owner's browser to <publicUrl>/mcp/oauth/callback, which forwards the code to the agent's worker. It is also the
+# origin the relay answers `/inbox` with in a private chat (see docs/messaging.md#inbox-decisions-over-chat); unset, that
+# request is answered neutrally.
 publicUrl: ''
 # Browsers sign in at /login and get an in-memory session cookie; Basic Auth stays for scripts.
 # Expose through HTTPS or kubectl port-forward only. Cookie sessions reset when the relay restarts.

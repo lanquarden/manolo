@@ -1,7 +1,7 @@
 // The workspace's one link into the Inbox: `/?inbox=<cardKey>`, where the value is the key the Inbox already mints for a row
 // (`cardKey` in `features/inbox/model.ts`):
 //
-//   `/?inbox=task:<taskId>`  one Task's Inbox item (32 hex, the ledger's own task ID)
+//   `/?inbox=task:<itemId>`  one Task's Inbox item (32 hex, the ledger's own item ID, which is the card key)
 //   `/?inbox=chat:<id>`      one Chat question (the question store's ID)
 //
 // The URL carries a **key**, never a card: this module decides only whether the value is one of those two shapes, and the

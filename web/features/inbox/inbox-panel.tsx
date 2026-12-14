@@ -78,7 +78,7 @@ export type InboxPanelProps = {
   events?: WorkspaceEventFeed;
   // Whether this panel's tab is the shown one. A hidden tab keeps its state and issues no routine read.
   visible?: boolean;
-  // The card a workspace link named (`/?inbox=task:<taskId>`). The shell parses it - the URL is app-shell state - and this
+  // The card a workspace link named (`/?inbox=task:<itemId>`). The shell parses it - the URL is app-shell state - and this
   // panel hands it to the reader, which opens exactly that row or says it is not here.
   inboxTarget?: string;
   // The navigation the target came from: the shell counts every link it reads, so a second link to the row already open is a

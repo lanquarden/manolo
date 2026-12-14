@@ -680,3 +680,31 @@ test("a draft whose report the ledger closed is retired, so the resolved row can
   assert.equal(await run(`Boolean(document.querySelector('#inbox-panel [data-comment-edit]'))`), false,
     "the closed report let its recorded comments be edited");
 });
+
+// The Inbox tab's own address, `/?section=inbox`: it names the surface and no card, which is the one link a surface outside
+// this workspace may write (the relay answers `/inbox` in an owner's private chat with exactly this address - see
+// `messaging.md#inbox-decisions-over-chat`). So it is measured here the way a reader arrives from that chat: by loading the
+// address the relay sends, against the built export and a real relay.
+test("the Inbox tab has its own address: `/?section=inbox` opens the queue and names no card", {
+  timeout: 180_000,
+  skip: !builtDir && "opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export",
+}, async t => {
+  const { base, command, run, wait } = await open(t, { path: () => "/?section=inbox" });
+  // The link opens the Inbox tab itself, with its queue - not Chat, and not a reading pane invented from the address.
+  await wait(`Boolean(document.querySelector('#inbox-panel [data-queue-row]'))`, "the Inbox did not open from the section link");
+  assert.equal(await run(`document.querySelector('#inbox-tab').getAttribute('aria-selected')`), "true", "the Inbox tab is shown");
+  assert.equal(await run(`document.querySelector('#chat-tab').getAttribute('aria-selected')`), "false", "Chat is not shown");
+  assert.equal(await run(`document.querySelector('#inbox-panel').hidden`), false, "and its panel is visible");
+  // The owner's own open rows are read: this is a live read behind the link, and the address promised no particular one.
+  assert.match(await run(`document.querySelector('[data-inbox-queue]').innerText`), /Which day suits the visit/);
+  // No card is named, so nothing claims one is missing, and no error sentence is shown in its place.
+  assert.equal(await run(`Boolean(document.querySelector('[data-inbox-missing]'))`), false,
+    "a section link named no card, so nothing may be reported missing");
+  // Leaving the tab retires the section it named: the address stops claiming the Inbox the owner left.
+  await run(`document.querySelector('#chat-tab').click()`);
+  await wait(`!new URLSearchParams(location.search).has('section')`, "the address kept the section the owner left");
+  // ...and the same address works again on arrival, so the link a chat message carries is not a one-shot.
+  await command("Page.navigate", { url: `${base}/?section=inbox` });
+  await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, "the reloaded workspace did not load");
+  await wait(`document.querySelector('#inbox-tab').getAttribute('aria-selected') === "true"`, "the section link stopped working");
+});

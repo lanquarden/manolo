@@ -126,6 +126,36 @@ Admitted replies survive relay restart. Gateway resumption is best effort;
 messages the relay never received aren't backfilled. Discord's short nonce
 window reduces duplicates but does not guarantee exactly-once delivery.
 
+## Inbox decisions over chat
+
+A Task's Inbox question or report is answered on the workspace page, never in a chat message: the message a transport
+carries is text to whoever is in that conversation, and a decision is an authenticated action against the exact offer
+somebody saw. So the one thing a chat can do is hand over the page.
+
+Send `/inbox` as the whole of a message in a private chat you are already routed from and the relay answers it itself,
+with the workspace's Inbox:
+
+```
+Your Web Inbox: https://manolo.example/?section=inbox
+Sign in there to read and answer it. A reply in this chat is not a decision.
+```
+
+The answer is written by the relay, not by the agent: there is no model turn, no Task or item read and no notification
+queue entry, so it is the same answer whoever asks and whatever a pod is doing. It names the Inbox tab and no card
+(`?section=inbox`, not `?inbox=task:<itemId>`), so a chat message can never carry an item, a Task, a title, an offer
+revision, an audience or a receipt. Opening the link grants nothing - the page still asks for an owner session, and every
+row in it is a read the ledger authorizes for that principal, with the offer's audience, current membership and
+non-self-approval applied on the response itself.
+
+Only a private chat with a configured route is answered, and every other destination keeps the behaviour it had: an
+unrouted sender gets nothing, a notification has no author to answer, and `/inbox` in a room is an ordinary message to
+that room's agent like any other. Nothing about the command is a decision, an approval or a way to answer an item - it is
+the address of the page where those happen.
+
+Set Helm `publicUrl` to the relay's public origin (`MANOLO_PUBLIC_URL`, rendered onto the relay) for the link to appear.
+Unset, the same request is answered neutrally - the deployment has no public workspace address, and a reply in chat is
+still not a decision - rather than pointed at an address this deployment cannot promise.
+
 ## Cross-surface continuity
 
 DM notifications can carry bounded work correlation metadata so replies on

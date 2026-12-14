@@ -256,3 +256,19 @@ test('every Service is rendered once, including manolo-runtimes', {
   assert.deepEqual(names.sort(), ['manolo-canary', 'manolo-primary', 'manolo-relay', 'manolo-runtimes']);
   assert.equal(names.filter(name => name === 'manolo-runtimes').length, 1);
 });
+
+// The relay answers `/inbox` in a private chat with the workspace's public origin, so the origin has to reach the relay's
+// own container - not only the workers that use it for MCP OAuth. Unset, it is simply absent and the command answers
+// neutrally rather than pointing at an address nobody configured.
+test('the relay is given the public origin the /inbox answer names', {
+  skip: missingHelm && 'helm unavailable', timeout: 60_000,
+}, async t => {
+  const rendered = await render(t, { ...base, publicUrl: 'https://manolo.example' });
+  assert.equal(rendered.status, 0, rendered.stderr);
+  assert.equal(env(workload(rendered.stdout, 'manolo-relay'), 'MANOLO_PUBLIC_URL'), 'https://manolo.example');
+  assert.equal(env(workload(rendered.stdout, 'manolo-primary'), 'MANOLO_PUBLIC_URL'), 'https://manolo.example',
+    'the worker keeps it for MCP OAuth');
+  const without = await render(t, { ...base });
+  assert.equal(without.status, 0, without.stderr);
+  assert.equal(env(workload(without.stdout, 'manolo-relay'), 'MANOLO_PUBLIC_URL'), undefined);
+});
