@@ -19,7 +19,8 @@
     "fairness": "node fairness.mjs",
     "decision": "timeout -k 5s 60s node decision-recovery.mjs",
     "hold": "timeout -k 5s 60s node hold-recovery.mjs",
-    "cancel": "timeout -k 5s 60s node cancel-finish-recovery.mjs"
+    "cancel": "timeout -k 5s 60s node cancel-finish-recovery.mjs",
+    "e2e": "timeout -k 5s 90s node e2e-pilot.mjs"
   },
   "dependencies": {
     "@vercel/board": "0.75.0"
