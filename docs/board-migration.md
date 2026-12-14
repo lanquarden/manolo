@@ -356,23 +356,10 @@ never invoke them. Before running one:
   `outcome-foreign`), rollback with zero migration, and zero leaked event-loop resources. It is an isolated pilot proof
   only: shared Board dispatch remains disabled in production, and no `src/` or `web/` runtime path imports it.
 - The `#97` §6 / `#106` before-vs-after benchmark on `#101`'s path is `npm run benchmark97`
-  (`pilots/board/benchmark-97.mjs`, 19 checks or 20 with `--evidence`, ~32 s measured, under `timeout -k 5s 120s`,
-  requiring root + pilot installs and Chromium; supports `--json`, `--keep`, and `--evidence <fresh-path>`). It runs both
-  the legacy persistent Orchestrator Task workflow ("Before": `28` coordination-only model turns across the initial submission and `13` wakes, `1`
-  persistent orchestrator execution, `43-76 ms` handoff latency across runs, a concurrent claim refused at `2/2` slots
-  with the queued `impl-2` carrying `waiting.reason = 'capacity'`, `1/2` active workers while `2/2` slots are held,
-  interactive turn served in `4-8 ms` with the ledger sampled `2/2` before and after) and the declarative plan on
-  `#101`'s shared Board path ("After": `0` coordination-only model turns, `0` persistent orchestrator executions,
-  `62-139 ms` handoff latency, `2/2` active workers under `maxRunningTasks: 2`, interactive Conversation turn served in
-  `3-6 ms` while `2/2` slots are busy and `0` Board claims are taken, `1` deduplicated scoped exception on `no_go` keeping
-  the original `integrate` permanently `blocked_condition` with `merge: false, deploy: false` while a real 3-step
-  remediation plan `impl-3b -> rev-3b -> integrate-remediated` is released by the ledger's own reconciliation inside the
-  `settle` transaction and the explicit `reconcilePlanSteps` call releases nothing further, `0` duplicate effects and `0`
-  lost outcomes across Board outage/restart, cold pod reopen, batch/completion replay and real 30 s claim loss, plus owner
-  vs contributor Chromium inspection via `card-viewer.mjs` and zero leaked event-loop resources). "Before" is not
-  fault-injected and reports `n/a` for the exception, duplicate-effect and lost-outcome rows rather than `0`. It is an
-  isolated pilot proof only: shared Board dispatch remains disabled in production, and no candidate custom path above is
-  deleted by this benchmark.
+  (see [benchmark method and results](../pilots/board/README.md#coordination-benchmark)). The scripted parent uses direct ledger calls, not the production tool path.
+  The plan uses both worker slots without supervisory calls. Only the plan arm exercises Board replay, outage,
+  restart and claim loss. Its wall time includes waiting for a real 30-second lease expiry and browser inspection.
+  This pilot does not enable shared dispatch or retire any path.
 
 Rollback is per boundary and requires no data migration:
 
