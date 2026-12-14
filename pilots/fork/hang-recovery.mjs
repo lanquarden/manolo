@@ -11,16 +11,25 @@
 //   1. Legitimate long tools (e.g. 30 min = 1,800,000 ms) stay distinct from confirmed hangs (`findings: []`) and
 //      complete without cancellation; `detectRepetitions()` stays distinct from timing hangs and flags 3 identical
 //      failing operations (`REPEAT_FAILURE_THRESHOLD`).
-//   2. A quick branch hitting a confirmed hang (`hung-tool`, `slow-inference`, or `whole-turn-backstop`) cancels ONLY
-//      the hung branch via Pi's abort signal, releases its `#99` shared worker/profile reservation (`0` slots leaked),
-//      leaves the parent Conversation intact and serving turns, and emits ONE concise redacted report-only summary +
-//      authorized trace link (idempotent across concurrent replay and SQLite restart) with ZERO formal escalation ladder
-//      steps (0 hold epochs, 0 Task holds, 0 Inbox offers, 0 corrective re-admissions).
-//   3. While a parent Conversation has an undelivered hang notice (not yet stamped by a Conversation submission receipt),
-//      re-checking health or re-running the monitor NEVER counts the undelivered notice as ignored, NEVER increments
-//      escalation counts, and NEVER emits duplicate notices — even across advancing time and SQLite reopen — until a
-//      valid post-notice parent Conversation submission receipt proves delivery (refusing wrong-conversation,
-//      pre-notice, and second-submission overwrite attempts).
+//   2. A quick branch hitting a confirmed hang (`hung-tool`, `slow-inference`, or `whole-turn-backstop`) is cancelled via
+//      Pi's abort signal while a genuinely live healthy sibling branch keeps running in the same worker, and only the
+//      hung branch's `#99` worker/profile reservation leaves `branch_reservations` - on Pi's own terminal evidence, not
+//      on the cancellation. The sibling then completes with its own answer and releases its own slot; the parent
+//      Conversation keeps serving turns before, during and after. ONE concise redacted host-only report plus authorized
+//      trace link are committed idempotently (concurrent replay and SQLite restart).
+//   3. While a parent Conversation has an undelivered hang notice (no Conversation submission receipt), repeated monitor
+//      passes across advancing time and SQLite restarts persist ONLY the check itself: `monitorChecks` and
+//      `lastCheckedAt` advance while every identity and receipt field is unchanged, and the durable measurements show no
+//      new report, trace, turn, model call, hold, Inbox row or reservation. A pass that finds a count without a receipt
+//      reports the violation instead of erasing it, which is what makes the absence a finding rather than a tautology.
+//      A valid post-notice parent Conversation submission receipt then stamps delivery (refusing wrong-conversation,
+//      pre-notice and second-submission overwrite attempts) and that receipt survives a restart.
+//
+// Scope, honestly: this pilot is the only implementation of any of this. There is no production escalation ladder, no
+// production hang monitor and no production branch dispatch, so nothing here is evidence about a running ladder. The
+// `escalation` block the report entry carries is the pilot's own serialized refusal, and the zero rows it also checks in
+// the real `openTaskStore` SQLite are evidence that this path wrote no hold, Inbox offer or re-admission row - not that
+// some other component was observed refraining.
 
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -49,6 +58,93 @@ export const BranchNoticeState = defineDocFamily({
 })
 
 const CONFIRMED_HANG_FINDINGS = new Set(['hung-tool', 'slow-inference', 'whole-turn-backstop'])
+
+export function branchNoticeId(sha, branchId, outcomeRevision = 1) {
+  return sha(['manolo.branch.notice', branchId, String(outcomeRevision)])
+}
+
+// Every table the real `openTaskStore` creates, so "no extra effect" is a comparison of two measurements of the same
+// durable database rather than a constant a check asserts about itself. The names are this list; nothing is interpolated
+// from a caller.
+const LEDGER_TABLES = [
+  'task_ledger',
+  'task_inbox_items',
+  'task_inbox_receipts',
+  'task_preview_assets',
+  'task_progress',
+  'task_operations',
+  'task_steers',
+  'task_events',
+  'task_parent_receipts',
+  'task_conversation_receipts',
+  'task_notice_claims',
+  'branch_reservations',
+  'task_plans',
+  'task_plan_steps',
+]
+
+// The durable facts a hang path could add to the ledger if it grew a ladder: rows, held slots, hold epochs, hold codes,
+// Inbox rows and live reservations. Read, never written.
+export function inspectPilotLedger(ledgerDb, { branchExecutionId } = {}) {
+  const count = sql => ledgerDb.prepare(sql).get().n
+  return {
+    rows: Object.fromEntries(LEDGER_TABLES.map(table => [table, count(`SELECT COUNT(*) AS n FROM ${table}`)])),
+    heldSlots: count('SELECT COUNT(*) AS n FROM task_ledger WHERE slot_held=1'),
+    holdEpochs: count('SELECT COALESCE(MAX(hold_epoch),0) AS n FROM task_ledger'),
+    taskHolds: count('SELECT COUNT(*) AS n FROM task_ledger WHERE hold_code IS NOT NULL'),
+    inboxOffers: count('SELECT COUNT(*) AS n FROM task_inbox_items'),
+    liveReservations: count('SELECT COUNT(*) AS n FROM branch_reservations WHERE settled_at IS NULL'),
+    ...(branchExecutionId !== undefined && {
+      branchReservations: ledgerDb.prepare(
+        'SELECT COUNT(*) AS n FROM branch_reservations WHERE branch_execution_id = ?',
+      ).get(branchExecutionId).n,
+      branchTasks: ledgerDb.prepare('SELECT COUNT(*) AS n FROM task_ledger WHERE id = ?').get(branchExecutionId).n,
+    }),
+  }
+}
+
+// A conversation as a comparable value: every committed entry by identity, kind and whether it carries a model message,
+// plus the newest entry. Two of these are equal only when nothing was appended in between.
+export async function conversationFold(conversation, limit = 200) {
+  const page = await conversation.entries({}, limit, undefined, context)
+  const entries = page.items
+    .map(entry => `${entry.id}:${entry.kind}:${entry.model === undefined ? 'host' : 'model'}`)
+    .sort()
+  return { count: entries.length, entries, truncated: page.next !== undefined }
+}
+
+// The notice as a comparable value: everything a monitor pass must leave alone.
+export function noticeIdentity(notice) {
+  if (notice === undefined) return undefined
+  return {
+    noticeId: notice.noticeId,
+    branchId: notice.branchId,
+    executionId: notice.executionId,
+    originConversationId: notice.originConversationId,
+    reportEntryId: notice.reportEntryId,
+    traceEntryId: notice.traceEntryId,
+    findingKind: notice.findingKind,
+    summary: notice.summary,
+    reportOnly: notice.reportOnly,
+    delivered: notice.delivered,
+    deliveredAt: notice.deliveredAt,
+    deliverySubmissionId: notice.deliverySubmissionId,
+    deliveryTurnRequestId: notice.deliveryTurnRequestId,
+    deliveryReceiptId: notice.deliveryReceiptId,
+    ignoredCount: notice.ignoredCount,
+    escalationCount: notice.escalationCount,
+    createdAt: notice.createdAt,
+  }
+}
+
+// The text a branch entry actually contributed, so a check can name the sibling's own answer instead of matching a
+// serialized transcript that also contains the prompt.
+export function entryModelText(entries) {
+  return entries.flatMap(entry => (entry.model ?? []).map(message => {
+    if (typeof message.content === 'string') return message.content
+    return (message.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('')
+  })).join('\n')
+}
 
 export function evaluateQuickBranchHealth({ branchId, entries, asOf }) {
   const executionId = `branch:${branchId}`
@@ -146,7 +242,7 @@ export async function reportHungBranch(harness, {
   }
   const revision = String(outcomeRevision)
   const key = sha(['manolo.branch.hang-report', branchId, revision])
-  const noticeId = sha(['manolo.branch.notice', branchId, revision])
+  const noticeId = branchNoticeId(sha, branchId, outcomeRevision)
   const summary = conciseHangSummary(finding, redact)
   const reportedAt = now()
 
@@ -272,6 +368,10 @@ export async function reportHungBranch(harness, {
   }, context)
 }
 
+// One monitor pass. It writes exactly one thing - that the pass happened - and reports what it found. It does not clear
+// counters: an undelivered notice with a count on it is a violation to be reported, because erasing the count would erase
+// the only durable evidence that something counted an undelivered notice. `violations` is how a caller tells "nothing
+// counted this" apart from "this cannot tell".
 export async function monitorUndeliveredHangNotice(harness, {
   branchId,
   outcomeRevision = 1,
@@ -281,27 +381,33 @@ export async function monitorUndeliveredHangNotice(harness, {
   sha,
 }) {
   const health = entries ? evaluateQuickBranchHealth({ branchId, entries, asOf }) : undefined
-  const noticeId = sha(['manolo.branch.notice', branchId, String(outcomeRevision)])
+  const noticeId = branchNoticeId(sha, branchId, outcomeRevision)
   const checkedAt = now()
   return harness.commit(async tx => {
     const notice = await tx.doc(BranchNoticeState, noticeId, null)
     if (notice.noticeId === undefined) throw new Error(`Notice ${noticeId} is missing`)
-    notice.monitorChecks = (notice.monitorChecks ?? 0) + 1
-    notice.lastCheckedAt = checkedAt
-    // Invariant: an undelivered notice (no Conversation submission receipt) is NEVER counted as ignored and NEVER
-    // escalates. Quick branches stay report-only after delivery too, so escalationCount remains 0 either way.
-    if (notice.delivered !== true) {
-      notice.ignoredCount = 0
-      notice.escalationCount = 0
-    }
-    return {
-      noticeId: notice.noticeId,
+    const observed = {
       delivered: notice.delivered === true,
-      ignoredCount: notice.ignoredCount,
-      escalationCount: notice.escalationCount,
-      monitorChecks: notice.monitorChecks,
+      ignoredCount: notice.ignoredCount ?? 0,
+      escalationCount: notice.escalationCount ?? 0,
       deliverySubmissionId: notice.deliverySubmissionId ?? null,
       deliveryReceiptId: notice.deliveryReceiptId ?? null,
+    }
+    const violations = []
+    if (observed.delivered !== true && (observed.ignoredCount !== 0 || observed.escalationCount !== 0)) {
+      violations.push('counted_without_receipt')
+    }
+    if (observed.delivered === true && observed.deliveryReceiptId === null) {
+      violations.push('delivered_without_receipt')
+    }
+    notice.monitorChecks = (notice.monitorChecks ?? 0) + 1
+    notice.lastCheckedAt = checkedAt
+    return {
+      noticeId: notice.noticeId,
+      ...observed,
+      violations,
+      monitorChecks: notice.monitorChecks,
+      lastCheckedAt: notice.lastCheckedAt,
       emittedDuplicate: false,
       healthConfirmedHang: health?.confirmedHang ?? null,
     }
@@ -317,7 +423,7 @@ export async function stampHangNoticeDelivery(harness, {
   now = () => Date.now(),
   sha,
 }) {
-  const noticeId = sha(['manolo.branch.notice', branchId, String(outcomeRevision)])
+  const noticeId = branchNoticeId(sha, branchId, outcomeRevision)
   const deliveredAt = now()
   return harness.commit(async tx => {
     const notice = await tx.doc(BranchNoticeState, noticeId, null)
@@ -421,18 +527,6 @@ export async function stampHangNoticeDelivery(harness, {
       escalationCount: notice.escalationCount,
     }
   }, context)
-}
-
-function inspectFormalEscalationState(ledgerDb, branchExecutionId) {
-  const holdEpochs = ledgerDb.prepare('SELECT COALESCE(MAX(hold_epoch), 0) AS n FROM task_ledger').get().n
-  const taskHolds = ledgerDb.prepare('SELECT COUNT(*) AS n FROM task_ledger WHERE hold_code IS NOT NULL').get().n
-  const inboxOffers = ledgerDb.prepare('SELECT COUNT(*) AS n FROM task_inbox_items').get().n
-  const liveReservations = ledgerDb.prepare('SELECT COUNT(*) AS n FROM branch_reservations WHERE settled_at IS NULL').get().n
-  const branchReservations = ledgerDb.prepare(
-    'SELECT COUNT(*) AS n FROM branch_reservations WHERE branch_execution_id = ?',
-  ).get(branchExecutionId).n
-  const branchTasks = ledgerDb.prepare('SELECT COUNT(*) AS n FROM task_ledger WHERE id = ?').get(branchExecutionId).n
-  return { holdEpochs, taskHolds, inboxOffers, liveReservations, branchReservations, branchTasks }
 }
 
 function createProbeExtension({ getClock, probeGates, probeSignals, probeEntered, toolName = 'branch_probe', failTargets = new Set() }) {
@@ -548,7 +642,7 @@ export async function runHangRecoveryScenarios(shared) {
         now: getClock,
       })
       ledgerDb = new DatabaseSync(tasksFile)
-      store = openTaskStore(ledgerDb, { maxRunningTasks: 3, maxRunningTasksByProfile: { default: 2 } })
+      store = openTaskStore(ledgerDb, { maxRunningTasks: 3, maxRunningTasksByProfile: { default: 2, sibling: 1 } })
       const ledger = {
         file: (title, key) => store.create({ owner: 'pilot:owner', agent: 'pilot:agent', scope: 'pilot-private', originTurnId: 'turn-hang', title, input: `${title} input`, key }),
         claim: (now = getClock()) => store.claim(now),
@@ -646,6 +740,39 @@ export async function runHangRecoveryScenarios(shared) {
       const mainDuringSettled = await mainDuring.wait(context)
       check('hang', 'parent Conversation stays intact and serves turns while branches run', mainDuringSettled.status === 'done')
 
+      // A healthy sibling branch is admitted on its own profile bucket and then parked inside a real tool call. It stays
+      // there - genuinely in flight, not a finished turn being re-read - until this scenario resumes it after the hung
+      // branch is already gone. Capacity still admits it: 2 default slots used, worker total 3.
+      const siblingTarget = 'sibling-healthy'
+      const siblingGate = deferred()
+      probeGates.set(siblingTarget, siblingGate)
+      toolCalls.set('BRANCH:SIBLING_HEALTHY', [
+        () => fauxAssistantMessage([fauxToolCall('branch_probe', { target: siblingTarget })], {
+          stopReason: 'toolUse',
+          timestamp: clock,
+        }),
+        () => fauxAssistantMessage('BRANCH:SIBLING_HEALTHY finished on its own slot', { timestamp: clock }),
+      ])
+      const siblingBranch = await createBranch(harness, parent, {
+        originRequestId: 'turn-hang-root',
+        key: 'sibling-healthy',
+        label: 'sibling-healthy',
+        branchTools: [plainProbeTool],
+        branchExtensions: [branchProbeExtension],
+      })
+      const siblingRun = await submitReservedBranch(harness, ledger, siblingBranch, {
+        prompt: 'BRANCH:SIBLING_HEALTHY hold a diagnostic tool open',
+        label: 'sibling-healthy',
+        profileId: 'sibling',
+      })
+      await until(() => probeEntered.has(siblingTarget), 'healthy sibling probe to start')
+      const siblingStatus = async () => (await harness.submission(siblingRun.submissionId, context)).status(context).then(record => record.status)
+      check('hang', 'a healthy sibling branch holds its own profile slot while both quick branches still run',
+        siblingRun.bound.bound === true && ledger.reserved() === 3 &&
+        ledger.branchReservation(siblingBranch.executionId)?.state === 'bound' &&
+        await siblingStatus() === 'placed',
+        `reserved ${ledger.reserved()}, sibling ${ledger.branchReservation(siblingBranch.executionId)?.state}`)
+
       // No observation instant -> unknown, never invents a clock or cancels.
       const noClockHealth = evaluateQuickBranchHealth({
         branchId: hungBranch.branchId,
@@ -666,9 +793,16 @@ export async function runHangRecoveryScenarios(shared) {
         entries: await readTranscript(hungBranch.conversation),
         asOf: clock,
       })
+      const siblingMidHealth = evaluateQuickBranchHealth({
+        branchId: siblingBranch.branchId,
+        entries: await readTranscript(siblingBranch.conversation),
+        asOf: clock,
+      })
       check('hang', 'at 30m both pending tools are observed, not hung, with zero findings',
         legitMidHealth.confirmedHang === false && legitMidHealth.timing.pending[0]?.status === 'observed' &&
-        hungMidHealth.confirmedHang === false && hungMidHealth.timing.pending[0]?.status === 'observed')
+        hungMidHealth.confirmedHang === false && hungMidHealth.timing.pending[0]?.status === 'observed' &&
+        siblingMidHealth.confirmedHang === false && siblingMidHealth.timing.pending[0]?.status === 'observed',
+        `legit ${legitMidHealth.timing.pending[0]?.status}, hung ${hungMidHealth.timing.pending[0]?.status}, sibling ${siblingMidHealth.timing.pending[0]?.status}`)
 
       // Legitimate 30m tool completes cleanly and Pi records >= 1,800,000 ms durationMs!
       legitGate.resolve()
@@ -685,7 +819,7 @@ export async function runHangRecoveryScenarios(shared) {
       })
       check('hang', 'legitimate 30m tool finishes with Pi-measured duration and zero hang findings',
         legitSettled.status === 'done' && legitFinalHealth.confirmedHang === false &&
-        legitFinalHealth.timing.tools.longest.durationMs >= 1_800_000 && legitRelease.released === true && ledger.reserved() === 1,
+        legitFinalHealth.timing.tools.longest.durationMs >= 1_800_000 && legitRelease.released === true && ledger.reserved() === 2,
         `longest ${legitFinalHealth.timing.tools.longest.durationMs}ms, reserved ${ledger.reserved()}`)
 
       // Advance hungBranch to 1 ms below HUNG_TOOL_MS (60m), then exact HUNG_TOOL_MS.
@@ -702,11 +836,18 @@ export async function runHangRecoveryScenarios(shared) {
         entries: hungEntries,
         asOf: clock,
       })
+      const siblingAtThreshold = evaluateQuickBranchHealth({
+        branchId: siblingBranch.branchId,
+        entries: await readTranscript(siblingBranch.conversation),
+        asOf: clock,
+      })
       check('hang', 'detectTiming keeps 1ms below HUNG_TOOL_MS unconfirmed and confirms hung-tool at exact threshold',
         belowThreshold.confirmedHang === false && belowThreshold.timing.pending[0]?.status === 'observed' &&
         atThreshold.confirmedHang === true && atThreshold.primaryFinding?.kind === 'hung-tool' &&
-        atThreshold.timing.pending[0]?.status === 'hung' && atThreshold.candidates.length === 0,
-        `below ${belowThreshold.timing.pending[0]?.status}, at ${atThreshold.primaryFinding?.kind}, rep ${atThreshold.candidates.length}`)
+        atThreshold.timing.pending[0]?.status === 'hung' && atThreshold.candidates.length === 0 &&
+        siblingAtThreshold.confirmedHang === false &&
+        siblingAtThreshold.timing.pending[0]?.status === 'observed',
+        `below ${belowThreshold.timing.pending[0]?.status}, at ${atThreshold.primaryFinding?.kind}, rep ${atThreshold.candidates.length}, sibling ${siblingAtThreshold.timing.pending[0]?.status}`)
 
       // Cancel ONLY the hung branch, verify AbortSignal fired, release #99 reservation only on Pi terminal evidence.
       const cancellation = await cancelConfirmedHungBranch({
@@ -721,22 +862,57 @@ export async function runHangRecoveryScenarios(shared) {
         terminalEvidence,
         waitSubmission,
       })
-      const claimedAfterCancel = ledger.claim()
-      check('hang', 'confirmed hang cancels ONLY hung branch via abortSignal and releases #99 slot on Pi terminal stop',
+      // The healthy sibling is still in flight at this instant: this is the concurrency the cancellation has to leave alone.
+      const siblingDuringCancel = await siblingStatus()
+      const siblingReservationDuringCancel = ledger.branchReservation(siblingBranch.executionId)
+      const siblingRecordDuringCancel = await harness.snapshot(TaskExecution, siblingBranch.branchId, context)
+      check('hang', 'confirmed hang cancels only the hung branch while a healthy sibling is still live in the same worker',
         cancellation.cancelled === true && probeSignals.get(hungTarget) === true &&
-        probeSignals.get(legitTarget) !== true && cancellation.prematureReleased === false &&
+        probeSignals.get(legitTarget) !== true && probeSignals.get(siblingTarget) !== true &&
+        cancellation.prematureReleased === false &&
         cancellation.settled.status === 'unanswered' && cancellation.reservationReleased === true &&
-        ledger.reserved() === 1 && claimedAfterCancel?.id === waitingTask.id,
-        `abortSignal ${probeSignals.get(hungTarget)}, premature ${cancellation.prematureReleased}, claimed ${claimedAfterCancel?.id}`)
-      // Discharge waitingTask cleanly so we verify 0 total leaked slots at the end.
+        siblingDuringCancel === 'placed' && siblingReservationDuringCancel.state === 'bound' &&
+        siblingReservationDuringCancel.settledAt === null && siblingRecordDuringCancel.cancellation === undefined &&
+        ledger.reserved() === 1,
+        `abort hung ${probeSignals.get(hungTarget)}, sibling ${siblingDuringCancel}/${siblingReservationDuringCancel.state}, premature ${cancellation.prematureReleased}, reserved ${ledger.reserved()}`)
+      const claimedAfterCancel = ledger.claim()
+      const siblingAfterClaim = await siblingStatus()
+      check('hang', 'the slot the hung branch returned is claimable while the sibling keeps its own reservation',
+        claimedAfterCancel?.id === waitingTask.id && siblingAfterClaim === 'placed' && ledger.reserved() === 2,
+        `claimed ${claimedAfterCancel?.id}, sibling ${siblingAfterClaim}, reserved ${ledger.reserved()}`)
+      // Discharge waitingTask cleanly so the remaining holder is the sibling alone.
       store.cancel('pilot-private', waitingTask.id, getClock())
       store.dischargeAbort({ taskId: waitingTask.id, reason: 'settled', now: getClock() })
-      check('hang', 'zero #99 slots leaked after hung branch cancellation', ledger.reserved() === 0, `reserved ${ledger.reserved()}`)
+      check('hang', 'the hung branch leaks no #99 slot: only the still-live sibling holds one',
+        ledger.reserved() === 1 && await siblingStatus() === 'placed', `reserved ${ledger.reserved()}`)
 
       // Parent remains healthy after branch cancellation.
       const mainAfter = await parent.submit({ type: 'input', content: 'MAIN:AFTER-CANCEL', requestId: 'turn-after-cancel' }, context)
       const mainAfterSettled = await mainAfter.wait(context)
       check('hang', 'parent Conversation serves new turns after hung branch cancellation', mainAfterSettled.status === 'done')
+
+      // The sibling was never touched. It now finishes on its own and returns its own slot on Pi's terminal evidence.
+      const siblingCallsBefore = provider.calls.length
+      siblingGate.resolve()
+      const siblingSettled = await waitSubmission(harness, siblingRun.submissionId)
+      const siblingEntries = await readTranscript(siblingBranch.conversation)
+      const siblingRelease = ledger.settleBranchReservation({
+        branchExecutionId: siblingBranch.executionId,
+        requestId: siblingRun.requestId,
+        evidence: terminalEvidence(siblingRun.submissionId, siblingSettled.status),
+      })
+      const siblingRecord = await harness.snapshot(TaskExecution, siblingBranch.branchId, context)
+      check('hang', 'the concurrent healthy sibling completes with its own answer and returns its own slot',
+        siblingSettled.status === 'done' && siblingRelease.released === true &&
+        siblingRecord.status !== 'cancelled' && siblingRecord.cancellation === undefined &&
+        entryModelText(siblingEntries).includes('SIBLING_HEALTHY finished on its own slot') &&
+        !entryModelText(siblingEntries).includes('HUNG_TOOL') && ledger.reserved() === 0 &&
+        provider.calls.length - siblingCallsBefore >= 1,
+        `sibling ${siblingSettled.status}, released ${siblingRelease.released}, reserved ${ledger.reserved()}`)
+      const mainAfterSibling = await parent.submit({ type: 'input', content: 'MAIN:AFTER-SIBLING', requestId: 'turn-after-sibling' }, context)
+      const mainAfterSiblingSettled = await mainAfterSibling.wait(context)
+      check('hang', 'parent Conversation still serves turns after the hung branch is gone and the sibling finished',
+        mainAfterSiblingSettled.status === 'done')
 
       // Missing/empty reader must fail closed before writing BranchTraceAccess.
       const emptyReaderErr = await reportHungBranch(harness, {
@@ -865,12 +1041,19 @@ export async function runHangRecoveryScenarios(shared) {
         repeatHealth.candidates[0].streak.length === REPEAT_FAILURE_THRESHOLD,
         `candidates ${repeatHealth.candidates.length}, streak ${repeatHealth.candidates[0]?.streak?.length}`)
 
-      // Verify zero formal escalation ladder rows directly against real openTaskStore SQLite DB.
-      const escalationState = inspectFormalEscalationState(ledgerDb, hungBranch.executionId)
-      check('hang', 'real openTaskStore confirms zero hold epochs, zero Task holds, zero Inbox offers, zero re-admissions',
-        escalationState.holdEpochs === 0 && escalationState.taskHolds === 0 && escalationState.inboxOffers === 0 &&
-        escalationState.liveReservations === 0 && escalationState.branchReservations === 1 && escalationState.branchTasks === 0,
-        JSON.stringify(escalationState))
+      // Read the real ledger's own rows: what this path wrote, measured in SQLite rather than asserted about itself. The
+      // waiting Task's own row and its event are this scenario's deliberate setup; nothing here is a hang effect.
+      const ledgerState = inspectPilotLedger(ledgerDb, { branchExecutionId: hungBranch.executionId })
+      check('hang', 'the hang path wrote no hold, Inbox, steer, plan or re-admission row to the real ledger',
+        ledgerState.holdEpochs === 0 && ledgerState.taskHolds === 0 && ledgerState.heldSlots === 0 &&
+        ledgerState.inboxOffers === 0 && ledgerState.liveReservations === 0 &&
+        ledgerState.rows.task_inbox_items === 0 && ledgerState.rows.task_inbox_receipts === 0 &&
+        ledgerState.rows.task_steers === 0 && ledgerState.rows.task_notice_claims === 0 &&
+        ledgerState.rows.task_conversation_receipts === 0 && ledgerState.rows.task_parent_receipts === 0 &&
+        ledgerState.rows.task_plans === 0 && ledgerState.rows.task_plan_steps === 0 &&
+        ledgerState.rows.branch_reservations === 4 &&
+        ledgerState.branchReservations === 1 && ledgerState.branchTasks === 0,
+        JSON.stringify(ledgerState))
 
       // Close and reopen SQLite Harness to verify replay idempotency across restart.
       await harness.close(context)
@@ -1038,23 +1221,100 @@ export async function runHangRecoveryScenarios(shared) {
       // Attempting to stamp delivery with a forged, wrong-conversation, nonexistent, or pre-notice submission receipt must refuse.
       const otherTurn = await otherParent.submit({ type: 'input', content: 'MAIN:OTHER-CONV', requestId: 'turn-other-conv' }, context)
       await otherTurn.wait(context)
-      const callsBeforeMonitor = provider.calls.length
+
+      const providers = [provider]
+      const callCount = () => providers.reduce((total, entry) => total + entry.calls.length, 0)
+      let opened = { parent, other: otherParent, stuck: stuckBranch.conversation }
+      const noticeId = branchNoticeId(sha, stuckBranch.branchId, 1)
+      const readNotice = () => harness.snapshot(BranchNoticeState, noticeId, context)
+      // Two measurements of the same durable state. A monitor pass may move `monitorChecks` and `lastCheckedAt`; every
+      // other field, row, entry, submission and model call here has to be identical afterwards, or the pass had an effect
+      // nobody asked for. These are reads of the real store and the real ledger, not constants a check compares to itself.
+      const durableView = async () => ({
+        notice: noticeIdentity(await readNotice()),
+        ledger: inspectPilotLedger(ledgerDb, { branchExecutionId: stuckBranch.executionId }),
+        parent: await conversationFold(opened.parent),
+        branch: await conversationFold(opened.stuck),
+        branchSubmission: await harness.submission(stuckRun.submissionId, context)
+          .then(handle => handle.status(context).then(record => `${record.id}:${record.status}`)),
+        calls: callCount(),
+      })
+      const view0 = await durableView()
+
       clock += 60 * 60_000
+      const at1 = clock
       const check1 = await monitorUndeliveredHangNotice(harness, {
         branchId: stuckBranch.branchId,
-        entries: await readTranscript(stuckBranch.conversation),
+        entries: await readTranscript(opened.stuck),
         asOf: clock,
         now: getClock,
         sha,
       })
       clock += 3 * 60 * 60_000
+      const at2 = clock
       const check2 = await monitorUndeliveredHangNotice(harness, {
         branchId: stuckBranch.branchId,
-        entries: await readTranscript(stuckBranch.conversation),
+        entries: await readTranscript(opened.stuck),
         asOf: clock,
         now: getClock,
         sha,
       })
+      const rawAfterTwo = await readNotice()
+      const view1 = await durableView()
+      const kindsIn = fold => fold.entries.reduce((counts, entry) => {
+        const kind = entry.split(':')[1]
+        counts[kind] = (counts[kind] ?? 0) + 1
+        return counts
+      }, {})
+      check('notice', 'two monitor passes persist only the check itself, with no extra report, trace, turn, call, hold, Inbox or ledger row',
+        check1.violations.length === 0 && check2.violations.length === 0 &&
+        check1.delivered === false && check2.delivered === false &&
+        check1.monitorChecks === 1 && check2.monitorChecks === 2 &&
+        rawAfterTwo.monitorChecks === 2 && rawAfterTwo.lastCheckedAt === at2 &&
+        JSON.stringify(view1.notice) === JSON.stringify(view0.notice) &&
+        view1.notice.delivered === false && view1.notice.deliveryReceiptId === null &&
+        JSON.stringify(view1.ledger) === JSON.stringify(view0.ledger) &&
+        JSON.stringify(view1.parent) === JSON.stringify(view0.parent) &&
+        JSON.stringify(view1.branch) === JSON.stringify(view0.branch) &&
+        view1.branchSubmission === view0.branchSubmission &&
+        kindsIn(view1.parent)[BranchHangReport.kind] === 1 && kindsIn(view1.parent)[BranchTrace.kind] === 1 &&
+        view1.calls === view0.calls &&
+        view1.ledger.rows.task_inbox_items === 0 && view1.ledger.holdEpochs === 0 &&
+        view1.ledger.liveReservations === 0,
+        `checks ${rawAfterTwo.monitorChecks} at ${rawAfterTwo.lastCheckedAt === at2}, reports ${kindsIn(view1.parent)[BranchHangReport.kind]}, calls ${view1.calls - view0.calls}, ${JSON.stringify(view1.ledger.rows)}`)
+
+      // Negative control: a notice that does carry a count with no receipt must be REPORTED, not erased. Without this the
+      // "nothing counted it" check above would be indistinguishable from a monitor that cannot see counts at all.
+      const controlBranchId = 'control-counted-without-receipt'
+      const controlNoticeId = branchNoticeId(sha, controlBranchId, 1)
+      await harness.commit(async tx => {
+        const notice = await tx.doc(BranchNoticeState, controlNoticeId, null)
+        Object.assign(notice, {
+          noticeId: controlNoticeId,
+          branchId: controlBranchId,
+          originConversationId: parent.id,
+          delivered: false,
+          deliveredAt: null,
+          deliverySubmissionId: null,
+          deliveryReceiptId: null,
+          ignoredCount: 2,
+          escalationCount: 1,
+          monitorChecks: 0,
+          lastCheckedAt: null,
+        })
+      }, context)
+      const controlPass = await monitorUndeliveredHangNotice(harness, {
+        branchId: controlBranchId,
+        now: getClock,
+        sha,
+      })
+      const controlAfter = await harness.snapshot(BranchNoticeState, controlNoticeId, context)
+      check('notice', 'a persisted count with no receipt is reported by the monitor and left on disk, not zeroed',
+        controlPass.violations.includes('counted_without_receipt') &&
+        controlPass.ignoredCount === 2 && controlPass.escalationCount === 1 &&
+        controlAfter.ignoredCount === 2 && controlAfter.escalationCount === 1 &&
+        controlAfter.monitorChecks === 1 && controlAfter.delivered === false,
+        `violations ${controlPass.violations.join(',')}, persisted ${controlAfter.ignoredCount}/${controlAfter.escalationCount}`)
 
       const wrongConvStamp = await stampHangNoticeDelivery(harness, {
         branchId: stuckBranch.branchId,
@@ -1090,40 +1350,61 @@ export async function runHangRecoveryScenarios(shared) {
         forgedStamp.stamped === false && forgedStamp.reason === 'receipt_invalid' &&
         missingStamp.stamped === false && missingStamp.reason === 'receipt_invalid' &&
         preNoticeStamp.stamped === false && preNoticeStamp.reason === 'pre_notice_submission' &&
-        preNoticeStamp.delivered === false && preNoticeStamp.ignoredCount === 0,
+        preNoticeStamp.delivered === false && (preNoticeStamp.deliveryReceiptId ?? null) === null &&
+        noticeIdentity(await readNotice()).delivered === false,
         `${wrongConvStamp.reason}/${forgedStamp.reason}/${preNoticeStamp.reason}`)
 
-      // Restart Harness while notice is STILL undelivered and re-run monitor a 3rd time.
+      // Restart Harness while the notice is STILL undelivered: the check counter and identity must come back from disk.
       await harness.close(context)
       harness = undefined
       const secondProvider = createProvider({ getClock })
+      providers.push(secondProvider)
       harness = await openHarness(piFile, secondProvider.provider, { now: getClock })
-      const reopenedParent = await harness.conversation(parent.id, context)
-      const reopenedOther = await harness.conversation(otherParent.id, context)
-      const reopenedStuck = await harness.conversation(stuckBranch.conversation.id, context)
+      opened = {
+        parent: await harness.conversation(parent.id, context),
+        other: await harness.conversation(otherParent.id, context),
+        stuck: await harness.conversation(stuckBranch.conversation.id, context),
+      }
+      const rawAfterRestart = await readNotice()
+      const view2 = await durableView()
+      check('notice', 'the undelivered notice and every measured effect come back identical after a SQLite restart',
+        rawAfterRestart.monitorChecks === 2 && rawAfterRestart.lastCheckedAt === at2 &&
+        check1.lastCheckedAt === at1 &&
+        JSON.stringify(view2.notice) === JSON.stringify(view0.notice) &&
+        view2.notice.delivered === false && view2.notice.deliverySubmissionId === null &&
+        JSON.stringify(view2.ledger) === JSON.stringify(view0.ledger) &&
+        JSON.stringify(view2.parent) === JSON.stringify(view0.parent) &&
+        JSON.stringify(view2.branch) === JSON.stringify(view0.branch) &&
+        view2.branchSubmission === view0.branchSubmission && view2.calls === view0.calls &&
+        secondProvider.calls.length === 0,
+        `checks ${rawAfterRestart.monitorChecks} at ${rawAfterRestart.lastCheckedAt === at2}, calls ${view2.calls - view0.calls}`)
+
       clock += 2 * 60 * 60_000
+      const at3 = clock
       const check3 = await monitorUndeliveredHangNotice(harness, {
         branchId: stuckBranch.branchId,
-        entries: await readTranscript(reopenedStuck),
+        entries: await readTranscript(opened.stuck),
         asOf: clock,
         now: getClock,
         sha,
       })
-
-      const reportsBeforeReceipt = (await committedEntries(reopenedParent)).filter(e => e.kind === BranchHangReport.kind)
-      const escalationBeforeReceipt = inspectFormalEscalationState(ledgerDb, stuckBranch.executionId)
-      check('notice', 'undelivered notice stays ignoredCount=0, escalationCount=0, and emits no duplicates across monitor re-checks and restart',
-        check1.delivered === false && check2.delivered === false && check3.delivered === false &&
-        check1.ignoredCount === 0 && check2.ignoredCount === 0 && check3.ignoredCount === 0 &&
-        check1.escalationCount === 0 && check2.escalationCount === 0 && check3.escalationCount === 0 &&
-        check3.monitorChecks === 3 && reportsBeforeReceipt.length === 1 &&
-        provider.calls.length === callsBeforeMonitor && secondProvider.calls.length === 0 &&
-        escalationBeforeReceipt.holdEpochs === 0 && escalationBeforeReceipt.taskHolds === 0 &&
-        escalationBeforeReceipt.inboxOffers === 0,
-        `checks ${check3.monitorChecks}, ignored ${check3.ignoredCount}, reports ${reportsBeforeReceipt.length}`)
+      const rawAfterThree = await readNotice()
+      const view3 = await durableView()
+      check('notice', 'a third pass after the restart adds nothing but the check, and no duplicate report or trace',
+        check3.monitorChecks === 3 && check3.violations.length === 0 && check3.delivered === false &&
+        rawAfterThree.lastCheckedAt === at3 &&
+        JSON.stringify(view3.notice) === JSON.stringify(view0.notice) &&
+        JSON.stringify(view3.ledger) === JSON.stringify(view0.ledger) &&
+        JSON.stringify(view3.parent) === JSON.stringify(view0.parent) &&
+        JSON.stringify(view3.branch) === JSON.stringify(view0.branch) &&
+        view3.branchSubmission === view0.branchSubmission && view3.calls === view0.calls &&
+        kindsIn(view3.parent)[BranchHangReport.kind] === 1 && kindsIn(view3.parent)[BranchTrace.kind] === 1 &&
+        view3.ledger.rows.task_inbox_items === 0 && view3.ledger.rows.task_notice_claims === 0 &&
+        view3.ledger.holdEpochs === 0 && view3.ledger.taskHolds === 0 && view3.ledger.liveReservations === 0,
+        `checks ${check3.monitorChecks}, reports ${kindsIn(view3.parent)[BranchHangReport.kind]}, ledger ${JSON.stringify(view3.ledger.rows)}`)
 
       // Now parent Conversation admits a real post-notice turn and stamps the notice delivered with its submission receipt.
-      const deliverTurn = await reopenedParent.submit({
+      const deliverTurn = await opened.parent.submit({
         type: 'input',
         content: 'MAIN:CONSUME-NOTICE',
         requestId: 'turn-consume-hang-notice',
@@ -1132,7 +1413,7 @@ export async function runHangRecoveryScenarios(shared) {
 
       const badRequestIdStamp = await stampHangNoticeDelivery(harness, {
         branchId: stuckBranch.branchId,
-        conversationId: reopenedParent.id,
+        conversationId: opened.parent.id,
         submissionId: deliverTurn.id,
         turnRequestId: 'wrong-request-id',
         now: getClock,
@@ -1140,7 +1421,7 @@ export async function runHangRecoveryScenarios(shared) {
       })
       const stamped = await stampHangNoticeDelivery(harness, {
         branchId: stuckBranch.branchId,
-        conversationId: reopenedParent.id,
+        conversationId: opened.parent.id,
         submissionId: deliverTurn.id,
         turnRequestId: 'turn-consume-hang-notice',
         now: getClock,
@@ -1148,7 +1429,7 @@ export async function runHangRecoveryScenarios(shared) {
       })
       const replayStamp = await stampHangNoticeDelivery(harness, {
         branchId: stuckBranch.branchId,
-        conversationId: reopenedParent.id,
+        conversationId: opened.parent.id,
         submissionId: deliverTurn.id,
         turnRequestId: 'turn-consume-hang-notice',
         now: getClock,
@@ -1159,13 +1440,13 @@ export async function runHangRecoveryScenarios(shared) {
       // submission on parent CANNOT overwrite the already-stamped delivery receipt!
       const wrongConvAfterDelivery = await stampHangNoticeDelivery(harness, {
         branchId: stuckBranch.branchId,
-        conversationId: reopenedOther.id,
+        conversationId: opened.other.id,
         submissionId: deliverTurn.id,
         turnRequestId: 'turn-consume-hang-notice',
         now: getClock,
         sha,
       })
-      const secondTurn = await reopenedParent.submit({
+      const secondTurn = await opened.parent.submit({
         type: 'input',
         content: 'MAIN:SECOND-POST-NOTICE',
         requestId: 'turn-second-post-notice',
@@ -1173,7 +1454,7 @@ export async function runHangRecoveryScenarios(shared) {
       await secondTurn.wait(context)
       const overwriteAttempt = await stampHangNoticeDelivery(harness, {
         branchId: stuckBranch.branchId,
-        conversationId: reopenedParent.id,
+        conversationId: opened.parent.id,
         submissionId: secondTurn.id,
         turnRequestId: 'turn-second-post-notice',
         now: getClock,
@@ -1182,12 +1463,12 @@ export async function runHangRecoveryScenarios(shared) {
 
       const checkAfterDelivery = await monitorUndeliveredHangNotice(harness, {
         branchId: stuckBranch.branchId,
-        entries: await readTranscript(reopenedStuck),
+        entries: await readTranscript(opened.stuck),
         asOf: clock,
         now: getClock,
         sha,
       })
-      const escalationAfterDelivery = inspectFormalEscalationState(ledgerDb, stuckBranch.executionId)
+      const ledgerAfterDelivery = inspectPilotLedger(ledgerDb, { branchExecutionId: stuckBranch.executionId })
       check('notice', 'valid parent Conversation submission receipt proves delivery idempotently and rejects mismatch/wrong-conv/overwrite',
         deliverSettled.status === 'done' &&
         badRequestIdStamp.stamped === false && badRequestIdStamp.reason === 'receipt_invalid' &&
@@ -1200,10 +1481,51 @@ export async function runHangRecoveryScenarios(shared) {
         overwriteAttempt.deliveryReceiptId === stamped.deliveryReceiptId &&
         checkAfterDelivery.delivered === true && checkAfterDelivery.ignoredCount === 0 &&
         checkAfterDelivery.escalationCount === 0 && checkAfterDelivery.monitorChecks === 4 &&
-        (await committedEntries(reopenedParent)).filter(e => e.kind === BranchHangReport.kind).length === 1 &&
-        escalationAfterDelivery.holdEpochs === 0 && escalationAfterDelivery.taskHolds === 0 &&
-        escalationAfterDelivery.inboxOffers === 0 && escalationAfterDelivery.liveReservations === 0,
+        (await committedEntries(opened.parent)).filter(e => e.kind === BranchHangReport.kind).length === 1 &&
+        ledgerAfterDelivery.holdEpochs === 0 && ledgerAfterDelivery.taskHolds === 0 &&
+        ledgerAfterDelivery.inboxOffers === 0 && ledgerAfterDelivery.liveReservations === 0,
         `receipt ${stamped.deliveryReceiptId?.slice(0, 12)}, wrongConv ${wrongConvAfterDelivery.reason}, overwrite ${overwriteAttempt.reason}, reportId ${report.reportEntryId}`)
+
+      // The receipt itself has to be durable: restart again and re-read the notice, then run one more pass.
+      const receiptBeforeRestart = noticeIdentity(await readNotice())
+      await harness.close(context)
+      harness = undefined
+      const thirdProvider = createProvider({ getClock })
+      providers.push(thirdProvider)
+      harness = await openHarness(piFile, thirdProvider.provider, { now: getClock })
+      opened = {
+        parent: await harness.conversation(parent.id, context),
+        other: await harness.conversation(otherParent.id, context),
+        stuck: await harness.conversation(stuckBranch.conversation.id, context),
+      }
+      const receiptAfterRestart = noticeIdentity(await readNotice())
+      clock += 15 * 60_000
+      const at5 = clock
+      const check5 = await monitorUndeliveredHangNotice(harness, {
+        branchId: stuckBranch.branchId,
+        entries: await readTranscript(opened.stuck),
+        asOf: clock,
+        now: getClock,
+        sha,
+      })
+      const rawAfterReceiptRestart = await readNotice()
+      const view5 = await durableView()
+      check('notice', 'the delivery receipt survives a restart and a later pass advances only the check counter',
+        JSON.stringify(receiptAfterRestart) === JSON.stringify(receiptBeforeRestart) &&
+        receiptAfterRestart.delivered === true &&
+        receiptAfterRestart.deliverySubmissionId === String(deliverTurn.id) &&
+        typeof receiptAfterRestart.deliveryReceiptId === 'string' &&
+        typeof receiptAfterRestart.deliveredAt === 'number' &&
+        check5.delivered === true && check5.violations.length === 0 && check5.monitorChecks === 5 &&
+        rawAfterReceiptRestart.lastCheckedAt === at5 &&
+        rawAfterReceiptRestart.deliveryReceiptId === receiptAfterRestart.deliveryReceiptId &&
+        rawAfterReceiptRestart.deliveredAt === receiptAfterRestart.deliveredAt &&
+        view5.notice.ignoredCount === 0 && view5.notice.escalationCount === 0 &&
+        (await harness.snapshot(BranchNoticeState, noticeId, context)).ignoredCount === 0 &&
+        thirdProvider.calls.length === 0 &&
+        kindsIn(view5.parent)[BranchHangReport.kind] === 1 &&
+        JSON.stringify(view5.ledger) === JSON.stringify(ledgerAfterDelivery),
+        `receipt ${receiptAfterRestart.deliveryReceiptId?.slice(0, 12)} at ${receiptAfterRestart.deliveredAt === receiptBeforeRestart.deliveredAt}, checks ${check5.monitorChecks}, calls ${thirdProvider.calls.length}`)
     } finally {
       for (const gate of gates.values()) gate.resolve()
       try { ledgerDb?.close() } catch { /* already closed */ }
