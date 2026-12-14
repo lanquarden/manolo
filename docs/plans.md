@@ -144,8 +144,9 @@ turn, session, offer, declaration, snapshot or finish policy. Signing and verify
 ## Private decisions (ledger only)
 
 The Task store has no decision authority by default. A trusted host must configure `planAuthority` when opening
-the store. It pairs an admission verifier and its relay `owner` and `agent` with the ledger's `planOwner` and
-`planAgent`. These identities use different formats. The access principal must be the mapped plan agent and
+the store. It pairs an admission verifier and its relay `owner` and `agent` with the declaration's `planOwner` and
+`planAgent`. The offer binds both pairs. The approved plan and its Tasks use the verified relay owner and worker
+agent, just like other root Tasks. A Board actor is not a worker identity. The access principal must be the mapped plan agent and
 any named policy grantor must be the mapped plan owner. Never derive the mapping, catalog, access or consent limits
 from a model request. The existing access and consent checks are policy prerequisites, not evidence of a human decision.
 
@@ -160,6 +161,25 @@ from a model request. The existing access and consent checks are policy prerequi
 
 See [decision lifecycle tests](../test/plan-decisions.test.mjs) and
 [authority refusals](../test/plan-decision-authority.test.mjs). No running worker configures this path.
+
+### Private filing policy
+
+[`createPrivatePlanPolicy`](../src/private-plan-policy.mjs) builds inputs for one browser owner, one worker
+and one mapped assignment principal. The host supplies the stored turn key, not a client turn ID. For each
+offer and decision, the adapter checks that key against the turn store, derives the private scope and checks
+the Pi turn's placement. The Pi Conversation ID, not the scope hash, is the parent session. Rooms and turns
+without work sessions cannot file. The stored key must match the Pi turn, so legacy aliases are refused.
+An owner can answer after the turn finishes, but a newer turn cannot take its place.
+
+The host must supply a current local grant, active Blueprint catalog and global context revision. A grant names
+the exact identities, the `private/plan` board, posting and labelling permissions, a Task limit and an explicit
+Blueprint list. Only ordinary Task Blueprints are eligible. The adapter fixes the channel, assignment principal
+and finish requirement. The declaration cannot supply its own actor, snapshots or policy. A grant permits
+offering work, not executing it: the separate signed decision is still required.
+
+[Policy tests](../test/private-plan-policy.test.mjs) exercise this boundary with the real turn and Task stores.
+The grant source and Pi record lookup are host dependencies, not a running worker integration. Neither a Board
+mirror nor a Conversation message supplies a grant.
 
 ## Deterministic runtime gates (zero model turns)
 

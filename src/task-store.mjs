@@ -4860,7 +4860,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         if (decision === 'approve') {
           const filed = filePlanInTransaction({
             scope, options, prepared: evaluation.prepared, resolved: evaluation.resolved,
-            declarationHash: evaluation.declarationDigest, owner: offer.owner, agent: offer.agent,
+            // Pin the Board identity in the offer, but run and deliver as the verified worker pair.
+            // These are the same identities the worker uses to derive the private Conversation scope.
+            declarationHash: evaluation.declarationDigest, owner: authority.owner, agent: authority.agent,
             originTurnId: offer.origin_turn_id, parentSession: offer.parent_session_id, now, rejectExisting: true,
           });
           planId = filed.planId;
