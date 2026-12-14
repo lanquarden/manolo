@@ -74,18 +74,20 @@ Three pure evaluators advance plan edges and enforce immutable bindings without 
 
 ### Isolated `#97` before-vs-after benchmark on `#101` path (`npm --prefix pilots/board run benchmark97`)
 
-[`pilots/board/benchmark-97.mjs`](../pilots/board/benchmark-97.mjs) (19 checks, `--json`, `--keep`, `--evidence <fresh-path>`) compares the legacy persistent parent Orchestrator Task workflow ("Before") back-to-back against the declarative plan on `#101`'s shared Board path ("After") across the same 5-implementation + 5-review (with `rev-3` `no_go` -> corrective `impl-3b` -> `rev-3b` `go`) + 1-integration workload using real `openTaskStore` (`maxRunningTasks: 2`), Pi Durable (`Harness` + `fauxProvider`), real git commits, `@vercel/board` `0.75.0`, direct `src/authority.mjs` Ed25519 signed admission, `cancel-finish-receipts.mjs`, and headless Chromium (`card-viewer.mjs`):
+[`pilots/board/benchmark-97.mjs`](../pilots/board/benchmark-97.mjs) (19 checks, 20 with `--evidence`; `--json`, `--keep`, `--evidence <fresh-path>`) compares the legacy persistent parent Orchestrator Task workflow ("Before") back-to-back against the declarative plan on `#101`'s shared Board path ("After") across the same 5-implementation + 5-review (with `rev-3` `no_go` leaving the original `integrate` permanently `blocked_condition`, followed by a real 3-step remediation plan `impl-3b` -> `rev-3b` `go` -> `integrate-remediated`) workload using real `openTaskStore` (`maxRunningTasks: 2`), Pi Durable (`Harness` + `fauxProvider`), real git commits, `@vercel/board` `0.75.0`, direct `src/authority.mjs` Ed25519 signed admission, `cancel-finish-receipts.mjs`, and headless Chromium (`card-viewer.mjs`):
 
 | Metric | Before (Legacy Orchestrator) | After (Declarative Plan on `#101`) |
 | --- | --- | --- |
 | Coordination-only model turns | `28` (`14` wakes) | `0` |
 | Persistent orchestrator executions | `1` | `0` |
-| Handoff latency (assignment → 1st active child) | `56 ms` (`61 ms` in `--json` run) | `97 ms` (`92 ms` in `--json` run) |
-| Max concurrent active workers (`maxRunningTasks: 2`) | `1/2` (`2/2` slots held incl. parked parent) | `2/2` (`2/2` slots held) |
-| Interactive Conversation turn served while `2/2` busy | `false` | `true` (`5 ms`) |
-| Scoped exceptions on `no_go` verdict | `0` | `1` (deduplicated, `merge: false`, `deploy: false`) |
-| Duplicate effects / lost outcomes (outage, restart, replay, claim loss) | `0` / `0` | `0` / `0` |
-| Total workload steps completed | `13` | `13` |
+| Handoff latency (assignment → 1st active child) | `44 ms` | `67 ms` |
+| Max concurrent active workers (`maxRunningTasks: 2`) | `1/2` (`2/2` slots held: parked parent + 1 worker) | `2/2` (`2/2` slots held) |
+| Interactive Conversation turn served while `2/2` busy | `true` (`4 ms`, ledger sampled `2/2` before and after) | `true` (`3 ms`, 0 Board claims taken for the turn) |
+| Scoped exceptions on `no_go` verdict | `n/a (not fault-injected)` | `1` (deduplicated, `merge: false`, `deploy: false`) |
+| Duplicate effects / lost outcomes (outage, restart, replay, claim loss) | `n/a` / `n/a` | `0` / `0` |
+| Total workload executions completed | `13` | `13` (11-step plan + 3-step remediation; the original `integrate` never executed) |
+
+One recorded `--json --evidence` run (20/20 checks, exit `0`). Handoff latency, the interactive turn and wall time are single-run wall-clock and move between runs (three runs observed `43-76 ms` before and `62-139 ms` after, interactive turns `4-8 ms` and `3-6 ms`, `0.37-1.03 s` before and `31.4 s` after). "Before" runs no outage, replay or stale-claim fault injection, so those cells are `n/a`, not `0`. In "Before", the first child's first tool call reads `slot_held=2` in the ledger and a concurrent claim is refused with the queued `impl-2` carrying `waiting.reason = 'capacity'`; in "After", plan edges are released by the ledger's own reconciliation inside the `settle` transaction (`0` model turns) and the explicit `reconcilePlanSteps` call reports `released: []`, which the check asserts.
 
 This remains an **isolated pilot proof only**: shared Board dispatch remains disabled in production, and candidate legacy paths listed in [Board migration: candidates for deletion](board-migration.md#candidates-for-deletion-and-their-gates) are not deleted by this slice.
 

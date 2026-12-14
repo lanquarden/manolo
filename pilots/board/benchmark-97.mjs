@@ -692,6 +692,12 @@ async function runLegacyBaseline(catalog) {
   }
 
   let handoffLatencyMs = null
+  let legacyInteractiveServed = false
+  let legacyInteractiveMs = null
+  let legacySecondClaimRefused = false
+  let legacyCapacityReason = null
+  let legacySlotsAtProbe = null
+  let legacyBusyGate = null
   const completedSteps = new Map()
   const reviewVerdicts = new Map()
   const activeStepNames = new Set()
@@ -921,6 +927,11 @@ async function runLegacyBaseline(catalog) {
     // Worker child execution (`impl-*`, `rev-*`, `impl-3b`, `rev-3b`, `integrate`)
     stepCounter += 1
     const stepKey = claimed.title
+    const isFirstChildConcurrencyProbe = stepCounter === 1
+    if (isFirstChildConcurrencyProbe) {
+      legacyBusyGate = deferred()
+      pod.stepGates.set(stepKey, legacyBusyGate)
+    }
     pod.localStore.beginAdmission({ taskId: claimed.id, executionId: claimed.execution_id, profileId: 'standard', now: ++now })
     const childConvId = await ensureTaskConversation(pod, claimed.id, claimed.execution_id, stepKey.startsWith('rev-') ? 'pilot-review' : 'pilot-model')
     const childConv = await pod.harness.conversation(childConvId, context)
@@ -944,6 +955,50 @@ async function runLegacyBaseline(catalog) {
       handoffLatencyMs = Math.max(1, Math.round(performance.now() - startMs))
     }
     pod.sampleConcurrency()
+
+    if (isFirstChildConcurrencyProbe) {
+      await until(() => pod.enteredSteps.has(stepKey), `${stepKey} entered tool in baseline`)
+      // Parked parent Orchestrator holds 1 slot + running impl-1 holds 1 slot = 2/2 slots used. Both facts are
+      // read from the ledger at this moment, not inferred: the second concurrent claim MUST be refused (`undefined`)
+      // and leave the already-created impl-2 queued with `waiting.reason = 'capacity'`.
+      legacySlotsAtProbe = pod.sampleConcurrency()
+      const secondChildClaim = pod.localStore.claim(++now)
+      const queuedQueued = pod.localStore.list(pod.scope, { status: 'queued' }, ++now)
+      legacySecondClaimRefused = secondChildClaim === undefined
+      // A `null` note would mean the refusal is not attributable to capacity, and the check below fails on it.
+      legacyCapacityReason = queuedQueued.find((t) => t.title === 'impl-2')?.waiting?.reason ?? null
+
+      // Serve an interactive Conversation turn (`pilot-chat`) while 2/2 Task slots are baselined busy, sampling the
+      // ledger before and after exactly as Part B does: the assertion requires `2/2` held both times, `1` active
+      // worker, and exactly one chat model call, so the turn is served without displacing a Task execution.
+      const legacySlotsBeforeChat = pod.sampleConcurrency()
+      const legacyChatStart = performance.now()
+      const legacyChatConvId = await pod.harness.commit(async (tx) => {
+        const { id } = await tx.createConversation({ ownership: { kind: 'ownerless' } })
+        await configure(tx, id, {
+          model: { provider: 'manolo-pilot', modelId: 'pilot-chat' },
+          instructions: 'Answer owner conversation questions concisely.',
+          extensions: { add: [] },
+          tools: [],
+          modelTools: [],
+        })
+        return id
+      }, context)
+      const legacyChatConv = await pod.harness.conversation(legacyChatConvId, context)
+      await pod.harness.commit(
+        (tx) => legacyChatConv.admit(tx, { type: 'input', content: 'Status check during legacy orchestrator run?', requestId: 'legacy-interactive-1', whenBusy: 'reject' }),
+        context,
+      )
+      await legacyChatConv.waitForIdle(context)
+      legacyInteractiveMs = Math.max(1, Math.round(performance.now() - legacyChatStart))
+      const legacySlotsAfterChat = pod.sampleConcurrency()
+      legacyInteractiveServed = legacySlotsBeforeChat.slotsHeld === MAX_RUNNING
+        && legacySlotsAfterChat.slotsHeld === MAX_RUNNING
+        && legacySlotsAfterChat.activeWorkers === 1
+        && pod.counters.interactiveModelCalls === 1
+
+      legacyBusyGate.resolve()
+    }
 
     await childConv.waitForIdle(context)
     const entries = (await childConv.entries({ order: 'ascending' }, 50, undefined, context)).items
@@ -985,10 +1040,13 @@ async function runLegacyBaseline(catalog) {
   )
   const parentReceipts = Number(pod.tasksDb.prepare('SELECT COUNT(*) AS n FROM task_parent_receipts').get()?.n ?? 0)
 
-  check(scope, 'baseline runs 1 persistent parent Orchestrator execution and completes all 13 workload steps',
+  check(scope, 'baseline runs 1 persistent parent Orchestrator execution, refuses a concurrent claim at 2/2 slots, serves a busy interactive turn, bounds active workers to 1/2 and completes all 13 steps',
     distinctParentExecs === 1 && doneChildren === 13 && stepCounter === 13 && orchFinished
+    && legacySlotsAtProbe?.slotsHeld === MAX_RUNNING && legacySlotsAtProbe?.activeWorkers === 1
+    && legacySecondClaimRefused && legacyCapacityReason === 'capacity' && legacyInteractiveServed
+    && pod.counters.maxActiveWorkers === 1 && pod.counters.maxSlotsHeld === MAX_RUNNING
     && pod.counters.orchestratorModelCalls > 0 && parentReceipts > 0,
-    `orchExecs=${distinctParentExecs}, orchModelTurns=${pod.counters.orchestratorModelCalls}, wakes=${wakeCount}, steps=${doneChildren}, receipts=${parentReceipts}`)
+    `orchExecs=${distinctParentExecs}, orchModelTurns=${pod.counters.orchestratorModelCalls}, wakes=${wakeCount}, slotsAtProbe=${legacySlotsAtProbe?.slotsHeld}/${MAX_RUNNING}, secondClaim=${legacySecondClaimRefused}, queuedReason=${legacyCapacityReason}, activeWorkers=${pod.counters.maxActiveWorkers}/${MAX_RUNNING}, interactiveMs=${legacyInteractiveMs}, steps=${doneChildren}`)
 
   await closeTracked(group)
   check(scope, 'baseline pod closed cleanly before replacement benchmark', alive(group).length === 0 && pod.closed, `alive=${alive(group).length}`)
@@ -1002,13 +1060,22 @@ async function runLegacyBaseline(catalog) {
     totalSteps: doneChildren,
     workloadExecutions: stepCounter,
     workerModelCalls: pod.counters.workerModelCalls,
+    interactiveModelCalls: pod.counters.interactiveModelCalls,
     maxConcurrentRunning: pod.counters.maxActiveWorkers,
     maxSlotsHeld: pod.counters.maxSlotsHeld,
-    interactiveTurnServedWhileBusy: false,
-    scopedExceptions: 0,
-    duplicateEffects: 0,
-    lostOutcomes: 0,
+    interactiveTurnServedWhileBusy: legacyInteractiveServed,
+    interactiveTurnMs: legacyInteractiveMs,
+    // The legacy arm runs no outage, replay or stale-claim fault injection, so these are not measured here:
+    // `null` renders as `n/a (not fault-injected)` and no number is implied.
+    scopedExceptions: null,
+    duplicateEffects: null,
+    lostOutcomes: null,
     wallMs,
+    observations: {
+      slotsHeldAtConcurrentClaim: legacySlotsAtProbe?.slotsHeld ?? null,
+      secondClaimRefused: legacySecondClaimRefused,
+      queuedWaitingReason: legacyCapacityReason,
+    },
   }
 }
 
@@ -1131,6 +1198,7 @@ async function runDeclarativeReplacement(catalog) {
   }
 
   let handoffLatencyMs = null
+  let workloadExecutions = 0
   let duplicateEffects = 0
   let lostOutcomes = 0
   let interactiveTurnServedWhileBusy = false
@@ -1139,6 +1207,7 @@ async function runDeclarativeReplacement(catalog) {
   const localSubmissions = new Map()
 
   async function admitAndRunBoardStep({ stepKey, boardTaskId, localTaskId, executionId, profile, modelId, content, verdict, onFinish }) {
+    workloadExecutions += 1
     const boardActor = `pilot:user:ada+${profile}`
     const boardClaim = await client.call('ada', 'POST', `/tasks/${boardTaskId}/claim`, { lease: 300 }, { 'x-board-profile': profile })
     if (boardClaim.status !== 200) throw new Error(`Board claim failed for ${stepKey}: ${boardClaim.status}`)
@@ -1537,6 +1606,9 @@ async function runDeclarativeReplacement(catalog) {
   check(scope, 'replaying review on old impl-3 commit fails closed (duplicate_review_replay)',
     !replayOldCommit3.ok && replayOldCommit3.code === 'duplicate_review_replay', replayOldCommit3.code)
 
+  // File a real 3-step remediation plan (`impl-3b` -> `rev-3b` -> `integrate-remediated`) via `filePlan`
+  // and advance every step through SQLite `reconcilePlanSteps`, leaving the original `filedPlan.integrate`
+  // permanently `blocked_condition` (`verdict_rejected` on `rev-3` `no_go`).
   const remPlan = {
     board: BOARD_ID,
     channel: CHANNEL,
@@ -1544,21 +1616,35 @@ async function runDeclarativeReplacement(catalog) {
     tasks: [
       { key: 'impl-3b', blueprint: 'impl', assignment: 'Corrective implementation for slice 3 after no_go', for: 'pilot:user:ada+impl' },
       { key: 'rev-3b', blueprint: 'review', assignment: 'Re-review corrective slice 3 commit', for: 'pilot:user:ada+review', needs: ['impl-3b'], inputs: { reviewOf: 'impl-3b.handoff' } },
+      {
+        key: 'integrate-remediated',
+        blueprint: 'integrate',
+        assignment: 'Integrate remediated slice 3 with verified slices',
+        for: 'pilot:user:ada+integrate',
+        needs: ['rev-3b'],
+        requires: { 'rev-3b.verdict': ['go', 'go_with_nits'] },
+      },
     ],
   }
   const remCompiled = compilePlanBatch(remPlan, makeTrustedPlanOptions(catalog, { now: ++now }))
   const remBatch = await client.call('ada', 'POST', '/tasks/batch', remCompiled.batch)
   const impl3bBoardId = remBatch.json.tasks[0].id
   const rev3bBoardId = remBatch.json.tasks[1].id
+  const intRemBoardId = remBatch.json.tasks[2].id
   boardIdByKey.set('impl-3b', impl3bBoardId)
   boardIdByKey.set('rev-3b', rev3bBoardId)
-  for (const k of ['impl-3b', 'rev-3b']) {
+  boardIdByKey.set('integrate-remediated', intRemBoardId)
+  for (const k of ['impl-3b', 'rev-3b', 'integrate-remediated']) {
     const p = resolveFixturePin(catalog, { agent: ADA, actor: remCompiled.steps[k].for, blueprint: remCompiled.steps[k].blueprint })
     pinsByBoardId[boardIdByKey.get(k)] = p.pin
   }
   const remFiled = adaPod.localStore.filePlan(adaPod.scope, remPlan, makeTrustedPlanOptions(catalog, { now: ++now }))
+  const remStepIdByKey = new Map(remFiled.steps.map((s) => [s.key, s.taskId]))
 
   const impl3bLocal = adaPod.localStore.claim(++now)
+  if (!impl3bLocal || impl3bLocal.id !== remStepIdByKey.get('impl-3b')) {
+    throw new Error(`expected claim for impl-3b, got ${impl3bLocal?.id}`)
+  }
   await admitAndRunBoardStep({
     stepKey: 'impl-3b',
     boardTaskId: impl3bBoardId,
@@ -1569,7 +1655,14 @@ async function runDeclarativeReplacement(catalog) {
     content: 'GIT_COMMIT:impl-3b',
   })
   const commit3b = handoffs.get('impl-3b')
-  adaPod.localStore.reconcilePlanSteps({ planId: remFiled.planId, now: ++now })
+  // Read the plan once straight after `settle('done')` wrote the terminal outcome, then once after the explicit
+  // `reconcilePlanSteps` call: the edge is the ledger's own deterministic write, and the reconcile must find nothing
+  // left to release. Both reads are recorded, so the claim is measured rather than assumed.
+  const remViewAfterImplSettle = adaPod.localStore.getPlan(adaPod.scope, remFiled.planId)
+  const rev3bStepAfterSettle = remViewAfterImplSettle.steps.find((s) => s.key === 'rev-3b')
+  const recImpl = adaPod.localStore.reconcilePlanSteps({ planId: remFiled.planId, now: ++now })
+  const remViewAfterImpl = adaPod.localStore.getPlan(adaPod.scope, remFiled.planId)
+  const rev3bStepAfterImpl = remViewAfterImpl.steps.find((s) => s.key === 'rev-3b')
   const rev3bBinding = materializeReviewBinding({
     sourceKey: 'impl-3',
     handoff: commit3b,
@@ -1579,6 +1672,9 @@ async function runDeclarativeReplacement(catalog) {
   })
   if (!rev3bBinding.ok) throw new Error(`rev-3b binding failed: ${rev3bBinding.code}`)
   const rev3bLocal = adaPod.localStore.claim(++now)
+  if (!rev3bLocal || rev3bLocal.id !== remStepIdByKey.get('rev-3b')) {
+    throw new Error(`expected claim for rev-3b, got ${rev3bLocal?.id}`)
+  }
   await admitAndRunBoardStep({
     stepKey: 'rev-3b',
     boardTaskId: rev3bBoardId,
@@ -1591,87 +1687,86 @@ async function runDeclarativeReplacement(catalog) {
   })
   recordedReviews.push({ sourceKey: 'impl-3', commit: commit3b.commit, status: 'done', verdict: 'go', reviewKey: 'rev-3b' })
 
-  const updatedOutcomes = Object.fromEntries(finishedReviews.entries())
-  updatedOutcomes['rev-3'] = { status: 'done', verdict: 'go' }
-  const gateReleased = evaluateOutcomeConditions(compiled.steps.integrate, updatedOutcomes)
-  check(scope, 'rev-3b go on new commit deterministically releases integrate with zero supervisory turns and zero merge/deploy authority',
+  const intRemViewAfterRevSettle = adaPod.localStore.getPlan(adaPod.scope, remFiled.planId)
+  const intRemStepAfterRevSettle = intRemViewAfterRevSettle.steps.find((s) => s.key === 'integrate-remediated')
+  const recRev = adaPod.localStore.reconcilePlanSteps({ planId: remFiled.planId, now: ++now })
+  const remViewAfterRev = adaPod.localStore.getPlan(adaPod.scope, remFiled.planId)
+  const intRemStepAfterRev = remViewAfterRev.steps.find((s) => s.key === 'integrate-remediated')
+  const origPlanAfterRem = adaPod.localStore.getPlan(adaPod.scope, filedPlan.planId)
+  const origIntStepAfterRem = origPlanAfterRem.steps.find((s) => s.key === 'integrate')
+  const remGateEval = evaluateOutcomeConditions(remCompiled.steps['integrate-remediated'], {
+    'rev-3b': { status: 'done', verdict: 'go' },
+  })
+  check(scope, '3-step remediation plan advances via the ledger\'s own plan reconciliation (settle -> reconcilePlanSteps, 0 model turns) while the original integrate stays blocked_condition',
     commit3b.commit !== handoffs.get('impl-3').commit
-    && gateReleased.ok && gateReleased.released === true && gateReleased.exception === null
-    && gateReleased.authority.merge === false && gateReleased.authority.deploy === false
+    && rev3bStepAfterSettle?.gateState === 'released'
+    && rev3bStepAfterImpl?.gateState === 'released'
+    && recImpl.released.length === 0
+    && rev3bStepAfterImpl?.boundHandoff?.commit === commit3b.commit
+    && intRemStepAfterRevSettle?.gateState === 'released'
+    && intRemStepAfterRev?.gateState === 'released'
+    && recRev.released.length === 0
+    && intRemStepAfterRev?.observedVerdicts?.['rev-3b'] === 'go'
+    && origIntStepAfterRem?.gateState === 'blocked_condition'
+    && origIntStepAfterRem?.gateReason?.code === 'verdict_rejected'
+    && remGateEval.released === true
+    && remGateEval.authority.merge === false && remGateEval.authority.deploy === false
     && adaPod.counters.orchestratorModelCalls === 0,
-    `newCommit=${commit3b.commit.slice(0, 10)}, released=${gateReleased.released}, authority=${JSON.stringify(gateReleased.authority)}`)
+    `newCommit=${commit3b.commit.slice(0, 10)}, rev3bAtSettle=${rev3bStepAfterSettle?.gateState}, recImplReleased=${recImpl.released.length}, intRemAtSettle=${intRemStepAfterRevSettle?.gateState}, recRevReleased=${recRev.released.length}, origInt=${origIntStepAfterRem?.gateState}, authority=${JSON.stringify(remGateEval.authority)}`)
 
-  // Run `integrate` in `adaPod` + Pi Durable and complete on the Board.
-  const intSnap = sealBlueprintSnapshot({
-    id: 'integrate',
-    role: 'task',
-    description: catalog.blueprints.integrate.description,
-    instructions: catalog.blueprints.integrate.instructions,
-    tools: catalog.blueprints.integrate.tools,
-    files: [],
-    profile: catalog.profiles.standard,
-  })
-  const intExecTask = adaPod.localStore.create({
-    owner: ADA,
-    agent: ADA,
-    scope: adaPod.scope,
-    originTurnId: 'bench-97-integrate-released',
-    title: 'integrate-released',
-    input: compiled.steps.integrate.assignment,
-    blueprint: { id: 'integrate', revision: intSnap.revision },
-    blueprintSnapshot: intSnap,
-    key: 'bench97-integrate-released',
-    now: ++now,
-  })
   const intLocalClaim = adaPod.localStore.claim(++now)
-  if (!intLocalClaim || intLocalClaim.id !== intExecTask.id) throw new Error('failed to claim released integrate task')
+  if (!intLocalClaim || intLocalClaim.id !== remStepIdByKey.get('integrate-remediated')) {
+    throw new Error(`failed to claim integrate-remediated from remPlan: got ${intLocalClaim?.id}`)
+  }
   const intRun = await admitAndRunBoardStep({
-    stepKey: 'integrate',
-    boardTaskId: boardIdByKey.get('integrate'),
+    stepKey: 'integrate-remediated',
+    boardTaskId: intRemBoardId,
     localTaskId: intLocalClaim.id,
     executionId: intLocalClaim.execution_id,
     profile: 'integrate',
     modelId: 'pilot-model',
-    content: compiled.steps.integrate.assignment,
+    content: remCompiled.steps['integrate-remediated'].assignment,
   })
 
   // 6. Fault injection: Cold pod restart + Duplicate completion/reconcile replay + Stale claim loss (`epoch` advance).
   const inboxBeforeRestart = adaPod.localStore.openItemCounts(adaPod.scope)
   await adaPod.close()
   const reopenedAdaPod = await openBenchPod(adaDir, { ownerName: 'ada', maxRunningTasks: MAX_RUNNING, repo, group })
-  const reopenedPlan = reopenedAdaPod.localStore.getPlan(adaPod.scope, filedPlan.planId)
+  const reopenedOrigPlan = reopenedAdaPod.localStore.getPlan(adaPod.scope, filedPlan.planId)
+  const reopenedRemPlan = reopenedAdaPod.localStore.getPlan(adaPod.scope, remFiled.planId)
   const reopenedIntTask = reopenedAdaPod.localStore.get(adaPod.scope, intLocalClaim.id)
   if (reopenedIntTask?.status !== 'done') lostOutcomes += 1
 
   const completesBeforeReplay = client.counter.completes
   const replayPub = await reconcileOutcome(reopenedAdaPod.outcomes, intRun.op.operationId, {
     board: BOARD_ID,
-    readTask: () => client.readTask(boardIdByKey.get('integrate')),
+    readTask: () => client.readTask(intRemBoardId),
     readEvents: () => client.readEvents('ada', CHANNEL),
     readLedgerOutcome: async () => ledgerOutcomeFromTask(reopenedAdaPod.localStore.get(adaPod.scope, intLocalClaim.id), {
       executionId: intLocalClaim.execution_id,
-      submissionId: localSubmissions.get('integrate').submissionId,
+      submissionId: localSubmissions.get('integrate-remediated').submissionId,
       commitSha: repo.baseSha,
       baseSha: repo.baseSha,
       externalEffectCommitted: false,
       claimGeneration: 1,
-      boardEpoch: localSubmissions.get('integrate').claim.epoch,
+      boardEpoch: localSubmissions.get('integrate-remediated').claim.epoch,
     }),
     publishOutcome: async () => { throw new Error('duplicate replay must never publish again') },
     now: Date.now(),
   })
   const intCompletedEvents = (await client.readEvents('ada', CHANNEL))
-    .filter((e) => e.type === 'task.completed' && String(e.payload?.id) === String(boardIdByKey.get('integrate')))
+    .filter((e) => e.type === 'task.completed' && String(e.payload?.id) === String(intRemBoardId))
   if (replayPub.posted !== 0 || client.counter.completes !== completesBeforeReplay || intCompletedEvents.length !== 1) {
     duplicateEffects += 1
   }
   check(scope, 'cold pod restart & duplicate completion replay produce 0 duplicate Board writes, 0 lost outcomes and 0 spurious Inbox asks',
-    reopenedPlan?.steps?.length === 11
+    reopenedOrigPlan?.steps?.find((s) => s.key === 'integrate')?.gateState === 'blocked_condition'
+    && reopenedRemPlan?.steps?.length === 3
     && reopenedIntTask?.status === 'done'
     && inboxBeforeRestart.questions === 0
     && replayPub.state === 'published' && replayPub.reason === 'settled' && replayPub.posted === 0
     && client.counter.completes === completesBeforeReplay && intCompletedEvents.length === 1,
-    `reopenedStatus=${reopenedIntTask?.status}, questions=${inboxBeforeRestart.questions}, state=${replayPub.state}/${replayPub.reason}, posted=${replayPub.posted}, events=${intCompletedEvents.length}`)
+    `reopenedStatus=${reopenedIntTask?.status}, origIntGate=${reopenedOrigPlan?.steps?.find((s) => s.key === 'integrate')?.gateState}, questions=${inboxBeforeRestart.questions}, posted=${replayPub.posted}, events=${intCompletedEvents.length}`)
 
   // Wait for real 30s lease expiry on `faultTaskId`, let `grace` claim epoch 2, then verify `adaFaultPod` refuses stale write (`claim-lost`).
   const remainingLeaseMs = Math.max(0, Date.parse(faultClaim1.until) - Date.now()) + 1_200
@@ -1793,29 +1888,29 @@ async function runDeclarativeReplacement(catalog) {
   const adaImpl1State = await field('state')
   const adaImpl1Bp = await field('resolved-blueprint')
   const adaImpl1Agree = await field('blueprint-agreement')
-  const adaIntCard = await visit(adaViewer, `/card/${boardIdByKey.get('integrate')}`)
+  const adaIntCard = await visit(adaViewer, `/card/${intRemBoardId}`)
   const adaIntState = await field('state')
   const adaIntBp = await field('resolved-blueprint')
   const adaIntOutcome = await field('outcome')
-  const adaIntThread = await visit(adaViewer, `/card/${boardIdByKey.get('integrate')}/thread`)
+  const adaIntThread = await visit(adaViewer, `/card/${intRemBoardId}/thread`)
 
   check(scope, 'Chromium (ada owner): sees complete 13-step chain, resolved pins, verified outcomes and thread links',
-    adaList.text.includes('Integrate verified slices 1..5')
+    adaList.text.includes('Integrate remediated slice 3 with verified slices')
     && adaImpl1State === 'completed' && adaImpl1Bp === 'impl' && adaImpl1Agree === 'agree (impl)'
     && adaIntState === 'completed' && adaIntBp === 'integrate'
     && adaIntOutcome.startsWith('pilot-finish commit=')
-    && adaIntCard.anchors.includes(`/card/${boardIdByKey.get('integrate')}/thread`)
-    && adaIntThread.text.includes('Integrate verified slices 1..5'),
+    && adaIntCard.anchors.includes(`/card/${intRemBoardId}/thread`)
+    && adaIntThread.text.includes('Integrate remediated slice 3 with verified slices'),
     `impl1=${adaImpl1State}/${adaImpl1Bp}, int=${adaIntState}/${adaIntBp}`)
 
-  const graceIntCard = await visit(graceViewer, `/card/${boardIdByKey.get('integrate')}`)
+  const graceIntCard = await visit(graceViewer, `/card/${intRemBoardId}`)
   const graceIntState = await field('state')
   const graceIntPin = await field('pin')
   const graceReportedNoteCount = await count('[data-note="reported-only"]')
   const graceUnavailBpCount = await count('[data-unavailable="blueprint"]')
   const graceUnavailExecCount = await count('[data-unavailable="execution"]')
   const graceUnavailTraceCount = await count('[data-unavailable="trace"]')
-  const graceIntThread = await visit(graceViewer, `/card/${boardIdByKey.get('integrate')}/thread`)
+  const graceIntThread = await visit(graceViewer, `/card/${intRemBoardId}/thread`)
   const graceThreadUnavailTraceCount = await count('[data-unavailable="trace"]')
   const graceLeaks = [MARKERS.prompt, MARKERS.tools, MARKERS.workspace, MARKERS.credential, tokens.ada, tokens.grace]
     .filter((needle) => graceIntCard.html.includes(needle) || graceIntThread.html.includes(needle))
@@ -1834,21 +1929,29 @@ async function runDeclarativeReplacement(catalog) {
 
   const wallMs = Math.max(1, Math.round(performance.now() - startMs))
 
-  // Verify all 11 plan steps + 2 remediation steps reached `completed` on the Board.
-  const allFinalBoardKeys = [...compiled.batch.tasks.map((t) => t.key), 'impl-3b', 'rev-3b']
+  // Verify the 10 non-blocked original steps + 3 remediation steps (13 executed steps) reached `completed` on the Board,
+  // while the original `integrate` task on `filedPlan` remained unexecuted (`ready`) due to `rev-3` `no_go`.
+  const executedBoardKeys = [
+    ...compiled.batch.tasks.filter((t) => t.key !== 'integrate').map((t) => t.key),
+    'impl-3b',
+    'rev-3b',
+    'integrate-remediated',
+  ]
   const finalBoardStates = {}
-  for (const key of allFinalBoardKeys) {
+  for (const key of [...compiled.batch.tasks.map((t) => t.key), 'impl-3b', 'rev-3b', 'integrate-remediated']) {
     finalBoardStates[key] = (await client.readTask(boardIdByKey.get(key))).state
   }
-  const completedCount = allFinalBoardKeys.filter((k) => finalBoardStates[k] === 'completed').length
+  const completedCount = executedBoardKeys.filter((k) => finalBoardStates[k] === 'completed').length
 
-  check(scope, 'all 13 workload steps completed on Board with 0 supervisory turns, <=2/2 concurrency, 0 duplicates, 0 lost outcomes',
+  check(scope, 'all 13 executed workload steps completed on Board (original no_go integrate kept blocked), 0 supervisory turns, <=2/2 concurrency, 0 duplicates, 0 lost',
     completedCount === 13
+    && workloadExecutions === 13
+    && finalBoardStates.integrate === 'ready'
     && adaPod.counters.orchestratorModelCalls === 0
     && adaPod.counters.maxSlotsHeld <= MAX_RUNNING
     && duplicateEffects === 0
     && lostOutcomes === 0,
-    `completed=${completedCount}/13, orchCalls=${adaPod.counters.orchestratorModelCalls}, maxSlots=${adaPod.counters.maxSlotsHeld}/${MAX_RUNNING}, dups=${duplicateEffects}, lost=${lostOutcomes}`)
+    `completed=${completedCount}/13, workloadExecs=${workloadExecutions}, origIntBoard=${finalBoardStates.integrate}, orchCalls=${adaPod.counters.orchestratorModelCalls}, maxSlots=${adaPod.counters.maxSlotsHeld}/${MAX_RUNNING}`)
 
   const groupCleanupFailures = await closeTracked(group)
   check(scope, 'replacement Boards, viewers, pods and Chromium closed cleanly',
@@ -1863,8 +1966,8 @@ async function runDeclarativeReplacement(catalog) {
     handoffLatencyMs,
     totalSteps: completedCount,
     planBatchSteps: compiled.batch.tasks.length,
-    remediationSteps: 2,
-    workloadExecutions: 13,
+    remediationSteps: remCompiled.batch.tasks.length,
+    workloadExecutions,
     workerModelCalls: adaPod.counters.workerModelCalls,
     interactiveModelCalls: adaPod.counters.interactiveModelCalls,
     interactiveTurnServedWhileBusy,
@@ -1880,10 +1983,18 @@ async function runDeclarativeReplacement(catalog) {
       finalBoardStates,
       blockedExceptionId: excId1,
       blockedAuthority: intStepBlocked?.gateReason?.authority,
-      releasedAuthority: gateReleased.authority,
+      releasedAuthority: remGateEval.authority,
       remediationCommit: commit3b.commit,
     },
   }
+}
+
+function fmtOpt(value, suffix = '') {
+  return value === null || value === undefined ? 'n/a (not measured)' : `${value}${suffix}`
+}
+
+function fmtNotInjected(value, suffix = '') {
+  return value === null || value === undefined ? 'n/a (not fault-injected)' : `${value}${suffix}`
 }
 
 function renderEvidenceSnapshot(report) {
@@ -1903,11 +2014,11 @@ function renderEvidenceSnapshot(report) {
     `- Persistent orchestrator executions: before \`${before.persistentOrchestratorExecutions}\`, after \`${after.persistentOrchestratorExecutions}\``,
     `- Handoff latency (ms): before \`${before.handoffLatencyMs}\`, after \`${after.handoffLatencyMs}\``,
     `- Max concurrent active worker executions (limit \`${MAX_RUNNING}\`): before \`${before.maxConcurrentRunning}\`, after \`${after.maxConcurrentRunning}\``,
-    `- Interactive conversation turn served while 2/2 slots busy: before \`${before.interactiveTurnServedWhileBusy}\`, after \`${after.interactiveTurnServedWhileBusy}\` (\`${after.interactiveTurnMs} ms\`)`,
-    `- Scoped outcome exceptions on negative verdict: before \`${before.scopedExceptions}\`, after \`${after.scopedExceptions}\``,
-    `- Duplicate effects across replay and claim loss: before \`${before.duplicateEffects}\`, after \`${after.duplicateEffects}\``,
-    `- Lost outcomes across outage and restart: before \`${before.lostOutcomes}\`, after \`${after.lostOutcomes}\``,
-    `- Total workload steps completed: before \`${before.totalSteps}\`, after \`${after.totalSteps}\``,
+    `- Interactive conversation turn served while 2/2 slots busy: before \`${before.interactiveTurnServedWhileBusy}\` (\`${fmtOpt(before.interactiveTurnMs, ' ms')}\`), after \`${after.interactiveTurnServedWhileBusy}\` (\`${fmtOpt(after.interactiveTurnMs, ' ms')}\`)`,
+    `- Scoped outcome exceptions on negative verdict: before \`${fmtNotInjected(before.scopedExceptions)}\`, after \`${after.scopedExceptions}\``,
+    `- Duplicate effects across replay and claim loss: before \`${fmtNotInjected(before.duplicateEffects)}\`, after \`${after.duplicateEffects}\``,
+    `- Lost outcomes across outage and restart: before \`${fmtNotInjected(before.lostOutcomes)}\`, after \`${after.lostOutcomes}\``,
+    `- Total workload executions completed: before \`${before.workloadExecutions}\`, after \`${after.workloadExecutions}\``,
     '',
     '## Non-claims',
     '',
@@ -1975,10 +2086,13 @@ const comparison = {
   handoffLatencyMs: { before: beforeMetrics.handoffLatencyMs, after: afterMetrics.handoffLatencyMs },
   maxConcurrentRunning: { before: beforeMetrics.maxConcurrentRunning, after: afterMetrics.maxConcurrentRunning, limit: MAX_RUNNING },
   interactiveTurnServedWhileBusy: { before: beforeMetrics.interactiveTurnServedWhileBusy, after: afterMetrics.interactiveTurnServedWhileBusy },
+  interactiveTurnMs: { before: beforeMetrics.interactiveTurnMs, after: afterMetrics.interactiveTurnMs },
+  maxSlotsHeld: { before: beforeMetrics.maxSlotsHeld, after: afterMetrics.maxSlotsHeld, limit: MAX_RUNNING },
   scopedExceptions: { before: beforeMetrics.scopedExceptions, after: afterMetrics.scopedExceptions },
   duplicateEffects: { before: beforeMetrics.duplicateEffects, after: afterMetrics.duplicateEffects },
   lostOutcomes: { before: beforeMetrics.lostOutcomes, after: afterMetrics.lostOutcomes },
   totalSteps: { before: beforeMetrics.totalSteps, after: afterMetrics.totalSteps },
+  workloadExecutions: { before: beforeMetrics.workloadExecutions, after: afterMetrics.workloadExecutions },
   wallMs: { before: beforeMetrics.wallMs, after: afterMetrics.wallMs },
 }
 
@@ -2026,12 +2140,12 @@ if (asJson) {
   console.log(`| Coordination-only model turns | ${beforeMetrics.orchestratorModelTurns} (${beforeMetrics.orchestratorWakes} wakes) | ${afterMetrics.orchestratorModelTurns} |`)
   console.log(`| Persistent orchestrator executions | ${beforeMetrics.persistentOrchestratorExecutions} | ${afterMetrics.persistentOrchestratorExecutions} |`)
   console.log(`| Handoff latency (assignment -> 1st active child) | ${beforeMetrics.handoffLatencyMs} ms | ${afterMetrics.handoffLatencyMs} ms |`)
-  console.log(`| Total workload steps completed | ${beforeMetrics.totalSteps} | ${afterMetrics.totalSteps} (11-step plan + 2 remediation) |`)
+  console.log(`| Total workload executions completed | ${beforeMetrics.workloadExecutions} | ${afterMetrics.workloadExecutions} (11-step plan + 3-step remediation, orig integrate kept blocked) |`)
   console.log(`| Max concurrent active workers (cap=${MAX_RUNNING}) | ${beforeMetrics.maxConcurrentRunning}/${MAX_RUNNING} (${beforeMetrics.maxSlotsHeld} slots held incl. parent) | ${afterMetrics.maxConcurrentRunning}/${MAX_RUNNING} (${afterMetrics.maxSlotsHeld} slots held) |`)
-  console.log(`| Interactive turn served while 2/2 busy | ${beforeMetrics.interactiveTurnServedWhileBusy} | ${afterMetrics.interactiveTurnServedWhileBusy} (${afterMetrics.interactiveTurnMs} ms) |`)
-  console.log(`| Scoped exceptions on no_go verdict | ${beforeMetrics.scopedExceptions} | ${afterMetrics.scopedExceptions} (deduplicated, merge=false/deploy=false) |`)
-  console.log(`| Duplicate effects | ${beforeMetrics.duplicateEffects} | ${afterMetrics.duplicateEffects} |`)
-  console.log(`| Lost outcomes | ${beforeMetrics.lostOutcomes} | ${afterMetrics.lostOutcomes} |`)
+  console.log(`| Interactive turn served while 2/2 busy | ${beforeMetrics.interactiveTurnServedWhileBusy} (${fmtOpt(beforeMetrics.interactiveTurnMs, ' ms')}) | ${afterMetrics.interactiveTurnServedWhileBusy} (${fmtOpt(afterMetrics.interactiveTurnMs, ' ms')}) |`)
+  console.log(`| Scoped exceptions on no_go verdict | ${fmtNotInjected(beforeMetrics.scopedExceptions)} | ${afterMetrics.scopedExceptions} (deduplicated, merge=false/deploy=false) |`)
+  console.log(`| Duplicate effects | ${fmtNotInjected(beforeMetrics.duplicateEffects)} | ${afterMetrics.duplicateEffects} |`)
+  console.log(`| Lost outcomes | ${fmtNotInjected(beforeMetrics.lostOutcomes)} | ${afterMetrics.lostOutcomes} |`)
   console.log(`| Total benchmark wall time | ${beforeMetrics.wallMs} ms | ${afterMetrics.wallMs} ms |`)
   console.log('\nCandidate custom paths for later deletion (per docs/board-migration.md gates; none deleted here):')
   for (const entry of CANDIDATE_CUSTOM_PATHS) {
