@@ -353,6 +353,88 @@ test('a plan is root-only: a Task parent execution or Task session is refused be
   );
 });
 
+test('a plan idempotency receipt belongs to the owner and agent that filed it, before any payload disclosure', () => {
+  const db = new DatabaseSync(':memory:');
+  const store = openTaskStore(db);
+  const catalog = makeCatalog();
+  const scope = scopeOf('owner');
+  const conversation = '4343';
+  const counts = () => ({
+    plans: db.prepare('SELECT count(*) AS c FROM task_plans').get().c,
+    steps: db.prepare('SELECT count(*) AS c FROM task_plan_steps').get().c,
+    tasks: db.prepare('SELECT count(*) AS c FROM task_ledger').get().c,
+  });
+
+  // A plan whose steps name no actor, so a caller with another agent identity still passes the declaration's own allowlist
+  // checks: the only identity the store has left to compare is what it recorded.
+  const declaration = () => ({
+    board: 'private/plan',
+    idempotencyKey: 'plan-identity-1',
+    tasks: [
+      { key: 'impl-1', blueprint: 'impl', assignment: 'Implement identity slice' },
+      { key: 'review-1', blueprint: 'review', assignment: 'Review identity slice', needs: ['impl-1'], inputs: { reviewOf: 'impl-1.handoff' } },
+    ],
+  });
+  const optionsFor = ({ owner = 'owner', agent = 'pilot:user:owner', ...rest } = {}) => planOptions(catalog, {
+    parentSessionId: conversation,
+    owner,
+    agent,
+    access: { authorized: true, principal: agent, board: 'private/plan', canPost: true, canLabel: true },
+    consent: { granted: true, grantedBy: agent, board: 'private/plan' },
+    identities: { agents: [agent], actors: [agent] },
+    ...rest,
+  });
+
+  const filed = store.filePlan(scope, declaration(), optionsFor());
+  assert.equal(filed.idempotentReplay, false);
+  assert.deepEqual(counts(), { plans: 1, steps: 2, tasks: 2 });
+
+  // Same scope, key and Conversation, another identity: the stored receipt is not that caller's to receive, and the
+  // refusal names only the key the caller already supplied.
+  const identityMismatch = (err) => {
+    assert.equal(err.statusCode, 409);
+    assert.equal(err.code, 'idempotency_identity_mismatch');
+    assert.equal(err.idempotencyKey, 'plan-identity-1');
+    assert.equal(err.planId, undefined);
+    assert.equal(err.expectedDigest, undefined);
+    assert.equal(err.observedDigest, undefined);
+    assert.ok(!JSON.stringify({ ...err, message: err.message }).includes(filed.planId), 'the refusal never names the plan');
+    return true;
+  };
+  const mutated = declaration();
+  mutated.tasks[0].assignment = 'Mutated identity slice assignment';
+  const otherIdentities = [
+    { owner: 'intruder' },
+    { agent: 'pilot:user:intruder' },
+    { owner: 'intruder', agent: 'pilot:user:intruder' },
+  ];
+  for (const override of otherIdentities) {
+    // Same payload: no receipt, no step task ids.
+    assert.throws(() => store.filePlan(scope, declaration(), optionsFor(override)), identityMismatch);
+    // Changed payload is no way to ask for the digest: the identity gate is asked before the payload comparison.
+    assert.throws(() => store.filePlan(scope, mutated, optionsFor(override)), identityMismatch);
+  }
+  assert.deepEqual(counts(), { plans: 1, steps: 2, tasks: 2 });
+
+  // The identity that filed it keeps its receipt across turns, and a changed payload from it keeps the answer a payload
+  // mismatch always gave: the plan id and both digests.
+  const originReplay = store.filePlan(scope, declaration(), optionsFor({ originTurnId: 'turn-plan-retry' }));
+  assert.equal(originReplay.idempotentReplay, true);
+  assert.equal(originReplay.planId, filed.planId);
+  assert.deepEqual(originReplay.steps.map(step => step.taskId), filed.steps.map(step => step.taskId));
+  assert.throws(() => store.filePlan(scope, mutated, optionsFor()), (err) => {
+    assert.equal(err.code, 'idempotency_payload_mismatch');
+    assert.equal(err.planId, filed.planId);
+    assert.equal(err.expectedDigest.length, 64);
+    assert.equal(err.observedDigest.length, 64);
+    assert.notEqual(err.expectedDigest, err.observedDigest);
+    return true;
+  });
+  const storedIdentity = db.prepare('SELECT owner, agent FROM task_plans WHERE plan_id=?').get(filed.planId);
+  assert.deepEqual([storedIdentity.owner, storedIdentity.agent], ['owner', 'pilot:user:owner']);
+  assert.deepEqual(counts(), { plans: 1, steps: 2, tasks: 2 });
+});
+
 test('5-impl + 5-review + integration #97 plan progresses deterministically under #99 concurrency with 0 supervisory model turns', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-plan-runtime-97-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

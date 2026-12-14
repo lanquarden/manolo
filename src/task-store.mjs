@@ -4727,8 +4727,18 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
               { code: 'idempotency_parent_mismatch', idempotencyKey: validated.idempotencyKey },
             );
           }
-          // The parent is the one that filed it, so a changed payload is answered with the difference it asked about - the
-          // plan id and both digests - exactly as a first filing's mismatch would be.
+          // The plan header records the owner and agent that filed it, and a scope and Conversation can be named by a caller
+          // that supplies another identity. The receipt is that identity's, so the identity gate is asked before the payload
+          // comparison too: a different owner or agent must not learn the plan id, a step task id or a digest of a plan it did
+          // not file. An exact match is required - no alias, default or fallback is resolved here.
+          if (existing.owner !== owner || existing.agent !== agent) {
+            throw Object.assign(
+              bad(409, `Plan idempotency key "${validated.idempotencyKey}" already exists for a different owner or agent`),
+              { code: 'idempotency_identity_mismatch', idempotencyKey: validated.idempotencyKey },
+            );
+          }
+          // The parent and identity are the ones that filed it, so a changed payload is answered with the difference it asked
+          // about - the plan id and both digests - exactly as a first filing's mismatch would be.
           if (existing.declaration_hash !== declarationHash) {
             throw Object.assign(
               bad(409, `Plan idempotency key "${validated.idempotencyKey}" already exists with a different payload`),
