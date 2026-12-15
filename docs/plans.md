@@ -259,6 +259,11 @@ a restart. A retry still requires the original turn, an active grant and unchang
 The first accepted decision wins. A conflicting answer or changed revision returns 409.
 Do not automatically retry with a different digest. No route returns a standalone signature.
 
+For a saved offer, open the [workspace review](workspace.md#review-a-private-plan) with the original
+`clientId` and `offerId`. The link selects a read only. The dialog submits the digest from the displayed
+review, never from the address, and checks that the receipt matches. An uncertain outcome or conflict
+requires another read before the owner can answer again. See the [browser proof](../test/plan-offer-browser.test.mjs).
+
 [Relay boundary tests](../test/relay-plan-offers.test.mjs) cover the signature and response checks.
 [End-to-end tests](../test/relay-worker-plan-offers.test.mjs) drive both services through races, restart,
 grant removal and changed Blueprint pins.
@@ -353,4 +358,4 @@ page through the shipped Inbox Markdown profile, so the proof also covers bracke
 
 - Shared Board dispatch (`@vercel/board` multi-worker routing), Helm chart configuration for shared Boards, and a conversational `file_plan` agent tool remain unshipped.
 - The evidence snapshot is produced on request only: nothing schedules it, posts it as an Inbox item, or commits it.
-- No workspace UI or model tool creates or answers a private plan offer.
+- Creating a private offer still requires the owner API. No model tool creates or answers an offer.
