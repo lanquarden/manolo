@@ -72,16 +72,28 @@ be disabled. Hiding the page clears the review; returning reads it again.
 Chat and Tasks stay personal. If your operator has configured a [Board reader](architecture.md#shared-board-readers)
 for your account, choose **Shared** and a Board. The tab means the relay knows a Board alias, not that
 the Board has granted access. The list shows up to 25 Board tasks per page, oldest first. Filter by
-**Blueprint** to match the requested label, not a worker's pinned recipe. Open a task number for its
-read-only detail. Browser Back restores your page and filter; **Back to Board** starts over.
+**Blueprint** (the editable requested label, not the worker's pin), **State**, or both. Changing one
+keeps the other and returns to the first page. Open a task number for its read-only detail. Browser
+Back restores your page and filters; **Back to Board** starts over.
 
-- List: `/?section=shared&board=team` (optionally `&blueprint=impl` or `&after=25`).
-- Detail: `/?section=shared&board=team&sharedTask=2`. Share this link, not a private Task link.
-  The recipient needs their own reader and current Board access.
+- List: `/?section=shared&board=team&blueprint=impl&state=completed&after=25`. All three list
+  parameters are optional. Use one exact state: `waiting`, `ready`, `claimed`, `blocked`, `completed`,
+  `failed` or `canceled`. For all states omit `state`; neither `all` nor `open` is a state.
+- Detail: `/?section=shared&board=team&sharedTask=2`, without filters or a cursor. Share this link,
+  not a private Task link. The recipient needs their own reader and current Board access.
 
-The state, claim epoch, public lead and assignment aliases and reported outcome come from the Board.
-An unknown alias stays unknown. Only a completed task can show an outcome code; a reported
-`approved` is **not** a Manolo approval. There is no thread, raw result, execution or private workspace link.
+The Board supplies the state, claim epoch, public lead and assignment aliases, and requested label.
+Unknown aliases stay unknown. **Dependencies** is a count, not a list of links. Unavailable does
+not mean zero. Blocked tasks can report **Execution hold** or **Awaiting decision**. These are
+Board categories, not a worker diagnosis, an Inbox link or a request for you to approve anything.
+
+Only completed tasks can show an outcome. A **Reported Board outcome** is not worker evidence.
+With verification keys configured (opt-in), a **Worker-verified outcome** shows the pinned Blueprint
+even if the requested label has changed. Open the task for the separate agent and Board actor aliases,
+inference profile and model aliases, and full catalog and resolved revisions. Without verified evidence,
+the pin stays unavailable; the workspace never infers it from the label. Only the isolated pilot
+publishes this evidence. Neither kind of outcome, including `approved`, records a Manolo decision.
+There is no thread, raw result, execution or private workspace link.
 
 This is a snapshot, not a live feed. **Refresh** checks access again. Leaving or hiding the view
 discards its contents; returning reads again. Revocation takes effect on the next read, not by

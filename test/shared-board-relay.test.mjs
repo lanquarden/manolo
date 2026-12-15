@@ -84,10 +84,13 @@ test('Shared discovery, list, detail and all mutations require the exact web own
     for (const method of ['POST', 'DELETE', 'PUT', 'PATCH']) await get(route, 405, { method });
   }
   for (const query of ['?owner=other', '?after=2&after=3', '?blueprint=', '?blueprint=impl&blueprint=impl',
+    '?state=', '?state=open', '?state=all', '?state=Ready', '?state=unknown', '?state=ready&state=ready',
+    '?state=ready%26channel%3Dprivate', '?state=claimed&owner=other', '?state=ready&blueprint=unknown',
     '?blueprint=impl%26channel%3Dprivate', '?blueprint=unknown', '?after=03', '?after=9007199254740992']) {
     await get(path + query, 400);
   }
   await get(path + '/2?details=1', 400);
+  await get(path + '/2?state=completed', 400);
   for (const suffix of ['/02', '/2/trace', '/2%2ftrace', '/2/claim', '/2/decision', '/-2', '/9007199254740992']) {
     await get(path + suffix, 404);
   }
@@ -119,6 +122,63 @@ test('Shared reauthorizes each read, filters exact requested Blueprint, exposes 
     state.status = status;
     await get(path + '/2', code);
     await get(path, code);
+  }
+});
+
+test('Shared filters one exact state together with Blueprint and cursor, or returns every state by default', async t => {
+  const { get, state } = await fixture(t);
+  const states = ['waiting', 'ready', 'claimed', 'blocked', 'completed', 'failed', 'canceled'];
+  state.rows = states.map((value, i) => {
+    const row = root(String(i + 1));
+    row.task.state = value;
+    return row;
+  });
+  assert.deepEqual((await get(path)).tasks.map(task => task.state), states);
+  assert.equal(state.requests.at(-1).query.state, 'all');
+  for (const value of states) {
+    const { tasks } = await get(path + '?state=' + value);
+    assert.deepEqual(tasks.map(task => task.state), [value]);
+    assert.equal(state.requests.at(-1).query.state, value);
+  }
+  state.rows.push(root('8', 'review'), root('9'));
+  const page = await get(path + '?after=5&state=completed&blueprint=impl');
+  assert.deepEqual(page.tasks.map(task => task.id), ['9']);
+  assert.deepEqual(state.requests.at(-1).query, {
+    channel: 'private/plan', state: 'completed', limit: '26', label: 'manolo.blueprint=impl', after: '5',
+  });
+});
+
+test('Shared projects known Board hold kinds only while blocked, without reasons or decisions', async t => {
+  const { get, state } = await fixture(t);
+  const { task } = state.rows[0];
+  for (const kind of ['execution-hold', 'awaiting-decision', secret, null]) {
+    task.blocked = { kind, reason: secret, item: secret };
+    task.state = 'blocked';
+    const detail = (await get(path + '/2')).task;
+    assert.equal(detail.hold, kind && kind !== secret ? kind : undefined);
+    assert.deepEqual((await get(path + '?state=blocked')).tasks, [detail]);
+    task.state = 'ready';
+    assert.equal((await get(path + '/2')).task.hold, undefined);
+  }
+});
+
+test('Shared counts dependencies without exposing or following their IDs or links', async t => {
+  const { get, state } = await fixture(t);
+  const [first, second] = state.rows;
+  first.task.needs = ['123456', '9007199254740991'];
+  second.task.needs = [];
+  const card = { id: '2', epoch: 1, blueprint: 'impl', state: 'completed', outcome: 'passed', assigned: 'ada', lead: null, needsCount: 2 };
+  assert.deepEqual((await get(path)).tasks, [card, { ...card, id: '3', blueprint: 'review', needsCount: 0 }]);
+  assert.deepEqual((await get(path + '/2')).task, card);
+  assert.deepEqual(state.requests.map(r => r.pathname), ['/api/board/me', '/api/board/tasks', '/api/board/me', '/api/board/messages/2']);
+});
+
+test('Shared rejects malformed, duplicate or self dependencies in lists and detail', async t => {
+  const { get, state } = await fixture(t);
+  for (const needs of [null, {}, '1', [1], ['0'], ['01'], ['9007199254740992'], ['1', secret], ['1', '1'], ['2']]) {
+    state.rows[0].task.needs = needs;
+    await get(path, 503);
+    await get(path + '/2', 503);
   }
 });
 

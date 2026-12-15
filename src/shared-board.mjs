@@ -1,9 +1,8 @@
-import { pageSize, readBoard } from './board-reader.mjs';
+import { isBoardState, pageSize, readBoard } from './board-reader.mjs';
+import { isOutcomeCode, verifiedOutcome } from './board-outcome.mjs';
 import { isObject } from './http-body.mjs';
 
 const route = /^\/api\/shared\/([a-z][a-z0-9_-]{0,62})\/tasks(?:\/([1-9]\d{0,15}))?$/;
-const states = new Set(['waiting', 'ready', 'claimed', 'blocked', 'completed', 'failed', 'canceled']);
-const outcomes = new Set(['approved', 'changes_requested', 'passed', 'rejected']);
 const id = value => typeof value === 'string' && /^[1-9]\d{0,15}$/.test(value) && Number.isSafeInteger(Number(value));
 
 function reject(statusCode) {
@@ -18,15 +17,28 @@ function card(grant, message, expectedId) {
     || message.re !== null || message.deleted !== false || (expectedId && expectedId !== message.id)
     || !isObject(message.task)) reject(expectedId ? 404 : 503);
   const { task } = message;
-  if (!states.has(task.state) || !Number.isSafeInteger(task.epoch) || task.epoch < 0) reject(503);
+  if (!isBoardState(task.state) || !Number.isSafeInteger(task.epoch) || task.epoch < 0) reject(503);
   const requested = message.labels?.['manolo.blueprint'];
-  return {
+  const item = {
     id: message.id, state: task.state, epoch: task.epoch,
     blueprint: grant.blueprints.includes(requested) ? requested : null,
     lead: task.state === 'claimed' ? grant.actors.get(task.claim?.actor) ?? null : null,
     assigned: grant.actors.get(task.for) ?? null,
-    outcome: task.state === 'completed' && outcomes.has(task.result) ? task.result : null,
+    outcome: task.state === 'completed' && isOutcomeCode(task.result) ? task.result : null,
   };
+  // A Board hold is a report, never a link to an Inbox item or permission to respond.
+  if (task.state === 'blocked' && ['execution-hold', 'awaiting-decision'].includes(task.blocked?.kind)) {
+    item.hold = task.blocked.kind;
+  }
+  if (Object.hasOwn(task, 'needs')) {
+    const { needs } = task;
+    if (!Array.isArray(needs) || needs.some(need => !id(need) || need === message.id)
+      || new Set(needs).size !== needs.length) reject(503);
+    item.needsCount = needs.length;
+  }
+  const verified = verifiedOutcome(grant, message);
+  if (verified) item.verified = verified;
+  return item;
 }
 
 export async function inspectBoard(grants, path, search) {
@@ -43,10 +55,12 @@ export async function inspectBoard(grants, path, search) {
 
   const query = new URLSearchParams(search);
   const blueprint = query.get('blueprint');
+  const state = query.get('state');
   const after = query.get('after');
-  if (query.size !== Number(blueprint !== null) + Number(after !== null)
+  if (query.size !== [blueprint, state, after].filter(value => value !== null).length
+    || (state !== null && !isBoardState(state))
     || (blueprint !== null && !grant.blueprints.includes(blueprint)) || (after !== null && !id(after))) reject(400);
-  const params = new URLSearchParams({ channel: grant.channel, state: 'all', limit: String(pageSize + 1) });
+  const params = new URLSearchParams({ channel: grant.channel, state: state ?? 'all', limit: String(pageSize + 1) });
   if (blueprint) params.set('label', 'manolo.blueprint=' + blueprint);
   if (after) params.set('after', after);
   const page = await readBoard(grant, '/tasks?' + params);
@@ -56,7 +70,10 @@ export async function inspectBoard(grants, path, search) {
   let previous = Number(after);
   const tasks = page.tasks.map(entry => {
     const item = card(grant, entry?.message);
-    if (Number(item.id) <= previous || (blueprint && item.blueprint !== blueprint)) reject(503);
+    // Board 0.75 can select a lapsed claim for "ready" but still return "claimed".
+    // Require the displayed state to match; never infer a transition from a lease.
+    if (Number(item.id) <= previous || (blueprint && item.blueprint !== blueprint)
+      || (state && item.state !== state)) reject(503);
     previous = Number(item.id);
     return item;
   });

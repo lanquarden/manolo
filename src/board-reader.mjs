@@ -4,17 +4,22 @@ export const pageSize = 25;
 const MAX_BYTES = 1024 * 1024;
 const TIMEOUT_MS = 2500;
 const CHANNEL = /^[a-z][a-z0-9_-]{0,62}(?:\/[a-z][a-z0-9_-]{0,62})*$/;
-const tail = /^(?:&label=manolo\.blueprint%3D[a-z][a-z0-9_-]{0,62})?(?:&after=([1-9]\d{0,15}))?$/;
+const states = new Set(['waiting', 'ready', 'claimed', 'blocked', 'completed', 'failed', 'canceled']);
+export const isBoardState = value => states.has(value);
+const tail = /^([a-z]+)&limit=(\d+)(?:&label=manolo\.blueprint%3D[a-z][a-z0-9_-]{0,62})?(?:&after=([1-9]\d{0,15}))?$/;
 
 // Only the two internal read shapes, never a URL resolved relative to the credential's origin.
 function allowed(resource, channel) {
   if (typeof resource !== 'string') return false;
   const message = /^\/messages\/([1-9]\d{0,15})$/.exec(resource);
   if (message) return Number.isSafeInteger(Number(message[1]));
-  const prefix = `/tasks?channel=${encodeURIComponent(channel)}&state=all&limit=${pageSize + 1}`;
+  const prefix = `/tasks?channel=${encodeURIComponent(channel)}&state=`;
   if (!resource.startsWith(prefix)) return false;
   const list = tail.exec(resource.slice(prefix.length));
-  return list && (!list[1] || Number.isSafeInteger(Number(list[1])));
+  if (!list) return false;
+  const [, state, limit, after] = list;
+  return (state === 'all' || isBoardState(state)) && limit === String(pageSize + 1)
+    && (!after || Number.isSafeInteger(Number(after)));
 }
 
 class BoardError extends Error {

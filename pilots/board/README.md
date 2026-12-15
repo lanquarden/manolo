@@ -32,7 +32,7 @@ npm run fairness       # opt-in #99 slice: 82 checks, ~1 s (two real Boards, one
 npm run decision       # opt-in #100/#92 slice: 64 checks, ~1 s (real Board + real ledger, under `timeout`)
 npm run hold           # opt-in #96/#100 slice: 25 checks, ~2 s (Board execution-hold + #99 capacity + Pi fencing)
 npm run cancel         # opt-in #100 slice: 18 checks, ~1 s (cancellation-vs-finish race on real Board + ledger)
-npm run e2e            # opt-in #101 end-to-end two-agent pilot: 29 checks, ~33 s (Board + 2 pods + Chromium)
+npm run e2e            # opt-in #101 end-to-end two-agent pilot: ~33 s (Board + 2 pods + Chromium)
 npm run benchmark97    # opt-in #97 §6 / #106 before-vs-after benchmark on #101 path: 26 checks (27 with --evidence), ~32 s (Board + Pi + Chromium)
 ```
 
@@ -90,7 +90,33 @@ narrowing, sibling denial, a nonmember, paging, label filtering and redaction, t
 grant and stops Board. With `MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out"` set, it also opens the
 built workspace in Chromium with its own fixture worker and checks the filtered list, completed
 detail and denial on Refresh after real revocation. See [local checks](../../docs/local-development.md#run-the-built-workspace-tests).
-Only the relay reader ships. This does not publish an authentic Manolo result or enable shared execution.
+This run includes blocked and waiting tasks, exposing a closed hold kind and dependency count only.
+
+Run `MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" npm --prefix pilots/board run e2e` to follow a
+worker-signed completion into the built Shared panel. Without the export this still checks the
+relay API and the separate pilot card viewer, not the Next panel. The assignment block used by
+that viewer is **fixture data**. The production reader ignores it.
+
+1. The pilot loads an independent worker catalog, seals the resolved snapshot and binds its
+   revision, base, actor, Board coordinates and epoch to the signed turn and Pi request. The
+   provider is deterministic, not live inference. It checks the Pi requests for the pinned
+   instructions, model and provider and offers only the registered `git_commit` tool in the pin,
+   not the unrelated hold tool. Lifecycle operations run directly in the harness, not as model
+   tools. The public pin describes the assignment, not a fingerprint of all served tools.
+2. [The issuer](public-finish.mjs) requires a settled, accepted finish on the exact local execution
+   and submission, the admitted snapshot and profile, a locally permitted public tuple and a
+   clean git HEAD directly above the
+   admitted base. Only then does it sign `passed` with a disposable Ed25519 key. This means
+   the handoff check passed, not review approval or permission to merge.
+3. The bounded `manolo.outcome.v1` note carries public aliases, revisions, code, an opaque
+   commitment to the local attempt and its signature, not commit IDs, submission IDs, tokens or
+   a summary. It goes in the same Board completion as the outcome, not in an editable post.
+   [The receipt](cancel-finish-receipts.mjs) preserves those bytes. The pilot drops the acknowledgement,
+   reopens SQLite and proves the matching event and actor by read, without repeating the effect.
+4. Grace reads both list and detail via the [relay](../../docs/architecture.md#optional-worker-evidence).
+   An edited label and forged reply cannot change the pin. Real revocation removes it on Refresh.
+
+Only the reader ships. No production issuer, key provisioning or shared dispatch is implied.
 
 ## What the pilot proves
 
@@ -1085,6 +1111,6 @@ backend or a new protocol.
 | `cancel-finish-receipts.mjs` | The #100 isolated cancellation-vs-finish helper: `openCancelFinishReceipts()`, `outcomeOperationIdentity()`, `outcomeCommitment()`, `reconcileOutcome()`, closed `operatorChoicesFor()` |
 | `cancel-finish-recovery.mjs` | The opt-in #100 cancellation-vs-finish fault-injection run across 5 scenarios (real Board + real Task ledger), with `--json` and `--keep` |
 | `test/board-cancel-finish-receipts.test.mjs` | Deterministic unit suite for `cancel-finish-receipts.mjs`: single-winner `409` enforcement both ways, visible `outcome_attempts`, external-effect visibility, commit/base validation, stale `publishing` recovery, multi-handle isolation, concurrent `Promise.all` races, and persisted `operatorChoices` alignment. Part of `npm run check` |
-| `e2e-pilot.mjs` | The opt-in `#101` end-to-end two-agent pilot (29 checks, `--json` and `--keep`): real Board, two separate personal pods (`openTaskStore` + Pi Durable `Harness`), `src/authority.mjs` signed admission, real git handoff commit, Chromium card/thread inspection (owner vs contributor vs denied non-member, revocation, off-catalog refusal), outage independence, lease-expiry claim loss without duplicate execution, rollback, and zero leaked event-loop resources. Isolated pilot only; shared dispatch remains off in production |
+| `e2e-pilot.mjs` | The opt-in `#101` end-to-end two-agent pilot (`--json` and `--keep`): real Board, two separate personal pods (`openTaskStore` + Pi Durable `Harness`), `src/authority.mjs` signed admission, real git handoff commit, Chromium card/thread inspection (owner vs contributor vs denied non-member, revocation, off-catalog refusal), outage independence, lease-expiry claim loss without duplicate execution, rollback, and zero leaked event-loop resources. Isolated pilot only; shared dispatch remains off in production |
 | `benchmark-97.mjs` | The opt-in `#97` §6 / `#106` before-vs-after five-implementation benchmark on the `#101` path (26 checks, 27 with `--evidence`; `--json`, `--keep`, `--evidence <fresh-path>`): runs a scripted parent and a declarative plan back-to-back over real `openTaskStore` (`maxRunningTasks: 2`), Pi Durable `Harness`, real git commits, `@vercel/board` `0.75.0`, `src/authority.mjs`, `cancel-finish-receipts.mjs`, and Chromium (`card-viewer.mjs`), measuring coordination turns, persistent orchestrator executions, handoff latency, a concurrent claim refused at `2/2` slots, a busy interactive turn in both arms, one matched completion-delivered-twice replay in both arms counted from git and durable receipts, scoped `no_go` exception gating with a 3-step remediation plan, plan-arm-only outage/restart/claim-loss faults reported apart from that replay, and candidate custom paths without deleting any code. Isolated pilot only; shared dispatch remains off in production |
 | `package.json`, `package-lock.json` | `@vercel/board` `0.75.0`, exact and independently locked |

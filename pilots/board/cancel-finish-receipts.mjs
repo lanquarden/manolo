@@ -29,6 +29,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { parseOutcome } from '../../src/board-outcome.mjs'
 
 const IDENTITY_VERSION = 1
 
@@ -359,6 +360,10 @@ export function openCancelFinishReceipts(file) {
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`)
+  // Existing unsigned pilot operations retain their original publication bytes.
+  if (!db.prepare('PRAGMA table_info(outcome_operations)').all().some(column => column.name === 'signed_result')) {
+    db.exec('ALTER TABLE outcome_operations ADD COLUMN signed_result TEXT')
+  }
   // Atomic single-winner fence: at most ONE terminal outcome (`finish` OR `cancel`) per execution on a Board task.
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS outcome_operations_winner ON outcome_operations(board, board_task_id, task_id, execution_id)')
 
@@ -387,8 +392,8 @@ export function openCancelFinishReceipts(file) {
   const insertOperation = db.prepare(`INSERT INTO ${table}
     (operation_id,board,board_task_id,task_id,execution_id,submission_id,outcome_kind,
      commit_sha,base_sha,external_effect_committed,claim_generation,board_epoch,
-     outcome_commitment,reconciler,state,reason,note,operator_choices,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'prepared','prepared',?,NULL,?,?)`)
+     outcome_commitment,reconciler,signed_result,state,reason,note,operator_choices,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'prepared','prepared',?,NULL,?,?)`)
   const addAttempt = db.prepare(`INSERT INTO outcome_attempts
     (operation_id,attempted_operation_id,board,board_task_id,task_id,execution_id,outcome_kind,kind,outcome,reason,external_effect_committed,created_at)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
@@ -498,6 +503,7 @@ export function openCancelFinishReceipts(file) {
       boardEpoch: row.board_epoch,
       ...(isEpoch(row.observed_board_epoch) ? { observedBoardEpoch: row.observed_board_epoch } : {}),
       outcomeCommitment: row.outcome_commitment,
+      ...(row.signed_result !== null && { signedResult: row.signed_result }),
       reconciler: row.reconciler,
       state: row.state,
       reason: row.reason ?? undefined,
@@ -572,6 +578,7 @@ export function openCancelFinishReceipts(file) {
       claimGeneration,
       boardEpoch,
       reconciler,
+      signedResult = null,
       now = Date.now(),
     }) {
       stableBoardId(board)
@@ -583,7 +590,8 @@ export function openCancelFinishReceipts(file) {
       if (!isEpoch(claimGeneration)) throw new Error('an outcome operation needs a positive integer claimGeneration')
       if (!isEpoch(boardEpoch)) throw new Error('an outcome operation needs a positive integer boardEpoch')
 
-      const commitment = outcomeCommitment({
+      const commitment = publicationCommitment(signedResult, {
+        board, boardTaskId, reconciler,
         taskId,
         executionId,
         submissionId,
@@ -670,6 +678,7 @@ export function openCancelFinishReceipts(file) {
           boardEpoch,
           commitment,
           String(reconciler),
+          signedResult,
           note,
           createdAt,
           createdAt,
@@ -929,6 +938,25 @@ const out = (operationId, state, reason, record, extra = {}) => {
   }
 }
 
+// Bind the exact signed bytes to the winner, including across restart or key
+// rotation. Never replace a signed finish with an unsigned legacy result.
+export function publicFinishCommitment(facts) {
+  return hex(JSON.stringify([outcomeOperationIdentity(facts), outcomeCommitment(facts), facts.reconciler]))
+}
+
+function publicationCommitment(result, facts) {
+  if (result == null) return outcomeCommitment(facts)
+  const commitment = publicFinishCommitment(facts)
+  if (facts.outcomeKind !== 'finish' || parseOutcome(result)?.commitment !== commitment) {
+    throw new Error('Public outcome does not bind this finish')
+  }
+  return hex(JSON.stringify([commitment, result]))
+}
+
+function finishText(record) {
+  return record.signedResult ?? publishedTextFor(record.operationId, record.commitSha, record.baseSha)
+}
+
 /** Verify the local ledger outcome still matches this operation's immutable commitment. */
 function outcomeMatches(record, ledger) {
   if (!ledger || typeof ledger !== 'object') return false
@@ -941,7 +969,8 @@ function outcomeMatches(record, ledger) {
   if (Number(ledger.claimGeneration) !== record.claimGeneration) return false
   if (Number(ledger.boardEpoch) !== record.boardEpoch) return false
   try {
-    return outcomeCommitment({
+    return publicationCommitment(record.signedResult, {
+      board: record.board, boardTaskId: record.boardTaskId, reconciler: record.reconciler,
       taskId: ledger.taskId,
       executionId: ledger.executionId,
       submissionId: ledger.submissionId ?? null,
@@ -960,7 +989,7 @@ function outcomeMatches(record, ledger) {
 function finishEvidence(task, events, record) {
   let expectedResult
   try {
-    expectedResult = publishedTextFor(record.operationId, record.commitSha, record.baseSha)
+    expectedResult = finishText(record)
   } catch {
     return { ok: false, reason: 'outcome-foreign', epoch: record.boardEpoch }
   }
@@ -968,7 +997,7 @@ function finishEvidence(task, events, record) {
   if (taskEpoch !== record.boardEpoch) {
     return { ok: false, reason: 'outcome-foreign', epoch: isEpoch(taskEpoch) ? taskEpoch : record.boardEpoch }
   }
-  if (task.result !== expectedResult) {
+  if (task.result !== expectedResult || (record.signedResult && (task.for !== record.reconciler || task.claim !== null))) {
     return { ok: false, reason: 'outcome-foreign', epoch: taskEpoch }
   }
   const all = (Array.isArray(events) ? events : [])
@@ -1063,8 +1092,16 @@ export async function reconcileOutcome(store, operationId, {
   publishOutcome,
   now = Date.now(),
 } = {}) {
+  // Async reads can cross a restart or a second handle's write. Never let
+  // a changed receipt supply publication bytes after a different one passed.
+  let initialReceipt
   const recheck = () => {
     const latest = store.read(operationId)
+    if (initialReceipt && latest && (latest.outcomeCommitment !== initialReceipt.outcomeCommitment
+        || latest.board !== initialReceipt.board || latest.boardTaskId !== initialReceipt.boardTaskId
+        || latest.reconciler !== initialReceipt.reconciler || !outcomeMatches(latest, initialReceipt))) {
+      return { done: true, result: out(operationId, latest.state, 'ledger-commitment-mismatch', latest) }
+    }
     if (!latest) {
       if (isText(board) && !URL_OR_HOSTPORT.test(board) && boardTaskId && taskId && executionId) {
         const winner = store.findWinner({ board, boardTaskId, taskId, executionId })
@@ -1107,6 +1144,7 @@ export async function reconcileOutcome(store, operationId, {
   const initial = recheck()
   if (initial.done) return initial.result
   const record = initial.latest
+  initialReceipt = record
   if (!isText(board) || URL_OR_HOSTPORT.test(board)) {
     return out(operationId, record.state, 'board-identity-missing', record)
   }
@@ -1231,6 +1269,7 @@ export async function reconcileOutcome(store, operationId, {
       && task.claim
       && Number(task.epoch) === current.boardEpoch
       && task.claim.actor === current.reconciler
+      && (!current.signedResult || task.for === current.reconciler)
       && Number.isFinite(claimUntil)
       && claimUntil > now
     if (!validClaim) {
@@ -1261,10 +1300,15 @@ export async function reconcileOutcome(store, operationId, {
     if (raced.done) return raced.result
     return out(operationId, raced.latest.state, 'publish-in-flight', raced.latest, { abortPending })
   }
-  const claimedRecord = store.read(operationId) ?? current
+  const claimedRecord = store.read(operationId)
+  if (!claimedRecord || claimedRecord.outcomeCommitment !== current.outcomeCommitment
+      || !outcomeMatches(claimedRecord, ledger)) {
+    const stopped = store.settle(operationId, token, { state: 'unresolved', reason: 'ledger-commitment-mismatch', now })
+    return out(operationId, 'unresolved', 'ledger-commitment-mismatch', stopped, { abortPending })
+  }
 
   const payload = claimedRecord.outcomeKind === 'finish'
-    ? { resultText: publishedTextFor(claimedRecord.operationId, claimedRecord.commitSha, claimedRecord.baseSha) }
+    ? { resultText: finishText(claimedRecord) }
     : {
         cancelReason: cancelReasonFor(claimedRecord.operationId, {
           commitSha: claimedRecord.commitSha,

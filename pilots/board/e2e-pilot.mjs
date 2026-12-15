@@ -13,7 +13,8 @@
 // Standalone opt-in pilot only: no `src/`, `web/`, or Helm chart runtime path imports it, and shared
 // Board dispatch remains disabled in production.
 import { execFileSync } from 'node:child_process'
-import { generateKeyPairSync } from 'node:crypto'
+import { generateKeyPairSync, randomBytes } from 'node:crypto'
+import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -21,13 +22,15 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
-import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai'
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai'
 import { Harness, configure, createRegistry, defineDocFamily, defineExtension, defineTool } from '@earendil-works/pi-durable'
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node'
+import { basic, builtDir, launchWorker, startRelay } from '../../fixtures/workspace-freshness.mjs'
+import { finishTurn, preparePublicFinish } from './public-finish.mjs'
 import { workspaceChromium } from '../../fixtures/workspace-chromium.mjs'
 import { createAdmission } from '../../src/authority.mjs'
 import { openTaskStore } from '../../src/task-store.mjs'
-import { sealBlueprintSnapshot, verifyBlueprintSnapshot } from '../../src/work-blueprints.mjs'
+import { blueprintSnapshot, loadWorkBlueprints, sealBlueprintSnapshot, verifyBlueprintSnapshot } from '../../src/work-blueprints.mjs'
 import { admissionOperationId, boardAdmissionRequestId, openAdmissionReceipts, reconcileClaimAdmission } from './admission-receipts.mjs'
 import {
   BLUEPRINT_LABEL,
@@ -41,7 +44,6 @@ import {
 import {
   ledgerOutcomeFromTask,
   openCancelFinishReceipts,
-  publishedTextFor,
   reconcileOutcome,
 } from './cancel-finish-receipts.mjs'
 import { startCardViewer } from './card-viewer.mjs'
@@ -53,7 +55,7 @@ const asJson = args.has('--json')
 
 const CHANNEL = 'private/plan'
 const CHANNEL_S3 = 'private/plan-s3'
-const BOARD_MAIN = 'pilot-board:e2e-main'
+const BOARD_MAIN = 'team'
 const BOARD_S3 = 'pilot-board:e2e-s3'
 const ADA = 'pilot:user:ada'
 const GRACE = 'pilot:user:grace'
@@ -335,7 +337,10 @@ async function openPersonalPod(dir, {
   }
   for (const method of ['stream', 'streamSimple']) {
     provider[method] = (...rest) => {
-      modelCalls.push(Date.now())
+      const [model, request] = rest
+      modelCalls.push({ model: model.id, provider: model.provider,
+        instructions: getCurrentSystemPrompt(request.messages),
+        tools: getCurrentTools(request.messages).map(tool => tool.name) })
       faux.appendResponses([respond])
       return faux.provider[method](...rest)
     }
@@ -449,7 +454,14 @@ async function openPersonalPod(dir, {
   return pod
 }
 
-function makeEnsureConversation(pod) {
+function makeEnsureConversation(pod, snapshot) {
+  // The pilot drives the lifecycle directly; only registered tools that
+  // are also explicitly pinned may be offered on the signed turn.
+  const pin = snapshot && verifyBlueprintSnapshot(snapshot)
+  if (pin && (pin.profile?.model !== pod.model.modelId || pin.profile.provider !== pod.model.provider)) {
+    throw new Error('Pilot cannot serve this model pin')
+  }
+  const tools = pod.extension.tools.filter(tool => !pin || pin.tools.includes(tool.name))
   return async ({ localTask, executionId }) => {
     const existing = await pod.harness.snapshot(TaskExecution, localTask.id, context)
     if (existing?.executionId === executionId && existing.conversationId !== undefined) {
@@ -459,10 +471,9 @@ function makeEnsureConversation(pod) {
       const { id } = await tx.createConversation({ ownership: { kind: 'ownerless' } })
       await configure(tx, id, {
         model: pod.model,
-        instructions: `Execute ${pod.ownerName}'s Task safely.`,
+        instructions: pin?.instructions ?? `Execute ${pod.ownerName}'s Task safely.`,
         extensions: { add: [pod.extension] },
-        tools: pod.extension.tools,
-        modelTools: pod.extension.tools,
+        tools, modelTools: tools,
       })
       Object.assign(await tx.doc(TaskExecution, localTask.id, null), {
         taskId: localTask.id,
@@ -497,7 +508,7 @@ async function runPiTaskInPod(pod, {
     owner: pod.ownerName,
     agent: pod.ownerName,
     scope: pod.scope,
-    originTurnId: `turn:${key}`,
+    originTurnId: admission.turn,
     title,
     input,
     ...(blueprint ? { blueprint } : {}),
@@ -510,7 +521,7 @@ async function runPiTaskInPod(pod, {
   const claimed = pod.localStore.claim(now + 1)
   if (!claimed || claimed.id !== created.id) throw new Error(`pod ${pod.ownerName} failed to claim ${created.id}`)
   pod.localStore.beginAdmission({ taskId: created.id, executionId: claimed.execution_id, now: now + 2 })
-  const ensureConversation = makeEnsureConversation(pod)
+  const ensureConversation = makeEnsureConversation(pod, blueprintSnapshot)
   const conversationId = await ensureConversation({ localTask: created, executionId: claimed.execution_id })
   const conv = await pod.harness.conversation(conversationId, context)
   const submissionId = String(await pod.harness.commit(
@@ -612,22 +623,22 @@ try {
   if (!implPinRes.ok) throw new Error(`fixture pin failed: ${implPinRes.code}`)
   const implPin = implPinRes.pin
 
-  const implSnapshot = sealBlueprintSnapshot({
-    id: 'impl',
-    role: 'task',
-    description: 'Implement a change with the repository tools',
-    instructions: 'Implement the change cleanly.',
-    tools: ['read', 'write', 'edit', 'bash', 'finish'],
-    profile: {
-      id: 'standard',
-      description: 'Default Task profile',
-      provider: 'model-proxy',
-      model: 'manolo-default',
-      thinkingLevel: 'medium',
-    },
-    files: [],
-    catalogRevision: implPin.assignment.catalogRevision,
-  })
+  // Resolve a real worker catalog independently of the untrusted assignment
+  // block. Its fixture digest is not a worker catalog revision.
+  const bundle = await scratchDir('worker-catalog')
+  await writeFile(join(bundle, 'IDENTITY.md'), `Implement the change cleanly. ${MARKERS.prompt}`)
+  await writeFile(join(bundle, 'manifest.json'), JSON.stringify({
+    version: 1,
+    profiles: { standard: {
+      description: 'Pilot Task profile', provider: adaPod.model.provider, model: adaPod.model.modelId,
+    } },
+    blueprints: { impl: {
+      description: 'Implement a change', role: 'task', files: ['IDENTITY.md'], profile: 'standard',
+      tools: ['git_commit', 'report_progress', 'post_inbox', 'finish'],
+    } },
+  }))
+  const recipe = loadWorkBlueprints(undefined, { dir: bundle }).blueprints.get('impl')
+  const implSnapshot = sealBlueprintSnapshot({ ...blueprintSnapshot(recipe), catalogRevision: recipe.revision })
   verifyBlueprintSnapshot(implSnapshot)
 
   // Shared context for Scenario 1 -> Scenario 2 -> Chromium inspection
@@ -636,6 +647,7 @@ try {
   let commit1Sha
   let base1Sha
   let localTask1Id
+  let contributorBase
 
   // -----------------------------------------------------------------------------------------------
   // Scenario 1: End-to-end File -> Claim -> Execute -> Verify -> Publish -> Inspect in Chromium
@@ -667,7 +679,14 @@ try {
       `epoch=${claim?.epoch}, actor=${claimedBoard.json.task?.task?.claim?.actor}, until=${claim?.until}`)
 
     // Manolo Ed25519 signed admission (`src/authority.mjs`) verified inside runPiTaskInPod before local create/Pi admit
-    const turnId = `board-${task1Id}-e${claim.epoch}`
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+    const grant = {
+      instance: randomBytes(32).toString('hex'), board: BOARD_MAIN, channel: CHANNEL,
+      id: task1Id, epoch: claim.epoch, assigned: 'pilot:user:ada+impl', agent: 'ada', actor: 'implementer',
+      base: repo.baseSha, snapshot: implSnapshot,
+      publicPin: { blueprint: 'impl', profile: 'standard', model: 'pilot-model' },
+    }
+    const turnId = finishTurn(grant)
     const turnInput = `GIT_COMMIT implement verified shared change for ${task1Id}`
     const signedToken = relayAuthority.mint({ turn: turnId, owner: 'ada', agent: 'ada', input: turnInput })
     const now = Date.now()
@@ -675,10 +694,10 @@ try {
       title: 'implement verified shared change',
       input: turnInput,
       key: `s1:${task1Id}`,
-      blueprint: { id: 'impl', revision: implSnapshot.revision, catalogRevision: implPin.assignment.catalogRevision },
+      blueprint: { id: 'impl', revision: implSnapshot.revision, catalogRevision: recipe.revision },
       blueprintSnapshot: implSnapshot,
       profile: implSnapshot.profile,
-      requestId: boardAdmissionRequestId({ boardId: BOARD_MAIN, boardTaskId: task1Id, claimEpoch: claim.epoch }),
+      requestId: turnId,
       admission: { verifier: adaVerifier, token: signedToken, turn: turnId },
       now,
     })
@@ -687,6 +706,14 @@ try {
       `${piRun.verifiedAdmission.owner}/${piRun.verifiedAdmission.kid}`)
     localTask1Id = piRun.taskId
     await piRun.conv.waitForIdle(context)
+    const served = adaPod.modelCalls
+    const servedPin = served.length > 0 && served.every(call =>
+      call.model === implSnapshot.profile.model && call.provider === implSnapshot.profile.provider
+      && call.instructions?.includes(implSnapshot.instructions)
+      && call.tools.length === 1 && call.tools[0] === 'git_commit')
+    check(scope, 'actual Pi requests use pinned instructions, model and only the permitted pilot tool', servedPin,
+      served.map(call => [call.model, call.provider, Boolean(call.instructions?.includes(implSnapshot.instructions)), call.tools].join('/')))
+    if (!servedPin) throw new Error('Refusing to sign an unserved pin')
     const entries = (await piRun.conv.entries({ order: 'ascending' }, 50, undefined, context)).items
     const parsedGit = extractGitCommitFromEntries(entries)
     commit1Sha = parsedGit?.commit
@@ -724,22 +751,10 @@ try {
       `status=${localDone?.status}, rev=${String(storedPin?.blueprint_revision).slice(0, 12)}`)
 
     // Publish verified result through `cancel-finish-receipts.mjs` (`reconcileOutcome`)
-    op1 = adaPod.outcomes.prepare({
-      board: BOARD_MAIN,
-      boardTaskId: task1Id,
-      taskId: localTask1Id,
-      executionId: piRun.executionId,
-      submissionId: piRun.submissionId,
-      outcomeKind: 'finish',
-      commitSha: commit1Sha,
-      baseSha: base1Sha,
-      externalEffectCommitted: true,
-      claimGeneration: 1,
-      boardEpoch: claim.epoch,
-      reconciler: 'pilot:user:ada+impl',
-      now: Date.now(),
+    op1 = preparePublicFinish({
+      db: adaPod.tasksDb, receipts: adaPod.outcomes, grant, attempt: piRun, privateKey, repo: repo.dir,
     })
-    const pubRes = await reconcileOutcome(adaPod.outcomes, op1.operationId, {
+    const reconcile = () => reconcileOutcome(adaPod.outcomes, op1.operationId, {
       board: BOARD_MAIN,
       readTask: () => boardMain.readTask(task1Id),
       readEvents: () => boardMain.readEvents('ada', CHANNEL),
@@ -750,14 +765,22 @@ try {
         claimGeneration: 1,
         boardEpoch: claim.epoch,
       }),
-      publishOutcome: async (_rec, { resultText }) =>
-        boardMain.call('ada', 'POST', `/tasks/${task1Id}/complete`, { epoch: claim.epoch, token: claim.token, result: resultText }, { 'x-board-profile': 'impl' }),
+      publishOutcome: async (_rec, { resultText }) => {
+        await boardMain.call('ada', 'POST', `/tasks/${task1Id}/complete`, { epoch: claim.epoch, token: claim.token, result: resultText }, { 'x-board-profile': 'impl' })
+        throw new Error('dropped completion acknowledgement')
+      },
       now: Date.now(),
     })
-    const expectedOutcome = publishedTextFor(op1.operationId, commit1Sha, base1Sha)
+    const lost = await reconcile()
+    adaPod.outcomes.close()
+    adaPod.outcomes = openCancelFinishReceipts(adaPod.outcomesPath)
+    const pubRes = await reconcile()
+    const expectedOutcome = op1.signedResult
     const afterPub = await boardMain.readTask(task1Id)
-    check(scope, 'ada publishes verified result through reconcileOutcome to the Board',
-      pubRes.state === 'published' && pubRes.reason === 'proved-by-write' && pubRes.posted === 1
+    check(scope, 'signed completion survives lost acknowledgement and receipt restart without a second write',
+      lost.reason === 'outcome-publish-unknown' && boardMain.counter.completes === 1
+        && pubRes.state === 'published' && pubRes.reason === 'proved-by-read'
+        && ![commit1Sha, base1Sha, piRun.executionId, localTask1Id].some(value => expectedOutcome.includes(value))
         && afterPub?.state === 'completed' && afterPub?.result === expectedOutcome,
       `${pubRes.state}/${pubRes.reason}, boardState=${afterPub?.state}`)
 
@@ -773,6 +796,43 @@ try {
         && completedEvents.length === 1 && completedEvents[0]?.payload?.by?.actor === 'pilot:user:ada+impl'
         && pinAfterReply?.blueprint_revision === implSnapshot.revision,
       `reply=${reply.status}, events=${completedEvents.length}, by=${completedEvents[0]?.payload?.by?.actor}`)
+
+    // The production reader sees the sealed worker pin, not the separate
+    // assignment fixture in the thread. No worker lookup or private link.
+    const cleanup = { after: fn => track('contributor fixture', fn) }
+    const stop = child => {
+      const closed = once(child, 'close')
+      track('wait for contributor process', async () => {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+        await closed
+      })
+    }
+    const personal = builtDir && launchWorker(cleanup, await scratchDir('browser-owner'))
+    if (personal) stop(personal.child)
+    const { base, child } = await startRelay(cleanup, {
+      workerUrl: personal ? await personal.url() : 'http://127.0.0.1:1',
+      workAgents: personal ? ['primary'] : [], env: { READER: tokens.grace },
+      sharedBoards: { team: {
+        url: mainBoard.url, channel: CHANNEL, blueprints: ['impl', 'review'], actors: { [grant.assigned]: grant.actor },
+        readers: { owner: { principal: GRACE, tokenEnv: 'READER' } },
+        verification: { instance: grant.instance, publishers: [{
+          actor: grant.actor, agent: grant.agent, publicKey: publicKey.export({ format: 'jwk' }).x,
+          pins: [grant.publicPin],
+        }] },
+      } },
+    })
+    stop(child)
+    contributorBase = base
+    const read = async suffix => (await fetch(base + '/api/shared/team/tasks' + suffix, { headers: basic })).json()
+    const list = await read('?state=completed&blueprint=impl')
+    const detail = await read('/' + task1Id)
+    const proof = detail.task?.verified
+    check(scope, 'Grace verifies the exact sealed Pi pin through both narrowed production reads',
+      proof?.revision === storedPin.blueprint_revision && proof?.catalogRevision === implSnapshot.catalogRevision
+        && proof.revision !== implPin.assignment.revision && proof.outcome === 'passed'
+        && proof.agent === 'ada' && proof.actor === grant.actor && proof.model === adaPod.model.modelId
+        && list.tasks.length === 1 && JSON.stringify(list.tasks[0]) === JSON.stringify(detail.task),
+      `verified=${Boolean(proof)}`)
 
     // Start per-principal read-only card-viewer HTTP servers and open headless Chromium (no CLI)
     viewers.ada = await startTrackedViewer('ada', {
@@ -964,6 +1024,26 @@ try {
         && String(await field(browser, 'report')).startsWith('divergent'),
       `agreement=${await field(browser, 'blueprint-agreement')}, report=${await field(browser, 'report')}`)
 
+    const sharedUrl = contributorBase + '/api/shared/team/tasks/' + task1Id
+    const changed = await (await fetch(sharedUrl, { headers: basic })).json()
+    check(scope, 'edited label and forged reply cannot overwrite signed worker evidence',
+      changed.task?.blueprint === 'review' && changed.task?.verified?.blueprint === 'impl'
+        && changed.task.verified.revision === implSnapshot.revision && !JSON.stringify(changed).includes('evil-substituted-model'))
+    let workspace
+    const panel = 'document.querySelector("#shared-panel article")'
+    if (builtDir) {
+      workspace = await workspaceChromium({ after: fn => track('built workspace', fn) })
+      await workspace.command('Network.setExtraHTTPHeaders', { headers: basic })
+      await workspace.command('Page.navigate', { url: contributorBase + '/?section=shared&board=team&sharedTask=' + task1Id })
+      await until(() => workspace.run(`${panel}?.innerText.includes('${implSnapshot.revision}')`), 'worker-verified outcome')
+      const html = await workspace.run(`${panel}.outerHTML`)
+      check(scope, 'built Shared detail renders the worker pin and label mismatch without private evidence',
+        html.includes('Worker-verified outcome') && html.includes('differs from the pinned Blueprint')
+          && html.includes('pilot-model') && html.includes(implSnapshot.catalogRevision)
+          && ![...Object.values(MARKERS), commit1Sha, base1Sha, 'pilot:user:', 'manolo.outcome.v1', 'evil-substituted-model']
+            .some(marker => html.includes(marker)))
+    }
+
     // Off-catalog pin fails closed in Chromium (no silent model/revision substitution)
     const offCatalog = catalog({ model: 'manolo-next', thinkingLevel: 'high' })
     const stalePin = resolveFixturePin(offCatalog, { agent: ADA, actor: 'pilot:user:ada+impl', blueprint: 'impl' })
@@ -989,6 +1069,13 @@ try {
     await visit(browser, viewers.grace, `/card/${task1Id}`)
     const hadAccessBeforeRevoke = await field(browser, 'reported-blueprint') === 'review' || await field(browser, 'reported-blueprint') === 'impl'
     const revokeRes = await boardMain.call('ada', 'POST', `/grants/${chSetup.graceGrantId}/revoke`, {})
+    check(scope, 'revocation blocks direct signed detail at the relay',
+      (await fetch(sharedUrl, { headers: basic })).status === 403)
+    if (workspace) {
+      await workspace.run(`[...document.querySelectorAll('#shared-panel button')].find(b => b.innerText === 'Refresh').click()`)
+      await until(() => workspace.run("document.querySelector('#shared-panel')?.innerText.includes('do not have access')"), 'revocation')
+      check(scope, 'revocation removes the signed outcome on Refresh', !(await workspace.run(`Boolean(${panel})`)))
+    }
     const graceNextWrite = await boardMain.call('grace', 'POST', '/messages', { channel: CHANNEL, text: 'after revoke' })
     const graceReloadCard = await visit(browser, viewers.grace, `/card/${task1Id}`)
     const cardDeniedCount = await count(browser, '[data-denied="board"]')

@@ -63,6 +63,9 @@ jobs:
       - name: Verify read-only inspection against the pinned Board
         if: matrix.suite == 'workspace'
         run: MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" npm --prefix pilots/board run inspection
+      - name: Verify signed worker outcomes through the isolated Board and built workspace
+        if: matrix.suite == 'workspace'
+        run: MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" npm --prefix pilots/board run e2e
       - name: Test the Next.js static export through the relay
         if: matrix.suite != 'strict'
         env:

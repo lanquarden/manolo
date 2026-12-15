@@ -1,19 +1,43 @@
-const states = ["waiting", "ready", "claimed", "blocked", "completed", "failed", "canceled"] as const;
+export const states = ["waiting", "ready", "claimed", "blocked", "completed", "failed", "canceled"] as const;
 const outcomes = ["approved", "changes_requested", "passed", "rejected"] as const;
+
+type State = typeof states[number];
+type Outcome = typeof outcomes[number];
+type Verified = {
+  agent: string;
+  actor: string;
+  blueprint: string;
+  catalogRevision: string;
+  revision: string;
+  profile: string;
+  model: string;
+  outcome: Outcome;
+};
 
 export type Card = {
   id: string;
-  state: typeof states[number];
+  state: State;
   epoch: number;
   blueprint: string | null;
   lead: string | null;
   assigned: string | null;
-  outcome: typeof outcomes[number] | null;
+  outcome: Outcome | null;
+  needsCount?: number;
+  hold?: "execution-hold" | "awaiting-decision";
+  verified?: Verified;
 };
 
 type Page = { board: string; blueprints: string[]; tasks: Card[]; next: string | null };
 type Detail = { board: string; task: Card };
-export type SharedTarget = { board: string; id?: string; blueprint?: string; after?: string };
+export type SharedTarget = { board: string; id?: string; blueprint?: string; state?: State; after?: string };
+
+function isState(value: unknown): value is State {
+  return states.some(state => state === value);
+}
+
+function outcome(value: unknown): value is Outcome {
+  return outcomes.some(code => code === value);
+}
 
 function alias(value: unknown): value is string {
   return typeof value === "string" && /^[a-z][a-z0-9_-]{0,62}$/.test(value);
@@ -35,21 +59,32 @@ export function sharedBoards(value: unknown): string[] {
 export function sharedTarget(search: string, boards: string[]): SharedTarget | null {
   const params = new URLSearchParams(search);
   for (const key of params.keys()) {
-    if (!["section", "board", "sharedTask", "blueprint", "after"].includes(key) || params.getAll(key).length !== 1) return null;
+    if (!["section", "board", "sharedTask", "blueprint", "state", "after"].includes(key) || params.getAll(key).length !== 1) return null;
   }
   const board = params.get("board");
   if (params.get("section") !== "shared" || !alias(board) || !boards.includes(board)) return null;
   const id = params.get("sharedTask");
   const blueprint = params.get("blueprint");
+  const state = params.get("state");
   const after = params.get("after");
-  if (id !== null) return numberKey(id) && blueprint === null && after === null ? { board, id } : null;
-  if ((blueprint !== null && !alias(blueprint)) || (after !== null && !numberKey(after))) return null;
-  return { board, blueprint: blueprint ?? undefined, after: after ?? undefined };
+  if (id !== null) return numberKey(id) && params.size === 3 ? { board, id } : null;
+  if ((blueprint !== null && !alias(blueprint)) || (state !== null && !isState(state)) ||
+      (after !== null && !numberKey(after))) return null;
+  return { board, blueprint: blueprint ?? undefined, state: state ?? undefined, after: after ?? undefined };
 }
 
-function listQuery({ blueprint, after }: SharedTarget) {
+// A cursor belongs to the old pair of filters. Empty select values remove a filter, never enter the URL.
+export function sharedFilter(target: SharedTarget, key: "blueprint" | "state", value: string): SharedTarget | null {
+  const { board, blueprint, state } = target;
+  if (target.id) return null;
+  if (key === "blueprint") return value === "" || alias(value) ? { board, state, blueprint: value || undefined } : null;
+  return value === "" || isState(value) ? { board, blueprint, state: value || undefined } : null;
+}
+
+function listQuery({ blueprint, state, after }: SharedTarget) {
   const params = new URLSearchParams();
   if (blueprint) params.set("blueprint", blueprint);
+  if (state) params.set("state", state);
   if (after) params.set("after", after);
   return params.toString();
 }
@@ -66,17 +101,31 @@ export function sharedPath(target: SharedTarget) {
   return query ? `${base}?${query}` : base;
 }
 
-function exact(value: unknown, keys: string[]): value is Record<string, unknown> {
+function exact(value: unknown, keys: string[], optional: string[] = []): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value) &&
-    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+    keys.every(key => Object.hasOwn(value, key)) && Object.keys(value).every(key => keys.includes(key) || optional.includes(key));
+}
+
+function count(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function verified(value: unknown): value is Verified {
+  return exact(value, ["agent", "actor", "blueprint", "catalogRevision", "revision", "profile", "model", "outcome"]) &&
+    [value.agent, value.actor, value.blueprint, value.profile, value.model].every(alias) &&
+    [value.catalogRevision, value.revision].every(hash => typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash)) &&
+    outcome(value.outcome);
 }
 
 function card(value: unknown): value is Card {
-  return exact(value, ["id", "state", "epoch", "blueprint", "lead", "assigned", "outcome"]) &&
-    numberKey(value.id) && states.some(state => state === value.state) &&
-    typeof value.epoch === "number" && Number.isSafeInteger(value.epoch) && value.epoch >= 0 &&
+  return exact(value, ["id", "state", "epoch", "blueprint", "lead", "assigned", "outcome"], ["needsCount", "hold", "verified"]) &&
+    numberKey(value.id) && isState(value.state) && count(value.epoch) &&
     [value.blueprint, value.lead, value.assigned].every(field => field === null || alias(field)) &&
-    (value.outcome === null || (value.state === "completed" && outcomes.some(code => code === value.outcome)));
+    (value.outcome === null || (value.state === "completed" && outcome(value.outcome))) &&
+    (!("needsCount" in value) || count(value.needsCount)) &&
+    (!("hold" in value) || (value.state === "blocked" && (value.hold === "execution-hold" || value.hold === "awaiting-decision"))) &&
+    (!("verified" in value) || (value.state === "completed" && value.epoch > 0 && value.outcome === null &&
+      value.lead === null && verified(value.verified) && value.assigned === value.verified.actor));
 }
 
 export function sharedResponse(value: unknown, target: SharedTarget): Page | Detail | null {
@@ -88,7 +137,9 @@ export function sharedResponse(value: unknown, target: SharedTarget): Page | Det
       !Array.isArray(value.tasks) || !value.tasks.every(card) ||
       (value.next !== null && (!numberKey(value.next) || value.next === target.after))) return null;
   const tasks: Card[] = value.tasks;
-  if (new Set(tasks.map(task => task.id)).size !== tasks.length ||
-      (target.blueprint && tasks.some(task => task.blueprint !== target.blueprint))) return null;
-  return { board: target.board, blueprints: value.blueprints, tasks, next: value.next };
+  const blueprints = value.blueprints;
+  if (new Set(tasks.map(task => task.id)).size !== tasks.length || tasks.some(task =>
+    (target.blueprint && task.blueprint !== target.blueprint) || (target.state && task.state !== target.state) ||
+    (task.verified && !blueprints.includes(task.verified.blueprint)))) return null;
+  return { board: target.board, blueprints, tasks, next: value.next };
 }

@@ -1,3 +1,5 @@
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { outcomeBytes, outcomeNote } from '../src/board-outcome.mjs';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { startRelay } from './workspace-freshness.mjs';
@@ -18,7 +20,23 @@ export function root(id, blueprint = 'impl') {
   };
 }
 
-export async function sharedRelay(t, { alternate = false, ...options } = {}) {
+// Test-only publisher. Real worker evidence is exercised by the isolated Pi pilot.
+export function outcomeFixture() {
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const pin = { blueprint: 'impl', profile: 'standard', model: 'manolo-default' };
+  const publisher = { actor: 'ada', agent: 'ada-agent', publicKey: publicKey.export({ format: 'jwk' }).x, pins: [pin] };
+  const instance = 'b'.repeat(64);
+  const scope = { instance, board: 'team', channel, id: '2', epoch: 1, assigned: actor };
+  const facts = { actor: publisher.actor, agent: publisher.agent, ...pin,
+    catalogRevision: 'c'.repeat(64), revision: 'd'.repeat(64), outcome: 'passed' };
+  function result(patch = {}, binding = {}) {
+    const note = outcomeNote({ ...facts, ...patch }, 'a'.repeat(64));
+    return note + ':' + sign(null, outcomeBytes({ ...scope, ...binding }, note), privateKey).toString('base64url');
+  }
+  return { verification: { instance, publishers: [publisher] }, facts, result };
+}
+
+export async function sharedRelay(t, { alternate = false, verification, ...options } = {}) {
   const state = {
     requests: [], principal, status: 200, rows: [root('2'), root('3', 'review')], delay: undefined,
   };
@@ -45,7 +63,8 @@ export async function sharedRelay(t, { alternate = false, ...options } = {}) {
     }
     if (state.delay) await state.delay;
     if (pathname === '/api/board/tasks') {
-      const tasks = state.rows.filter(row => (!searchParams.has('label') ||
+      const tasks = state.rows.filter(row => (searchParams.get('state') === 'all' || row.task.state === searchParams.get('state')) &&
+        (!searchParams.has('label') ||
         'manolo.blueprint=' + row.labels['manolo.blueprint'] === searchParams.get('label')) &&
         (!searchParams.has('after') || Number(row.id) > Number(searchParams.get('after')))).slice(0, Number(searchParams.get('limit')))
         .map(message => ({ message, last: secret, replies: 1 }));
@@ -59,7 +78,7 @@ export async function sharedRelay(t, { alternate = false, ...options } = {}) {
   t.after(() => { server.closeAllConnections(); server.close(); });
   const url = 'http://127.0.0.1:' + server.address().port + '/api/board';
   const sharedBoards = { team: {
-    url, channel, blueprints: ['impl', 'review'], actors: { [actor]: 'ada' },
+    url, channel, blueprints: ['impl', 'review'], actors: { [actor]: 'ada' }, ...(verification && { verification }),
     readers: { owner: { principal, tokenEnv: 'BOARD_OWNER_TOKEN' } },
   } };
   if (alternate) sharedBoards.second = {

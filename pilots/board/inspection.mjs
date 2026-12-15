@@ -143,7 +143,7 @@ try {
   const id = await file(plan, 'impl')
   const { claim } = await upstream(`/tasks/${id}/claim`, { lease: 300 })
   const detail = `${tasks}/${id}`
-  const claimed = { id, state: 'claimed', epoch: 1, blueprint: 'impl', lead: 'ada', assigned: null, outcome: null }
+  const claimed = { id, state: 'claimed', epoch: 1, blueprint: 'impl', lead: 'ada', assigned: null, outcome: null, needsCount: 0 }
   const completed = { ...claimed, state: 'completed', lead: null, outcome: 'passed' }
   const page = cards => ({ board: 'team', blueprints, tasks: cards, next: null })
   web = await startRelay()
@@ -171,13 +171,28 @@ try {
   const expected = [completed]
   for (let i = 0; i < 25; i++) {
     const review = await file(plan, 'review')
-    expected.push({ id: review, state: 'ready', epoch: 0, blueprint: 'review', lead: null, assigned: null, outcome: null })
+    expected.push({ id: review, state: 'ready', epoch: 0, blueprint: 'review', lead: null, assigned: null, outcome: null, needsCount: 0 })
   }
   assert.deepEqual(await check('grace', `${tasks}?blueprint=impl`, 200), page([completed]))
+  assert.deepEqual(await check('grace', `${tasks}?state=completed&blueprint=impl`, 200), page([completed]))
+  assert.deepEqual(await check('grace', `${tasks}?state=ready`, 200), page(expected.slice(1)))
   const first = await check('grace', tasks, 200)
   assert.deepEqual(first, { ...page(expected.slice(0, 25)), next: expected[24].id })
   assert.deepEqual(await check('grace', `${tasks}?after=${first.next}`, 200), page(expected.slice(25)))
   assert.deepEqual(await check('grace', detail, 200), { board: 'team', task: completed })
+  const held = await file(plan, 'review')
+  const { claim: heldClaim } = await upstream(`/tasks/${held}/claim`, { lease: 300 })
+  await upstream(`/tasks/${held}/block`, {
+    epoch: heldClaim.epoch, token: heldClaim.token, kind: 'awaiting-decision', reason: marker,
+  })
+  const { task: waiting } = await upstream('/tasks', {
+    channel: plan, text: marker, needs: [held], labels: { 'manolo.blueprint': 'review' },
+  })
+  const review = { blueprint: 'review', lead: null, assigned: null, outcome: null }
+  assert.deepEqual(await check('grace', `${tasks}?state=blocked`, 200),
+    page([{ ...review, id: held, epoch: 1, state: 'blocked', hold: 'awaiting-decision', needsCount: 0 }]))
+  assert.deepEqual(await check('grace', `${tasks}/${waiting.id}`, 200),
+    { board: 'team', task: { ...review, id: waiting.id, epoch: 0, state: 'waiting', needsCount: 1 } })
   const revoke = async () => assert.equal((await upstream(`/grants/${grant}/revoke`, {})).revoked, true)
   if (!builtDir) await revoke()
   else await test('Chromium reads a contributor outcome and loses it after real revocation', async t => {

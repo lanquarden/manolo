@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -43,6 +44,27 @@ test('Board readers bind a configured owner to a personal credential, never an a
   assert.equal(grant.token, env.ADA_BOARD_TOKEN);
   assert.equal(grant.actors.get('pilot:user:ada+impl'), 'implementer');
   assert.deepEqual(grant.blueprints, entry.blueprints);
+  assert.equal(grant.verification, undefined);
+  const publicKey = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x;
+  const pin = { blueprint: 'impl', profile: 'build', model: 'flash' };
+  const publisher = { actor: 'implementer', agent: 'ada', publicKey, pins: [pin] };
+  const verification = { instance: 'b'.repeat(64), publishers: [publisher] };
+  const checked = config => load({ team: { ...entry, verification: config } }).get('owner').get('team');
+  assert.equal(checked(verification).verification.publishers.get('implementer').key.type, 'public');
+  const actors = { ...entry.actors, 'pilot:user:grace+review': 'reviewer' };
+  const sharedKey = { ...publisher, actor: 'reviewer', agent: 'grace' };
+  assert.throws(() => load({ team: { ...entry, actors, verification: { ...verification, publishers: [publisher, sharedKey] } } }),
+    /Shared publisher key/);
+  for (const bad of [null, {}, { ...verification, instance: 'team' }, { ...verification, extra: true },
+    { ...verification, publishers: [] }, { ...verification, publishers: [publisher, publisher] }]) {
+    assert.throws(() => checked(bad));
+  }
+  for (const patch of [{ actor: 'unknown' }, { agent: 'private/id' }, { privateKey: 'secret' },
+    { publicKey: publicKey + '=' }, { publicKey: {} }, { publicKey: 'A'.repeat(43) },
+    { pins: [] }, { pins: [pin, pin] }, { pins: [{ ...pin, profile: 'hi/there' }] },
+    { pins: [{ ...pin, blueprint: 'other' }] }, { pins: [{ ...pin, extra: 1 }] }]) {
+    assert.throws(() => checked({ ...verification, publishers: [{ ...publisher, ...patch }] }));
+  }
   for (const patch of [
     { authority: 'all' }, { channel: 'a=read;secret' }, { channel: 'private/' }, { channel: '../a' },
     { url: 'http://board.example/api/board' }, { url: 'https://u:p@board.example' }, { url: 'https://board.example/?channel=x' },
