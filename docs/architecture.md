@@ -51,8 +51,8 @@ aliases match `[a-z][a-z0-9_-]{0,62}`. Use empty arrays or maps to publish no na
 Remove the binding and restart the relay to remove discovery; revoke access on the Board itself.
 
 `GET /api/session` advertises only the owner's configured aliases. For every
-`GET /api/shared/:board/tasks` (optional exact `blueprint`, `state` and decimal `after`) or
-`GET /api/shared/:board/tasks/:id`, [the reader](../src/board-reader.mjs) checks `/me` for the
+`GET /api/shared/:board/tasks` (optional exact `blueprint`, `state` and decimal `after`),
+`GET /api/shared/:board/tasks/:id` or `GET /api/shared/:board/tasks/:id/thread`, [the reader](../src/board-reader.mjs) checks `/me` for the
 exact person, matching actor, no profile and only the channel read grant. Both requests use
 `x-board-can: <channel>=read`, no redirects, a combined 2.5 s deadline and at most 1 MiB per
 decoded response. Board must enforce authorization on the resource too. The relay rechecks the
@@ -60,8 +60,9 @@ web session before returning a successful read.
 
 [The projection](../src/shared-board.mjs) accepts only matching, undeleted task roots and constructs
 closed cards for the [Shared view](workspace.md#inspect-shared-work). Completed results other than
-`approved`, `changes_requested`, `passed` and `rejected` are suppressed. No upstream text, thread,
-token or raw identity is forwarded. Denial (403), unavailable root (404) and upstream failure (503)
+`approved`, `changes_requested`, `passed` and `rejected` are suppressed. Thread activity checks the channel, root, thread key and
+reply order before returning up to 25 non-deleted reply times and configured actor aliases.
+It never requests a personal receipt. No text, links, token or raw identity is forwarded. Denial (403), unavailable root (404) and upstream failure (503)
 are not empty lists. The reader rejects mismatched filtered rows, including a lapsed claim
 returned as `claimed` by a `ready` query. Use the unfiltered list to inspect stored state.
 Only the number of dependencies and two reported hold kinds (`execution-hold` and

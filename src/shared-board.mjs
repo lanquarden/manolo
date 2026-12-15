@@ -3,7 +3,7 @@ import { isOutcomeCode, outcomeLocator, verifiedOutcome } from './board-outcome.
 import { ownsPublisher } from './board-dispatch-view.mjs';
 import { isObject, ownFields } from './http-body.mjs';
 
-const route = /^\/api\/shared\/([a-z][a-z0-9_-]{0,62})\/tasks(?:\/([1-9]\d{0,15}))?$/;
+const route = /^\/api\/shared\/([a-z][a-z0-9_-]{0,62})\/tasks(?:\/([1-9]\d{0,15})(\/thread)?)?$/;
 const id = value => typeof value === 'string' && /^[1-9]\d{0,15}$/.test(value) && Number.isSafeInteger(Number(value));
 
 function reject(statusCode) {
@@ -42,6 +42,24 @@ function card(grant, message, expectedId) {
   return item;
 }
 
+// The root and each reply must belong to this same authorized thread.
+// No reply can supply a link, a decision, a lead or a worker identity.
+function activity(grant, { message, replies }) {
+  if (!Array.isArray(replies) || typeof message.thread !== 'string' || !message.thread) reject(503);
+  let previous = Number(message.id);
+  const recent = [];
+  for (const row of replies) {
+    if (!isObject(row) || !id(row.id) || Number(row.id) <= previous || row.re !== message.id
+      || row.thread !== message.thread || row.channel !== grant.channel || typeof row.deleted !== 'boolean') reject(503);
+    previous = Number(row.id);
+    if (row.deleted) continue;
+    const at = typeof row.createdAt === 'string' ? Date.parse(row.createdAt) : NaN;
+    if (!Number.isFinite(at) || at < 0 || new Date(at).toISOString() !== row.createdAt) reject(503);
+    recent.push({ actor: grant.actors.get(row.by?.actor) ?? null, at });
+  }
+  return recent.slice(-pageSize);
+}
+
 export async function inspectBoard(grants, path, search, { agent, lookup } = {}) {
   const match = route.exec(path);
   if (!match || (match[2] && !id(match[2]))) reject(404);
@@ -52,6 +70,7 @@ export async function inspectBoard(grants, path, search, { agent, lookup } = {})
     if (search) reject(400);
     const thread = await readBoard(grant, '/messages/' + taskId);
     const task = card(grant, thread?.message, taskId);
+    if (match[3]) return { board, task, replies: activity(grant, thread) };
     const publisher = task.verified && grant.verification.publishers.get(task.verified.actor);
     if (lookup && publisher && ownsPublisher(grant, publisher, agent)) {
       const locator = outcomeLocator(grant.url, thread.message.task.result);

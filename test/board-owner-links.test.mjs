@@ -24,12 +24,12 @@ function fixture(t) {
   const publisher = { identity: assigned, agent, key: publicKey, allowed: new Set(['impl:standard:fixture-deep']) };
   const grant = { url, channel, board, principal, token: 'reader', blueprints: ['impl'],
     actors: new Map([[assigned, pin.actor]]), verification: { instance, publishers: new Map([[pin.actor, publisher]]) } };
-  const message = { id: scope.id, channel, re: null, deleted: false, text: scope.input,
+  const message = { id: scope.id, channel, thread: 'private-key', re: null, deleted: false, text: scope.input,
     task: { for: assigned, owner: principal, state: 'completed', claim: null, epoch: 1, needs: [], result } };
   t.mock.method(globalThis, 'fetch', async address => {
     if (address.endsWith('/me')) return Response.json({ principal: grant.principal, actor: grant.principal,
       profile: null, kind: 'person', can: { [channel]: ['read'] } });
-    return Response.json(address.includes('/tasks?') ? { tasks: [{ message }] } : { message });
+    return Response.json(address.includes('/tasks?') ? { tasks: [{ message }] } : { message, replies: [] });
   });
   const calls = [];
   const options = { agent, lookup: async locator => { calls.push(locator); return { locator, taskId }; } };
@@ -42,6 +42,7 @@ test('link only the signed-in publisher on a verified detail; never look up a li
   const { tasks } = await f.read(path);
   assert.deepEqual(tasks[0].verified, f.pin);
   const expected = { board, task: tasks[0] };
+  assert.deepEqual(await f.read(path + '/18/thread'), { ...expected, replies: [] });
   f.grant.principal = 'pilot:user:grace';
   assert.deepEqual(await f.read(), expected);
   f.grant.principal = principal;

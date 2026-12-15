@@ -156,6 +156,15 @@ try {
   await check('ada', tasks, 403)
   await check('grace', `${tasks}/999999`, 404)
   assert.deepEqual(await check('grace', detail, 200), { board: 'team', task: claimed })
+  const thread = detail + '/thread'
+  assert.deepEqual((await check('grace', thread, 200)).replies, [])
+  const { message } = await upstream('/messages', { re: id, text: marker }, 'grace')
+  const { message: response } = await upstream('/messages', { re: id, text: marker })
+  assert.deepEqual(await check('grace', thread, 200), { board: 'team', task: claimed, replies: [
+    { actor: null, at: Date.parse(message.createdAt) }, { actor: 'ada', at: Date.parse(response.createdAt) },
+  ] })
+  await check('mallory', thread, 403)
+  await check('grace', tasks + '/' + other + '/thread', 404)
   assert.ok(reads > 0)
   await check('grace', `${tasks}/${other}`, 404)
   await check('mallory', tasks, 403)
@@ -214,6 +223,8 @@ try {
     assert.equal(await run(`${panel}.querySelectorAll('li').length`), 1)
     await run(`${panel}.querySelector('li a').click()`)
     await until(() => run(`${panel}?.querySelector('article')?.innerText.includes('passed')`), 'real result', 8000)
+    await run(`${panel}.querySelector('article a[href*="sharedThread"]').click()`)
+    await until(() => run(`${panel}?.querySelectorAll('ol li').length === 2`), 'redacted thread', 8000)
     const html = await run('document.documentElement.outerHTML')
     for (const secret of [marker, board.url, tokens.grace, 'pilot:user:']) assert.ok(!html.includes(secret))
     reader = undefined
@@ -225,9 +236,10 @@ try {
     assert.equal(violations, 0)
     assert.ok(!traffic.some(r => r.url.startsWith(board.url)))
     assert.deepEqual(traffic.filter(r => r.url.startsWith(base + tasks)).map(r => r.method + ' ' + r.url.slice(base.length)),
-      [`GET ${tasks}?blueprint=impl`, `GET ${detail}`, `GET ${detail}`])
+      [`GET ${tasks}?blueprint=impl`, `GET ${detail}`, `GET ${thread}`, `GET ${thread}`])
     reader = undefined
   })
+  await check('grace', thread, 403)
   await check('grace', detail, 403)
   await check('grace', tasks, 403)
   await board.close()

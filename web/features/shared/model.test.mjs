@@ -34,6 +34,25 @@ test("list, page and detail addresses round trip; detail has no filter or cursor
   }
 });
 
+test("thread addresses and replies cannot carry a link, message body or owner Task", () => {
+  const address = list + "&sharedThread=2";
+  const target = sharedTarget(address, boards);
+  assert.equal(sharedLink(target), "/" + address);
+  assert.equal(sharedPath(target), "/api/shared/team/tasks/2/thread");
+  for (const extra of ["&sharedTask=2", "&sharedThread=2", "&state=ready", "&after=2"]) {
+    assert.equal(sharedTarget(address + extra, boards), null);
+  }
+  const reply = { actor: "alice", at: 123 };
+  const thread = { board, task, replies: [reply, { ...reply, actor: null }] };
+  assert.deepEqual(sharedResponse(thread, target), thread);
+  assert.equal(sharedResponse(thread, detail), null);
+  for (const patch of [{ task: { ...task, id: "3" } }, { ownerTaskId: "a".repeat(32) },
+    { replies: Array(26).fill(reply) }, { replies: [{ ...reply, actor: "user:alice" }] },
+    { replies: [{ ...reply, text: "private" }] }, { replies: [{ ...reply, at: Number.MAX_SAFE_INTEGER }] }]) {
+    assert.equal(sharedResponse({ ...thread, ...patch }, target), null);
+  }
+});
+
 test("state is exact, composes with the requested Blueprint and cursor, and constrains every row", () => {
   for (const state of ["waiting", "ready", "claimed", "blocked", "completed", "failed", "canceled"]) {
     const target = sharedTarget(`${list}&state=${state}`, boards);

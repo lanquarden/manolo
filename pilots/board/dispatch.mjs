@@ -229,7 +229,12 @@ if (builtDir) {
     }
     await open()
     if (owner === 'grace') {
-      assert.equal(await run(panel + '.querySelectorAll("a").length'), 0)
+      const href = '/?section=shared&board=team&sharedThread=' + id
+      assert.deepEqual(await run(`[...${panel}.querySelectorAll('a')].map(a => a.getAttribute('href'))`), [href])
+      await run(panel + '.querySelector("a").click()')
+      await until(() => run(panel + '?.innerText.includes("Thread activity")'), 'contributor thread metadata', 8000)
+      assert.deepEqual(await run(`[...${panel}.querySelectorAll('a')].map(a => a.getAttribute('href'))`),
+        ['/?section=shared&board=team&sharedTask=' + id])
       assert.ok(!(await run('document.documentElement.outerHTML')).includes(approved.taskId))
       continue
     }
