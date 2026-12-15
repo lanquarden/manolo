@@ -10,7 +10,7 @@ This page documents the shipped pure validator/compiler contract in [`src/plan-d
 | --- | --- | --- |
 | Pure plan validator, `#98` pin resolver, deterministic Board batch compiler, outcome gates, and bounded read validator | [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) | [`test/plan-declaration.test.mjs`](../test/plan-declaration.test.mjs) |
 | Local worker declarative plan ledger (`task_plans`, `task_plan_steps`), idempotent `filePlan`, deterministic `reconcilePlanSteps` (0 supervisory model calls), and scheduler reconciliation | [`src/task-store.mjs`](../src/task-store.mjs), [`src/task-loop.mjs`](../src/task-loop.mjs) | [`test/plan-runtime.test.mjs`](../test/plan-runtime.test.mjs) |
-| [Owner proposal and review](#owner-api-for-private-offers), not approval | [`src/relay.mjs`](../src/relay.mjs), [`src/plan-offer-view.mjs`](../src/plan-offer-view.mjs), [`src/worker.mjs`](../src/worker.mjs) | [`test/relay-worker-plan-offers.test.mjs`](../test/relay-worker-plan-offers.test.mjs), [`test/plan-offer-view.test.mjs`](../test/plan-offer-view.test.mjs) |
+| [Owner proposal, review and explicit decision](#owner-api-for-private-offers) | [`src/relay.mjs`](../src/relay.mjs), [`src/plan-offer-view.mjs`](../src/plan-offer-view.mjs), [`src/worker.mjs`](../src/worker.mjs) | [`test/relay-worker-plan-offers.test.mjs`](../test/relay-worker-plan-offers.test.mjs), [`test/plan-offer-view.test.mjs`](../test/plan-offer-view.test.mjs) |
 | Authorized owner-scoped plan read projections (`GET /v1/tasks/:id`, `/v2/owner-workspace/tasks/:id`, `GET /api/tasks/:id`) and `#104` Plan view + `#98` Capabilities link | [`src/owner-workspace.mjs`](../src/owner-workspace.mjs), [`src/relay.mjs`](../src/relay.mjs), [`web/features/tasks/plan-view.tsx`](../web/features/tasks/plan-view.tsx), [`web/features/tasks/task-detail.tsx`](../web/features/tasks/task-detail.tsx), [`web/features/tasks/task-meta.tsx`](../web/features/tasks/task-meta.tsx), [`web/app/capabilities-target.ts`](../web/app/capabilities-target.ts) | [`test/plan-runtime.test.mjs`](../test/plan-runtime.test.mjs), [`test/task-plan-browser.test.mjs`](../test/task-plan-browser.test.mjs) |
 | Named plan limits (`MAX_PLAN_TASKS`, `MAX_PLAN_NEEDS`, `MAX_PLAN_ASSIGNMENT`, `MAX_PLAN_IDEMPOTENCY_KEY`) | [`scripts/limit-inventory.data.mjs`](../scripts/limit-inventory.data.mjs) | [`test/limit-inventory.test.mjs`](../test/limit-inventory.test.mjs) |
 | Pure plan declaration digest (the exact legacy receipt bytes), the `plan.file` filing digest and the shared execution preparation used by `filePlan` | [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) | [`test/plan-filing-digest.test.mjs`](../test/plan-filing-digest.test.mjs) |
@@ -142,7 +142,7 @@ identities and assignment blocks, duplicate keys and lossy values as refusals, a
 turn, session, offer, declaration, snapshot or finish policy. Signing and verifying write no ledger row, and the shipped
 `filePlan` still succeeds with no approval at all.
 
-## Private decisions (ledger only)
+## Private decisions
 
 The Task store has no decision authority by default. A trusted host must configure `planAuthority` when opening
 the store. It pairs an admission verifier and its relay `owner` and `agent` with the declaration's `planOwner` and
@@ -161,8 +161,8 @@ from a model request. The existing access and consent checks are policy prerequi
   and a pre-existing plan cannot be adopted as the result of a new approval.
 
 See [decision lifecycle tests](../test/plan-decisions.test.mjs) and
-[authority refusals](../test/plan-decision-authority.test.mjs). The worker can store and review offers, but no
-worker route calls `decidePlan`.
+[authority refusals](../test/plan-decision-authority.test.mjs). The [worker decision endpoint](#worker-offers-and-owner-review)
+uses this transaction for both first decisions and retries.
 
 ### Private filing policy
 
@@ -198,7 +198,7 @@ like this and restart the worker. Use an existing browser owner from `MANOLO_OWN
 
 The grant is limited to 4 KiB. Use the exact fields above, a Task limit between 1 and 100 and a nonempty
 list of distinct Blueprint IDs. [Invalid configuration](../test/private-plan-grant.test.mjs) stops startup.
-Remove the variable and restart to disable preview, storage and review. This does not erase existing offers.
+Remove the variable and restart to disable preview, storage, review and decisions. This does not erase receipts or cancel filed work.
 
 The internal worker endpoint `POST /v1/turns/:clientId/plan-preview` requires the worker bearer and the
 configured browser owner assertion. Send JSON containing only `offerId` and `declaration` (256 KiB maximum).
@@ -212,7 +212,7 @@ endpoint. Never sign a digest supplied by a client or use a preview as a substit
 
 ### Worker offers and owner review
 
-The same grant, worker bearer, browser owner and original turn checks apply to both internal routes.
+The same grant, worker bearer, browser owner and original turn checks apply to these internal routes.
 Use an offer ID of 1–128 ASCII letters, digits, underscores or hyphens.
 
 - `POST /v1/turns/:clientId/plan-offers` takes the same JSON as preview, plus an Ed25519
@@ -224,10 +224,14 @@ Use an offer ID of 1–128 ASCII letters, digits, underscores or hyphens.
   and models. It omits raw instructions, repository paths, approval tokens and internal policy.
   Another turn cannot retrieve the offer. If current permissions or execution pins no longer match,
   the worker refuses review rather than silently showing different work under the original digest.
+- `POST /v1/turns/:clientId/plan-offers/:offerId/decision` takes the decision body below and requires
+  a separate `x-manolo-approval` for the matching action, owner, agent and digest. The worker checks
+  the original turn and current grant, then the ledger revalidates the stored declaration and pins
+  before accepting a decision or replaying a receipt. A different turn or Conversation gets 404.
 
 [Ledger tests](../test/signed-plan-offers.test.mjs) cover action separation and scoped review.
-[Worker tests](../test/worker-private-plan-preview.test.mjs) use a fixture signer. Neither worker route
-creates a Task.
+[Worker tests](../test/worker-private-plan-preview.test.mjs) use a fixture signer. Neither preview,
+storage nor review creates a Task.
 
 ### Owner API for private offers
 
@@ -243,10 +247,21 @@ and owner from the authenticated session, not from headers or fields supplied wi
 2. `GET /api/turns/:clientId/plan-offers/:offerId` to review the saved proposal on its original turn.
    The relay checks the worker response against the review schema before returning it. No query parameters
    are accepted. If the worker refuses review because the pins changed, prepare a new proposal instead.
+3. To answer, `POST /api/turns/:clientId/plan-offers/:offerId/decision` with the same headers as step 1.
+   Send exactly `{"digest":"<digest from step 2>","decision":"approve"}` or use `"decline"` (1 KiB maximum).
+   The relay reads the current review from the same worker. It signs that worker's digest only if it
+   matches the reviewed revision and the response does not contradict a recorded decision. Approval
+   signs `plan.file`; decline signs `plan.decline`. Chat text and a saved proposal never count as consent.
+
+Success returns `{offerId, digest, decision, planId}`. Approval files local Tasks once; decline returns
+`planId: null` and creates no work. After a lost acknowledgement retry the identical request, even after
+a restart. A retry still requires the original turn, an active grant and unchanged execution pins.
+The first accepted decision wins. A conflicting answer or changed revision returns 409.
+Do not automatically retry with a different digest. No route returns a standalone signature.
 
 [Relay boundary tests](../test/relay-plan-offers.test.mjs) cover the signature and response checks.
-[End-to-end tests](../test/relay-worker-plan-offers.test.mjs) drive both services. Saving or viewing an
-offer is not a decision. The browser cannot request a standalone signature, approve or decline work.
+[End-to-end tests](../test/relay-worker-plan-offers.test.mjs) drive both services through races, restart,
+grant removal and changed Blueprint pins.
 
 ## Deterministic runtime gates (zero model turns)
 
@@ -338,4 +353,4 @@ page through the shipped Inbox Markdown profile, so the proof also covers bracke
 
 - Shared Board dispatch (`@vercel/board` multi-worker routing), Helm chart configuration for shared Boards, and a conversational `file_plan` agent tool remain unshipped.
 - The evidence snapshot is produced on request only: nothing schedules it, posts it as an Inbox item, or commits it.
-- No relay route signs `plan.file` or `plan.decline`, no UI or model tool creates an offer, and no worker endpoint answers one.
+- No workspace UI or model tool creates or answers a private plan offer.

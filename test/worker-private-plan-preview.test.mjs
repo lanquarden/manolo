@@ -248,7 +248,7 @@ test('private plan preview computes exact digests for a placed work-session turn
   assert.equal((await settledTurn(worker, owner, 'plain-turn')).status, 'done');
   assert.equal((await preview(worker, 'plain-turn', valid)).status, 403, 'non-work-session turn');
 
-  // Only POST preview exists: no approval, decision or signing route is exposed.
+  // Preview is POST-only; decisions require a stored offer, not just a turn and preview digest.
   const invalidMethod = await fetch(`${worker.base}/v1/turns/${clientId}/plan-preview`, {
     headers: { authorization: `Bearer ${token}`, ...ownerHeaders(owner) }, signal: AbortSignal.timeout(10_000),
   });

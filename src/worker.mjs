@@ -55,6 +55,7 @@ import { createInboxDrainer } from './inbox-drain.mjs';
 import { openTaskStore } from './task-store.mjs';
 import { createPrivatePlanAuthority, createPrivatePlanPolicy, readPrivatePlanGrant } from './private-plan-policy.mjs';
 import { planFilingDigest } from './plan-declaration.mjs';
+import { parsePlanDecision } from './plan-offer-view.mjs';
 import { createTaskLoop } from './task-loop.mjs';
 import { clearBoardProjection, openBoardProjection, readBoardConfig } from './board-projection.mjs';
 import { createOwnerWorkspace, parseTaskListQuery } from './owner-workspace.mjs';
@@ -81,7 +82,7 @@ const TURN_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})$/;
 const TURN_LIVE_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/live$/;
 const PLAN_PREVIEW_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/plan-preview$/;
 const PLAN_OFFERS_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/plan-offers$/;
-const PLAN_OFFER_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/plan-offers\/([A-Za-z0-9_-]{1,128})$/;
+const PLAN_OFFER_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/plan-offers\/([A-Za-z0-9_-]{1,128})(\/decision)?$/;
 const TURN_USAGE_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/usage$/;
 const TURN_IMAGE_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/images\/(0|[1-9][0-9]{0,2})$/;
 // The scope of one relay-scoped turn key. It is answered by the key alone because the key *is* the question: the relay
@@ -933,12 +934,12 @@ function turnDocuments(value) {
 const MCP_PATH = /^\/v1\/mcp(?:\/([a-z-]+))?$/;
 const CAPABILITIES_PATH = '/v1/capabilities';
 
-async function readJsonBody(req, maxBytes = 32 * 1024) {
+async function readJsonBody(req, maxBytes = 32 * 1024, parse = parseUtf8Json) {
   if (!matchingContentType(req, 'application/json')) throw new RequestError(415, 'expected JSON');
   const bytes = await readBoundedBody(req, maxBytes, { destroyOnReturn: true });
   if (!bytes) throw new RequestError(413, 'body too large');
   try {
-    return parseUtf8Json(bytes);
+    return parse(bytes);
   } catch {
     throw new RequestError(400, 'invalid JSON');
   }
@@ -1301,17 +1302,19 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         const preview = workspacePreview ? workspacePreview.serve() : undefined;
         return reply(res, 200, preview ?? { format: 'bundled' });
       }
-      // Private plan routes share one opt-in grant, owner assertion and exact Pi turn placement. Preview computes a
-      // read-only digest; offers store or review one immutable offer and never decide or file work.
+      // Private plan routes share one opt-in grant, owner assertion and exact Pi turn placement.
+      // Only a separately signed decision can file work.
       if (planRoute) {
         const owner = ownerOf(req);
         if (owner !== planGrant.owner) throw new RequestError(403, 'forbidden');
-        const method = planOffer ? 'GET' : 'POST';
+        const decision = planOffer?.[3];
+        const method = planOffer && !decision ? 'GET' : 'POST';
         if (req.method !== method) {
           res.setHeader('allow', method);
           throw new RequestError(405, 'method not allowed');
         }
-        const body = method === 'POST' ? await readJsonBody(req, 256 * 1024) : undefined;
+        const body = decision ? await readJsonBody(req, 1024, parsePlanDecision)
+          : method === 'POST' ? await readJsonBody(req, 256 * 1024) : undefined;
         const clientId = planRoute[1];
         const row = storedTurn(owner, clientId);
         const origin = store.key({ owner, agent: agentId, id: clientId });
@@ -1340,6 +1343,12 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           if (planOffers) {
             const input = policy.offerInput(origin, body);
             return reply(res, 200, ledger.offerSignedPlan(input, req.headers[APPROVAL_HEADER]));
+          }
+          if (decision) {
+            const token = req.headers[APPROVAL_HEADER];
+            if (!token) throw new RequestError(403, 'plan offer refused');
+            const input = policy.decisionInput(origin, { ...body, offerId: planOffer[2], token });
+            return reply(res, 200, ledger.decidePlan(input));
           }
           const input = policy.reviewInput(origin, planOffer[2]);
           return reply(res, 200, ledger.reviewPlanOffer(input));

@@ -1,3 +1,4 @@
+import { parseUtf8Json } from './http-body.mjs';
 import { isNormalizedPlanGraph } from './plan-declaration.mjs';
 import { BLUEPRINT_ID } from './work-blueprints.mjs';
 
@@ -18,6 +19,24 @@ const matchesOffer = (raw, offerId) => typeof offerId === 'string' && /^[A-Za-z0
 
 export function planOfferReceipt(raw, offerId) {
   if (exact(raw, receiptFields) && matchesOffer(raw, offerId)) return { offerId, digest: raw.digest };
+}
+
+// Both hops accept one unambiguous answer. Neither valid key nor value contains a colon, so a third
+// separator also catches duplicate members (including escaped names) that JSON.parse would overwrite.
+export function parsePlanDecision(bytes) {
+  const body = parseUtf8Json(bytes);
+  if (!exact(body, ['decision', 'digest']) || !sha256(body.digest)
+      || !['approve', 'decline'].includes(body.decision) || bytes.toString('utf8').split(':').length !== 3) {
+    throw new TypeError('Invalid plan decision');
+  }
+  return body;
+}
+
+export function planDecisionReceipt(raw, offerId, { digest, decision }) {
+  if (!exact(raw, [...receiptFields, 'decision', 'planId']) || !matchesOffer(raw, offerId)
+      || raw.digest !== digest || raw.decision !== decision) return;
+  if (decision === 'approve' ? typeof raw.planId === 'string' && /^[a-f0-9]{32}$/.test(raw.planId)
+    : decision === 'decline' && raw.planId === null) return raw;
 }
 
 export function planOfferReview(raw, offerId) {
