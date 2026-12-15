@@ -31,6 +31,8 @@ async function open(t, address = '/', { narrow = false, disabled = false, altern
   const wait = (code, message) => until(() => run(code), message, 8000);
   const visible = text => wait(`${panel}?.innerText.includes(${JSON.stringify(text)})`, text);
   await wait(`Boolean(document.querySelector('[data-testid="next-workspace-ready"]'))`, 'workspace ready');
+  // The shell can be ready before /api/session has exposed the reader grant.
+  if (!disabled) await wait("Boolean(document.querySelector('#shared-tab'))", 'Shared tab authorized');
   const safe = async () => {
     const html = await run('document.documentElement.outerHTML');
     for (const marker of [secret, relay.token, relay.url, 'pilot:user:', 'private.invalid']) assert.equal(html.includes(marker), false);
