@@ -4114,6 +4114,16 @@ export function installTasks(registry, {
     attach(openHarness) { harness = openHarness; },
     dispatch,
     retryWatches,
+    // Passive proof for Board renewal/publication. Never abort a submission
+    // to learn whether the exact execution is still present.
+    async boardEvidence(task) {
+      const record = await harness.snapshot(TaskExecution, task.id, context);
+      if (record?.taskId !== task.id || !boundToLedger(record, task) || record.state === 'cancelled'
+          || !sameSubmission(record.submissionId, task.admitted_submission_id)) return false;
+      const submission = await harness.commit(tx => tx.submission(record.submissionId), context);
+      return submission?.id === record.submissionId && submission.conversationId === record.conversationId
+        && (task.status !== 'done' || (record.finishAccepted === true && submission.status === 'done'));
+    },
     restoreWatch(task) { watch(task.id, task.execution_id, task.admitted_submission_id); },
     reattach,
     abort: abortTask,

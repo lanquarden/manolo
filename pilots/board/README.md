@@ -116,7 +116,11 @@ that viewer is **fixture data**. The production reader ignores it.
 4. Grace reads both list and detail via the [relay](../../docs/architecture.md#optional-worker-evidence).
    An edited label and forged reply cannot change the pin. Real revocation removes it on Refresh.
 
-Only the reader ships. No production issuer, key provisioning or shared dispatch is implied.
+The pilot issuer above stays isolated. Separately, `npm run dispatch` runs the [wire checks](transport.mjs)
+and [real relay and worker](dispatch.mjs) with an ephemeral private Board and fixture model.
+It verifies the [single-assignment path](../../docs/architecture.md#one-shared-assignment), including
+claim token recovery, owner approval, private scheduling, signed completion, contributor inspection
+and retry. It provisions no live credentials or readers.
 
 ## What the pilot proves
 

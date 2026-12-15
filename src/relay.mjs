@@ -21,6 +21,7 @@ import { isBrowserOwner, isPrincipal, transportPrincipal } from './principal.mjs
 import { createSpeechFromEnv, readBounded, VOICE_TURN_SOURCE } from './speech.mjs';
 import { COMPONENT, healthz, protocolWatch } from './protocol.mjs';
 import { inspectBoard } from './shared-board.mjs';
+import { boardDispatchView, canDispatch } from './board-dispatch-view.mjs';
 import { hasBody, isObject, matchingContentType, ownFields, parseUtf8Json, readBoundedBody } from './http-body.mjs';
 import {
   MAX_TURN_INPUT, MAX_TURN_HISTORY, MAX_TURN_TOOLS, MAX_TOOL_DIAGNOSTICS, MAX_TOOL_IMAGES,
@@ -65,10 +66,7 @@ import {
 
 const webHost = process.env.HOST ?? '127.0.0.1';
 const internalHost = process.env.MANOLO_INTERNAL_HOST ?? '127.0.0.1';
-// The workspace's public origin, used by the one answer this process writes by itself (a `/inbox` request in a private
-// chat). It stays optional: a relay may serve messaging on a host it does not know its own public name for, and the
-// command then says so neutrally instead of pointing at an address this deployment cannot promise. `inbox-command.mjs`
-// owns what counts as an origin, so a malformed value is the same neutral answer rather than a startup refusal.
+// Optional public workspace origin for the /inbox link and browser dispatch origin checks.
 const publicOrigin = process.env.MANOLO_PUBLIC_URL;
 const deviceHost = process.env.MANOLO_DEVICE_HOST ?? '127.0.0.1';
 const runtimeAgent = process.env.MANOLO_RUNTIME_AGENT;
@@ -1424,6 +1422,40 @@ async function decidePlanOffer(req, owner, path, offerId) {
   return receipt;
 }
 
+// This addresses an owner turn, never a caller-selected Board root. Neither the Board reader's
+// token nor the worker's private binding fields and rejection hints cross the browser boundary.
+async function boardDispatch(req, owner, clientId) {
+  const site = req.headers['sec-fetch-site'];
+  const origin = req.headers.origin;
+  const expected = publicOrigin ? URL.parse(publicOrigin)?.origin : `${cookieSecure ? 'https' : 'http'}://${req.headers.host}`;
+  if ((site !== undefined && site !== 'same-origin') || (origin !== undefined && (origin === 'null' || origin !== expected))) throw fail(403);
+  const grants = config.sharedBoards.get(owner.name);
+  if (!canDispatch(grants, owner.agent)) throw fail(403);
+  const path = `/v1/turns/${clientId}/board-dispatch`;
+  async function readView(options, preview) {
+    let raw;
+    try {
+      raw = await workerApi(owner.agent, path, { owner: owner.name, maxBytes: 32 * 1024, timeout: 8000, ...options });
+    } catch (error) {
+      throw fail(error.statusCode ?? 503);
+    }
+    // Logout during either hop must withhold the input, even if Basic auth could now take over.
+    const current = ownerAuth(req);
+    if (current?.name !== owner.name || current.via !== owner.via) throw fail(401);
+    return boardDispatchView(raw, grants, owner.agent, preview);
+  }
+  if (req.method === 'GET') return readView();
+  if (req.headers['x-manolo-request'] !== '1') throw fail(403);
+  const body = await readPlanBody(req, 1024, parsePlanDecision);
+  if (body.decision !== 'approve') throw fail(400);
+  const preview = await readView();
+  if (preview.digest !== body.digest) throw fail(409);
+  const approval = admission.mintApproval({
+    owner: owner.name, agent: owner.agent, action: 'board.dispatch', digest: preview.digest,
+  });
+  return readView({ method: 'POST', body, approval }, preview);
+}
+
 async function dashboardApi(owner, path, options) {
   const result = await workerApi(owner.agent, path, { ...options, owner: owner.name, maxBytes: 512 * 1024, timeout: 8000 });
   try { return dashboardView(result); }
@@ -2000,6 +2032,16 @@ async function web(req, res, path, search = '') {
     return respond(res, 200, await workerApi(owner.agent, '/v1/chat/settings', {
       method: req.method, body, owner: owner.name, maxBytes: 16_384, timeout: 8000,
     }));
+  }
+  const dispatch = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})\/board-dispatch$/.exec(path);
+  if (dispatch) {
+    if (!workSessionsEnabled(owner.agent)) throw fail(404);
+    if (!['GET', 'POST'].includes(req.method)) {
+      res.setHeader('allow', 'GET, POST');
+      throw fail(405);
+    }
+    if (req.url !== path || (req.method === 'GET' && hasBody(req))) throw fail(400);
+    return respond(res, 200, await boardDispatch(req, owner, dispatch[1]));
   }
   const planOffer = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})\/plan-offers(?:\/([A-Za-z0-9_-]{1,128})(\/decision)?)?$/.exec(path);
   if (planOffer) {
