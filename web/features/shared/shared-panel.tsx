@@ -4,12 +4,11 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { documentVisible, useDocumentVisible } from "@/features/workspace/visibility";
 import { requestStatus, signInExpired, streamDenied, workspaceRequest } from "@/lib/workspace-api";
-import { sharedFilter, sharedLink, sharedPath, sharedResponse, sharedTarget, states, type Card, type SharedTarget } from "./model";
+import { ownerLinks, sharedFilter, sharedLink, sharedPath, sharedResponse, sharedTarget, states, type Card, type SharedTarget } from "./model";
 
 type Navigate = (href: string) => void;
 
-function BoardLink({ target, navigate, children }: { target: SharedTarget; navigate: Navigate; children: ReactNode }) {
-  const href = sharedLink(target);
+function WorkspaceLink({ href, navigate, children }: { href: string; navigate: Navigate; children: ReactNode }) {
   return <a className="font-medium text-primary underline underline-offset-4" href={href} onClick={event => {
     if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
@@ -80,10 +79,17 @@ function Reading({ target, navigate }: { target: SharedTarget; navigate: Navigat
   const { board, blueprint, state } = target;
   if (!result) return <p role="status">Loading shared work…</p>;
   if (typeof result === "string") return <p role="alert">{result}</p>;
-  if ("task" in result) return <article className="space-y-4 rounded-lg border bg-card p-4">
-    <h2 className="text-lg font-semibold">Board task #{result.task.id}</h2>
-    <TaskFacts task={result.task} detail />
-  </article>;
+  if ("task" in result) {
+    const links = ownerLinks(result);
+    return <article className="space-y-4 rounded-lg border bg-card p-4">
+      <h2 className="text-lg font-semibold">Board task #{result.task.id}</h2>
+      <TaskFacts task={result.task} detail />
+      {links && <nav className="flex flex-wrap gap-4 text-sm" aria-label="Private workspace">
+        <WorkspaceLink href={links.execution} navigate={navigate}>Open execution</WorkspaceLink>
+        {links.blueprint && <WorkspaceLink href={links.blueprint} navigate={navigate}>Open Blueprint</WorkspaceLink>}
+      </nav>}
+    </article>;
+  }
 
   const options = new Set(result.blueprints);
   if (blueprint) options.add(blueprint);
@@ -111,13 +117,13 @@ function Reading({ target, navigate }: { target: SharedTarget; navigate: Navigat
     {!result.tasks.length && <p>No visible Board tasks.</p>}
     <ul className="space-y-3">
       {result.tasks.map(task => <li className="space-y-3 rounded-lg border bg-card p-4" key={task.id}>
-        <BoardLink target={{ board, id: task.id }} navigate={navigate}>Board task #{task.id}</BoardLink>
+        <WorkspaceLink href={sharedLink({ board, id: task.id })} navigate={navigate}>Board task #{task.id}</WorkspaceLink>
         <TaskFacts task={task} />
       </li>)}
     </ul>
     <nav className="flex gap-4" aria-label="Shared pages">
-      {target.after && <BoardLink target={{ board, blueprint, state }} navigate={navigate}>First page</BoardLink>}
-      {result.next && <BoardLink target={{ board, blueprint, state, after: result.next }} navigate={navigate}>Next page</BoardLink>}
+      {target.after && <WorkspaceLink href={sharedLink({ board, blueprint, state })} navigate={navigate}>First page</WorkspaceLink>}
+      {result.next && <WorkspaceLink href={sharedLink({ board, blueprint, state, after: result.next })} navigate={navigate}>Next page</WorkspaceLink>}
     </nav>
   </>;
 }
@@ -139,7 +145,7 @@ export function SharedPanel({ boards, search, navigate }: { boards: string[]; se
     {target ? <>
       <div className="flex items-center gap-4">
         <Button type="button" variant="outline" onClick={() => setRevision(current => current + 1)}>Refresh</Button>
-        {target.id && <BoardLink target={{ board: target.board }} navigate={navigate}>Back to Board</BoardLink>}
+        {target.id && <WorkspaceLink href={sharedLink({ board: target.board })} navigate={navigate}>Back to Board</WorkspaceLink>}
       </div>
       <Reading key={revision + ":" + search} target={target} navigate={navigate} />
     </> : <p role="alert">Invalid or unavailable Board link.</p>}

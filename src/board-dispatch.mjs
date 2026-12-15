@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot } from './work-blueprints.mjs';
 import { isBrowserOwner } from './principal.mjs';
 import { MAX_TASK_INPUT } from './view-limits.mjs';
-import { outcomeBytes, outcomeNote } from './board-outcome.mjs';
+import { outcomeBytes, outcomeLocator, outcomeNote } from './board-outcome.mjs';
 import { boardTransport, matchesAssignment } from './board-transport.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -261,6 +261,15 @@ export function openBoardDispatch({ grant: g, ledger, catalog, admission, eviden
   }
 
   return {
+    // Never use the Board id as a local lookup. A current grant, a recorded
+    // publication and the same terminal admission must all agree.
+    ownerTaskId(locator) {
+      const record = receipt();
+      if (record?.state !== 'published' || record.grant_hash !== g.grantHash || !record.result
+          || locator !== outcomeLocator(g.url, record.result)) return;
+      const task = local(record);
+      if (task?.scope === scope && signedResult(g, record, task) === record.result) return task.id;
+    },
     owner: g.owner, approve, preview: context => review(context).view, reconcile,
     canAdmit(link, task) {
       return active() && now() < liveUntil && link.root === g.root && link.decision === receipt()?.decision

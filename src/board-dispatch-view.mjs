@@ -19,7 +19,7 @@ function reject(statusCode) {
 
 // A reader may see many publishers. Only its own Board principal, profiled as the
 // exact configured assignee, can inspect the input or approve this worker's pin.
-function ownsPublisher(grant, publisher, agent) {
+export function ownsPublisher(grant, publisher, agent) {
   const [principal, boardProfile, extra] = publisher.identity.split('+');
   return publisher.agent === agent && principal === grant.principal && alias(boardProfile) && extra === undefined;
 }
