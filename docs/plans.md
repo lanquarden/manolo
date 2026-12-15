@@ -198,7 +198,7 @@ like this and restart the worker. Use an existing browser owner from `MANOLO_OWN
 
 The grant is limited to 4 KiB. Use the exact fields above, a Task limit between 1 and 100 and a nonempty
 list of distinct Blueprint IDs. [Invalid configuration](../test/private-plan-grant.test.mjs) stops startup.
-Remove the variable and restart to disable preview, storage, review and decisions. This does not erase receipts or cancel filed work.
+Remove the variable and restart to disable proposals, preview, storage, review and decisions. This does not erase receipts or cancel filed work.
 
 The internal worker endpoint `POST /v1/turns/:clientId/plan-preview` requires the worker bearer and the
 configured browser owner assertion. Send JSON containing only `offerId` and `declaration` (256 KiB maximum).
@@ -209,6 +209,35 @@ active catalog, filtered by available model profiles, and the active global cont
 The [response](../test/worker-private-plan-preview.test.mjs) contains only `offerId` and the filing `digest`.
 It reserves no ID, stores no offer, starts no Task and authorizes nothing. The relay does not expose this
 endpoint. Never sign a digest supplied by a client or use a preview as a substitute for an immutable offer.
+
+### Propose from a Conversation
+
+With the [worker grant](#worker-preview-read-only) and [work sessions](work-sessions.md#enable-and-try-a-work-session)
+enabled, the granted web Conversation can call `propose_plan`. For example:
+
+```json
+{"tasks":[
+  {"key":"change","blueprint":"implementation","assignment":"Implement the scoped fix"},
+  {"key":"check","blueprint":"review","assignment":"Review the fix","needs":["change"],"inputs":{"reviewOf":"change.handoff"}}
+]}
+```
+
+The only argument is `tasks`. Each step takes a key, Blueprint and assignment, and optionally `needs`,
+`inputs.reviewOf` and `requires` as in the [declaration](#declarative-plan-v1-contract). The worker supplies
+the board, identity, scope and keys. One scoped turn has one immutable proposal slot: the same resolved
+proposal replays; a change needs a new turn. A new turn does not cancel an earlier offer.
+
+The tool [checks its live Pi tool slot and placed user entry](../test/plan-placement.test.mjs), then uses
+the [same policy](#private-filing-policy) and local ledger as the owner API. It calls `offerPlan` **inside
+the worker**. There is no model-facing signer or unsigned HTTP route. The owner API below still requires
+a separate relay signature for every remote save. Neither path files Tasks.
+
+On a completed turn, the worker looks up the scoped offer in the ledger. Chat builds the
+[review link](workspace.md#review-a-private-plan) from this ID and the original turn, never from chat
+text or tool output. The link survives a reload while the turn is in Chat history. A failed or unanswered
+turn cannot be reviewed. Only the authenticated owner's explicit decision can file the proposal.
+See the [real tool and restart tests](../test/relay-worker-plan-offers.test.mjs) and
+[Chat-to-Tasks browser test](../test/plan-offer-browser.test.mjs).
 
 ### Worker offers and owner review
 

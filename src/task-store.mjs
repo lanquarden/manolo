@@ -1018,6 +1018,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   const planByScope = db.prepare('SELECT * FROM task_plans WHERE plan_id=? AND scope=?');
   const planByIdempotency = db.prepare('SELECT * FROM task_plans WHERE scope=? AND idempotency_key=?');
   const planOfferById = db.prepare('SELECT * FROM task_plan_offers WHERE offer_id=?');
+  const planLink = db.prepare(`SELECT 1 FROM task_plan_offers WHERE offer_id=? AND scope=? AND origin_turn_id=?
+    AND authority_owner=? AND authority_agent=? AND owner=? AND agent=?`);
   const planDecisionByOffer = db.prepare('SELECT * FROM task_plan_decisions WHERE offer_id=?');
   // The lineage a filed plan recorded: the parent session every step's Task row names. It is read only on replay, to answer
   // the receipt to the parent that filed it and refuse another one.
@@ -4850,6 +4852,15 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       return transaction(() => filePlanInTransaction({
         scope, options, prepared, declarationHash, owner, agent, originTurnId, parentSession, now,
       }));
+    },
+
+    // A settled Conversation needs only a scoped presence check to link its deterministic offer.
+    // The full review and decision paths additionally check the Pi session and current execution pins.
+    hasPlanOffer({ scope, originTurnId, offerId }) {
+      const authority = configuredPlanAuthority;
+      if (!authority) return false;
+      return Boolean(planLink.get(offerId, scope, originTurnId, authority.owner, authority.agent,
+        authority.planOwner, authority.planAgent));
     },
 
     offerPlan(input = {}) {

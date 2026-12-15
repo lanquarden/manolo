@@ -113,12 +113,13 @@ async function fixture(context) {
 
   let web, processes;
   t.defer(() => processes.disposeAsync());
-  async function restart({ enabled = true } = {}) {
+  async function restart({ enabled = true, workSessions = true } = {}) {
     await processes?.disposeAsync();
     processes = new AsyncDisposableStack();
     const worker = launch(processes, 'worker', {
       PATH: process.env.PATH, PORT: '0', MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: agentId, MANOLO_AGENT_TOKEN: token,
       MANOLO_DATA_DIR: workerData, MANOLO_CODING_TOOLS: '0', MANOLO_TASK_TICK_MS: '0',
+      MANOLO_RELAY_URL: 'http://127.0.0.1:1', MANOLO_FIXTURE_TOOLS: '1',
       MANOLO_BLUEPRINTS_DIR: bundles, ...(enabled && { MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(grant) }), ...workerEnv(),
     });
     const workerUrl = `http://127.0.0.1:${await worker.port(/Manolo worker listening on (\d+)/)}`;
@@ -131,16 +132,16 @@ async function fixture(context) {
     const relay = launch(processes, 'relay', {
       ...RELAY_ENV, PATH: process.env.PATH, PORT: '0', MANOLO_INTERNAL_PORT: '0', MANOLO_DATA_DIR: relayData,
       MANOLO_RELAY_CONFIG: configPath, PRIMARY_TOKEN: token, OWNER_PASSWORD: password,
-      MANOLO_WORK_SESSION_AGENT: agentId,
+      MANOLO_WORK_SESSION_AGENT: workSessions ? agentId : '',
     });
     web = `http://127.0.0.1:${await relay.port(/web listening on .*:(\d+)/)}`;
     return { web, workerUrl };
   }
   const urls = await restart();
 
-  const browserTurn = async clientId => {
+  const browserTurn = async (clientId, text = 'fixture:hello') => {
     const submitted = await call(web, '/api/turns', {
-      method: 'POST', body: { id: clientId, text: 'fixture:hello' }, csrf: true,
+      method: 'POST', body: { id: clientId, text }, csrf: true,
     });
     assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
     return until(async () => {
@@ -163,6 +164,69 @@ async function fixture(context) {
   };
   return { ...urls, restart, browserTurn, db, count, noWork, bundles, privateInstructions, localRepo, workerData };
 }
+
+test('a placed Conversation proposes one immutable plan without deciding or creating Tasks', async t => {
+  const { web, browserTurn, restart, count, noWork, db, workerData } = await fixture(t);
+  const propose = tasks => ({ name: 'propose_plan', args: { tasks } });
+  const a = propose(declaration('Implement the change').tasks);
+  const b = propose(declaration('Replace the proposal').tasks);
+  const script = join(workerData, 'repeat.json');
+  await writeFile(script, JSON.stringify({ steps: [a, a, b] }));
+  const id = 'proposal-turn';
+  const prompt = 'fixture-tool-script:' + script;
+  const result = await browserTurn(id, prompt);
+  assert.match(result.planOfferId ?? '', /^[a-f0-9]{64}$/, JSON.stringify(result));
+  assert.deepEqual(result.tools.map(tool => tool.status), ['ok', 'ok', 'error']);
+  const path = '/api/turns/' + id + '/plan-offers/' + result.planOfferId;
+  const review = (await call(web, path)).body;
+  assert.equal(review.decision, null);
+  assert.equal(review.steps[0].assignment, 'Implement the change');
+  assert.equal((await call(web, offersPath + '/' + result.planOfferId)).status, 404);
+  assert.equal((await browserTurn(id, prompt)).planOfferId, result.planOfferId);
+  assert.equal((await browserTurn('another', 'approve the plan')).planOfferId, undefined);
+  const history = async base => (await call(base, '/api/turns')).body.turns
+    .filter(row => row.planOfferId).map(row => [row.id, row.planOfferId]);
+  const resumed = await restart();
+  assert.deepEqual(await history(resumed.web), [[id, result.planOfferId]]);
+  assert.deepEqual((await call(resumed.web, path)).body, review);
+  const stored = db.prepare('SELECT * FROM task_plan_offers').get();
+  assert.equal(stored.offer_id, result.planOfferId);
+  assert.equal(stored.digest, review.digest);
+  assert.ok(!JSON.stringify(result.tools.map(tool => tool.output)).includes(stored.origin_turn_id));
+  assert.equal(count('task_plan_offers'), 1);
+  noWork();
+
+  const disabled = await restart({ enabled: false });
+  assert.deepEqual(await history(disabled.web), []);
+  const unavailable = await browserTurn('disabled', 'fixture-tool:' + JSON.stringify(a));
+  assert.equal(unavailable.planOfferId, undefined);
+  assert.equal(unavailable.text, 'Fixture tool failed');
+  assert.equal(count('task_plan_offers'), 1);
+  noWork();
+});
+
+test('plan proposals cannot supply authority, bypass grant limits, or run without work sessions', async t => {
+  const { browserTurn, restart, count, noWork } = await fixture(t);
+  const { tasks } = declaration('Implement');
+  const attempt = async (id, args) => {
+    const result = await browserTurn(id, 'fixture-tool:' + JSON.stringify({ name: 'propose_plan', args }));
+    assert.equal(result.planOfferId, undefined);
+    assert.equal(result.text, 'Fixture tool failed');
+    assert.equal(count('task_plan_offers'), 0);
+    noWork();
+  };
+  await attempt('authority', { tasks, decision: 'approve', offerId, originTurnId: clientId });
+  await attempt('actor', { tasks: [{ ...tasks[0], for: planAgent }] });
+  await attempt('blueprint', { tasks: [{ ...tasks[0], blueprint: 'another' }] });
+  await attempt('budget', { tasks: Array.from({ length: 4 }, (_, i) => ({ ...tasks[0], key: 'a' + i })) });
+  for (const assignment of [false, 1]) {
+    await attempt('coercion-' + assignment, { tasks: [{ ...tasks[0], assignment }] });
+  }
+  await attempt('coercion-needs', { tasks: [tasks[0], { ...tasks[0], key: 'next', needs: 'impl-1' }] });
+  await attempt('cycle', { tasks: [{ ...tasks[0], needs: ['impl-1'] }] });
+  await restart({ workSessions: false });
+  await attempt('ordinary', { tasks });
+});
 
 test('real relay and worker sign, save and review private plan offers without deciding or creating work', { timeout: 120_000 }, async context => {
   const { web, workerUrl, browserTurn, db, count, noWork, bundles, privateInstructions, localRepo, workerData } = await fixture(context);

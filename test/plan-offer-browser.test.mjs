@@ -45,6 +45,7 @@ async function fixture(t) {
     }
     worker = launchWorker(t, dir, { env: {
       PATH: process.env.PATH, MANOLO_BLUEPRINTS_DIR: bundle,
+      MANOLO_RELAY_URL: 'http://127.0.0.1:1', MANOLO_FIXTURE_TOOLS: '1',
       ...(enabled && { MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(grant) }),
     } });
     return (await startRelay(t, { workerUrl: await worker.url() })).base;
@@ -94,6 +95,42 @@ async function browser(t) {
   };
   return { open, ...page, panel, visible, click, writes, locked };
 }
+
+test('Chat links a real Conversation proposal to the exact owner review after reload', optIn, async t => {
+  const { base, api, counts } = await fixture(t);
+  const { command, run, visible, click, panel, writes } = await browser(t);
+  await command('Page.navigate', { url: base + '/' });
+  const area = '#chat-panel textarea';
+  await until(() => run(`!!document.querySelector('${area}:enabled')`), 'ready to chat');
+  await run(`document.querySelector('${area}').focus()`);
+  const text = 'fixture-tool:' + JSON.stringify({ name: 'propose_plan', args: { tasks } });
+  await command('Input.insertText', { text });
+  await until(() => run(`document.querySelector('${area}').value === ${JSON.stringify(text)}`), 'prompt entered');
+  await run(`document.querySelector('#chat-panel button[type="submit"]').click()`);
+  const link = `document.querySelector('[data-turn-id] a[href*="planOffer="]')`;
+  await until(() => run(`${link}?.innerText === 'Review private plan'`), 'proposal link in settled reply');
+  const id = await run(`${link}.closest('[data-turn-id]').dataset.turnId`);
+  assert.notEqual(id, turn);
+  const { planOfferId } = await api('/api/turns/' + id);
+  const href = '/?section=tasks&planOffer=' + id + ':' + planOfferId;
+  assert.equal(await run(`${link}.getAttribute('href')`), href);
+  assert.deepEqual(counts(), [0, 0, 0]);
+  await command('Page.reload');
+  await until(() => run(`${link}?.getAttribute('href') === ${JSON.stringify(href)}`), 'proposal survives reload');
+  await run(`${link}.click()`);
+  await visible('Approve plan');
+  const review = await api('/api/turns/' + id + '/plan-offers/' + planOfferId);
+  const body = await run(`${panel}.innerText`);
+  for (const value of [review.digest, ...tasks.map(step => step.assignment), 'first.handoff', 'second.verdict']) {
+    assert.ok(body.includes(value), value);
+  }
+  assert.equal(writes().length, 0);
+  assert.deepEqual(counts(), [0, 0, 0]);
+  await click('Approve plan');
+  await until(() => counts()[0] === 1, 'recorded owner approval');
+  assert.equal(writes().length, 1);
+  assert.deepEqual(counts(), [1, 1, 3]);
+});
 
 test('owner reviews the exact private plan before filing, recovers a lost reply by reading, and cannot decide twice', optIn, async t => {
   const { base, save, counts } = await fixture(t);

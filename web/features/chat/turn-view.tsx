@@ -21,7 +21,7 @@ import { TURN_IMAGE_PATH, type ToolImage } from "@/features/chat/api";
 import { foldActivity, type ActivityRow } from "@/features/activity/model";
 import type { PromptImage } from "@/features/chat/attachments";
 import { MarkdownText } from "@/features/chat/markdown-text";
-import { evidenceOffered, type Turn } from "@/features/chat/turn";
+import { evidenceOffered, planReviewHref, type Turn } from "@/features/chat/turn";
 import { TurnEvidence } from "@/features/chat/turn-evidence";
 
 export type TurnViewProps = {
@@ -36,6 +36,7 @@ export type TurnViewProps = {
 };
 
 export function TurnView({ turn, visible, busy, onCheck }: TurnViewProps) {
+  const reviewHref = planReviewHref(turn);
   return (
     <div className="flex flex-col gap-3">
       <Message from="user">
@@ -51,6 +52,11 @@ export function TurnView({ turn, visible, busy, onCheck }: TurnViewProps) {
           <p className="text-sm font-semibold">Manolo</p>
           <Answer turn={turn} />
           {turn.note ? <p className="text-xs text-muted-foreground">{turn.note}</p> : null}
+          {reviewHref ? (
+            <a className="inline-flex min-h-6 items-center text-sm font-medium underline underline-offset-4" href={reviewHref}>
+              Review private plan
+            </a>
+          ) : null}
           {evidenceOffered(turn) ? <TurnEvidence turnId={turn.id} visible={visible} /> : null}
           {turn.status === "pending" && !busy ? (
             <Button onClick={() => onCheck(turn.id)} size="sm" type="button" variant="outline">

@@ -185,6 +185,35 @@ async function getOffer(worker, id, offerId, { owner: asserted = owner, auth = t
   return { status: response.status, body: await response.json() };
 }
 
+test('only the granted web Conversation can propose or see the link on a shared worker', async context => {
+  const t = new AsyncDisposableStack();
+  context.after(() => t.disposeAsync());
+  const bundles = await bundleDir(t);
+  const dataDir = await tempDir(t, 'manolo-plan-proposal-');
+  const worker = await launch(t, dataDir, bundles, {
+    ...workerEnv([owner, other]), MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(grant),
+    MANOLO_RELAY_URL: 'http://127.0.0.1:1', MANOLO_FIXTURE_TOOLS: '1',
+  });
+  const db = new DatabaseSync(join(dataDir, 'harness.sqlite'), { readOnly: true });
+  t.defer(() => db.close());
+  const text = 'fixture-tool:' + JSON.stringify({
+    name: 'propose_plan', args: { tasks: declaration('Prepare a patch').tasks },
+  });
+  const id = 'same-id';
+  await putTurn(worker, owner, id, { text });
+  const proposed = await settledTurn(worker, owner, id);
+  assert.match(proposed.planOfferId, /^[0-9a-f]{64}$/);
+  await putTurn(worker, other, id, { text });
+  const refused = await settledTurn(worker, other, id);
+  assert.equal(refused.planOfferId, undefined);
+  assert.equal(refused.tools[0].diagnostics[0].code, 'tool_unavailable');
+  assert.equal((await getJson(worker, '/v1/conversations', other)).turns[0].planOfferId, undefined);
+  await putTurn(worker, owner, 'wrong-session', { text, sessionId: 'not-the-private-scope' });
+  assert.equal((await settledTurn(worker, owner, 'wrong-session')).tools[0].diagnostics[0].code, 'tool_unavailable');
+  assert.deepEqual(db.prepare('SELECT offer_id FROM task_plan_offers').all().map(row => row.offer_id), [proposed.planOfferId]);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM task_ledger').get().n, 0);
+});
+
 test('private plan preview computes exact digests for a placed work-session turn without writing ledger state', { timeout: 120_000 }, async context => {
   // Close SQLite handles and stop each worker before deleting its data directory.
   const t = new AsyncDisposableStack();

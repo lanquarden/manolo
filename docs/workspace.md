@@ -49,6 +49,10 @@ the relay.
 
 ## Review a private plan
 
+With [private proposals](plans.md#propose-from-a-conversation) enabled, ask in **Chat** for a plan to
+review before starting work. When the agent saves a proposal, select **Review private plan** under
+the completed reply. This opens the proposal in **Tasks**. A Chat reply cannot approve it.
+
 If you have the original turn ID and offer ID from the [owner API](plans.md#owner-api-for-private-offers),
 open `/?section=tasks&planOffer=<turnId>:<offerId>` on your signed-in workspace. For example,
 `/?section=tasks&planOffer=turn-42:review-1` opens one saved offer over **Tasks**. There is no offer
