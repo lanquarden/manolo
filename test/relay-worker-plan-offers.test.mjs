@@ -7,10 +7,14 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
-import { ownerHeaders, RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
+import { authority, ownerHeaders, RELAY_ENV, workerEnv } from '../fixtures/admission.mjs';
 
-// #95 end-to-end private plan offers: a real relay and fixture worker. The relay previews, signs plan.offer
-// and stores on the worker; no route decides, signs a filing or creates a Task.
+// #95: only an explicit owner decision may turn a signed proposal into work.
+const clientId = 'browser-relay-plan-offer';
+const offerId = 'offer-relay-1';
+const offersPath = `/api/turns/${clientId}/plan-offers`;
+const reviewPath = `${offersPath}/${offerId}`;
+const decisionPath = `${reviewPath}/decision`;
 
 const cwd = new URL('../', import.meta.url);
 const token = 'w'.repeat(32);
@@ -81,7 +85,7 @@ async function call(base, path, { method = 'GET', body, auth = true, csrf = fals
   return { status: response.status, body: parsed, headers: response.headers };
 }
 
-test('real relay and worker sign, save and review private plan offers without deciding or creating work', { timeout: 120_000 }, async context => {
+async function fixture(context) {
   const t = new AsyncDisposableStack();
   context.after(() => t.disposeAsync());
   const storage = await mkdtemp(join(tmpdir(), 'manolo-relay-plan-offers-'));
@@ -107,24 +111,32 @@ test('real relay and worker sign, save and review private plan offers without de
     },
   }));
 
-  const worker = launch(t, 'worker', {
-    PATH: process.env.PATH, PORT: '0', MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: agentId, MANOLO_AGENT_TOKEN: token,
-    MANOLO_DATA_DIR: workerData, MANOLO_CODING_TOOLS: '0', MANOLO_TASK_TICK_MS: '0',
-    MANOLO_BLUEPRINTS_DIR: bundles, MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(grant), ...workerEnv(),
-  });
-  const workerUrl = `http://127.0.0.1:${await worker.port(/Manolo worker listening on (\d+)/)}`;
-  const configPath = join(storage, 'relay.json');
-  await writeFile(configPath, JSON.stringify({
-    agents: { primary: { url: workerUrl, tokenEnv: 'PRIMARY_TOKEN' } },
-    owners: { owner: { agent: agentId, passwordEnv: 'OWNER_PASSWORD' } },
-    routes: [], inbox: [],
-  }));
-  const relay = launch(t, 'relay', {
-    ...RELAY_ENV, PATH: process.env.PATH, PORT: '0', MANOLO_INTERNAL_PORT: '0', MANOLO_DATA_DIR: relayData,
-    MANOLO_RELAY_CONFIG: configPath, PRIMARY_TOKEN: token, OWNER_PASSWORD: password,
-    MANOLO_WORK_SESSION_AGENT: agentId,
-  });
-  const web = `http://127.0.0.1:${await relay.port(/web listening on .*:(\d+)/)}`;
+  let web, processes;
+  t.defer(() => processes.disposeAsync());
+  async function restart({ enabled = true } = {}) {
+    await processes?.disposeAsync();
+    processes = new AsyncDisposableStack();
+    const worker = launch(processes, 'worker', {
+      PATH: process.env.PATH, PORT: '0', MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: agentId, MANOLO_AGENT_TOKEN: token,
+      MANOLO_DATA_DIR: workerData, MANOLO_CODING_TOOLS: '0', MANOLO_TASK_TICK_MS: '0',
+      MANOLO_BLUEPRINTS_DIR: bundles, ...(enabled && { MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(grant) }), ...workerEnv(),
+    });
+    const workerUrl = `http://127.0.0.1:${await worker.port(/Manolo worker listening on (\d+)/)}`;
+    const configPath = join(storage, 'relay.json');
+    await writeFile(configPath, JSON.stringify({
+      agents: { primary: { url: workerUrl, tokenEnv: 'PRIMARY_TOKEN' } },
+      owners: { owner: { agent: agentId, passwordEnv: 'OWNER_PASSWORD' } },
+      routes: [], inbox: [],
+    }));
+    const relay = launch(processes, 'relay', {
+      ...RELAY_ENV, PATH: process.env.PATH, PORT: '0', MANOLO_INTERNAL_PORT: '0', MANOLO_DATA_DIR: relayData,
+      MANOLO_RELAY_CONFIG: configPath, PRIMARY_TOKEN: token, OWNER_PASSWORD: password,
+      MANOLO_WORK_SESSION_AGENT: agentId,
+    });
+    web = `http://127.0.0.1:${await relay.port(/web listening on .*:(\d+)/)}`;
+    return { web, workerUrl };
+  }
+  const urls = await restart();
 
   const browserTurn = async clientId => {
     const submitted = await call(web, '/api/turns', {
@@ -138,7 +150,6 @@ test('real relay and worker sign, save and review private plan offers without de
     }, `browser turn ${clientId} settles`);
   };
 
-  const clientId = 'browser-relay-plan-offer';
   assert.equal((await browserTurn(clientId)).status, 'done');
 
   const db = new DatabaseSync(join(workerData, 'harness.sqlite'), { readOnly: true });
@@ -150,12 +161,15 @@ test('real relay and worker sign, save and review private plan offers without de
     assert.equal(count('task_plan_steps'), 0, 'no plan steps');
     assert.equal(count('task_ledger'), 0, 'no Tasks');
   };
+  return { ...urls, restart, browserTurn, db, count, noWork, bundles, privateInstructions, localRepo, workerData };
+}
+
+test('real relay and worker sign, save and review private plan offers without deciding or creating work', { timeout: 120_000 }, async context => {
+  const { web, workerUrl, browserTurn, db, count, noWork, bundles, privateInstructions, localRepo, workerData } = await fixture(context);
   assert.equal(count('task_plan_offers'), 0, 'the turn created no offer');
   noWork();
 
-  const offerId = 'offer-relay-1';
   const work = { offerId, declaration: declaration('Implement relay offered slice one') };
-  const offersPath = `/api/turns/${clientId}/plan-offers`;
 
   // Authentication and CSRF are required before anything reaches the worker.
   assert.equal((await call(web, offersPath, { method: 'POST', body: work, auth: false, csrf: true })).status, 401);
@@ -175,7 +189,7 @@ test('real relay and worker sign, save and review private plan offers without de
   assert.equal(count('task_plan_offers'), 0, 'refused requests wrote no offer');
   noWork();
 
-  // No browser preview, decision or signing route exists on the relay.
+  // No public preview, signing endpoint or alternate decision routes.
   for (const [method, path] of [
     ['GET', `/api/turns/${clientId}/plan-preview`],
     ['POST', `/api/turns/${clientId}/plan-preview`],
@@ -192,7 +206,7 @@ test('real relay and worker sign, save and review private plan offers without de
   }
   assert.equal((await call(web, `${offersPath}/${offerId}`, {
     method: 'POST', body: { offerId, digest: 'a'.repeat(64), decision: 'approve' }, csrf: true,
-  })).status, 405, 'an offer is readable, never decided by POST');
+  })).status, 405, 'POST is only valid on the decision subresource');
   assert.equal(count('task_plan_offers'), 0, 'absent routes wrote no offer');
   noWork();
 
@@ -265,7 +279,128 @@ test('real relay and worker sign, save and review private plan offers without de
   assert.equal((await browserTurn(otherTurn)).status, 'done');
   assert.equal((await call(web, `/api/turns/${otherTurn}/plan-offers/${offerId}`)).status, 404);
 
-  // Still exactly one signed offer, and no decision, sign or preview request created work.
+  // Saving and reviewing the signed offer never implies consent.
   assert.equal(count('task_plan_offers'), 1);
+  noWork();
+});
+
+async function pendingOffer(context) {
+  const services = await fixture(context);
+  const saved = await call(services.web, offersPath, {
+    method: 'POST', csrf: true, body: { offerId, declaration: declaration('Implement the reviewed change') },
+  });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  const review = await call(services.web, reviewPath);
+  assert.equal(review.status, 200);
+  assert.equal(review.body.digest, saved.body.digest);
+  assert.equal(review.body.decision, null);
+  services.noWork();
+  return { ...services, review: review.body, digest: review.body.digest };
+}
+
+const decide = (web, digest, decision) => call(web, decisionPath, {
+  method: 'POST', csrf: true, body: { digest, decision },
+});
+
+function checkReceipt({ db, count, digest }, decision) {
+  const approved = decision === 'approve';
+  assert.equal(count('task_plan_offers'), 1);
+  assert.equal(count('task_plan_decisions'), 1);
+  for (const table of ['task_plans', 'task_plan_steps', 'task_ledger']) {
+    assert.equal(count(table), approved ? 1 : 0, table);
+  }
+  const planId = approved ? db.prepare('SELECT plan_id FROM task_plans').get().plan_id : null;
+  if (approved) assert.match(planId, /^[0-9a-f]{32}$/);
+  const row = db.prepare(`SELECT offer_id, digest, decision, plan_id, signer_owner, signer_agent, approval_action
+    FROM task_plan_decisions`).get();
+  assert.deepEqual({ ...row }, {
+    offer_id: offerId, digest, decision, plan_id: planId, signer_owner: owner, signer_agent: agentId,
+    approval_action: approved ? 'plan.file' : 'plan.decline',
+  });
+  return { offerId, digest, decision, planId };
+}
+
+for (const decision of ['approve', 'decline']) {
+  test(`owner ${decision}: a lost acknowledgement is recoverable after restart without duplicating work`, async t => {
+    const offer = await pendingOffer(t);
+    // Discard the original response: recover the receipt from the worker, not a cached client result.
+    assert.equal((await decide(offer.web, offer.digest, decision)).status, 200);
+    const expected = checkReceipt(offer, decision);
+    const { web } = await offer.restart();
+    const retry = await decide(web, offer.digest, decision);
+    assert.equal(retry.status, 200, JSON.stringify(retry.body));
+    assert.deepEqual(retry.body, expected);
+    const reviewed = await call(web, reviewPath);
+    assert.equal(reviewed.status, 200);
+    assert.deepEqual(reviewed.body, { ...offer.review, decision });
+    assert.deepEqual(checkReceipt(offer, decision), expected);
+  });
+}
+
+test('concurrent identical and conflicting decisions yield one durable outcome', async t => {
+  const offer = await pendingOffer(t);
+  const decisions = ['approve', 'decline', 'approve', 'decline'];
+  const results = await Promise.all(decisions.map(choice => decide(offer.web, offer.digest, choice)));
+  const winner = decisions[results.findIndex(result => result.status === 200)];
+  assert.ok(winner, JSON.stringify(results.map(result => result.status)));
+  const expected = checkReceipt(offer, winner);
+  for (const [i, result] of results.entries()) {
+    assert.equal(result.status, decisions[i] === winner ? 200 : 409);
+    if (result.status === 200) assert.deepEqual(result.body, expected);
+  }
+});
+
+const signApproval = (digest, signer = owner) => authority.mintApproval({
+  owner: signer, agent: agentId, action: 'plan.file', digest,
+});
+
+function workerPost(workerUrl, body, signature, { turn = clientId, principal = owner } = {}) {
+  return call(workerUrl, `/v1/turns/${turn}/plan-offers/${offerId}/decision`, {
+    method: 'POST', body, headers: {
+      authorization: `Bearer ${token}`, ...ownerHeaders(principal), ...(signature && { 'x-manolo-approval': signature }),
+    },
+  });
+}
+
+test('decisions require the authenticated owner, exact reviewed revision and original turn', async t => {
+  const { web, workerUrl, digest, browserTurn, noWork } = await pendingOffer(t);
+  const body = { digest, decision: 'approve' };
+  const post = { method: 'POST', csrf: true, body };
+  assert.equal((await call(web, decisionPath, { ...post, auth: false })).status, 401);
+  assert.equal((await call(web, decisionPath, { ...post, csrf: false })).status, 403);
+  assert.equal((await call(web, decisionPath, { ...post, body: { ...body, owner: 'other' } })).status, 400);
+  assert.equal((await decide(web, '0'.repeat(64), 'approve')).status, 409);
+  const otherTurn = 'another-completed-turn';
+  assert.equal((await browserTurn(otherTurn)).status, 'done');
+  assert.equal((await call(web, decisionPath.replace(clientId, otherTurn), post)).status, 404);
+
+  // The relay's review check must not be the only barrier to spending a signed approval.
+  const approval = signApproval(digest);
+  assert.equal((await workerPost(workerUrl, body)).status, 403);
+  for (const action of ['plan.offer', 'plan.decline']) {
+    const wrongAction = authority.mintApproval({ owner, agent: agentId, action, digest });
+    assert.equal((await workerPost(workerUrl, body, wrongAction)).status, 403);
+  }
+  assert.equal((await workerPost(workerUrl, { digest, decision: 'decline' }, approval)).status, 403);
+  assert.equal((await workerPost(workerUrl, { ...body, token: approval }, approval)).status, 400);
+  assert.equal((await workerPost(workerUrl, { ...body, digest: '0'.repeat(64) }, approval)).status, 409);
+  assert.equal((await workerPost(workerUrl, body, signApproval(digest, 'other'))).status, 403);
+  assert.equal((await workerPost(workerUrl, body, approval, { principal: 'other' })).status, 403);
+  assert.equal((await workerPost(workerUrl, body, approval, { turn: otherTurn })).status, 404);
+  noWork();
+});
+
+test('a pending decision cannot survive grant revocation or silently adopt new pins', async t => {
+  const { restart, bundles, digest, noWork } = await pendingOffer(t);
+  const approval = signApproval(digest);
+  const body = { digest, decision: 'approve' };
+  const disabled = await restart({ enabled: false });
+  assert.equal((await workerPost(disabled.workerUrl, body, approval)).status, 404);
+  assert.equal((await decide(disabled.web, digest, 'approve')).status, 404);
+  noWork();
+  await writeFile(join(bundles, 'IDENTITY.md'), 'Different implementation instructions.\n');
+  const changed = await restart();
+  assert.equal((await workerPost(changed.workerUrl, body, approval)).status, 409);
+  assert.equal((await decide(changed.web, digest, 'approve')).status, 409);
   noWork();
 });

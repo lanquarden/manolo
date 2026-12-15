@@ -74,7 +74,7 @@ test('a private policy offers, approves with signed retry, and records a decline
   s.turns.admit({ owner: s.owner, agent: s.agent, clientId: 'later', piTurn: next, text: 'Next topic' });
   const request = { ...offer, decision: 'approve', token: signed(s, offer.digest) };
   assert.throws(() => s.store.decidePlan(s.policy.decisionInput(next, request)),
-    err => err.code === 'invalid_filing_binding' && err.refusal.field === 'originTurnId');
+    { statusCode: 404, code: 'plan_offer_not_found' });
   const decide = () => s.store.decidePlan(s.policy.decisionInput(s.turnKey, request));
   const decided = decide();
   assert.equal(decided.decision, 'approve');
@@ -178,4 +178,12 @@ test('the policy re-reads catalog, Conversation and global context before review
   }
   assert.ok(s.store.decidePlan(s.policy.decisionInput(s.turnKey, input({}))).planId);
   assert.equal(review().decision, 'approve');
+  // A committed receipt is not a grant. Do not recover it through changed execution pins or policy.
+  const committed = counts(s.db);
+  s.state.catalog.blueprints.impl.instructions += ' Changed after approval.';
+  assert.throws(() => s.store.decidePlan(s.policy.decisionInput(s.turnKey, input({}))), { code: 'offer_revision_mismatch' });
+  restore();
+  s.state.grant.canPost = false;
+  assert.throws(() => s.store.decidePlan(s.policy.decisionInput(s.turnKey, input({}))), /invalid or revoked/);
+  assert.deepEqual(counts(s.db), committed);
 });

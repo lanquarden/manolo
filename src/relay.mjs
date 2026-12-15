@@ -28,8 +28,8 @@ import {
   MAX_TASK_LIST, MAX_TASK_ITEMS, MAX_TASK_PROGRESS, MAX_LIVE_STREAM, tailText,
 } from './view-limits.mjs';
 import { OWNER_WORKSPACE_LIMITS, OWNER_WORKSPACE_PREFIX, OWNER_WORKSPACE_VERSION } from './owner-workspace-contract.mjs';
-import { boundedTaskPlan } from './plan-declaration.mjs';
-import { planOfferReceipt, planOfferReview } from './plan-offer-view.mjs';
+import { boundedTaskPlan, PLAN_FILING_ACTION } from './plan-declaration.mjs';
+import { parsePlanDecision, planDecisionReceipt, planOfferReceipt, planOfferReview } from './plan-offer-view.mjs';
 import { boundedPromptEvidence } from './prompt-evidence-view.mjs';
 import { refusalFacts, refusalRuleSupported } from './refusals.mjs';
 import { EXECUTION_HISTORY_ISSUES } from './execution-health.mjs';
@@ -1360,15 +1360,18 @@ async function workerApi(agent, path, { method = 'GET', body, maxBytes = 256 * 1
   return result;
 }
 
+async function readPlanBody(req, maxBytes, parse) {
+  if (!matchingContentType(req, 'application/json', { single: true })) throw fail(415);
+  const bytes = await readBoundedBody(req, maxBytes);
+  if (!bytes) throw fail(413);
+  try { return parse(bytes); } catch { throw fail(400); }
+}
+
 // The relay cannot resolve the worker's catalog or Conversation. Ask the owner's worker for the
 // exact digest, then send the same proposal back for independent revalidation. No caller-supplied
 // digest, signature or identity crosses this boundary. plan.offer can persist a proposal only.
 async function savePlanOffer(req, owner, clientId) {
-  if (!matchingContentType(req, 'application/json', { single: true })) throw fail(415);
-  const bytes = await readBoundedBody(req, 256 * 1024);
-  if (!bytes) throw fail(413);
-  let body;
-  try { body = parseUtf8Json(bytes); } catch { throw fail(400); }
+  const body = await readPlanBody(req, 256 * 1024, parseUtf8Json);
   if (!ownFields(body, 'offerId', 'declaration') || !isObject(body.declaration)
       || typeof body.offerId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(body.offerId)) throw fail(400);
   const turn = `/v1/turns/${clientId}`;
@@ -1381,6 +1384,33 @@ async function savePlanOffer(req, owner, clientId) {
   const result = await workerApi(owner.agent, `${turn}/plan-offers`, { ...request, approval });
   const receipt = planOfferReceipt(result, body.offerId);
   if (receipt?.digest !== preview.digest) throw fail(503);
+  return receipt;
+}
+
+async function reviewPlanOffer(owner, path, offerId) {
+  const payload = await workerApi(owner.agent, path, {
+    owner: owner.name, maxBytes: 2 * 1024 * 1024, timeout: 8000,
+  });
+  const view = planOfferReview(payload, offerId);
+  if (!view) throw fail(503);
+  return view;
+}
+
+async function decidePlanOffer(req, owner, path, offerId) {
+  const body = await readPlanBody(req, 1024, parsePlanDecision);
+  // The owner's digest is a precondition, not signing material. Re-read even on retry; only the
+  // worker transaction can decide a race or return an existing receipt.
+  const view = await reviewPlanOffer(owner, path, offerId);
+  if (view.digest !== body.digest || (view.decision !== null && view.decision !== body.decision)) throw fail(409);
+  const approval = admission.mintApproval({
+    owner: owner.name, agent: owner.agent, digest: view.digest,
+    action: body.decision === 'approve' ? PLAN_FILING_ACTION : 'plan.decline',
+  });
+  const result = await workerApi(owner.agent, `${path}/decision`, {
+    method: 'POST', owner: owner.name, body, approval, maxBytes: 1024, timeout: 8000,
+  });
+  const receipt = planDecisionReceipt(result, offerId, body);
+  if (!receipt) throw fail(503);
   return receipt;
 }
 
@@ -1951,25 +1981,21 @@ async function web(req, res, path, search = '') {
       method: req.method, body, owner: owner.name, maxBytes: 16_384, timeout: 8000,
     }));
   }
-  const planOffer = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})\/plan-offers(?:\/([A-Za-z0-9_-]{1,128}))?$/.exec(path);
+  const planOffer = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})\/plan-offers(?:\/([A-Za-z0-9_-]{1,128})(\/decision)?)?$/.exec(path);
   if (planOffer) {
     if (!workSessionsEnabled(owner.agent)) throw fail(404);
     if (search) throw fail(400);
-    const [, clientId, offerId] = planOffer;
-    if (!offerId && req.method === 'POST') {
-      if (req.headers['x-manolo-request'] !== '1') throw fail(403);
-      return respond(res, 200, await savePlanOffer(req, owner, clientId));
+    const [, clientId, offerId, decision] = planOffer;
+    const method = offerId && !decision ? 'GET' : 'POST';
+    if (req.method !== method) {
+      res.setHeader('allow', method);
+      throw fail(405);
     }
-    if (offerId && req.method === 'GET') {
-      const payload = await workerApi(owner.agent, `/v1/turns/${clientId}/plan-offers/${offerId}`, {
-        owner: owner.name, maxBytes: 2 * 1024 * 1024, timeout: 8000,
-      });
-      const view = planOfferReview(payload, offerId);
-      if (!view) throw fail(503);
-      return respond(res, 200, view);
-    }
-    res.setHeader('allow', offerId ? 'GET' : 'POST');
-    throw fail(405);
+    if (method === 'POST' && req.headers['x-manolo-request'] !== '1') throw fail(403);
+    if (!offerId) return respond(res, 200, await savePlanOffer(req, owner, clientId));
+    const offerPath = `/v1/turns/${clientId}/plan-offers/${offerId}`;
+    return respond(res, 200, decision ? await decidePlanOffer(req, owner, offerPath, offerId)
+      : await reviewPlanOffer(owner, offerPath, offerId));
   }
   const turnUsage = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})\/usage$/.exec(path);
   if (req.method === 'GET' && turnUsage) return respond(res, 200, await workerApi(owner.agent, `/v1/turns/${turnUsage[1]}/usage`, {

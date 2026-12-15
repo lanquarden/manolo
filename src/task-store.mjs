@@ -1655,9 +1655,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     });
   }
 
-  function scopedOffer(authority, scope, offerId) {
+  function scopedOffer(authority, scope, offerId, options) {
     const offer = planOfferById.get(offerId);
     if (!offer || offer.scope !== scope || offer.authority_owner !== authority.owner
+        || offer.origin_turn_id !== options.originTurnId || offer.parent_session_id !== sessionIdentity(options.parentSessionId)
         || offer.authority_agent !== authority.agent || offer.owner !== authority.planOwner
         || offer.agent !== authority.planAgent) {
       throw Object.assign(bad(404, 'Plan offer not found'), { code: 'plan_offer_not_found' });
@@ -4863,10 +4864,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     reviewPlanOffer({ scope, offerId, options } = {}) {
       const authority = requirePlanAuthority(options);
       return transaction(() => {
-        const offer = scopedOffer(authority, scope, offerId);
-        if (offer.origin_turn_id !== options.originTurnId || offer.parent_session_id !== sessionIdentity(options.parentSessionId)) {
-          throw Object.assign(bad(404, 'Plan offer not found'), { code: 'plan_offer_not_found' });
-        }
+        const offer = scopedOffer(authority, scope, offerId, options);
         const { digest, prepared, resolved } = revalidateOffer(offer, options);
         const { board, channel } = prepared.validated;
         return {
@@ -4891,7 +4889,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       if (decision !== 'approve' && decision !== 'decline') throw bad(400, 'Invalid plan decision');
       const action = decision === 'approve' ? PLAN_FILING_ACTION : 'plan.decline';
       return transaction(() => {
-        const offer = scopedOffer(authority, scope, offerId);
+        const offer = scopedOffer(authority, scope, offerId, options);
         const evaluation = revalidateOffer(offer, options);
         if (offer.digest !== digest) {
           throw Object.assign(bad(409, 'Plan offer revision mismatch'), { code: 'offer_revision_mismatch' });

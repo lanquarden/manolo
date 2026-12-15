@@ -206,9 +206,16 @@ test('a signed decline records the decision and creates no plan, step or Task', 
   assert.ok(decision.includes('decline'));
 
   const replay = store.decidePlan(answer(offer, 'decline'));
-  assert.equal(replay.decision, 'decline');
-  assert.equal(replay.planId, null);
+  assert.deepEqual(replay, declined);
+  assert.equal(store.reviewPlanOffer(input).decision, 'decline');
+  assert.throws(() => store.decidePlan(answer(offer)), { statusCode: 409, code: 'plan_decision_conflict' });
   assert.deepEqual(counts(db), { offers: 1, decisions: 1, plans: 0, steps: 0, tasks: 0 });
+
+  // A new offer for the same declaration can still spend its filing key, without changing the prior receipt.
+  const next = store.offerPlan({ ...input, offerId: 'new-offer' });
+  assert.ok(store.decidePlan(answer(next)).planId);
+  assert.deepEqual(store.decidePlan(answer(offer, 'decline')), declined);
+  assert.deepEqual(counts(db), { offers: 2, decisions: 2, plans: 1, steps: 1, tasks: 1 });
 });
 
 test('a failed decision receipt rolls back the filing and the same approval succeeds on retry', () => {

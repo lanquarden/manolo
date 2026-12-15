@@ -85,10 +85,11 @@ async function startWorker(t) {
     const body = raw === '' ? undefined : JSON.parse(raw);
     const preview = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/plan-preview$/.exec(url.pathname);
     const offers = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/plan-offers$/.exec(url.pathname);
-    const offer = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/plan-offers\/([A-Za-z0-9_-]{1,128})$/.exec(url.pathname);
+    const offer = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/plan-offers\/([A-Za-z0-9_-]{1,128})(\/decision)?$/.exec(url.pathname);
     const kind = req.method === 'POST' && preview ? 'preview'
       : req.method === 'POST' && offers ? 'offer'
-      : req.method === 'GET' && offer ? 'review' : undefined;
+      : req.method === 'POST' && offer?.[3] ? 'decision'
+      : req.method === 'GET' && offer && !offer[3] ? 'review' : undefined;
     if (!kind) return send(404, { error: 'not_found' });
     const entry = {
       kind, method: req.method, path: url.pathname, headers: req.headers, raw, body,
@@ -174,6 +175,63 @@ const generic503 = result => {
   assert.deepEqual(Object.keys(result.body), ['error']);
   assert.equal(/RAW_|forged|SECRET_MARKER/.test(result.text), false, 'errors carry no raw fields');
 };
+
+test('relay signs an explicit decision only after checking the exact current review and validates its receipt', async t => {
+  const worker = await startWorker(t);
+  const base = await startRelay(t, worker.url);
+  const path = `/api/turns/browser-review/plan-offers/${REVIEW_OFFER}/decision`;
+  const approve = { decision: 'approve', digest: DIGEST };
+  const post = (body, options) => call(base, path, {
+    method: 'POST', headers: { 'x-manolo-request': '1', ...spoof }, body, ...options,
+  });
+  assert.equal((await post(approve, { auth: OTHER })).status, 404);
+  assert.equal((await post(approve, { headers: {} })).status, 403);
+  assert.equal((await call(base, path)).status, 405);
+  assert.equal((await post(approve, { headers: { 'x-manolo-request': '1', 'content-type': 'text/plain' } })).status, 415);
+  assert.equal((await post('x'.repeat(1025))).status, 413);
+  for (const body of [
+    { digest: DIGEST }, { decision: 'approve' }, { ...approve, decision: 'yes' }, { ...approve, digest: [DIGEST] },
+    { ...approve, token: 'forged' }, { ...approve, offerId: REVIEW_OFFER }, { ...approve, owner: 'other' },
+    `{"digest":"${DIGEST}","decision":"decline","decisi\\u006fn":"approve"}`,
+  ]) assert.equal((await post(body)).status, 400);
+  assert.equal(worker.seen.length, 0);
+
+  for (const [changes, status] of [
+    [{ digest: OTHER_DIGEST }, 409], [{ decision: 'decline' }, 409],
+    [{ offerId: OFFER_ID }, 503], [{ steps: [] }, 503],
+  ]) {
+    worker.state.review = { body: { ...review, ...changes } };
+    assert.equal((await post(approve)).status, status);
+  }
+  assert.equal(worker.seen.length, 4);
+  assert.ok(worker.seen.every(entry => entry.kind === 'review' && !entry.approval));
+
+  for (const [decision, action, planId] of [['approve', 'plan.file', '1'.repeat(32)], ['decline', 'plan.decline', null]]) {
+    const body = { decision, digest: DIGEST };
+    const receipt = { ...body, offerId: REVIEW_OFFER, planId };
+    worker.state.review = { body: review };
+    worker.state.decision = { body: receipt };
+    const response = await post(body);
+    assert.equal(response.status, 200, response.text);
+    assert.deepEqual(response.body, receipt);
+    const [read, signed] = worker.seen.slice(-2);
+    assert.equal(read.kind, 'review');
+    assert.equal(read.approval, undefined);
+    assert.equal(signed.path, path.replace('/api/', '/v1/'));
+    assert.equal(signed.owner, 'owner');
+    assert.equal(signed.admission, undefined);
+    assert.deepEqual(signed.body, body);
+    verifier.verifyApproval({ token: signed.approval, action, agent: 'primary', owner: 'owner', digest: DIGEST });
+    for (const changes of [
+      { token: 'RAW_SECRET' }, { offerId: OFFER_ID }, { digest: OTHER_DIGEST },
+      { decision: decision === 'approve' ? 'decline' : 'approve' }, { planId: planId ? null : '1'.repeat(32) },
+      { planId: 'RAW_PLAN' },
+    ]) {
+      worker.state.decision = { body: { ...receipt, ...changes } };
+      generic503(await post(body));
+    }
+  }
+});
 
 test('relay private plan offers sign only plan.offer after an exact preview and project strict reviews', { timeout: 60_000 }, async t => {
   const worker = await startWorker(t);

@@ -49,6 +49,8 @@ test('a signed decision cannot move across identities, actions, offers or revisi
     ['wrong owner', { token: mint({ owner: 'other-owner' }) }],
     ['wrong agent', { token: mint({ agent: 'other-agent' }) }],
     ['unrelated action', { token: mint({ action: 'runtime.enrol' }) }],
+    ['proposal as approval', { token: mint({ action: 'plan.offer' }) }],
+    ['proposal as decline', { decision: 'decline', token: mint({ action: 'plan.offer' }) }],
     ['approve as decline', { decision: 'decline' }],
     ['decline as approve', { token: answer(offer, 'decline').token }],
     ['unknown decision', { decision: 'discuss' }],
@@ -62,6 +64,24 @@ test('a signed decision cannot move across identities, actions, offers or revisi
     noWork(db, 2);
   }
   assert.ok(store.decidePlan(approval).planId, 'refusals do not spend the valid decision');
+});
+
+test('a different turn or Conversation cannot probe a pending offer or replay its receipt', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const { authority, input, answer } = fixture();
+  const store = openTaskStore(db, { planAuthority: authority });
+  const request = answer(store.offerPlan(input), 'decline');
+  function assertHidden() {
+    for (const key of ['originTurnId', 'parentSessionId']) {
+      const options = { ...input.options, [key]: 'other' };
+      assert.throws(() => store.decidePlan({ ...request, options }), { statusCode: 404, code: 'plan_offer_not_found' });
+    }
+  }
+  assertHidden();
+  noWork(db, 1);
+  store.decidePlan(request);
+  assertHidden();
 });
 
 test('narrowing the channel applies to a stored offer even if the declaration specified a channel', t => {
