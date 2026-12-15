@@ -9,7 +9,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
+import { APPROVAL_HEADER } from '../src/authority.mjs';
+import { authority, ownerHeaders, turnHeaders, workerEnv } from '../fixtures/admission.mjs';
 
 // #95 worker private plan preview: a real fixture worker, its real Pi Durable turn, blueprint catalog and SQLite ledger.
 // The route computes a filing digest only; it writes no offer, plan, Task or decision and exposes no approval or signing route.
@@ -160,6 +161,30 @@ async function preview(worker, id, body, { owner: asserted = owner, auth = true 
   return { status: response.status, body: await response.json() };
 }
 
+async function postOffer(worker, id, body, { owner: asserted = owner, auth = true, approval } = {}) {
+  const response = await fetch(`${worker.base}/v1/turns/${id}/plan-offers`, {
+    method: 'POST', signal: AbortSignal.timeout(10_000),
+    headers: {
+      'content-type': 'application/json', ...(asserted === undefined ? {} : ownerHeaders(asserted)),
+      ...(auth ? { authorization: `Bearer ${token}` } : {}),
+      ...(approval === undefined ? {} : { [APPROVAL_HEADER]: approval }),
+    },
+    body: JSON.stringify(body),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+async function getOffer(worker, id, offerId, { owner: asserted = owner, auth = true } = {}) {
+  const response = await fetch(`${worker.base}/v1/turns/${id}/plan-offers/${offerId}`, {
+    headers: {
+      ...(asserted === undefined ? {} : ownerHeaders(asserted)),
+      ...(auth ? { authorization: `Bearer ${token}` } : {}),
+    },
+    signal: AbortSignal.timeout(10_000),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
 test('private plan preview computes exact digests for a placed work-session turn without writing ledger state', { timeout: 120_000 }, async context => {
   // Close SQLite handles and stop each worker before deleting its data directory.
   const t = new AsyncDisposableStack();
@@ -264,5 +289,184 @@ test('private plan preview computes exact digests for a placed work-session turn
   ]) {
     const badDir = await tempDir(t, 'manolo-plan-preview-bad-');
     await refuseStartup(t, badDir, bundles, raw, label);
+  }
+});
+
+test('private plan offers persist signed work once and project owner review without writing decisions or tasks', { timeout: 120_000 }, async context => {
+  const t = new AsyncDisposableStack();
+  context.after(() => t.disposeAsync());
+  const bundles = await bundleDir(t);
+  const privateInstructions = 'PRIVATE-OFFER-INSTRUCTIONS-95';
+  const localRepo = '/private/offered-repository-95';
+  await writeFile(join(bundles, 'IDENTITY.md'), `You implement one scoped plan slice. ${privateInstructions}\n`);
+  await writeFile(join(bundles, 'manifest.json'), JSON.stringify({
+    version: 1,
+    profiles: {
+      standard: { description: 'Standard implementation profile', model: 'fixture-deep', thinkingLevel: 'medium' },
+    },
+    repositories: { offered: { remote: localRepo, base: 'main' } },
+    blueprints: {
+      impl: {
+        description: 'Implementation Task', role: 'task', profile: 'standard', files: ['IDENTITY.md'],
+        tools: ['report_progress', 'post_inbox', 'finish'], repository: 'offered',
+      },
+    },
+  }));
+  const dataDir = await tempDir(t, 'manolo-plan-offer-data-');
+  const worker = await launch(t, dataDir, bundles, { MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(grant) });
+  const clientId = 'browser-plan-offer';
+  await putTurn(worker, owner, clientId);
+  assert.equal((await settledTurn(worker, owner, clientId)).status, 'done');
+  const db = new DatabaseSync(join(dataDir, 'harness.sqlite'), { readOnly: true });
+  t.defer(() => db.close());
+  const count = (table, where = '', ...args) => db.prepare(`SELECT count(*) AS n FROM ${table}${where}`).get(...args).n;
+
+  const offerId = 'offer-signed-1';
+  const work = { offerId, declaration: declaration('Implement offered slice one') };
+  const previewed = await preview(worker, clientId, work);
+  assert.equal(previewed.status, 200, JSON.stringify(previewed.body));
+  const digest = previewed.body.digest;
+  const approval = authority.mintApproval({ owner, agent: agentId, action: 'plan.offer', digest });
+  const persisted = await postOffer(worker, clientId, work, { approval });
+  assert.equal(persisted.status, 200, JSON.stringify(persisted.body));
+  assert.deepEqual(persisted.body, { offerId, digest });
+  assert.deepEqual(await postOffer(worker, clientId, work, { approval }), persisted);
+  assert.equal(count('task_plan_offers'), 1, 'repeat writes no second offer');
+  assert.equal((await postOffer(worker, clientId, work)).status, 403, 'replay still requires authorization');
+
+  // Signed offer creation requires a valid plan.offer approval from the configured owner and agent for this exact digest.
+  const denied = { offerId: 'offer-unauthorized', declaration: declaration('Work with no valid approval') };
+  const deniedPreview = await preview(worker, clientId, denied);
+  assert.equal(deniedPreview.status, 200, JSON.stringify(deniedPreview.body));
+  const deniedDigest = deniedPreview.body.digest;
+  const validDeniedToken = authority.mintApproval({ owner, agent: agentId, action: 'plan.offer', digest: deniedDigest });
+  const parts = validDeniedToken.split('.');
+  const tampered = `${parts[0]}.${parts[1]}.${(parts[2][0] === 'A' ? 'B' : 'A') + parts[2].slice(1)}`;
+  for (const [label, approvalToken] of [
+    ['missing approval', undefined],
+    ['tampered signature', tampered],
+    ['wrong action', authority.mintApproval({ owner, agent: agentId, action: 'plan.decline', digest: deniedDigest })],
+    ['wrong digest', authority.mintApproval({ owner, agent: agentId, action: 'plan.offer', digest: '0'.repeat(64) })],
+    ['wrong signing owner', authority.mintApproval({ owner: other, agent: agentId, action: 'plan.offer', digest: deniedDigest })],
+  ]) {
+    const refused = await postOffer(worker, clientId, denied, approvalToken === undefined ? {} : { approval: approvalToken });
+    assert.equal(refused.status, 403, `${label}: ${JSON.stringify(refused.body)}`);
+  }
+  assert.equal((await postOffer(worker, clientId, denied, { approval: validDeniedToken, owner: other })).status, 403, 'wrong asserted owner');
+  assert.equal((await postOffer(worker, clientId, denied, { approval: validDeniedToken, auth: false })).status, 401, 'missing worker bearer');
+  assert.equal((await postOffer(worker, clientId, { ...denied, options: { owner: other } }, { approval: validDeniedToken })).status, 400, 'caller options');
+  assert.equal(count('task_plan_offers', ' WHERE offer_id=?', denied.offerId), 0, 'no unsigned offer persisted');
+
+  // A validly signed different declaration under an existing offer id conflicts without rewriting the immutable offer.
+  const changedWork = { offerId, declaration: declaration('Implement offered slice two') };
+  const changedPreview = await preview(worker, clientId, changedWork);
+  assert.equal(changedPreview.status, 200, JSON.stringify(changedPreview.body));
+  assert.notEqual(changedPreview.body.digest, digest);
+  const changedApproval = authority.mintApproval({
+    owner, agent: agentId, action: 'plan.offer', digest: changedPreview.body.digest,
+  });
+  const conflict = await postOffer(worker, clientId, changedWork, { approval: changedApproval });
+  assert.equal(conflict.status, 409, JSON.stringify(conflict.body));
+  const stored = db.prepare('SELECT digest,declaration_json FROM task_plan_offers WHERE offer_id=?').get(offerId);
+  assert.equal(stored.digest, digest);
+  assert.equal(stored.declaration_json, JSON.stringify(work.declaration));
+
+  // Owner review is an ordinary authenticated read: no approval header, no raw declaration/options or private material.
+  const reviewed = await getOffer(worker, clientId, offerId);
+  assert.equal(reviewed.status, 200, JSON.stringify(reviewed.body));
+  const view = reviewed.body;
+  assert.equal(view.offerId, offerId);
+  assert.equal(view.digest, digest);
+  assert.equal(view.board, 'private/plan');
+  assert.equal(view.channel, 'private/plan');
+  assert.ok(Array.isArray(view.steps));
+  assert.equal(view.steps.length, 1);
+  const [step] = view.steps;
+  assert.equal(step.key, 'impl-1');
+  assert.equal(step.assignment, work.declaration.tasks[0].assignment);
+  assert.equal(step.blueprint, 'impl');
+  assert.deepEqual(step.needs, []);
+  assert.deepEqual(step.inputs, {});
+  assert.deepEqual(step.requires, {});
+  assert.deepEqual(step.model, { profile: 'standard', model: 'fixture-deep', thinkingLevel: 'medium' });
+  for (const field of ['declaration', 'declaration_json', 'options', 'scope', 'parentSessionId', 'originTurnId', 'idempotencyKey', 'token']) {
+    assert.equal(Object.hasOwn(view, field), false, `review omits ${field}`);
+  }
+  const serialized = JSON.stringify(view);
+  for (const secret of [privateInstructions, localRepo, bundles, dataDir, 'IDENTITY.md', token, approval, validDeniedToken]) {
+    assert.ok(!serialized.includes(secret), `review does not expose ${secret.slice(0, 32)}`);
+  }
+  assert.ok(!serialized.includes('plan-preview-95'), 'review does not expose raw declaration key');
+
+  const otherTurn = 'browser-plan-offer-other-turn';
+  await putTurn(worker, owner, otherTurn);
+  assert.equal((await settledTurn(worker, owner, otherTurn)).status, 'done');
+  assert.equal((await getOffer(worker, otherTurn, offerId)).status, 404, 'offer on another turn');
+  assert.equal((await getOffer(worker, clientId, 'offer-unknown')).status, 404, 'unknown offer id');
+  assert.equal((await getOffer(worker, clientId, offerId, { owner: other })).status, 403, 'wrong owner');
+  assert.equal((await getOffer(worker, clientId, offerId, { auth: false })).status, 401, 'missing bearer');
+
+  // Both route IDs are URL-safe; an unsafe turn id never reaches the handler and an unsafe offer id is never persisted.
+  for (const path of [
+    `/v1/turns/${clientId}/plan-offers/${offerId}.bad`,
+    `/v1/turns/${clientId}/plan-offers/${encodeURIComponent(offerId + '/bad')}`,
+    `/v1/turns/bad.turn/plan-offers/${offerId}`,
+  ]) {
+    const response = await fetch(`${worker.base}${path}`, {
+      headers: { authorization: `Bearer ${token}`, ...ownerHeaders(owner) }, signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(response.status, 404, path);
+  }
+  const badTurn = await fetch(`${worker.base}/v1/turns/bad.turn/plan-offers`, {
+    method: 'POST', signal: AbortSignal.timeout(10_000),
+    headers: {
+      authorization: `Bearer ${token}`, ...ownerHeaders(owner), 'content-type': 'application/json', [APPROVAL_HEADER]: approval,
+    },
+    body: JSON.stringify(work),
+  });
+  assert.equal(badTurn.status, 404, 'unsafe turn id');
+  const unsafeWork = { offerId: 'offer/bad id', declaration: declaration('Unsafe offer id') };
+  const unsafePreview = await preview(worker, clientId, unsafeWork);
+  assert.equal(unsafePreview.status, 400, JSON.stringify(unsafePreview.body));
+  const unsafePosted = await postOffer(worker, clientId, unsafeWork, { approval });
+  assert.equal(unsafePosted.status, 400, JSON.stringify(unsafePosted.body));
+  assert.equal(count('task_plan_offers', ' WHERE offer_id=?', unsafeWork.offerId), 0, 'unsafe offer id not persisted');
+
+  // Offers survive a restart and still replay only with the signed approval for their exact digest.
+  await worker.stop();
+  const restarted = await launch(t, dataDir, bundles, { MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(grant) });
+  assert.deepEqual(await getOffer(restarted, clientId, offerId), reviewed);
+  assert.deepEqual(await postOffer(restarted, clientId, work, { approval }), persisted);
+
+  // A changed catalog makes the stored digest stale, so review and re-offering both refuse.
+  await restarted.stop();
+  await writeFile(join(bundles, 'IDENTITY.md'), `Changed private instructions ${privateInstructions}-stale\n`);
+  const stale = await launch(t, dataDir, bundles, { MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(grant) });
+  const staleGet = await getOffer(stale, clientId, offerId);
+  assert.equal(staleGet.status, 409, JSON.stringify(staleGet.body));
+  const stalePost = await postOffer(stale, clientId, work, { approval });
+  assert.equal(stalePost.status, 403, JSON.stringify(stalePost.body));
+
+  // Restore the original pins to isolate grant revocation from the stale-catalog refusal.
+  await stale.stop();
+  await writeFile(join(bundles, 'IDENTITY.md'), `You implement one scoped plan slice. ${privateInstructions}\n`);
+  const restricted = await launch(t, dataDir, bundles, {
+    MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify({ ...grant, allowedBlueprints: ['other'] }),
+  });
+  const restrictedGet = await getOffer(restricted, clientId, offerId);
+  assert.ok(restrictedGet.status >= 400 && restrictedGet.status < 500, JSON.stringify(restrictedGet.body));
+  const restrictedPost = await postOffer(restricted, clientId, work, { approval });
+  assert.ok(restrictedPost.status >= 400 && restrictedPost.status < 500, JSON.stringify(restrictedPost.body));
+  await restricted.stop();
+  const disabled = await launch(t, dataDir, bundles);
+  assert.equal((await getOffer(disabled, clientId, offerId)).status, 404, 'review disabled without grant');
+  assert.equal((await postOffer(disabled, clientId, work, { approval })).status, 404, 'offers disabled without grant');
+
+  // Only the one signed offer exists; decisions, plans, steps and Tasks stay empty.
+  assert.equal(count('task_plan_offers'), 1);
+  const rows = db.prepare('SELECT offer_id,digest,authority_owner,authority_agent FROM task_plan_offers').all();
+  assert.deepEqual({ ...rows[0] }, { offer_id: offerId, digest, authority_owner: owner, authority_agent: agentId });
+  for (const table of ['task_plan_decisions', 'task_plans', 'task_plan_steps', 'task_ledger']) {
+    assert.equal(count(table), 0, `${table} stays empty`);
   }
 });

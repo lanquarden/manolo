@@ -53,7 +53,7 @@ import { openTurnStore, promptImages } from './turn-store.mjs';
 import { openInboxStore } from './inbox-store.mjs';
 import { createInboxDrainer } from './inbox-drain.mjs';
 import { openTaskStore } from './task-store.mjs';
-import { createPrivatePlanPolicy, readPrivatePlanGrant } from './private-plan-policy.mjs';
+import { createPrivatePlanAuthority, createPrivatePlanPolicy, readPrivatePlanGrant } from './private-plan-policy.mjs';
 import { planFilingDigest } from './plan-declaration.mjs';
 import { createTaskLoop } from './task-loop.mjs';
 import { clearBoardProjection, openBoardProjection, readBoardConfig } from './board-projection.mjs';
@@ -80,6 +80,8 @@ const MAX_OWNERS = 64;
 const TURN_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})$/;
 const TURN_LIVE_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/live$/;
 const PLAN_PREVIEW_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/plan-preview$/;
+const PLAN_OFFERS_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/plan-offers$/;
+const PLAN_OFFER_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/plan-offers\/([A-Za-z0-9_-]{1,128})$/;
 const TURN_USAGE_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/usage$/;
 const TURN_IMAGE_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/images\/(0|[1-9][0-9]{0,2})$/;
 // The scope of one relay-scoped turn key. It is answered by the key alone because the key *is* the question: the relay
@@ -319,6 +321,12 @@ function loadConfig(env) {
   try { contextPrune = readConversationContextConfig(env); }
   catch (error) { throw new ConfigurationError(error.message); }
   const admission = loadAdmission(env.MANOLO_ADMISSION_PUBLIC_KEYS);
+  let planAuthority;
+  try {
+    planAuthority = planGrant && createPrivatePlanAuthority({
+      owner: planGrant.owner, agent: agentId, planAgent: planGrant.planAgent, admission,
+    });
+  } catch { throw new ConfigurationError('MANOLO_PRIVATE_PLAN_GRANT is invalid.'); }
   let publicUrl;
   if (env.MANOLO_PUBLIC_URL) {
     const url = URL.parse(env.MANOLO_PUBLIC_URL);
@@ -350,7 +358,8 @@ function loadConfig(env) {
     agentId, token, dataDir, mode, relay, fixtureDelay, instructions, codingTools: codingTools === '1', host: env.HOST ?? '127.0.0.1', port,
     workspaceDir: join(dataDir, 'workspace'), bashEnv: loadBashEnv(env.MANOLO_BASH_ENV), timeoutSeconds, browserCdp, publicUrl,
     codemode: codemode === '1', remoteTargets, owners, admission, device, runtimeAgent, inboxDrainMs, taskTickMs,
-    runtimeExec: rawExec === 'on', contextPrune, board, boardTickMs, planGrant, taskSlots: taskSlots(env), evalEvidencePath,
+    runtimeExec: rawExec === 'on', contextPrune, board, boardTickMs, planGrant, planAuthority,
+    taskSlots: taskSlots(env), evalEvidencePath,
   };
 }
 
@@ -966,6 +975,14 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       throw error;
     }
   }
+  // Ledger refusals for private plan offers are fixed, status-only answers: no store message, token or offer detail
+  // crosses the route. A malformed policy input is the same 400; anything unexpected stays the worker's generic 500.
+  function planOfferFailure(error) {
+    const status = [400, 403, 404, 409].includes(error?.statusCode) ? error.statusCode
+      : error instanceof TypeError ? 400 : undefined;
+    if (status === undefined) throw error;
+    throw new RequestError(status, 'plan offer refused');
+  }
   function reply(res, statusCode, body) {
     const json = JSON.stringify(body);
     res.writeHead(statusCode, {
@@ -1202,6 +1219,9 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const live = TURN_LIVE_PATH.exec(req.url);
       const turnUsage = TURN_USAGE_PATH.exec(req.url);
       const planPreview = planGrant && PLAN_PREVIEW_PATH.exec(req.url);
+      const planOffers = planGrant && PLAN_OFFERS_PATH.exec(req.url);
+      const planOffer = planGrant && PLAN_OFFER_PATH.exec(req.url);
+      const planRoute = planPreview || planOffers || planOffer;
       const chatSettings = req.url === '/v1/chat/settings';
       const image = TURN_IMAGE_PATH.exec(req.url);
       const scope = TURN_SCOPE_PATH.exec(req.url);
@@ -1237,7 +1257,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const executePath = runtimeSurface && path === '/v1/runtime/execute';
       const ownerRuntimes = runtimeSurface && (path === '/api/runtimes' || path === '/api/runtimes/enroll' ||
         /^\/api\/runtimes\/[0-9a-f-]{36}\/revoke$/.test(path) || /^\/api\/runtimes\/pending\/[0-9a-f-]{36}\/deny$/.test(path));
-      if (!match && !live && !turnUsage && !planPreview && !chatSettings && !image && !scope && !conversationsPath && !turnEntriesPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
+      if (!match && !live && !turnUsage && !planRoute && !chatSettings && !image && !scope && !conversationsPath && !turnEntriesPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
           !mcpMatch && !capabilitiesPath && !workspacePath && !dashboardPath && !globalPath && !blueprintPath && !executePath && !ownerRuntimes &&
           !inboxPath && !inboxAsk && !inboxRespond && !countsPath && !ownerWorkspace && !eventsPath) {
         throw new RequestError(404, 'not found');
@@ -1281,33 +1301,51 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         const preview = workspacePreview ? workspacePreview.serve() : undefined;
         return reply(res, 200, preview ?? { format: 'bundled' });
       }
-      // A read with a bounded JSON body. There is no offer write or signing authority on this route.
-      if (planPreview) {
+      // Private plan routes share one opt-in grant, owner assertion and exact Pi turn placement. Preview computes a
+      // read-only digest; offers store or review one immutable offer and never decide or file work.
+      if (planRoute) {
         const owner = ownerOf(req);
         if (owner !== planGrant.owner) throw new RequestError(403, 'forbidden');
-        if (req.method !== 'POST') {
-          res.setHeader('allow', 'POST');
+        const method = planOffer ? 'GET' : 'POST';
+        if (req.method !== method) {
+          res.setHeader('allow', method);
           throw new RequestError(405, 'method not allowed');
         }
-        const body = await readJsonBody(req, 256 * 1024);
-        const row = storedTurn(owner, planPreview[1]);
-        const origin = store.key({ owner, agent: agentId, id: planPreview[1] });
+        const body = method === 'POST' ? await readJsonBody(req, 256 * 1024) : undefined;
+        const clientId = planRoute[1];
+        const row = storedTurn(owner, clientId);
+        const origin = store.key({ owner, agent: agentId, id: clientId });
         if (store.piTurn(row) !== origin) throw new RequestError(404, 'turn not found');
         const turn = await turns.planPlacement(origin);
-        if (!turn) throw new RequestError(403, 'plan preview unavailable');
-        let result;
-        try {
-          const policy = createPrivatePlanPolicy({
-            owner, agent: agentId, planAgent: planGrant.planAgent, admission, turnStore: store,
-            current: () => ({ turn, grant: planGrant, catalog: blueprintBundles.current(),
-              globalContextRevision: globalContext.activeRevision() }),
-          });
-          result = planFilingDigest(policy.offerInput(origin, body));
-        } catch {
-          throw new RequestError(400, 'plan preview refused');
+        if (!turn) {
+          if (planPreview) throw new RequestError(403, 'plan preview unavailable');
+          throw new RequestError(404, 'turn not found');
         }
-        if (!result.ok) throw new RequestError(400, 'plan preview refused');
-        return reply(res, 200, { offerId: body.offerId, digest: result.digest });
+        const policy = createPrivatePlanPolicy({
+          owner, agent: agentId, planAgent: planGrant.planAgent, admission, turnStore: store,
+          current: () => ({ turn, grant: planGrant, catalog: blueprintBundles.current(),
+            globalContextRevision: globalContext.activeRevision() }),
+        });
+        if (planPreview) {
+          let result;
+          try {
+            result = planFilingDigest(policy.offerInput(origin, body));
+          } catch {
+            throw new RequestError(400, 'plan preview refused');
+          }
+          if (!result.ok) throw new RequestError(400, 'plan preview refused');
+          return reply(res, 200, { offerId: body.offerId, digest: result.digest });
+        }
+        try {
+          if (planOffers) {
+            const input = policy.offerInput(origin, body);
+            return reply(res, 200, ledger.offerSignedPlan(input, req.headers[APPROVAL_HEADER]));
+          }
+          const input = policy.reviewInput(origin, planOffer[2]);
+          return reply(res, 200, ledger.reviewPlanOffer(input));
+        } catch (error) {
+          planOfferFailure(error);
+        }
       }
       if (chatSettings || turnUsage) {
         const owner = ownerOf(req, { code: 'membership_revoked' });
@@ -2109,7 +2147,9 @@ async function main() {
     // One feed for the whole process: it carries the epoch a restart changes, and every store that commits a visible change
     // publishes into it after its own transaction commits (`src/workspace-revisions.mjs`).
     feed = createRevisionFeed({ epoch: mintEpoch(), topics: WORKER_WORKSPACE_TOPICS });
-    ledger = openTaskStore(new DatabaseSync(join(cfg.dataDir, 'harness.sqlite')), { feed, ...cfg.taskSlots });
+    ledger = openTaskStore(new DatabaseSync(join(cfg.dataDir, 'harness.sqlite')), {
+      feed, ...cfg.taskSlots, ...(cfg.planAuthority && { planAuthority: cfg.planAuthority }),
+    });
     // Retention, once per start: a capture nothing attached is dropped after a day, an attached one after the review
     // window, and every asset of a Task row that is gone. The same statement runs on every capture and, at most once an
     // hour, on a picture read, so a crash between them cannot leave the volume growing and an idle pod still shrinks. A
