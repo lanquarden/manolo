@@ -60,6 +60,9 @@ jobs:
         run: |
           npm --prefix pilots/board ci
           npm --prefix pilots/board run plans -- --evidence "$RUNNER_TEMP/plans.md"
+      - name: Run an explicitly approved assignment through the relay, worker and isolated Board
+        if: matrix.suite == 'workspace'
+        run: npm --prefix pilots/board run dispatch
       - name: Verify read-only inspection against the pinned Board
         if: matrix.suite == 'workspace'
         run: MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" npm --prefix pilots/board run inspection

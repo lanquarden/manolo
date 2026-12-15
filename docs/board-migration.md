@@ -49,8 +49,9 @@ backup, so availability and history are deployment work rather than application 
 can read Board-native task metadata and closed outcome codes from a personal-principal Board.
 The [loopback test](../pilots/board/inspection.mjs) proves read access and revocation. An optional
 [verification policy](architecture.md#optional-worker-evidence) checks a signed completion against
-the assignee and shows the worker's pin. The [issuer](../pilots/board/public-finish.mjs) exists only
-in isolation. There is no production publisher, cross-owner execution access or shared dispatch.
+the assignee and shows the worker's pin. A separate [single-root worker path](architecture.md#one-shared-assignment)
+can claim and publish one explicitly approved assignment. Its [process proof](../pilots/board/dispatch.mjs)
+runs on loopback. This is not a live rollout, general shared dispatch or cross-owner execution access.
 
 ## Ownership matrix
 

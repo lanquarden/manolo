@@ -462,7 +462,7 @@ function detailView(row, items, progress, now, receiptsById, plan) {
 }
 
 export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_ACTIVE_CHILDREN, quotaCooldownMs,
-  maxRunningTasks, maxRunningTasksByProfile, planAuthority } = {}) {
+  maxRunningTasks, maxRunningTasksByProfile, planAuthority, boardAdmission } = {}) {
   // The fan-out cap is a boundary's setting, not a Task's: one number for this pod, read here once so a create cannot see a
   // different one halfway through. A value that is not a positive integer is a wiring error and stops the open, rather than
   // silently becoming a cap nobody expects.
@@ -494,6 +494,19 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   }
 
   db.exec(`
+    -- One root, not one lease, is the unit of deduplication. Never recycle
+    -- this receipt on expiry, grant removal or a change of Board aliases.
+    CREATE TABLE IF NOT EXISTS board_dispatch (
+      root TEXT PRIMARY KEY NOT NULL,
+      grant_hash TEXT NOT NULL,
+      decision TEXT NOT NULL UNIQUE,
+      approval_hash TEXT NOT NULL,
+      snapshot TEXT NOT NULL,
+      lease TEXT,
+      task_id TEXT UNIQUE,
+      result TEXT,
+      state TEXT NOT NULL CHECK(state IN ('claiming','linked','publishing','published','conflict','released'))
+    );
     CREATE TABLE IF NOT EXISTS task_ledger (
       id TEXT PRIMARY KEY NOT NULL,
       scope TEXT NOT NULL,
@@ -1837,18 +1850,27 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // actually limited - a total-only policy cannot block on a full bucket, so it keeps the head read's own answer and cost.
   // A limit that is lowered under already-reserved work leaves those executions alone: none is cancelled and none is
   // deferred, it simply admits nothing new until the reservations fall back inside the new bound.
+  function boardAllows(task) {
+    const link = boardLink.get(task.id);
+    return !link || boardAdmission?.(link, task) === true;
+  }
   function nextClaim(now) {
-    if (capacity.off) return headClaim.get(now, now);
+    // A disconnected Board must not reserve a slot or block private work.
+    const head = headClaim.get(now, now);
+    if (!head) return;
+    if (capacity.off && boardAllows(head)) return head;
     const reserved = capacityHolders();
     if (capacity.maxRunningTasks !== undefined && reserved.length >= capacity.maxRunningTasks) return undefined;
     const limits = capacity.profileLimits;
-    if (limits === undefined) return headClaim.get(now, now);
+    if (limits === undefined && boardAllows(head)) return head;
     const used = new Map();
-    for (const reservedRow of reserved) {
+    if (limits) for (const reservedRow of reserved) {
       const bucket = capacityBucket(reservedRow, limits);
       used.set(bucket, (used.get(bucket) ?? 0) + 1);
     }
     const hasRoom = row => {
+      if (!boardAllows(row)) return false;
+      if (!limits) return true;
       const bucket = capacityBucket(row, limits);
       const limit = limits[bucket];
       return limit === undefined || (used.get(bucket) ?? 0) < limit;
@@ -2539,12 +2561,16 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // with a different receiver). The tombstone is the ledger's own fact, so a dispatch that races a cancellation is refused
   // here - before anything is asked of Pi, and never by consulting Pi's document, which the abort debt updates later
   // (design §4 T6).
+  const boardLink = db.prepare('SELECT root, decision FROM board_dispatch WHERE task_id=?');
   function admissionTarget(taskId, executionId) {
     const task = row.get(taskId);
     if (!task) return { allowed: false, reason: 'missing' };
     if (task.status === 'cancelled') return { allowed: false, reason: 'cancelled' };
     if (task.status !== 'running' || task.execution_id !== executionId) return { allowed: false, reason: 'not_current' };
     if (task.finish_accepted_at) return { allowed: false, reason: 'finished' };
+    // A restart loses the live Board observation, never the obligation.
+    // Reattachment and exact-submission settlement do not call this gate.
+    if (!boardAllows(task)) return { allowed: false, reason: 'board' };
     return { allowed: true, task };
   }
 
@@ -2734,6 +2760,13 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     maxRunningTasks: capacity.maxRunningTasks,
     maxRunningTasksByProfile: capacity.profileLimits,
 
+    // Do not acquire a remote claim behind private work or a full profile.
+    // The local claim repeats the slot decision in its own transaction.
+    boardCapacity(profileId, now) {
+      return capacity.maxRunningTasks !== undefined && !profiles.cooling(profileId, now)
+        && !nextClaim(now) && !waitingFor({ status: 'queued', resolved_profile: profileId }, capacityUsage(), now);
+    },
+
     // The terminal root outcomes a Conversation may be told about, oldest first (design §6). This is the read half of a
     // Conversation's Task updates: it reuses the outcome row every terminal path already writes, and adds nothing to the
     // producer. The batch is bounded but returned whole, so a root whose Conversation cannot receive it is one entry the
@@ -2827,7 +2860,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // conversation. `parentExecution` is internal: the runtime passes it, the model never does, and the ledger verifies it
     // against the parent row rather than believing it. `blueprint.catalogRevision` is optional answer metadata: it records
     // the catalog revision the create validated, and only ever decorates the view this call commits as its receipt.
-    create({ owner, agent, scope, originTurnId, title, input, blueprint, blueprintSnapshot, profile, review,
+    create({ owner, agent, scope, originTurnId, title, input, blueprint, blueprintSnapshot, profile, review, boardDecision,
       requiresPr = false, finishRequired = true, notBefore = 0, key, now = Date.now(), parentSessionId, parentExecution }) {
       // A refused review is still a decision the ledger should be able to show, and the refusal itself rolls back the
       // transaction that made it: nothing was written, which is the point - a duplicate must not become a run. The fields
@@ -2839,6 +2872,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           const parentSession = sessionIdentity(parentSessionId);
           if (parentSessionId !== undefined && parentSessionId !== null && parentSession === undefined) {
             throw bad(400, 'A parent session id cannot be empty');
+          }
+          if (boardDecision !== undefined && (key || parentExecution || !this.boardCapacity(profile?.id, now))) {
+            throw bad(409, 'Board capacity unavailable');
           }
           const replayed = createReceipt(key, parentSession, parentExecution);
           if (replayed) return replayed;
@@ -2946,6 +2982,11 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
               review === undefined ? null : JSON.stringify(rereviewOf === undefined ? review : { ...review, rereviewOf }),
               identity?.sourceTaskId ?? null, identity?.commit ?? null, requiresPr ? 1 : 0,
               finishRequired ? 1 : 0, notBefore, createdAt, createdAt);
+          if (boardDecision !== undefined) {
+            const linked = db.prepare(`UPDATE board_dispatch SET task_id=?, state='linked'
+              WHERE decision=? AND state='claiming' AND task_id IS NULL AND lease IS NOT NULL`).run(id, boardDecision);
+            if (linked.changes !== 1) throw bad(409, 'Board assignment is not current');
+          }
           // A re-review is a decision about the *source* Task's commit, so it is recorded on the source row, in the same
           // transaction as the run it authorised: a `review` ledger record, never a notice (see `reviewRecord`). A first
           // review of a commit needs no such row - the review's own Task row is the record.

@@ -91,8 +91,8 @@ Only completed tasks can show an outcome. A **Reported Board outcome** is not wo
 With verification keys configured (opt-in), a **Worker-verified outcome** shows the pinned Blueprint
 even if the requested label has changed. Open the task for the separate agent and Board actor aliases,
 inference profile and model aliases, and full catalog and resolved revisions. Without verified evidence,
-the pin stays unavailable; the workspace never infers it from the label. Only the isolated pilot
-publishes this evidence. Neither kind of outcome, including `approved`, records a Manolo decision.
+the pin stays unavailable; the workspace never infers it from the label. The [opt-in worker](architecture.md#one-shared-assignment)
+can attest that one approved Task passed its finish gate. Neither kind of outcome, including `approved`, records a Manolo decision.
 There is no thread, raw result, execution or private workspace link.
 
 This is a snapshot, not a live feed. **Refresh** checks access again. Leaving or hiding the view

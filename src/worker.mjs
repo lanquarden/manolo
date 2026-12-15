@@ -57,6 +57,7 @@ import { createPrivatePlanAuthority, createPrivatePlanPolicy, readPrivatePlanGra
 import { PLAN_EXTENSION, conversationPlanExtension, conversationOfferId } from './conversation-plan.mjs';
 import { planFilingDigest } from './plan-declaration.mjs';
 import { parsePlanDecision } from './plan-offer-view.mjs';
+import { readDispatchGrant, openBoardDispatch } from './board-dispatch.mjs';
 import { createTaskLoop } from './task-loop.mjs';
 import { clearBoardProjection, openBoardProjection, readBoardConfig } from './board-projection.mjs';
 import { createOwnerWorkspace, parseTaskListQuery } from './owner-workspace.mjs';
@@ -323,6 +324,13 @@ function loadConfig(env) {
   try { contextPrune = readConversationContextConfig(env); }
   catch (error) { throw new ConfigurationError(error.message); }
   const admission = loadAdmission(env.MANOLO_ADMISSION_PUBLIC_KEYS);
+  let dispatchGrant;
+  try {
+    dispatchGrant = readDispatchGrant(env, { owners, agent: agentId });
+    if (dispatchGrant && (!env.MANOLO_TASK_SLOTS || board?.owner === dispatchGrant.owner)) {
+      throw new Error();
+    }
+  } catch { throw new ConfigurationError('Invalid MANOLO_BOARD_DISPATCH: require bounded slots and no same-owner mirror.'); }
   let planAuthority;
   try {
     planAuthority = planGrant && createPrivatePlanAuthority({
@@ -360,7 +368,7 @@ function loadConfig(env) {
     agentId, token, dataDir, mode, relay, fixtureDelay, instructions, codingTools: codingTools === '1', host: env.HOST ?? '127.0.0.1', port,
     workspaceDir: join(dataDir, 'workspace'), bashEnv: loadBashEnv(env.MANOLO_BASH_ENV), timeoutSeconds, browserCdp, publicUrl,
     codemode: codemode === '1', remoteTargets, owners, admission, device, runtimeAgent, inboxDrainMs, taskTickMs,
-    runtimeExec: rawExec === 'on', contextPrune, board, boardTickMs, planGrant, planAuthority,
+    runtimeExec: rawExec === 'on', contextPrune, board, boardTickMs, planGrant, planAuthority, dispatchGrant,
     taskSlots: taskSlots(env), evalEvidencePath,
   };
 }
@@ -948,7 +956,7 @@ async function readJsonBody(req, maxBytes = 32 * 1024, parse = parseUtf8Json) {
 }
 
 function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
-  store, ledger, dashboard, globalContext, blueprintBundles, planGrant, policyFor, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance, feed,
+  store, ledger, dashboard, globalContext, blueprintBundles, planGrant, policyFor, boardDispatch, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance, feed,
 }) {
   const expected = digest(token);
   // Inbox questions are pod state, opened on the turn store's own connection: a question is scoped to a turn this pod
@@ -1231,6 +1239,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const match = TURN_PATH.exec(path);
       const live = TURN_LIVE_PATH.exec(req.url);
       const turnUsage = TURN_USAGE_PATH.exec(req.url);
+      const boardRoute = boardDispatch && /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/board-dispatch$/.exec(req.url);
       const planPreview = planGrant && PLAN_PREVIEW_PATH.exec(req.url);
       const planOffers = planGrant && PLAN_OFFERS_PATH.exec(req.url);
       const planOffer = planGrant && PLAN_OFFER_PATH.exec(req.url);
@@ -1270,7 +1279,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const executePath = runtimeSurface && path === '/v1/runtime/execute';
       const ownerRuntimes = runtimeSurface && (path === '/api/runtimes' || path === '/api/runtimes/enroll' ||
         /^\/api\/runtimes\/[0-9a-f-]{36}\/revoke$/.test(path) || /^\/api\/runtimes\/pending\/[0-9a-f-]{36}\/deny$/.test(path));
-      if (!match && !live && !turnUsage && !planRoute && !chatSettings && !image && !scope && !conversationsPath && !turnEntriesPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
+      if (!match && !live && !turnUsage && !planRoute && !boardRoute && !chatSettings && !image && !scope && !conversationsPath && !turnEntriesPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
           !mcpMatch && !capabilitiesPath && !workspacePath && !dashboardPath && !globalPath && !blueprintPath && !executePath && !ownerRuntimes &&
           !inboxPath && !inboxAsk && !inboxRespond && !countsPath && !ownerWorkspace && !eventsPath) {
         throw new RequestError(404, 'not found');
@@ -1313,6 +1322,24 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         // no legacy shell bytes are reachable from this route.
         const preview = workspacePreview ? workspacePreview.serve() : undefined;
         return reply(res, 200, preview ?? { format: 'bundled' });
+      }
+      if (boardRoute) {
+        const owner = ownerOf(req);
+        if (owner !== boardDispatch.owner) throw new RequestError(403, 'forbidden');
+        if (!['GET', 'POST'].includes(req.method)) throw new RequestError(405, 'method not allowed');
+        const body = req.method === 'POST' ? await readJsonBody(req, 1024, parsePlanDecision) : undefined;
+        const id = boardRoute[1];
+        const origin = store.key({ owner, agent: agentId, id });
+        if (store.piTurn(storedTurn(owner, id)) !== origin) throw new RequestError(404, 'turn not found');
+        const turn = await turns.planPlacement(origin);
+        if (!turn) throw new RequestError(404, 'turn not found');
+        try {
+          const context = { origin, turn };
+          return reply(res, 200, req.method === 'GET' ? boardDispatch.preview(context)
+            : await boardDispatch.approve(context, body, req.headers[APPROVAL_HEADER]));
+        } catch (error) {
+          throw new RequestError([403, 409].includes(error.statusCode) ? error.statusCode : 503, 'Board dispatch refused');
+        }
       }
       // Private plan routes share one opt-in grant, owner assertion and exact Pi turn placement.
       // Only a separately signed decision can file work.
@@ -2021,7 +2048,11 @@ async function main() {
   // The Board token is write-only and read exactly once, here. It is removed from this process's own environment before any
   // subprocess integration exists (MCP servers, coding tools, git, a Task child), so no child can inherit it; the shell's
   // allowlist refuses to name it below, and that check reads config, not the environment it was just removed from.
+  const dispatchSecrets = [cfg.dispatchGrant?.token, process.env.MANOLO_BOARD_DISPATCH_KEY];
   delete process.env.MANOLO_BOARD_TASK_TOKEN;
+  delete process.env.MANOLO_BOARD_DISPATCH_TOKEN;
+  delete process.env.MANOLO_BOARD_DISPATCH_KEY;
+  delete process.env.MANOLO_BOARD_DISPATCH;
   // The Blueprint source: this agent's own bundle store when an owner has published one, and the GitOps bundle the
   // deployment mounts until then. Nothing is copied at boot; a local revision that cannot be read fails startup exactly as
   // an invalid GitOps bundle always has, rather than being silently replaced by one.
@@ -2084,7 +2115,8 @@ async function main() {
   // The shell never receives a credential, whatever the operator lists. The Board token is on this list for the same reason
   // as the others - it is a bearer credential, even though it can only write lifecycle rows - and the loop that uses it
   // reads it from config rather than from the environment a shell could see.
-  for (const name of [credentialEnv, 'MANOLO_AGENT_TOKEN', 'MEMINI_API_KEY', 'MANOLO_BOARD_TASK_TOKEN']) {
+  for (const name of [credentialEnv, 'MANOLO_AGENT_TOKEN', 'MEMINI_API_KEY', 'MANOLO_BOARD_TASK_TOKEN',
+    'MANOLO_BOARD_DISPATCH', 'MANOLO_BOARD_DISPATCH_KEY', 'MANOLO_BOARD_DISPATCH_TOKEN']) {
     if (name !== undefined && cfg.bashEnv.includes(name)) {
       throw new ConfigurationError(`MANOLO_BASH_ENV cannot pass ${name} to the shell.`);
     }
@@ -2132,9 +2164,9 @@ async function main() {
   for (const name of mcp.referencedEnv) {
     if (cfg.bashEnv.includes(name)) throw new ConfigurationError(`MANOLO_BASH_ENV cannot pass ${name}, which an MCP server uses.`);
   }
-  const redact = redactSecrets([cfg.token, apiKey, meminiConfig?.apiKey, cfg.board?.token, ...mcp.secrets].filter(Boolean));
+  const redact = redactSecrets([cfg.token, apiKey, meminiConfig?.apiKey, cfg.board?.token, ...dispatchSecrets, ...mcp.secrets].filter(Boolean));
   // Rebuild for each prompt or inventory: MCP servers may have reloaded their environment since startup.
-  const capabilityRedact = text => redactSecrets([cfg.token, apiKey, meminiConfig?.apiKey, cfg.board?.token, ...mcp.secrets].filter(Boolean))(text);
+  const capabilityRedact = text => redactSecrets([cfg.token, apiKey, meminiConfig?.apiKey, cfg.board?.token, ...dispatchSecrets, ...mcp.secrets].filter(Boolean))(text);
   async function readGlobalContext({ revision, workspaceDir, tools, invokedSkill, privateTurn = false }) {
     const snapshot = revision ? globalContext.read(revision) : undefined;
     const canRead = tools === undefined ? cfg.codingTools : tools.some(tool => (tool.name ?? tool) === 'read');
@@ -2159,12 +2191,14 @@ async function main() {
   // tools exist, so `create_task` writes a row in this process and the scheduler reads it without any transport in between.
   // Its own handle, with its own busy timeout (design §11 D6); one volume, one writer.
   let ledger;
+  let boardDispatch;
   let feed;
   try {
     // One feed for the whole process: it carries the epoch a restart changes, and every store that commits a visible change
     // publishes into it after its own transaction commits (`src/workspace-revisions.mjs`).
     feed = createRevisionFeed({ epoch: mintEpoch(), topics: WORKER_WORKSPACE_TOPICS });
     ledger = openTaskStore(new DatabaseSync(join(cfg.dataDir, 'harness.sqlite')), {
+      boardAdmission: (link, task) => boardDispatch?.canAdmit(link, task),
       feed, ...cfg.taskSlots, ...(cfg.planAuthority && { planAuthority: cfg.planAuthority }),
     });
     // Retention, once per start: a capture nothing attached is dropped after a day, an attached one after the review
@@ -2374,6 +2408,11 @@ async function main() {
     cfg.codingTools ? createDocumentStore({ workspaceDir: cfg.workspaceDir, remoteTargets }) : undefined,
     // The Conversation context cut: the admission marks the conversations it owns and reports its marks.
     contextPrune, memini, evaluationFor, proposals);
+  boardDispatch = openBoardDispatch({
+    grant: cfg.dispatchGrant, ledger, evidence: tasks.boardEvidence, catalog: () => blueprintBundles.current(), admission: cfg.admission,
+    scope: cfg.dispatchGrant && turnStore.sessionKey({ owner: cfg.dispatchGrant.owner, agent: cfg.agentId }),
+    paused: () => maintenance?.paused,
+  });
   const server = httpWorker(
     turns,
     workSessions, tasks, cfg.token, mcp,
@@ -2391,7 +2430,7 @@ async function main() {
         workSessionRules: WORK_PARENT_RULES, redact: capabilityRedact });
     },
     {
-      store: turnStore, ledger, dashboard, globalContext, blueprintBundles, planGrant: cfg.planGrant, policyFor, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
+      store: turnStore, ledger, dashboard, globalContext, blueprintBundles, planGrant: cfg.planGrant, policyFor, boardDispatch, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
       device: cfg.device, runtimeAgent: cfg.runtimeAgent, signal: runtimeStop.signal, runtimeHost,
       inboxDrainMs: cfg.inboxDrainMs, execEnabled: cfg.runtimeExec, maintenance, feed,
     },
@@ -2468,6 +2507,7 @@ async function main() {
     // Advisory and never awaited: the projection's first pass runs on its own timer, so an unreachable Board cannot delay
     // recovery, the listener, or a Task.
     boardProjection?.start();
+    boardDispatch?.start();
   };
   const ready = connectWorkerUpdate({ maintenance, startWork, startup: () => startup, taskLoop, harness, context });
   server.listen(cfg.port, cfg.host, () => {
@@ -2476,7 +2516,7 @@ async function main() {
     ready(port);
     console.log(`Manolo worker listening on ${port}`);
   });
-  runtimeStop.signal.addEventListener('abort', () => { taskLoop.stop(); boardProjection?.stop(); }, { once: true });
+  runtimeStop.signal.addEventListener('abort', () => { taskLoop.stop(); boardProjection?.stop(); boardDispatch?.stop(); }, { once: true });
 }
 
 if (import.meta.main) main().catch(error => {

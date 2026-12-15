@@ -69,8 +69,8 @@ Only the number of dependencies and two reported hold kinds (`execution-hold` an
 
 ### Optional worker evidence
 
-Only the [isolated pilot](../pilots/board/README.md#contributor-inspection) publishes signed results.
-The relay has no write, signing or scheduling path. Without a trusted publisher, omit
+The [single-assignment worker](#one-shared-assignment) can publish a signed completion.
+The relay never signs outcomes or mutates Board records. Without a trusted publisher, omit
 `verification` from the Board entry. To understand the format, the following is the **shape**
 inside the example `team` entry above, not usable keys:
 
@@ -102,6 +102,64 @@ and the matching configured publisher can yield `verified`. The two revisions ar
 The relay checks attribution and policy; it doesn't rerun the worker's checks. Missing, malformed,
 off-policy or invalid proofs expose neither a signed result nor a fallback code. Legacy plain codes
 remain separate reports. Neither kind of evidence admits work, proves consent or opens a trace.
+
+## One shared assignment
+
+Off by default. This is a **single first-generation canary**, not queue discovery, a shared plan,
+handover or a general-purpose Board worker. The [real process test](../pilots/board/dispatch.mjs)
+uses an isolated Board, a personal worker, the normal scheduler and a fixture model. Do not aim
+it at the activity mirror. A reader grant alone enables no execution.
+
+1. Use a private, authenticated Board on the pinned version, one writer for this task and one
+   worker per personal principal. File one ready root as that principal, assigned to its own
+   profile, without dependencies. Use only input suitable for that channel. No private prompts,
+   instructions or credentials. The worker must be trusted: the pod is not a shell sandbox.
+2. Configure the relay reader and publisher above for that owner and work-session agent. Use a
+   dedicated worker credential (exact channel, read and label) and an independent Ed25519
+   signing key. Never reuse admission or UI keys. Supply secrets to the worker only via
+   `MANOLO_BOARD_DISPATCH_TOKEN` and `MANOLO_BOARD_DISPATCH_KEY` (PKCS8 PEM). Set
+   `MANOLO_TASK_SLOTS`; a same-owner advisory mirror is refused. No Helm values or grants are
+   installed by this change. The worker's `MANOLO_BOARD_DISPATCH` is one JSON object:
+
+   ```json
+   {
+     "owner": "ada", "agent": "ada", "instance": "<64 lowercase hex characters>",
+     "board": "team", "url": "https://board.example/api/board", "channel": "private/plan",
+     "id": "18", "principal": "pilot:user:ada", "profile": "impl", "actor": "implementer",
+     "blueprint": "impl", "model": "pilot-model", "input": "Summarize the public release criteria."
+   }
+   ```
+
+   Here `profile` is the **Board** profile. The Blueprint must declare a reachable **model**
+   profile with that exact public model name, only the three lifecycle tools, no repository,
+   global context, memory or delegation. Its sealed revision and resolved profile are part of
+   the owner's review. The assignment comes from this grant, not the Board or the request.
+3. On an existing private work-session turn, the authenticated owner reviews
+   `GET /api/turns/:clientId/board-dispatch`. This is a local preview; `ready` means local
+   capacity, not that a remote claim is guaranteed. Only an explicit JSON POST to the same URL
+   with `X-Manolo-Request: 1` and `{"decision":"approve","digest":"<reviewed digest>"}`
+   signs `board.dispatch`. Neither a message nor a Shared screen action does this.
+   The worker checks exact Pi placement, signature, input, identity, pin and capacity.
+   A granted claim and an immutable approval receipt link one local Task to the original
+   Conversation. Wait for room on `capacity`; retry an interrupted `claiming` with the
+   same approval and turn. Never file replacement work from an ambiguous response.
+4. The worker [reconciles](../src/board-dispatch.mjs) outside the scheduler. It journals its
+   random claim token before sending, checks the granted expiry, fences new admission on
+   uncertainty, and checks Pi's exact submission before renewing or publishing. A Board
+   outage does not prove death. A lost claim or explicit denial stops local progression;
+   cancellation retains any owed abort. Private questions and holds stay local.
+   `passed` certifies the pinned Task's accepted finish only, not correctness, review or consent.
+   A v2 signature additionally binds exact root text, first epoch, owner and empty dependencies;
+   edits invalidate verification. Older pilot v1 signatures have no text binding.
+   The worker records the exact signed bytes before completion; `published` needs the matching
+   root and attributed completion in the latest 100 thread events. Missing proof stays
+   `unavailable`. On `conflict`, inspect the owner Task and Board independently. Never infer
+   a replacement grant or repeat a completed effect.
+
+To roll back, stop approvals, drain or cancel this Task and check abort and publication receipts
+before removing the three dispatch variables and restarting. Grant removal cancels unfinished
+linked work; it does not retract a result or erase a receipt. Do not downgrade to a build without
+these fences with a live obligation. Remove relay trust separately to stop displaying verification.
 
 ## Inter-agent inbox
 

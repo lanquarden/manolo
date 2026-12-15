@@ -1,0 +1,278 @@
+// An operator pins one first-generation assignment. Only a separate, signed
+// owner decision for a placed Conversation turn can commit it to this worker.
+// No discovery, handover, background claiming or authority from Board text.
+import { createHash, createPrivateKey, createPublicKey, randomBytes, sign } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot } from './work-blueprints.mjs';
+import { isBrowserOwner } from './principal.mjs';
+import { MAX_TASK_INPUT } from './view-limits.mjs';
+import { outcomeBytes, outcomeNote } from './board-outcome.mjs';
+import { boardTransport, matchesAssignment } from './board-transport.mjs';
+
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+const digest = tuple => hash(JSON.stringify(tuple));
+const alias = value => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,62}$/.test(value);
+const requireThat = (ok, statusCode = 409) => {
+  if (!ok) throw Object.assign(new Error('Board dispatch refused'), { statusCode });
+};
+const fields = ['owner', 'agent', 'instance', 'board', 'url', 'channel', 'id', 'principal',
+  'profile', 'actor', 'blueprint', 'model', 'input'];
+
+export function readDispatchGrant(env, { owners, agent }) {
+  const { MANOLO_BOARD_DISPATCH: raw, MANOLO_BOARD_DISPATCH_TOKEN: token, MANOLO_BOARD_DISPATCH_KEY: pem } = env;
+  if ([raw, token, pem].every(value => value === undefined)) return;
+  const g = JSON.parse(raw);
+  requireThat(g && Object.keys(g).length === fields.length && fields.every(k => typeof g[k] === 'string'));
+  boardTransport({ ...g, token }); // Validate the credential, endpoint, channel and exact actor at boot.
+  requireThat(g.agent === agent && isBrowserOwner(g.owner) && owners.has(g.owner)
+    && [g.board, g.agent, g.actor, g.profile, g.blueprint, g.model].every(alias)
+    && /^[a-f0-9]{64}$/.test(g.instance)
+    && g.input.trim() && g.input.length <= MAX_TASK_INPUT && g.input.isWellFormed()
+    && !/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]|\p{Bidi_Control}/u.test(g.input));
+  requireThat(token.length >= 32 && token !== env.MANOLO_AGENT_TOKEN && !g.input.includes(token));
+  const privateKey = createPrivateKey(pem);
+  requireThat(privateKey.asymmetricKeyType === 'ed25519');
+  const publicKey = createPublicKey(privateKey);
+  const keyHash = hash(publicKey.export({ type: 'spki', format: 'der' }));
+  for (const entry of Object.values(JSON.parse(env.MANOLO_ADMISSION_PUBLIC_KEYS))) {
+    const key = entry.key ?? entry.publicKey ?? entry;
+    requireThat(!publicKey.equals(createPublicKey(typeof key === 'string' ? key : { key, format: 'jwk' })));
+  }
+  return Object.freeze({ ...g, token, keyHash, privateKey, assigned: g.principal + '+' + g.profile,
+    root: digest([g.instance, g.id]), grantHash: digest([...fields.map(k => g[k]), keyHash]) });
+}
+
+// Deliberately no shell, repository, memory, delegation or arbitrary tools.
+// Even a well-formed assignment block cannot select a pin.
+function resolvePin(g, catalog) {
+  const recipe = catalog.blueprints.get(g.blueprint);
+  const resolved = catalog.profiles.get(recipe?.profile?.id);
+  requireThat(recipe?.id === g.blueprint && recipe.role === 'task' && !recipe.legacy && !recipe.globalContext
+    && !recipe.orchestrator && !recipe.repositoryConfig && !recipe.memoryNamespace
+    && isDeepStrictEqual(recipe.tools?.slice().sort(), ['finish', 'post_inbox', 'report_progress'])
+    && resolved && resolved.id === recipe.profile.id && resolved.model.modelId === g.model && alias(resolved.id));
+  const profile = { id: resolved.id, description: resolved.description, model: g.model, provider: resolved.model.provider,
+    ...(resolved.thinkingLevel && { thinkingLevel: resolved.thinkingLevel }) };
+  return verifyBlueprintSnapshot(sealBlueprintSnapshot({
+    ...blueprintSnapshot(recipe), catalogRevision: recipe.revision, profile,
+  }));
+}
+
+function holds(g, message, lease, now) {
+  const t = message?.task;
+  return matchesAssignment(g, message) && t.state === 'claimed' && lease?.epoch === 1 && t.epoch === lease.epoch
+    && t.claim?.actor === g.assigned && Date.parse(t.claim.until) >= lease.until && lease.until > now + 2500;
+}
+
+function signedResult(g, record, task) {
+  const pin = verifyBlueprintSnapshot(JSON.parse(task.blueprint_snapshot));
+  requireThat(task.id === record.task_id && task.owner === g.owner && task.agent === g.agent
+    && task.input === g.input && task.status === 'done' && task.finish_accepted_at && !task.review_snapshot
+    && task.execution_id && task.admitted_submission_id && !task.admission_pending && !task.admission_withdrawn
+    && pin.id === g.blueprint && pin.id === task.blueprint_id && pin.revision === task.blueprint_revision
+    && pin.profile.model === g.model && isDeepStrictEqual(pin, JSON.parse(record.snapshot))
+    && isDeepStrictEqual(pin.profile, JSON.parse(task.profile_snapshot)));
+  // "passed" certifies only the pinned lifecycle finish gate, never review or human approval.
+  const commitment = digest(['manolo.board.finish.v1', record.decision, record.approval_hash,
+    task.id, task.execution_id, task.admitted_submission_id, task.finish_accepted_at]);
+  const note = outcomeNote({ agent: g.agent, actor: g.actor, blueprint: pin.id, revision: pin.revision,
+    catalogRevision: pin.catalogRevision, profile: pin.profile.id, model: g.model, outcome: 'passed' }, commitment, 'manolo.outcome.v2');
+  return note + ':' + sign(null, outcomeBytes({ ...g, epoch: 1 }, note), g.privateKey).toString('base64url');
+}
+
+export function openBoardDispatch({ grant: g, ledger, catalog, admission, evidence, scope, now = Date.now,
+  paused = () => false, transport = g && boardTransport(g) }) {
+  const { db } = ledger;
+  // Removing or replacing a grant fences any unfinished assignment before
+  // scheduler recovery. A cancellation is not a claim that Pi has stopped.
+  for (const row of db.prepare("SELECT t.scope,t.id FROM board_dispatch b JOIN task_ledger t ON t.id=b.task_id " +
+    "WHERE b.grant_hash<>? AND t.status NOT IN ('done','cancelled','failed')").all(g?.grantHash ?? '')) {
+    ledger.cancel(row.scope, row.id, now());
+  }
+  if (!g) return;
+  const receipt = () => db.prepare('SELECT * FROM board_dispatch WHERE root=?').get(g.root);
+  const local = record => db.prepare('SELECT * FROM task_ledger WHERE id=?').get(record.task_id);
+  const setState = state => db.prepare('UPDATE board_dispatch SET state=? WHERE root=?').run(state, g.root);
+  const saveLease = lease => db.prepare('UPDATE board_dispatch SET lease=? WHERE root=?').run(JSON.stringify(lease), g.root);
+  let liveUntil = 0;
+  let unavailable = false;
+  let busy = false;
+  let stopped = false;
+  let timer;
+  const active = () => !stopped && !paused();
+  function observe(lease) {
+    unavailable = false;
+    liveUntil = Math.min(now() + 10_000, lease.until - 2500);
+  }
+  function conflict(task) {
+    liveUntil = 0;
+    if (task && !['done', 'cancelled', 'failed'].includes(task.status)) ledger.cancel(scope, task.id, now());
+    setState('conflict');
+  }
+  function stateOf(record, pin) {
+    if (!record) return ledger.boardCapacity(pin.profile.id, now()) ? 'ready' : 'capacity';
+    if (record.state === 'published' || record.state === 'conflict') return record.state;
+    const task = local(record);
+    if (task?.status === 'failed' || task?.status === 'cancelled') return task.status;
+    if (unavailable) return 'unavailable';
+    if (record.state === 'claiming') return 'claiming';
+    if (!task) return 'conflict';
+    if (task.hold_code || task.blocked_reason) return 'held';
+    if (task.status === 'waiting') return 'waiting';
+    return task.status === 'done' ? 'publishing' : 'running';
+  }
+
+  // The host supplies the exact Pi placement, never a client session or actor.
+  function review({ origin, turn }) {
+    requireThat(turn?.workSessions === true && turn.isRoom === false && turn.sessionId === scope
+      && turn.conversationId && turn.submissionId && origin, 403);
+    const record = receipt();
+    requireThat(!record || record.grant_hash === g.grantHash);
+    const pin = record ? verifyBlueprintSnapshot(JSON.parse(record.snapshot)) : resolvePin(g, catalog());
+    const decision = digest(['manolo.board.dispatch.v1', g.grantHash, origin, scope,
+      String(turn.conversationId), String(turn.submissionId), pin.revision, 1]);
+    requireThat(!record || record.decision === decision);
+    const { instance, board, channel, id, agent, actor, blueprint, model, input, url, assigned, keyHash } = g;
+    const view = { instance, board, channel, id, agent, actor, blueprint, model, input, url, assigned, keyHash,
+      catalogRevision: pin.catalogRevision, revision: pin.revision, profile: pin.profile.id,
+      digest: decision, state: stateOf(record, pin), taskId: record?.task_id ?? null };
+    return { view, record, pin };
+  }
+
+  async function approve(context, body, token) {
+    const { view, record, pin } = review(context);
+    requireThat(body?.decision === 'approve' && body.digest === view.digest && Object.keys(body).length === 2);
+    const verify = () => admission.verifyApproval({ token, owner: g.owner, agent: g.agent,
+      action: 'board.dispatch', digest: view.digest, skewMs: 0 });
+    verify();
+    if (record?.task_id) return view;
+    requireThat(active() && !busy && (!record || record.state === 'claiming'));
+    requireThat(ledger.boardCapacity(pin.profile.id, now()));
+    busy = true;
+    try {
+      // 0.75.0 accepts a caller-generated claim token. Commit it BEFORE
+      // sending: the same token retrieves a live claim after an ambiguous POST.
+      let lease = record ? JSON.parse(record.lease) : { token: randomBytes(32).toString('base64url') };
+      if (!record) db.prepare("INSERT INTO board_dispatch(root,grant_hash,decision,approval_hash,snapshot,lease,state) " +
+        "VALUES(?,?,?,?,?,?,'claiming')").run(g.root, g.grantHash, view.digest, hash(token),
+          JSON.stringify(pin), JSON.stringify(lease));
+      if (!lease.epoch) {
+        const message = await transport.read();
+        const t = message?.task;
+        const fresh = t?.state === 'ready' && t.epoch === 0 && t.claim === null;
+        const recovering = record && t?.state === 'claimed' && t.epoch === 1 && t.claim?.actor === g.assigned;
+        if (!matchesAssignment(g, message) || !(fresh || recovering)) {
+          conflict();
+          return review(context).view;
+        }
+        verify();
+        requireThat(active() && ledger.boardCapacity(pin.profile.id, now()) && resolvePin(g, catalog()).revision === pin.revision);
+        const acquired = await transport.claim(lease.token);
+        requireThat(acquired.token === lease.token);
+        saveLease(acquired);
+        lease = acquired;
+        // A different claim may have come and gone during the HTTP hop.
+        // Relinquish only the exact capability we just obtained.
+        if (lease.epoch !== 1) {
+          conflict();
+          await transport.release(lease);
+          return review(context).view;
+        }
+      }
+      if (!holds(g, await transport.read(), lease, now())) {
+        conflict();
+        return review(context).view;
+      }
+      // A claim acknowledgment is not authorization. Revalidate consent, the
+      // current pin and capacity after the remote awaits, before any Task exists.
+      verify();
+      requireThat(active() && resolvePin(g, catalog()).revision === pin.revision);
+      ledger.create({ owner: g.owner, agent: g.agent, scope, originTurnId: context.origin,
+        parentSessionId: context.turn.conversationId, title: 'Board ' + g.board + ' #' + g.id, input: g.input,
+        blueprint: pin, blueprintSnapshot: pin, profile: pin.profile, boardDecision: view.digest, now: now() });
+      observe(lease);
+      return review(context).view;
+    } finally {
+      busy = false;
+    }
+  }
+
+  // Run off the scheduler. No new claim on a timer, even after expiry.
+  async function reconcile() {
+    if (busy || !active()) return;
+    const record = receipt();
+    if (!record || record.grant_hash !== g.grantHash || !['linked', 'publishing'].includes(record.state)) return;
+    busy = true;
+    try {
+      const lease = JSON.parse(record.lease);
+      const message = await transport.read();
+      if (!active()) return;
+      const task = local(record);
+      unavailable = false;
+      if (!task || !matchesAssignment(g, message) || message.task.epoch !== 1) return conflict(task);
+      if (message.task.state === 'completed') {
+        if (!record.result || record.result !== message.task.result || message.task.claim !== null
+            || signedResult(g, record, task) !== record.result) return conflict(task);
+        if (await transport.confirmed(lease, record.result)) setState('published');
+        else unavailable = true;
+        return;
+      }
+      if (!holds(g, message, lease, now())) return conflict(task);
+      if (task.status === 'failed' || task.status === 'cancelled') {
+        liveUntil = 0;
+        if (!task.abort_pending && !task.slot_held) {
+          await transport.release(lease);
+          setState('released');
+        }
+        return;
+      }
+      if (task.status === 'done' || lease.until - now() < 20_000) {
+        requireThat(!task.admission_pending && !task.admission_withdrawn && task.admitted_submission_id
+          && await evidence(task));
+        const latest = local(record);
+        requireThat(active() && latest.status === task.status && latest.execution_id === task.execution_id
+          && latest.admitted_submission_id === task.admitted_submission_id && !latest.admission_pending
+          && !latest.admission_withdrawn && holds(g, message, lease, now()));
+      }
+      if (lease.until - now() < 20_000) {
+        const renewed = await transport.renew(lease);
+        requireThat(renewed.epoch === lease.epoch && renewed.until > now() + 2500);
+        saveLease(renewed);
+        observe(renewed);
+        return;
+      }
+      observe(lease);
+      if (task.status !== 'done') return;
+      const result = signedResult(g, record, task);
+      if (record.result && record.result !== result) return conflict(task);
+      if (!record.result) db.prepare("UPDATE board_dispatch SET state='publishing',result=? WHERE root=?")
+        .run(result, g.root);
+      await transport.complete(lease, result);
+      // A successful HTTP answer and a lost acknowledgment have the same
+      // recovery: the next pass reads the exact root and attributed event.
+    } catch (error) {
+      // An explicit denial is different from an ambiguous network outage.
+      if (error.statusCode === 403 && record.state === 'linked') return conflict(local(record));
+      unavailable = true;
+      liveUntil = 0;
+    } finally {
+      busy = false;
+    }
+  }
+
+  return {
+    owner: g.owner, approve, preview: context => review(context).view, reconcile,
+    canAdmit(link, task) {
+      return active() && now() < liveUntil && link.root === g.root && link.decision === receipt()?.decision
+        && task.scope === scope && task.owner === g.owner && task.agent === g.agent;
+    },
+    start() {
+      if (timer || stopped) return;
+      const tick = () => void reconcile().catch(() => { liveUntil = 0; unavailable = true; });
+      timer = setInterval(tick, 3000);
+      timer.unref();
+      tick();
+    },
+    stop() { stopped = true; clearInterval(timer); },
+  };
+}

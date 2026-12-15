@@ -11,6 +11,11 @@
 // baseline key that disappears is a warning because pruning it changes no behaviour.
 
 export const CLASSIFIED = {
+  'src/board-transport.mjs::MAX_BYTES': {
+    class: 'physical-resource', kind: 'response-budget', owner: 'Worker Board dispatch',
+    rationale: 'Bound each decompressed identity, task and receipt response before parsing it in a worker.',
+    wayOut: 'Read only one root and a bounded event page. Keep oversized proof unavailable, never truncate and trust it.',
+  },
   'src/board-reader.mjs::MAX_BYTES': {
     class: 'physical-resource', kind: 'response-budget', owner: 'Relay shared Board inspection',
     rationale: 'Cap decompressed bytes per Board response before parsing upstream messages on behalf of a reader.',
