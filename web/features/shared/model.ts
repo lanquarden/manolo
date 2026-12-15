@@ -32,7 +32,8 @@ export type Card = {
 
 type Page = { board: string; blueprints: string[]; tasks: Card[]; next: string | null };
 type Detail = { board: string; task: Card; ownerTaskId?: string };
-export type SharedTarget = { board: string; id?: string; blueprint?: string; state?: State; after?: string };
+type Thread = { board: string; task: Card; replies: { actor: string | null; at: number }[] };
+export type SharedTarget = { board: string; id?: string; thread?: boolean; blueprint?: string; state?: State; after?: string };
 
 function isState(value: unknown): value is State {
   return states.some(state => state === value);
@@ -62,10 +63,12 @@ export function sharedBoards(value: unknown): string[] {
 export function sharedTarget(search: string, boards: string[]): SharedTarget | null {
   const params = new URLSearchParams(search);
   for (const key of params.keys()) {
-    if (!["section", "board", "sharedTask", "blueprint", "state", "after"].includes(key) || params.getAll(key).length !== 1) return null;
+    if (!["section", "board", "sharedTask", "sharedThread", "blueprint", "state", "after"].includes(key) || params.getAll(key).length !== 1) return null;
   }
   const board = params.get("board");
   if (params.get("section") !== "shared" || !alias(board) || !boards.includes(board)) return null;
+  const thread = params.get("sharedThread");
+  if (thread !== null) return numberKey(thread) && params.size === 3 ? { board, id: thread, thread: true } : null;
   const id = params.get("sharedTask");
   const blueprint = params.get("blueprint");
   const state = params.get("state");
@@ -93,13 +96,13 @@ function listQuery({ blueprint, state, after }: SharedTarget) {
 }
 
 export function sharedLink(target: SharedTarget) {
-  const query = target.id ? `sharedTask=${target.id}` : listQuery(target);
+  const query = target.id ? `${target.thread ? "sharedThread" : "sharedTask"}=${target.id}` : listQuery(target);
   return `/?section=shared&board=${target.board}${query ? `&${query}` : ""}`;
 }
 
 export function sharedPath(target: SharedTarget) {
   const base = `/api/shared/${target.board}/tasks`;
-  if (target.id) return `${base}/${target.id}`;
+  if (target.id) return `${base}/${target.id}${target.thread ? "/thread" : ""}`;
   const query = listQuery(target);
   return query ? `${base}?${query}` : base;
 }
@@ -138,7 +141,14 @@ export function ownerLinks({ task, ownerTaskId }: Detail) {
   return { execution: `/${taskLink("", ownerTaskId)}`, blueprint: blueprint && `/${blueprint}` };
 }
 
-export function sharedResponse(value: unknown, target: SharedTarget): Page | Detail | null {
+export function sharedResponse(value: unknown, target: SharedTarget): Page | Detail | Thread | null {
+  if (target.thread) {
+    if (!exact(value, ["board", "task", "replies"]) || value.board !== target.board ||
+        !card(value.task) || value.task.id !== target.id || !Array.isArray(value.replies) ||
+        value.replies.length > 25 || !value.replies.every(row => exact(row, ["actor", "at"]) &&
+          (row.actor === null || alias(row.actor)) && count(row.at) && row.at <= 8640000000000000)) return null;
+    return { board: target.board, task: value.task, replies: value.replies };
+  }
   if (target.id) {
     if (!exact(value, ["board", "task"], ["ownerTaskId"]) || value.board !== target.board ||
         !card(value.task) || value.task.id !== target.id) return null;

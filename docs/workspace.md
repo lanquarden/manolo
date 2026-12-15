@@ -81,6 +81,9 @@ Back restores your page and filters; **Back to Board** starts over.
   `failed` or `canceled`. For all states omit `state`; neither `all` nor `open` is a state.
 - Detail: `/?section=shared&board=team&sharedTask=2`, without filters or a cursor. Share this link,
   not a private Task link. The recipient needs their own reader and current Board access.
+- **Open thread activity**: `/?section=shared&board=team&sharedThread=2` rechecks access and
+  shows up to 25 recent visible reply times and actor aliases, not message bodies. A reply
+  does not take the lead or record approval. **Back to task** rechecks the card.
 
 The Board supplies the state, claim epoch, public lead and assignment aliases, and requested label.
 Unknown aliases stay unknown. **Dependencies** is a count, not a list of links. Unavailable does

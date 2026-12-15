@@ -71,7 +71,7 @@ export async function sharedRelay(t, { alternate = false, verification, ...optio
       return send(200, { tasks, cursor: tasks.at(-1)?.message.id ?? '0' });
     }
     const message = state.substitute ?? state.rows.find(row => pathname === '/api/board/messages/' + row.id);
-    return message ? send(200, { message, replies: [{ text: secret }], schedules: [secret] }) : send(404, { error: secret });
+    return message ? send(200, { message, replies: state.replies ?? [{ text: secret }], schedules: [secret] }) : send(404, { error: secret });
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');

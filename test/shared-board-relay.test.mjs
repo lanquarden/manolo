@@ -53,6 +53,35 @@ test('noncanonical Shared paths are refused before routing, including upgrades',
   assert.deepEqual(results, [400, 400, 400, 400]);
 });
 
+test('thread activity is a fresh same-root read of only recent public aliases and times', async t => {
+  const { get, state } = await fixture(t);
+  const route = path + '/2/thread';
+  const root = state.rows[0];
+  root.thread = secret;
+  const reply = { channel: root.channel, thread: root.thread, re: root.id, deleted: false, text: secret,
+    by: { actor: root.task.for, principal: secret }, links: [secret], blocks: [secret], task: { result: 'approved' } };
+  const time = Date.UTC(2026, 0, 1);
+  state.replies = Array.from({ length: 27 }, (_, i) => ({ ...reply, id: String(10 + i),
+    createdAt: new Date(time + i).toISOString() }));
+  state.replies[26].deleted = true;
+  state.replies[25].by = { actor: secret };
+  const { task } = await get(path + '/2');
+  const expected = Array.from({ length: 25 }, (_, i) => ({ actor: i === 24 ? null : 'ada', at: time + i + 1 }));
+  assert.deepEqual(await get(route), { board: 'team', task, replies: expected });
+  assert.equal(state.requests.at(-2).pathname, '/api/board/me');
+  assert.equal(state.requests.at(-1).pathname, '/api/board/messages/2');
+  await get(route + '?after=2', 400);
+  await get(route, 403, { headers: other });
+  const first = state.replies[0];
+  for (const patch of [{ channel: 'other' }, { re: '3' }, { thread: 'other' }, { deleted: 0 },
+    { createdAt: secret }, { id: '2' }, { id: '11' }]) {
+    state.replies[0] = { ...first, ...patch };
+    await get(route, 503);
+  }
+  state.status = 403;
+  await get(route, 403);
+});
+
 test('revoking the browser session while Board detail is in flight discards the result', async t => {
   const { base, state } = await sharedRelay(t);
   const login = await fetch(base + '/login', {

@@ -80,10 +80,24 @@ function Reading({ target, navigate }: { target: SharedTarget; navigate: Navigat
   if (!result) return <p role="status">Loading shared work…</p>;
   if (typeof result === "string") return <p role="alert">{result}</p>;
   if ("task" in result) {
+    if ("replies" in result) return <article className="space-y-4 rounded-lg border bg-card p-4">
+      <h2 className="text-lg font-semibold">Thread activity for #{result.task.id}</h2>
+      <WorkspaceLink href={sharedLink({ board, id: result.task.id })} navigate={navigate}>Back to task</WorkspaceLink>
+      <p className="text-sm text-muted-foreground">Up to 25 recent replies. Message contents are hidden.
+        Replies do not change the lead or approve work.</p>
+      {!result.replies.length && <p>No visible replies.</p>}
+      <ol className="divide-y text-sm">
+        {result.replies.map(({ actor, at }, index) => <li key={index} className="flex flex-wrap justify-between gap-2 py-2">
+          <span className="wrap-anywhere">{actor ?? "Unknown actor"} replied</span>
+          <time dateTime={new Date(at).toISOString()}>{new Date(at).toLocaleString()}</time>
+        </li>)}
+      </ol>
+    </article>;
     const links = ownerLinks(result);
     return <article className="space-y-4 rounded-lg border bg-card p-4">
       <h2 className="text-lg font-semibold">Board task #{result.task.id}</h2>
       <TaskFacts task={result.task} detail />
+      <WorkspaceLink href={sharedLink({ board, id: result.task.id, thread: true })} navigate={navigate}>Open thread activity</WorkspaceLink>
       {links && <nav className="flex flex-wrap gap-4 text-sm" aria-label="Private workspace">
         <WorkspaceLink href={links.execution} navigate={navigate}>Open execution</WorkspaceLink>
         {links.blueprint && <WorkspaceLink href={links.blueprint} navigate={navigate}>Open Blueprint</WorkspaceLink>}

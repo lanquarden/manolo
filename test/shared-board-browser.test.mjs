@@ -129,7 +129,8 @@ test('blocked work shows the reported hold and dependency count without any priv
   await visible('Board task #2');
   await until(() => run(`${panel}?.querySelector('article')?.innerText.includes('Awaiting decision')`), 'reported hold');
   assert.equal(await run(`[...${panel}.querySelectorAll('dt')].find(el => el.innerText === 'Dependencies').nextElementSibling.innerText`), '2');
-  assert.equal(await run(`Boolean(${panel}.querySelector('article :is(a,button,form)'))`), false);
+  assert.deepEqual(await run(`[...${panel}.querySelectorAll('article :is(a,button,form)')].map(a => a.getAttribute('href'))`),
+    ['/?section=shared&board=team&sharedThread=2']);
   assert.doesNotMatch(await run(`${panel}.innerText`), /32861|32862|passed/);
   await safe();
 });
