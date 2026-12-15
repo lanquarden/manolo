@@ -19,7 +19,7 @@
 //   - a request that simply did not arrive or did not finish: a transport rejection, a timeout, or the relay's 503 when
 //     its worker is unreachable. Neither is a sign-in problem, and both must keep saying what they are.
 
-export type WorkspaceSession = { user: string; agent: string; via?: string; browser?: boolean };
+export type WorkspaceSession = { user: string; agent: string; via?: string; browser?: boolean; sharedBoards?: string[] };
 
 // The one sentence every panel and the shell use for an ended sign-in, so one cause reads as one thing.
 export const SIGN_IN_EXPIRED = "Your Manolo sign-in expired. Sign in again to keep working.";

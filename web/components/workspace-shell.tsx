@@ -2,7 +2,7 @@
 
 import {
   Activity, AppWindow, Boxes, FileText, Inbox, LayoutGrid, ListTodo, Menu, MessageCircleQuestion, MessageSquare,
-  MessagesSquare, Pause, Play, UserRound, X,
+  MessagesSquare, Pause, Play, UserRound, UsersRound, X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { KeyboardEvent } from "react";
@@ -29,6 +29,8 @@ import { ConversationsPanel, type ConversationSelection } from "@/features/conve
 import type { ConversationSummary } from "@/features/conversations/model";
 import { createSessionListReader, indexSessions, INITIAL_SESSION_LIST, type SessionSummary } from "@/features/sessions/session-list";
 import { requestSessions } from "@/features/sessions/sessions-api";
+import { sharedBoards, sharedLink, sharedTarget } from "@/features/shared/model";
+import { SharedPanel } from "@/features/shared/shared-panel";
 import { PlanOfferDialog } from "@/features/tasks/plan-offer-dialog";
 import { TasksPanel, type TaskSurfaceMode } from "@/features/tasks/tasks-panel";
 import { createCountsReader, INITIAL_COUNTS, type CountsSnapshot } from "@/features/workspace/counts";
@@ -63,6 +65,7 @@ const views = [
   // The same panel as Tasks, on its other view: private Task activity, newest update first. Not a second list or a second
   // read - the tab moves the one Tasks surface between its scopes and its feed.
   { key: "activity", label: "Activity", icon: Activity },
+  { key: "shared", label: "Shared", icon: UsersRound },
   { key: "dashboard", label: "Dashboard", icon: LayoutGrid },
   { key: "browser", label: "Browser", icon: AppWindow },
   { key: "inbox", label: "Inbox", icon: Inbox },
@@ -72,6 +75,16 @@ type View = (typeof views)[number]["key"];
 
 // The two badge glyphs each list uses: a Task that is running, one that is paused on a person or a block, an open question
 // and an open report. The same four keys the badge model returns.
+// A Shared address is never also a link to a personal record, even when Shared is disabled.
+function sharedAddress(search: string) {
+  return new URLSearchParams(search).getAll(SECTION_PARAM).includes("shared");
+}
+
+function privateSearch() {
+  const search = window.location.search;
+  return sharedAddress(search) ? "" : search;
+}
+
 const badgeIcons = { running: Play, paused: Pause, questions: MessageCircleQuestion, reports: FileText } as const;
 
 // Match the CSS breakpoint so the rail can move into the drawer when a phone rotates.
@@ -202,7 +215,28 @@ export function WorkspaceShell() {
   const [menuOpen, setMenuOpen] = useState(false);
   const mobile = useSyncExternalStore(watchMobileWidth, isMobileWidth, desktopSnapshot);
   const theme = useSyncExternalStore(watchTheme, themePreference, defaultTheme);
-  const available = views.filter(item => item.key !== "browser" || session?.browser);
+  const boards = useMemo(() => sharedBoards(session?.sharedBoards), [session]);
+  const available = views.filter(item => (item.key !== "browser" || session?.browser) &&
+    (item.key !== "shared" || boards.length > 0));
+  const [sharedSearch, setSharedSearch] = useState("");
+  const sharedReturn = useRef<View>("chat");
+
+  useEffect(() => {
+    if (!boards.length) return;
+    const readAddress = () => {
+      const search = window.location.search;
+      if (sharedAddress(search)) {
+        setSharedSearch(search);
+        setView("shared");
+      } else {
+        const previous = sharedReturn.current;
+        setView(current => current === "shared" ? previous : current);
+      }
+    };
+    readAddress();
+    window.addEventListener("popstate", readAddress);
+    return () => window.removeEventListener("popstate", readAddress);
+  }, [boards]);
 
   // A link into a Task detail is answered at load and on a same-document navigation - never by a panel: this is the layer that
   // owns which tab is shown. The shell focuses nothing here; the opened detail follows the pane's own rule and puts the
@@ -218,7 +252,7 @@ export function WorkspaceShell() {
   useEffect(() => {
     const answer = (key: string | undefined) => {
       handledTask.current = key;
-      const search = window.location.search;
+      const search = privateSearch();
       if (key === undefined) {
         // Back to the list, because the address no longer names a detail. A panel already showing the list is left alone:
         // there is nothing to close, and asking it again would drop the owner's filters for a fact that did not change.
@@ -250,7 +284,7 @@ export function WorkspaceShell() {
       setView(current => (section === ACTIVITY_SECTION || current === "activity" ? "activity" : "tasks"));
     };
     const readAddress = () => {
-      const key = taskKey(window.location.search);
+      const key = taskKey(privateSearch());
       // Not about this Task: another tab, an anchor, an entry that still carries the `?task=` of a detail the shell already
       // answered. Leaving it alone is what keeps the owner where they are.
       if (key === handledTask.current) return;
@@ -276,7 +310,7 @@ export function WorkspaceShell() {
         // The tab is what the address names now, and a card beside where the session was is the card's own tab - the same
         // rule a Task detail's Back follows above. Without it, Back from a session opened over an Inbox link left
         // Conversations selected with no detail, a surface the address does not name.
-        if (inboxKey(window.location.search) !== undefined) {
+        if (inboxKey(privateSearch()) !== undefined) {
           setRetained(current => (current.inbox ? current : { ...current, inbox: true }));
           setView("inbox");
         }
@@ -291,7 +325,7 @@ export function WorkspaceShell() {
       setSelectedConversation(current => ({ kind: "work-session", id: key, version: (current?.version ?? 0) + 1 }));
     };
     const readAddress = () => {
-      const key = sessionKey(window.location.search);
+      const key = sessionKey(privateSearch());
       // Not about this session: a different hash, an anchor, or an entry that still carries the link of a detail the shell
       // already answered. Leaving it alone keeps the owner where they are.
       if (key === handledSession.current) return;
@@ -327,7 +361,7 @@ export function WorkspaceShell() {
       if (tab) setView("inbox");
     };
     const readAddress = () => {
-      const key = inboxKey(window.location.search);
+      const key = inboxKey(privateSearch());
       // Not about the Inbox: a different hash, an anchor, an entry from another Task keeping a stale `?inbox=`. Leaving it
       // alone is what keeps the owner on the tab they are on.
       if (key === handledLink.current) return;
@@ -353,7 +387,7 @@ export function WorkspaceShell() {
 
   useEffect(() => {
     const readAddress = () => {
-      const search = window.location.search;
+      const search = privateSearch();
       const section = sectionTarget(search);
       // One original turn and one saved offer. An execution link takes precedence.
       const offers = new URLSearchParams(search).getAll("planOffer");
@@ -380,7 +414,7 @@ export function WorkspaceShell() {
         setCapabilitiesRequest((current) => (current.blueprint === undefined && current.revision === undefined ? current : { nav: current.nav }));
         return;
       }
-      const target = capabilitiesTarget(window.location.search);
+      const target = capabilitiesTarget(search);
       if (!target) {
         setCapabilitiesRequest((current) => (current.blueprint === undefined && current.revision === undefined ? current : { nav: current.nav }));
         return;
@@ -568,11 +602,26 @@ export function WorkspaceShell() {
     return query ? `?${query}` : "";
   }
 
+  function navigateShared(href: string) {
+    window.history.pushState(window.history.state, "", href);
+    // Let the existing address readers retire any private detail and answer it again on Back.
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  }
+
   function selectTab(next: View) {
     // Choosing a tab is the owner moving on: a Task link's previous surface is not waiting behind the next history event.
     taskReturnView.current = undefined;
+    if (next === "shared") {
+      if (view !== "shared") {
+        sharedReturn.current = view;
+        navigateShared(sharedLink(sharedTarget(sharedSearch, boards) ?? { board: boards[0] }));
+      }
+      return;
+    }
     const section = sectionTarget(window.location.search);
-    if (section !== undefined && next !== section) {
+    if (sharedAddress(window.location.search)) {
+      window.history.replaceState(window.history.state, "", window.location.pathname);
+    } else if (section !== undefined && next !== section) {
       const cleaned = stripCapabilitiesParams(window.location.search);
       if (cleaned !== window.location.search) {
         window.history.replaceState(window.history.state, "", `${window.location.pathname}${cleaned}${window.location.hash}`);
@@ -690,7 +739,7 @@ export function WorkspaceShell() {
   // touched: an Inbox key beside it is the link the owner arrived on. `push` for a detail just opened, so the surface it was
   // opened from is one Back away; `replace` for one the panel closed itself, which is not a navigation the owner asked for.
   function writeTaskLink(id: string | undefined, mode: "push" | "replace") {
-    const baseSearch = taskLink(window.location.search, id);
+    const baseSearch = taskLink(privateSearch(), id);
     const search = id !== undefined && capabilitiesTarget(baseSearch) !== undefined
       ? stripCapabilitiesParams(baseSearch)
       : baseSearch;
@@ -709,7 +758,7 @@ export function WorkspaceShell() {
   // left is one Back away; `replace` for one the panel closed itself. Only the execution keys are touched: the Inbox key
   // beside them is the link the owner arrived on.
   function writeSessionLink(id: string | undefined, mode: "push" | "replace") {
-    const search = sessionLink(window.location.search, id);
+    const search = sessionLink(privateSearch(), id);
     const links = markAnswered(search, "session");
     if (search === window.location.search) return;
     const write = mode === "push" ? window.history.pushState : window.history.replaceState;
@@ -864,9 +913,10 @@ export function WorkspaceShell() {
             className={key === "tasks" || key === "inbox" ? "workspace-panel workspace-panel-own-header" : "workspace-panel"}>
             {key === "chat" ? <Chat events={eventFeed} refreshToken={chatRefresh} visible={panelShown} onOpenTask={openTask} sessionsByTurn={sessionsByTurn}
               onOpenSession={openChatSession} onRefreshSessionsForTurn={refreshSessionsForTurn} /> : panelShown || panelLoaded ? <>
-              {key !== "tasks" && key !== "inbox" && <header className="workspace-toolbar"><h1>{label}</h1></header>}
+              {key !== "tasks" && key !== "inbox" && <header className="workspace-toolbar"><h1>{key === "shared" ? "Shared work" : label}</h1></header>}
               <div className="workspace-view" data-view={panelKey}>
-                {key === "conversations" ? <ConversationsPanel active={view === "conversations"} selected={selectedConversation}
+                {key === "shared" ? panelShown && !ended && <SharedPanel boards={boards} search={sharedSearch} navigate={navigateShared} />
+                  : key === "conversations" ? <ConversationsPanel active={view === "conversations"} selected={selectedConversation}
                   sessions={sessionList.sessions} onOpen={chooseConversation} onBack={closeConversation} />
                   : key === "tasks" ? <TasksPanel events={eventFeed} mode={taskSurface} onOpenBlueprint={openCapabilities}
                     onTaskShown={taskShown} taskRequest={taskPanel} visible={panelShown} />

@@ -11,6 +11,11 @@
 // baseline key that disappears is a warning because pruning it changes no behaviour.
 
 export const CLASSIFIED = {
+  'src/board-reader.mjs::MAX_BYTES': {
+    class: 'physical-resource', kind: 'response-budget', owner: 'Relay shared Board inspection',
+    rationale: 'Cap decompressed bytes per Board response before parsing upstream messages on behalf of a reader.',
+    wayOut: 'Narrow the task list by Blueprint. Treat an oversized thread as unavailable, not partially authorized.',
+  },
   'src/prompt-evidence.mjs::PROMPT_EVIDENCE_BOUNDS.records': {
     class: 'physical-resource', kind: 'retention-budget', owner: 'Worker prompt evidence',
     rationale: 'Keep the most recent distinct compositions per conversation without unbounded document growth.',

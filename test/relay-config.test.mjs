@@ -23,6 +23,50 @@ function fixture(t) {
   return { dir, path, write: cfg => writeFileSync(path, JSON.stringify(cfg)) };
 }
 
+test('Board readers bind a configured owner to a personal credential, never an agent or shared token', t => {
+  const { path, write } = fixture(t);
+  const reader = { principal: 'pilot:user:ada', tokenEnv: 'ADA_BOARD_TOKEN' };
+  const entry = {
+    url: 'https://board.example/api/board', channel: 'private/plan', blueprints: ['impl', 'review'],
+    actors: { 'pilot:user:ada+impl': 'implementer' }, readers: { owner: reader },
+  };
+  const env = { ...agentEnv, ADA_BOARD_TOKEN: 'a'.repeat(32), OTHER_BOARD_TOKEN: 'b'.repeat(32) };
+  const load = (sharedBoards, vars = env) => {
+    write({ ...base, sharedBoards });
+    return loadRelayConfig(path, vars).sharedBoards;
+  };
+  assert.equal(load().size, 0);
+  const grants = load({ team: entry });
+  assert.deepEqual([...grants.keys()], ['owner']);
+  const grant = grants.get('owner').get('team');
+  assert.equal(grant.principal, reader.principal);
+  assert.equal(grant.token, env.ADA_BOARD_TOKEN);
+  assert.equal(grant.actors.get('pilot:user:ada+impl'), 'implementer');
+  assert.deepEqual(grant.blueprints, entry.blueprints);
+  for (const patch of [
+    { authority: 'all' }, { channel: 'a=read;secret' }, { channel: 'private/' }, { channel: '../a' },
+    { url: 'http://board.example/api/board' }, { url: 'https://u:p@board.example' }, { url: 'https://board.example/?channel=x' },
+    { url: 'https://board.example/../secret' }, { url: 'https://board.example/x#fragment' },
+    { actors: { 'pilot:user:ada': 'https://secret' } }, { blueprints: ['impl', 'impl'] }, { blueprints: ['x,y'] },
+    { readers: {} }, { readers: { unknown: reader } }, { readers: { owner: { ...reader, principal: 'board:client' } } },
+    { readers: { owner: { ...reader, principal: 'pilot:user:ada+admin' } } },
+    { readers: { owner: { ...reader, profile: 'admin' } } },
+  ]) assert.throws(() => load({ team: { ...entry, ...patch } }), JSON.stringify(patch));
+  assert.throws(() => load({ 'a/b': entry }));
+  assert.throws(() => load(null));
+  assert.throws(() => load({ team: entry }, agentEnv));
+  assert.throws(() => load({ team: entry }, { ...env, ADA_BOARD_TOKEN: env.PRIMARY_TOKEN }), /Reused credential/);
+  assert.throws(() => load({ team: entry, clone: entry }), /Reused credential/);
+  write({ ...base, owners: { ...base.owners, other: { agent: 'canary', passwordEnv: 'SECOND_PASSWORD' } },
+    sharedBoards: { team: { ...entry, readers: { owner: reader, other: { ...reader, tokenEnv: 'OTHER_BOARD_TOKEN' } } } } });
+  const other = { ...reader, tokenEnv: 'OTHER_BOARD_TOKEN' };
+  const both = { ...env, SECOND_PASSWORD: 'y'.repeat(32), OTHER_BOARD_TOKEN: 'z'.repeat(32) };
+  assert.throws(() => loadRelayConfig(path, both), /principal/);
+  write({ ...base, owners: { ...base.owners, other: { agent: 'canary', passwordEnv: 'SECOND_PASSWORD' } },
+    sharedBoards: { team: entry, clone: { ...entry, url: 'https://board.example/alias', readers: { other } } } });
+  assert.throws(() => loadRelayConfig(path, both), /principal/);
+});
+
 test('room bindings are optional, exact, distinct from routes, and one agent per chat', t => {
   const { path, write } = fixture(t);
   const load = config => { write(config); return loadRelayConfig(path, agentEnv); };

@@ -62,6 +62,7 @@ To reproduce the browser jobs locally after `npm run check`, run them one at a t
 
 ```sh
 mise exec -- npm --prefix pilots/board ci
+MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" mise exec -- npm --prefix pilots/board run inspection
 evidence=$(mktemp -d)
 mise exec -- npm --prefix pilots/board run plans -- --evidence "$evidence/plans.md"
 MANOLO_PLAN_EVIDENCE_FILE="$evidence/plans.md" mise exec -- node scripts/check-workspace.mjs workspace

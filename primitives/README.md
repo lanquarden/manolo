@@ -583,7 +583,9 @@ does not prove that anyone consumed a note.
 self-hosted Board so a person can watch activity.
 
 **When not to use it.** Never as a command queue, an execution authority, a delivery proof or a second ledger. The Board
-is not read back; nothing may block, retry or decide on it.
+mirror is not read back; nothing may block, retry or decide on it. The separate
+[relay reader](../docs/architecture.md#shared-board-readers) displays native Board task metadata,
+never a private execution or a source of approval.
 
 **Owner and entry points.** `src/board-projection.mjs` owns the outbox, triggers, drain and replay; the deployment sets
 three variables on exactly one worker. The [board service](../docs/board-projection.md) accepts or duplicates.

@@ -60,6 +60,9 @@ jobs:
         run: |
           npm --prefix pilots/board ci
           npm --prefix pilots/board run plans -- --evidence "$RUNNER_TEMP/plans.md"
+      - name: Verify read-only inspection against the pinned Board
+        if: matrix.suite == 'workspace'
+        run: MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" npm --prefix pilots/board run inspection
       - name: Test the Next.js static export through the relay
         if: matrix.suite != 'strict'
         env:

@@ -2,11 +2,12 @@
 
 Manolo can mirror the lifecycle of one owner's Tasks to a self-hosted Board. The
 projection is **one-way, advisory and off by default**: the pod's own Task ledger
-stays authoritative, the Board is never read, and no scheduler step waits on it.
+stays authoritative, the projection never reads the Board, and no scheduler step waits on it.
 A Board that is down, slow or misconfigured changes nothing about whether a Task
 runs.
 
 This is a first-phase deployment: it reports state, it does not accept work.
+[Shared inspection](architecture.md#shared-board-readers) reads native tasks, not these posts.
 
 ## What leaves the pod
 

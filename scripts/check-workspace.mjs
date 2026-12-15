@@ -10,7 +10,7 @@ export const suites = {
     { timeout: 180000, files: [
       'tasks-hierarchy-browser', 'activity-surfaces', 'task-refusal-browser', 'task-capacity-waiting-browser',
       'task-execution-health-browser', 'task-execution-evidence-browser', 'turn-evidence-browser',
-      'execution-detail-unified-browser', 'task-plan-browser', 'plan-evidence-browser', 'plan-offer-browser',
+      'execution-detail-unified-browser', 'shared-board-browser', 'task-plan-browser', 'plan-evidence-browser', 'plan-offer-browser',
       'inbox-body-relay', 'inbox-polish-browser', 'inbox-typed-decisions-browser', 'capabilities-inventory-browser',
     ] },
   ],
