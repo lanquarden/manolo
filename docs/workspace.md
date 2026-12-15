@@ -47,6 +47,22 @@ the relay.
   evidence. See
   [prompt evidence](prompt-evidence.md#the-authorized-view-104).
 
+## Review a private plan
+
+If you have the original turn ID and offer ID from the [owner API](plans.md#owner-api-for-private-offers),
+open `/?section=tasks&planOffer=<turnId>:<offerId>` on your signed-in workspace. For example,
+`/?section=tasks&planOffer=turn-42:review-1` opens one saved offer over **Tasks**. There is no offer
+list. The link does not grant access or record a decision.
+
+Check every assignment, dependency, required verdict, handoff, repository, tool and model against the
+revision shown. **Approve plan** files all the Tasks locally; **Decline** creates no work. Either answer
+is final. **Close** or Escape leaves a pending offer undecided. Closing after sending cannot cancel a decision.
+
+If the reply is lost or another tab answered first, **Check decision** reads the offer again without
+resending your answer. A recorded decision has no action buttons. If the execution settings changed,
+ask for a new offer. An unavailable offer may belong to another turn or account, or private plans may
+be disabled. Hiding the page clears the review; returning reads it again.
+
 ## Conversations
 
 **Conversations** lists every retained conversation the signed-in owner's own
