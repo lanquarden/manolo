@@ -362,7 +362,8 @@ export function installTasks(registry, {
   // A watcher belongs to one admitted submission, not to an execution identity. A continued execution that admits a newer
   // submission therefore always gets its own watcher even while the previous one is still tearing down, and the stale
   // watcher is fenced by the submission it was admitted for.
-  const watchers = new Map();
+  const watchers = new Set();
+  const watchRetries = new Map();
   const watcherKey = (executionId, submissionId) => `${executionId}:${submissionId}`;
 
   // Authority comes from the owner's placed input of this exact tool run, as in work sessions: the current turn must be a
@@ -2124,10 +2125,16 @@ export function installTasks(registry, {
   // Only the owner of the current, live submission may report a block or a terminal outcome for it. The durable record is
   // read again at the moment of the report, so a continuation admitted while a slow report was in flight keeps the execution
   // it already owns and the stale reporter stops instead of settling work that is live again.
-  async function ownsSubmission(taskId, executionId, submissionId) {
-    if (submissionId === undefined) return false;
-    const current = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
-    return isLiveOwner(current, executionId, submissionId);
+  async function observeExecution(taskId, executionId, submissionId) {
+    let record;
+    try {
+      record = await harness.snapshot(TaskExecution, taskId, context);
+    } catch {
+      deferWatch(taskId, executionId, submissionId);
+      return;
+    }
+    if (isLiveOwner(record, executionId, submissionId)
+      && currentAdmission(taskId, executionId, submissionId, record)) return record;
   }
 
   // Settle returns only an authoritative terminal state. The ledger is in this process, so a rejection is a *decision* -
@@ -2144,8 +2151,7 @@ export function installTasks(registry, {
     const probe = probeProfile(taskId);
     const deliveredItems = await deliveryEvidence(taskId, executionId).catch(() => []);
     for (let attempt = 0; ; attempt += 1) {
-      const current = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
-      if (!isLiveOwner(current, executionId, submissionId)) return { state: undefined };
+      if (!(await observeExecution(taskId, executionId, submissionId))) return { state: undefined };
       const meta = store.meta(taskId);
       if (!meta) return { state: undefined };
       if (meta.finishAccepted && desired !== 'done') {
@@ -2560,7 +2566,7 @@ export function installTasks(registry, {
       return undefined;
     }
     // The admission is durable in Pi before the ledger records it, so a crash in between is reconciled on restart from the
-    // execution's own record (see `reattach`) rather than losing the submission the child is actually running under.
+    // execution's own record (see `dispatch`) rather than losing the submission the child is actually running under.
     store.recordAdmission({ taskId, executionId, submissionId: placed.submissionId, now: now() });
     claimSteers(taskId, placed.submissionId, requestId);
     return placed.submissionId;
@@ -2691,11 +2697,41 @@ export function installTasks(registry, {
   async function applyTerminal(taskId, executionId, confirmation, submissionId) {
     // The terminal report landed for this submission, but a newer one may have been admitted while it settled.
     // Cleaning or relabelling the execution then would end work that is live again.
-    if (!(await ownsSubmission(taskId, executionId, submissionId))) return;
+    const current = await harness.snapshot(TaskExecution, taskId, context);
+    if (!isLiveOwner(current, executionId, submissionId) || current.taskId !== taskId
+      || !boundToLedger(current, store.task(taskId))) return;
     const state = confirmation.state;
     const localState = state === 'done' ? 'settled' : state === 'cancelled' ? 'cancelled' : 'failed';
     await finishLocal(taskId, executionId, localState, confirmation.summary);
     await taskGit?.cleanup(taskId, { terminal: true, successful: state === 'done' }).catch(() => {});
+  }
+
+  // A stored stamp cannot be replaced by a conflicting Pi document. A crash before
+  // recordAdmission leaves a *cleared* stamp, recovered separately by dispatch().
+  function currentAdmission(taskId, executionId, submissionId, record) {
+    const row = store.task(taskId);
+    return row?.status === 'running' && row.execution_id === executionId && !row.admission_pending
+      && sameSubmission(row.admitted_submission_id, submissionId) && record?.taskId === taskId
+      && boundToLedger(record, row) && sameSubmission(record.submissionId, submissionId);
+  }
+
+  // A failed read loses only this process's waiter. Retry the observation, not the admission,
+  // and never use this path to replay a refused settlement. Restart rebuilds from liveWatches.
+  function deferWatch(taskId, executionId, submissionId) {
+    watchRetries.set(watcherKey(executionId, submissionId), { taskId, executionId, submissionId, due: now() + 1_000 });
+  }
+
+  function retryWatches(limit) {
+    const at = now();
+    for (const [key, retry] of watchRetries) {
+      if (limit-- <= 0) break;
+      if (retry.due > at) continue;
+      const task = store.task(retry.taskId);
+      watchRetries.delete(key);
+      if (task?.status !== 'running' || task.execution_id !== retry.executionId || task.admission_pending
+        || !sameSubmission(task.admitted_submission_id, retry.submissionId) || !(task.claim_expires > at)) continue;
+      watch(retry.taskId, retry.executionId, retry.submissionId);
+    }
   }
 
   // Returns whether this call acquired the watch. A caller that loses the race for a submission's key stops instead of
@@ -2703,26 +2739,32 @@ export function installTasks(registry, {
   function watch(taskId, executionId, submissionId) {
     const key = watcherKey(executionId, submissionId);
     if (watchers.has(key)) return false;
-    watchers.set(key, true);
+    watchers.add(key);
+    watchRetries.delete(key);
     void (async () => {
+      let observing = true;
       try {
-        const current = submissionId;
         // A watcher is only worth attaching to a live, current submission. A recovery that resolved after the execution
         // changed can hand over a submission that has already ended, and a watcher for it must not report an outcome for
         // dead work.
-        const attached = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
-        if (!isLiveOwner(attached, executionId, current)) return;
+        const attached = await observeExecution(taskId, executionId, submissionId);
+        if (!attached) return;
+        // The ledger stores text; Pi owns the native ID for this exact admission.
+        const current = attached.submissionId;
         const submission = await harness.submission(current, context);
         if (!submission) return;
         // The handle is only the immutable submission ID; wait checks settlement and registers atomically in Pi.
         // A replacement is harmless here because the result is fenced again below, and in the ledger when it settles.
-        const settled = await submission.wait(context).catch(() => undefined);
+        const settled = await submission.wait(context);
         if (!settled) return;
-        let execution = await harness.snapshot(TaskExecution, taskId, context);
+        observing = false;
+        let execution = await observeExecution(taskId, executionId, current);
         // This watcher owns exactly the submission it was admitted for, and only while that submission is live. A
         // continuation or corrective admitted meanwhile has its own owner, and a blocked, settled, failed or cancelled
         // execution has no owner left: a late result here must not settle, continue, or downgrade that newer work.
-        if (!isLiveOwner(execution, executionId, current)) return;
+        if (!execution
+          || (settled.id !== undefined && !sameSubmission(settled.id, current))
+          || sessionIdentity(settled.conversationId) !== sessionIdentity(execution.conversationId)) return;
         // A restart can lose the local finish marker after the ledger accepted it. Reconcile before deciding that a bare
         // final needs a corrective turn or that a failed provider stop wins. The ledger read is a yield point.
         if (!execution.finishAccepted) {
@@ -2730,14 +2772,14 @@ export function installTasks(registry, {
           if (meta?.finishAccepted) {
             await harness.commit(async tx => {
               const record = await tx.doc(TaskExecution, taskId, null);
-              if (record.executionId !== executionId || record.submissionId !== current || record.state === 'cancelled') return;
+              if (!isLiveOwner(record, executionId, current)
+                || !currentAdmission(taskId, executionId, current, record)) return;
               record.finishAccepted = true;
               record.finishSummary = meta.finishSummary;
               record.finishEvidence = meta.handoff;
             }, context);
-            if (!(await ownsSubmission(taskId, executionId, current))) return;
-            execution = await harness.snapshot(TaskExecution, taskId, context);
-            if (!isLiveOwner(execution, executionId, current)) return;
+            execution = await observeExecution(taskId, executionId, current);
+            if (!execution) return;
           }
         }
         // An accepted finish wins over a failed provider stop: the Task is already complete.
@@ -2772,7 +2814,7 @@ export function installTasks(registry, {
         const workspace = await workspaceState(execution);
         // The workspace check is asynchronous. A block promoted, a continuation admitted, or a cancellation that landed
         // while it ran replaces this submission, so nothing is reported for it afterwards.
-        if (!(await ownsSubmission(taskId, executionId, current))) return;
+        if (!(await observeExecution(taskId, executionId, current))) return;
         if (!workspace.ok) {
           await reportBlocked(taskId, executionId, current, workspace);
           return;
@@ -2908,10 +2950,10 @@ export function installTasks(registry, {
           watch(taskId, executionId, next);
           return;
         }
-        const latest = await harness.snapshot(TaskExecution, taskId, context);
+        const latest = await observeExecution(taskId, executionId, current);
         // Nothing is settled unless this watcher still owns the current submission. A newer continuation may already be
         // live, and a failure report for the old submission would end it at the ledger.
-        if (!isLiveOwner(latest, executionId, current)) return;
+        if (!latest) return;
         if (latest.finishAccepted) {
           const summary = latest.finishSummary ?? await readResult(settled.conversationId, settled.answer);
           const confirmation = await settleOutcome(taskId, executionId, 'done', summary || '(No outcome text.)', { submissionId: current });
@@ -2928,7 +2970,8 @@ export function installTasks(registry, {
         });
         if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
       } catch {
-        // A missing submission or a closed Harness leaves the Task running for the scheduler to reattach.
+        // Only Pi observation failed. Once reporting begins the ledger decides whether a retry is safe.
+        if (observing) deferWatch(taskId, executionId, submissionId);
       } finally {
         watchers.delete(key);
       }
@@ -3258,6 +3301,7 @@ export function installTasks(registry, {
       // identity it retained, so nothing proven about another execution is ever read back for this one. A restart of the
       // same execution (after a submission that Pi never placed) keeps it, because that execution is still the same one.
       if (execution.executionId !== executionId) delete execution.evidenceSubmissions;
+      delete execution.withdrawnSubmissionId;
       Object.assign(execution, {
         taskId: task.id, executionId, conversationId, submissionId: admitted, state: 'running', run: 1,
         holdEpoch: Number(task.hold_epoch ?? 0),
@@ -3756,6 +3800,16 @@ export function installTasks(registry, {
       // The tombstone wins over every other obligation; the abort debt is the loop's.
       return { outcome: 'cancelled' };
     }
+    // Pi confirmed withdrawal and we committed its exact identity, but the worker
+    // may have died before reopening the ledger intent. Never infer this from a blank stamp.
+    if (record?.state === 'running' && record.taskId === taskId && boundToLedger(record, task)
+      && record.submissionId === undefined && sameSubmission(record.withdrawnSubmissionId, submissionId)) {
+      const restarted = store.reclaimResubmit({ ...fence, now: now() });
+      return { outcome: restarted ? 'resubmit' : 'retry' };
+    }
+    // An absent document is not a conflicting stamp: still ask Pi if the submission
+    // itself is gone, but never probe or renew a live handle without its binding.
+    if (record && !currentAdmission(taskId, executionId, submissionId, record)) return { outcome: 'retry' };
     // A block that was written durably but never promoted is promoted before anything is read as live, so a submission
     // that has ended is never mistaken for one that is merely slow.
     if (record?.blockIntent !== undefined && record.state === 'running' && record.submissionId) {
@@ -3789,26 +3843,11 @@ export function installTasks(registry, {
         return { outcome: 'retry' };
       }
     }
-    // The execution may have admitted a submission after the ledger's stamp was lost. Pi's own record is what it holds, so
-    // the ledger is reconciled to it - the run belongs to the execution record (design §8).
-    if (record?.submissionId && !sameSubmission(record.submissionId, submissionId) && ['running', 'parked'].includes(record.state)) {
-      let live;
-      try {
-        live = await harness.submission(record.submissionId, context);
-      } catch {
-        return { outcome: 'retry' };
-      }
-      if (live) {
-        if (!store.recordAdmission({ ...fence, submissionId: record.submissionId, now: now() })) return { outcome: 'retry' };
-        watch(taskId, executionId, record.submissionId);
-        return { outcome: 'attached' };
-      }
-    }
     // Only Pi's own answer that it does not hold this submission is evidence of loss. A read that threw is retried, because
     // failing a Task on a transient read is exactly the "never inferred from a caught error" rule of design §4 T6.
     let submission;
     try {
-      submission = await harness.submission(submissionId, context);
+      submission = await harness.submission(record?.submissionId ?? submissionId, context);
     } catch {
       return { outcome: 'retry' };
     }
@@ -3819,12 +3858,19 @@ export function installTasks(registry, {
       });
       return { outcome: lost ? 'lost' : 'retry' };
     }
+    if (!record) return { outcome: 'retry' };
     // The lookup only opens a handle. Pi's abort tests/withdraws that exact ID in one mutation, and the ledger
     // compares the probed identity inside its subsequent write. `already_placed` and `settled` mean this ledger
     // has nothing to replace: reattach and let the watcher settle it if it has finished. Only `aborted` says nothing was
     // ever placed, and only that answer may re-submit.
     let answer;
     try {
+      const status = await submission.status(context);
+      record = await harness.snapshot(TaskExecution, taskId, context);
+      if (!isLiveOwner(record, executionId, submissionId) || !sameSubmission(status.id, submissionId)
+        || sessionIdentity(status.conversationId) !== sessionIdentity(record.conversationId)
+        || !currentAdmission(taskId, executionId, submissionId, record)
+        || store.task(taskId).claim_expires > now()) return { outcome: 'retry' };
       answer = await submission.abort(context);
     } catch {
       return { outcome: 'retry' };
@@ -3833,17 +3879,24 @@ export function installTasks(registry, {
       // Nothing ran, so the execution's own record of a submission is withdrawn with the ledger's (design §8: the run is
       // reconciled to the authority that decided). Without this, the next intent would find a submission id in the record
       // and reattach to a submission Pi has already withdrawn, instead of admitting the restart requestId.
-      await harness.commit(async tx => {
+      const withdrawn = await harness.commit(async tx => {
         const current = await tx.doc(TaskExecution, taskId, null);
-        if (current.executionId === executionId && sameSubmission(current.submissionId, submissionId)) {
-          delete current.submissionId;
-          current.state = 'running';
-        }
-      }, context).catch(() => {});
+        if (!isLiveOwner(current, executionId, submissionId)
+          || !currentAdmission(taskId, executionId, submissionId, current)) return false;
+        current.withdrawnSubmissionId = current.submissionId;
+        delete current.submissionId;
+        current.state = 'running';
+        return true;
+      }, context).catch(() => false);
+      if (!withdrawn) return { outcome: 'retry' };
       const restarted = store.reclaimResubmit({ ...fence, now: now() });
       return { outcome: restarted ? 'resubmit' : 'retry' };
     }
-    if (!store.reclaimReattach({ ...fence, now: now() })) return { outcome: 'retry' };
+    if (!['settled', 'already_placed'].includes(answer)) return { outcome: 'retry' };
+    const latest = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
+    if (!isLiveOwner(latest, executionId, submissionId)
+      || !currentAdmission(taskId, executionId, submissionId, latest)
+      || !store.reclaimReattach({ ...fence, now: now() })) return { outcome: 'retry' };
     watch(taskId, executionId, submissionId);
     return { outcome: answer === 'settled' ? 'settled' : 'attached' };
   }
@@ -4060,6 +4113,8 @@ export function installTasks(registry, {
     waitExtension,
     attach(openHarness) { harness = openHarness; },
     dispatch,
+    retryWatches,
+    restoreWatch(task) { watch(task.id, task.execution_id, task.admitted_submission_id); },
     reattach,
     abort: abortTask,
     transcript,

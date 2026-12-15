@@ -174,6 +174,7 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
       if (stopping) return;
       await tasks.reattach(task).catch(() => ({ outcome: 'retry' }));
     }
+    if (!stopping) tasks.retryWatches?.(limit);
     await reAbort();
     await reconcileIntents();
     // Before claims: a parked parent with a pending outcome becomes a queued wake, and the claim below picks it up in this same
@@ -189,6 +190,14 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
     async start() {
       await reAbort();
       await reconcileIntents();
+      // Watching is passive. The abort probe in reattach could withdraw a queued input;
+      // keep it exclusively for expired leases, even on a cold start.
+      if (tasks.restoreWatch) {
+        for (const task of store.liveWatches(now(), limit)) {
+          if (stopping) return;
+          tasks.restoreWatch(task);
+        }
+      }
       await reattach();
       // A child that finished while this pod was down is now a pending outcome; promoting it here means the restart re-drives
       // the wake instead of leaving the parent parked until the first tick.

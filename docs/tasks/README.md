@@ -173,7 +173,7 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
 | Durable steer queue: `task_steers`, its boundaries, dedupe and supersede | [`src/task-store.mjs`](../../src/task-store.mjs), [`src/task-steer.mjs`](../../src/task-steer.mjs) | [`test/task-steer-store.test.mjs`](../../test/task-steer-store.test.mjs), [`test/task-steer-live.test.mjs`](../../test/task-steer-live.test.mjs) |
 | Worker tools `report_progress`, `post_inbox` and the yield guard | [`src/task-tools.mjs`](../../src/task-tools.mjs#L230), [guard](../../src/task-tools.mjs#L276) | [`test/inbox-authoring.test.mjs`](../../test/inbox-authoring.test.mjs), [`test/tool-guard.test.mjs`](../../test/tool-guard.test.mjs) |
 | One child execution per Task, parked on a signal, reattached after restart | [`dispatch`](../../src/task-tools.mjs), [`deliverResume`](../../src/task-tools.mjs) | [`test/task-invariants.test.mjs`](../../test/task-invariants.test.mjs), [`test/task-child-wait.test.mjs`](../../test/task-child-wait.test.mjs) |
-| Scheduler loop, recovery order and lease renewal | [`src/task-loop.mjs`](../../src/task-loop.mjs) | [`test/task-pod-wake-integration.test.mjs`](../../test/task-pod-wake-integration.test.mjs), [`test/task-crash-recovery.test.mjs`](../../test/task-crash-recovery.test.mjs) |
+| Scheduler loop, passive watcher restoration, recovery order and lease renewal | [`src/task-loop.mjs`](../../src/task-loop.mjs) | [`test/task-invariants.test.mjs`](../../test/task-invariants.test.mjs), [`test/task-pod-wake-integration.test.mjs`](../../test/task-pod-wake-integration.test.mjs), [`test/task-crash-recovery.test.mjs`](../../test/task-crash-recovery.test.mjs) |
 | Notice selection, stamping and repair | [`src/task-notices.mjs`](../../src/task-notices.mjs) | [`test/turn-notices.test.mjs`](../../test/turn-notices.test.mjs) |
 | Task routes the relay proxies for the browser | [`src/relay.mjs`](../../src/relay.mjs), [`src/worker.mjs`](../../src/worker.mjs) | [`test/task-live-retry.test.mjs`](../../test/task-live-retry.test.mjs), [`test/task-update-receiver.test.mjs`](../../test/task-update-receiver.test.mjs) |
 | Blueprint bundles, snapshot pinning, profiles, finish gate, Task worktrees | [`src/work-blueprints.mjs`](../../src/work-blueprints.mjs), [`src/task-tools.mjs`](../../src/task-tools.mjs), [`src/task-git.mjs`](../../src/task-git.mjs), [design](blueprints.md) | [`test/blueprint-bundles.test.mjs`](../../test/blueprint-bundles.test.mjs), [`test/task-git.test.mjs`](../../test/task-git.test.mjs), [`test/two-worker-blueprint-catalog.test.mjs`](../../test/two-worker-blueprint-catalog.test.mjs) |
@@ -218,7 +218,9 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
    queues the **same Task** with `execution_kind='resume'`; an identical retry returns the recorded receipt, a
    conflicting one is refused, and no chat turn is inserted. The scheduler claims it and delivers the response to the
    parked call by execution ID. The run continues in the same child conversation, and an accepted `finish` followed by the
-   end of the run settles the Task.
+   end of the run settles the Task. The [browser restart test](../../test/execution-detail-unified-browser.test.mjs)
+   disables scheduler ticks while the Task is parked, verifies the exact receipt and queued resume on disk after
+   shutdown, then restarts with scheduling enabled and checks the same execution and receipt in all three views.
 6. A resume whose execution this pod no longer records is **not** replaced by a fresh child: the Task ends `failed` with
    a clear reason and the owner's response stays recorded on the item. A delivery that is only ambiguous - a child that
    has not parked yet, a signal whose acknowledgement was lost - is retried under the same execution and item IDs, and the
@@ -366,10 +368,19 @@ note at all, which is the legacy claim unchanged.
 ### Startup and recovery
 
 The order is the protocol (`src/task-loop.mjs`): repair the notice projection, re-abort every owed stop before anything is
-read from Pi, re-drive every owed admission under its recorded execution, reattach every live submission and renew its
-lease, and then tick. A tick asks Pi about every lease it can no longer vouch for before it reclaims anything: a lease is
-not evidence of death, so only Pi's own abort answer - `already_placed`, `aborted` or `settled` - may authorise a renewal,
-a restart submission or an outcome. A record that is genuinely gone ends the Task with that reason.
+read from Pi, re-drive owed admissions under their recorded executions, restore live watches, then tick.
+A restart loses the process's waiters even when the ledger lease is still fresh. For those admissions the worker
+waits on the original Pi submission without aborting queued input, renewing the lease or starting another run.
+If Pi already finished, the watcher can settle from the accepted finish immediately. If a Pi read or wait throws
+before reporting starts, the scheduler retries observation after a second, in bounded batches and only while
+the admission is still current and unexpired. This neither retries a refused settlement nor starts a new run.
+A tick asks Pi about each expired lease before reclaiming anything. A conflicting Task, execution, session or
+submission cannot replace a recorded admission. The worker checks the binding again after opening the Pi handle,
+before attempting withdrawal. Only Pi's `aborted` answer permits resubmission; a placed or settled input keeps
+its watcher. Pi's execution record retains the exact withdrawal ID until the restart admission so a crash
+before the ledger update cannot strand the old claim. A blank submission alone proves nothing.
+A confirmed missing submission ends the Task with that reason. An admission still awaiting its
+first ledger stamp is a separate intent: a retry recovers the submission from Pi rather than admitting it twice.
 
 ### Failure categories, and the children a parent leaves behind
 

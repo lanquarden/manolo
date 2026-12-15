@@ -3574,6 +3574,21 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       });
     },
 
+    // A restart lost the process-local waiters, not the claims. Scan fresh admissions once in
+    // short pages, without holding a SQLite cursor across Pi calls or changing any lease.
+    *liveWatches(now, limit = 8) {
+      const page = db.prepare(`SELECT rowid, id, execution_id, admitted_submission_id FROM task_ledger
+        WHERE rowid>? AND status='running' AND admitted_submission_id IS NOT NULL AND admission_pending=0
+        AND claim_expires>? ORDER BY rowid LIMIT ?`);
+      let cursor = 0;
+      for (;;) {
+        const batch = page.all(cursor, now, Math.min(Math.max(limit, 1), 32));
+        if (!batch.length) return;
+        cursor = batch.at(-1).rowid;
+        yield* batch;
+      }
+    },
+
     // Every live execution whose lease has run out. The tick reads each one back from Pi: this is a question, never a
     // verdict (design §11 D5).
     dueLease(now, limit = 8) {
