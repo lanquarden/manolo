@@ -449,6 +449,58 @@ test('startup restores every live watch without withdrawing queued work or renew
   assert.deepEqual(pod.errors, []);
 });
 
+test('restart retries failed Pi reads before lease expiry, never a new admission or a stale watch', async t => {
+  const pod = await createTaskPod(t);
+  const id = pod.createTask();
+  await pod.dispatch(pod.claim());
+  await new Promise(resolve => setImmediate(resolve));
+  const row = pod.row(id);
+  const admitted = row.admitted_submission_id;
+  pod.pi.submissions.get(admitted).waiters = [];
+  pod.restart();
+  let snapshots = 0;
+  pod.controls.snapshotError = (kind, key) => kind === 'manolo.task-execution' && key === id && ++snapshots === 1;
+  let opens = 0;
+  pod.controls.submissionError = key => key === admitted && ++opens === 1;
+  await pod.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(snapshots, 1);
+  assert.equal(opens, 0, 'no hot retry on the immediate tick');
+  pod.clock.advance(1000);
+  await pod.loop.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(opens, 1, 'a transient snapshot error must leave another watch due');
+  assert.equal(pod.row(id).claim_expires, row.claim_expires);
+  assert.equal(pod.row(id).status, 'running');
+  pod.pi.settle(admitted);
+  pod.clock.advance(1000);
+  await pod.loop.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(opens, 2);
+  assert.equal(pod.row(id).status, 'done');
+  assert.equal(pod.row(id).admitted_submission_id, admitted);
+  assert.equal(pod.pi.admissions.length, 1);
+  assert.deepEqual(pod.pi.aborts, []);
+  assert.deepEqual(pod.errors, []);
+});
+
+test('a replaced admission drops a pending watch retry before another Pi read', async t => {
+  const pod = await createTaskPod(t);
+  const id = pod.createTask();
+  const { execution_id: executionId } = pod.claim();
+  let opens = 0;
+  pod.controls.submissionError = () => { opens++; return true; };
+  await pod.dispatch(pod.row(id));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(opens, 1);
+  assert.equal(pod.store.recordAdmission({ taskId: id, executionId, submissionId: 'new', now: pod.clock.now }), true);
+  pod.clock.advance(1000);
+  await pod.loop.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(opens, 1);
+  assert.equal(pod.row(id).admitted_submission_id, 'new');
+});
+
 // The claim lease: it answers "may this settle", never "did this die" (design §11 D5). An expired lease asks Pi, and Pi's
 // `already_placed` renews the horizon for the live submission without admitting anything.
 test('lease: an expired lease asks Pi, and a live submission is renewed without a second admission', async t => {

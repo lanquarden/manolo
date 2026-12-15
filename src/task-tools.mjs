@@ -362,7 +362,8 @@ export function installTasks(registry, {
   // A watcher belongs to one admitted submission, not to an execution identity. A continued execution that admits a newer
   // submission therefore always gets its own watcher even while the previous one is still tearing down, and the stale
   // watcher is fenced by the submission it was admitted for.
-  const watchers = new Map();
+  const watchers = new Set();
+  const watchRetries = new Map();
   const watcherKey = (executionId, submissionId) => `${executionId}:${submissionId}`;
 
   // Authority comes from the owner's placed input of this exact tool run, as in work sessions: the current turn must be a
@@ -2698,18 +2699,35 @@ export function installTasks(registry, {
     await taskGit?.cleanup(taskId, { terminal: true, successful: state === 'done' }).catch(() => {});
   }
 
+  // A failed read loses only this process's waiter. Retry the observation, not the admission,
+  // and never use this path to replay a refused settlement. Restart rebuilds from liveWatches.
+  function retryWatches(limit) {
+    const at = now();
+    for (const [key, retry] of watchRetries) {
+      if (limit-- <= 0) break;
+      if (retry.due > at) continue;
+      const task = store.task(retry.taskId);
+      watchRetries.delete(key);
+      if (task?.status !== 'running' || task.execution_id !== retry.executionId || task.admission_pending
+        || !sameSubmission(task.admitted_submission_id, retry.submissionId) || !(task.claim_expires > at)) continue;
+      watch(retry.taskId, retry.executionId, retry.submissionId);
+    }
+  }
+
   // Returns whether this call acquired the watch. A caller that loses the race for a submission's key stops instead of
   // sharing it: one submission has exactly one owner, and only that owner may report for it.
   function watch(taskId, executionId, submissionId) {
     const key = watcherKey(executionId, submissionId);
     if (watchers.has(key)) return false;
-    watchers.set(key, true);
+    watchers.add(key);
+    watchRetries.delete(key);
     void (async () => {
+      let observing = true;
       try {
         // A watcher is only worth attaching to a live, current submission. A recovery that resolved after the execution
         // changed can hand over a submission that has already ended, and a watcher for it must not report an outcome for
         // dead work.
-        const attached = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
+        const attached = await harness.snapshot(TaskExecution, taskId, context);
         if (!isLiveOwner(attached, executionId, submissionId)) return;
         // The ledger stores text; Pi owns the native ID for this exact admission.
         const current = attached.submissionId;
@@ -2717,9 +2735,10 @@ export function installTasks(registry, {
         if (!submission) return;
         // The handle is only the immutable submission ID; wait checks settlement and registers atomically in Pi.
         // A replacement is harmless here because the result is fenced again below, and in the ledger when it settles.
-        const settled = await submission.wait(context).catch(() => undefined);
+        const settled = await submission.wait(context);
         if (!settled) return;
         let execution = await harness.snapshot(TaskExecution, taskId, context);
+        observing = false;
         // This watcher owns exactly the submission it was admitted for, and only while that submission is live. A
         // continuation or corrective admitted meanwhile has its own owner, and a blocked, settled, failed or cancelled
         // execution has no owner left: a late result here must not settle, continue, or downgrade that newer work.
@@ -2929,7 +2948,8 @@ export function installTasks(registry, {
         });
         if (confirmation.state) await applyTerminal(taskId, executionId, confirmation, current);
       } catch {
-        // A missing submission or a closed Harness leaves the Task running for the scheduler to reattach.
+        // Only Pi observation failed. Once reporting begins the ledger decides whether a retry is safe.
+        if (observing) watchRetries.set(key, { taskId, executionId, submissionId, due: now() + 1_000 });
       } finally {
         watchers.delete(key);
       }
@@ -4061,6 +4081,7 @@ export function installTasks(registry, {
     waitExtension,
     attach(openHarness) { harness = openHarness; },
     dispatch,
+    retryWatches,
     restoreWatch(task) { watch(task.id, task.execution_id, task.admitted_submission_id); },
     reattach,
     abort: abortTask,
