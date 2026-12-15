@@ -120,6 +120,21 @@ test('no retry on malformed, conflicting or missing acknowledgements; sanitize e
   }
 });
 
+test('release proof is read-only and cannot be supplied by an expiry, another actor or a later epoch', async t => {
+  const { requests, responses, board } = fixture(t);
+  const payload = { id: root.id, epoch: 1, by: { actor } };
+  const event = { type: 'task.released', message: root, payload };
+  for (const events of [[], [event, event], [{ ...event, type: 'task.expired' }],
+    [{ ...event, payload: { ...payload, by: { actor: principal } } }],
+    [{ ...event, payload: { ...payload, epoch: 2 } }]]) {
+    responses.push(read, { events });
+    assert.equal(await board.released(lease), false);
+  }
+  responses.push(read, { events: [event] });
+  assert.equal(await board.released({ epoch: 1, until: 0 }), true);
+  assert.ok(requests.every(r => r.method === 'GET' && r.headers['x-board-can'] === channel + '=read'));
+});
+
 test('confirmation requires one unambiguous exact completion, even after expiry; no mutation or broad feed', async t => {
   const { requests, responses, board } = fixture(t);
   const payload = { id: root.id, epoch: 1, by: { actor }, result };

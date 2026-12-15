@@ -8,7 +8,7 @@ const assignment = [
 ];
 const states = new Set([
   'ready', 'claiming', 'running', 'waiting', 'held', 'failed', 'cancelled', 'publishing', 'published',
-  'conflict', 'unavailable', 'capacity',
+  'conflict', 'unavailable', 'capacity', 'releasing',
 ]);
 const alias = value => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,62}$/.test(value);
 const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);

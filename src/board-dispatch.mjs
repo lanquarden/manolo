@@ -101,8 +101,8 @@ export function openBoardDispatch({ grant: g, ledger, catalog, admission, eviden
   const receipt = () => db.prepare('SELECT * FROM board_dispatch WHERE root=?').get(g.root);
   const local = record => db.prepare('SELECT * FROM task_ledger WHERE id=?').get(record.task_id);
   const setState = state => db.prepare('UPDATE board_dispatch SET state=? WHERE root=?').run(state, g.root);
-  const saveLease = ({ epoch, until }) => db.prepare('UPDATE board_dispatch SET lease=? WHERE root=?')
-    .run(JSON.stringify({ epoch, until }), g.root);
+  const saveLease = ({ epoch, until }, releasing = false) => db.prepare('UPDATE board_dispatch SET lease=? WHERE root=?')
+    .run(JSON.stringify({ epoch, until, ...(releasing && { releasing }) }), g.root);
   let liveUntil = 0;
   let unavailable = false;
   let busy = false;
@@ -122,8 +122,9 @@ export function openBoardDispatch({ grant: g, ledger, catalog, admission, eviden
     if (!record) return ledger.boardCapacity(pin.profile.id, now()) ? 'ready' : 'capacity';
     if (record.state === 'published' || record.state === 'conflict') return record.state;
     const task = local(record);
-    if (task?.status === 'failed' || task?.status === 'cancelled') return task.status;
     if (unavailable) return 'unavailable';
+    if (record.state === 'linked' && JSON.parse(record.lease)?.releasing) return 'releasing';
+    if (task?.status === 'failed' || task?.status === 'cancelled') return task.status;
     if (record.state === 'claiming') return 'claiming';
     if (!task) return 'conflict';
     if (task.hold_code || task.blocked_reason) return 'held';
@@ -219,6 +220,18 @@ export function openBoardDispatch({ grant: g, ledger, catalog, admission, eviden
       const task = local(record);
       unavailable = false;
       if (!task || !matchesAssignment(g, message) || message.task.epoch !== 1) return conflict(task);
+      const stoppedTask = task.status === 'failed' || task.status === 'cancelled';
+      if (lease.releasing) {
+        liveUntil = 0;
+        if (!stoppedTask || task.abort_pending || task.slot_held) return conflict(task);
+        // A ready root alone may mean expiry. Only the exact attributed
+        // release repairs the receipt, even when the response was lost.
+        if (message.task.state === 'ready' && message.task.claim === null) {
+          if (await transport.released(lease)) setState('released');
+          else unavailable = true;
+          return;
+        }
+      }
       if (message.task.state === 'completed') {
         if (!record.result || record.result !== message.task.result || message.task.claim !== null
             || signedResult(g, record, task) !== record.result) return conflict(task);
@@ -227,11 +240,11 @@ export function openBoardDispatch({ grant: g, ledger, catalog, admission, eviden
         return;
       }
       if (!holds(g, message, lease, now())) return conflict(task);
-      if (task.status === 'failed' || task.status === 'cancelled') {
+      if (stoppedTask) {
         liveUntil = 0;
         if (!task.abort_pending && !task.slot_held) {
+          if (!lease.releasing) saveLease(lease, true);
           await transport.release(lease);
-          setState('released');
         }
         return;
       }
