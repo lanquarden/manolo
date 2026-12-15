@@ -418,6 +418,37 @@ test('invariant 8b: an answered Task whose execution record is gone fails instea
   assert.equal(pod.pi.admissions.length, admissions, 'and no second submission is admitted');
 });
 
+test('startup restores every live watch without withdrawing queued work or renewing a fresh lease', async t => {
+  const pod = await createTaskPod(t);
+  const rows = [];
+  for (let i = 0; i < 10; i++) {
+    const id = pod.createTask();
+    await pod.dispatch(pod.claim());
+    rows.push(pod.row(id));
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  // Simulate process loss: no waiter survives, but Pi still holds each submission.
+  for (const submission of pod.pi.submissions.values()) {
+    submission.waiters = [];
+    submission.state = 'queued';
+  }
+  pod.restart();
+  pod.clock.advance(500);
+  await pod.start();
+  await new Promise(resolve => setImmediate(resolve));
+  for (const row of rows) {
+    const submission = pod.pi.submissions.get(row.admitted_submission_id);
+    assert.equal(submission.waiters.length, 1, 'one new watcher even beyond the first batch');
+    assert.equal(pod.row(row.id).claim_expires, row.claim_expires);
+    pod.pi.settle(submission.id);
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(pod.pi.aborts, []);
+  assert.equal(pod.pi.admissions.length, rows.length);
+  for (const row of rows) assert.equal(pod.row(row.id).status, 'done');
+  assert.deepEqual(pod.errors, []);
+});
+
 // The claim lease: it answers "may this settle", never "did this die" (design §11 D5). An expired lease asks Pi, and Pi's
 // `already_placed` renews the horizon for the live submission without admitting anything.
 test('lease: an expired lease asks Pi, and a live submission is renewed without a second admission', async t => {

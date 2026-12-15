@@ -2706,12 +2706,13 @@ export function installTasks(registry, {
     watchers.set(key, true);
     void (async () => {
       try {
-        const current = submissionId;
         // A watcher is only worth attaching to a live, current submission. A recovery that resolved after the execution
         // changed can hand over a submission that has already ended, and a watcher for it must not report an outcome for
         // dead work.
         const attached = await harness.snapshot(TaskExecution, taskId, context).catch(() => undefined);
-        if (!isLiveOwner(attached, executionId, current)) return;
+        if (!isLiveOwner(attached, executionId, submissionId)) return;
+        // The ledger stores text; Pi owns the native ID for this exact admission.
+        const current = attached.submissionId;
         const submission = await harness.submission(current, context);
         if (!submission) return;
         // The handle is only the immutable submission ID; wait checks settlement and registers atomically in Pi.
@@ -4060,6 +4061,7 @@ export function installTasks(registry, {
     waitExtension,
     attach(openHarness) { harness = openHarness; },
     dispatch,
+    restoreWatch(task) { watch(task.id, task.execution_id, task.admitted_submission_id); },
     reattach,
     abort: abortTask,
     transcript,

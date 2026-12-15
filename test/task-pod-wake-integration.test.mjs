@@ -209,6 +209,52 @@ const userInputs = entries => entries
   .map(item => (item.model ?? []).filter(message => message.role === 'user').map(textOf).join('\n'))
   .filter(text => text.length > 0);
 
+test('restart after accepted finish settles the exact Pi submission without another generation', { timeout: 20_000 }, async t => {
+  const pod = await createPod(t);
+  const pin = orchestratorSnapshot();
+  const { id } = pod.store.create({
+    owner: 'owner', agent, scope, originTurnId: 'turn', title: 'Finish before shutdown',
+    input: CHILD_WORK, blueprint: { id: pin.id, revision: pin.revision },
+    blueprintSnapshot: pin, finishRequired: true,
+  });
+  // Stop exactly at the first ledger settlement, after the real finish and Pi's own terminal result.
+  let attempted;
+  pod.store.settle = args => { attempted = args; throw new Error('cut before settlement'); };
+  await pod.loop.claimNew();
+  pod.gate.resolve();
+  await until(() => attempted, 'finish reached the settlement boundary');
+  const before = rowOf(pod, id);
+  assert.equal(before.status, 'running');
+  assert.ok(before.finish_accepted_at);
+  assert.equal(before.finish_summary, CHILD_OUTCOME);
+  assert.equal(before.admitted_submission_id, String(attempted.submissionId));
+  assert.equal(before.execution_id, attempted.executionId);
+  assert.equal(typeof attempted.submissionId, 'number');
+  const requests = pod.requests.length;
+  await pod.close();
+  await pod.open();
+  assert.ok(before.claim_expires > Date.now());
+  const opened = [];
+  const submission = pod.harness.submission.bind(pod.harness);
+  pod.harness.submission = (id, ctx) => {
+    opened.push(id);
+    return submission(id, ctx);
+  };
+  await pod.loop.start();
+  await pod.loop.idle();
+  await until(() => rowOf(pod, id).status === 'done', 'recovered accepted finish', 3000);
+  assert.ok(opened.length > 0, 'restart must inspect Pi before lease expiry');
+  assert.ok(opened.every(id => id === attempted.submissionId), 'use Pi’s native submission ID');
+  const after = rowOf(pod, id);
+  assert.equal(after.outcome, CHILD_OUTCOME);
+  for (const column of ['execution_id', 'task_session_id', 'admitted_submission_id', 'finish_accepted_at']) {
+    assert.equal(after[column], before[column], column);
+  }
+  assert.equal(pod.requests.length, requests);
+  assert.equal(pod.store.db.prepare("SELECT count(*) n FROM task_events WHERE task_id=? AND kind='outcome'").get(id).n, 1);
+  assert.deepEqual(pod.errors, []);
+});
+
 test('a real pod restart wakes a parked Orchestrator exactly once on its child outcome, in the same execution and conversation', { timeout: 60_000 }, async t => {
   const pod = await createPod(t);
   // The wait extension is installed from the ledger's own transport: no injected transport, no relay.
