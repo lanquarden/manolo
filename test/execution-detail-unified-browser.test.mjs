@@ -20,6 +20,9 @@ import { ContextCutBaseline, ContextCutEntry } from '../src/conversation-context
 import { openTaskStore } from '../src/task-store.mjs';
 import { openTurnStore } from '../src/turn-store.mjs';
 import { Sessions } from '../src/worker.mjs';
+import {
+  cancelBranch, createProvider, newParent, openHarness, publishBranch, quickBranch, revokeBranchTraceAccess,
+} from '../pilots/fork/pilot.mjs';
 
 const workerPath = fileURLToPath(new URL('../src/worker.mjs', import.meta.url));
 const relayPath = fileURLToPath(new URL('../src/relay.mjs', import.meta.url));
@@ -242,6 +245,106 @@ async function readUnifiedDetailSnapshot(run, panelSelector) {
     };
   })()`);
 }
+
+test('Activity opens a granted #102 fork without a Task and drops it on revocation', { timeout: 90_000, skip }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'manolo-104-branches-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const file = join(root, 'harness.sqlite');
+  // No production dispatch: bind the pilot's real Pi origin to the exact session the worker reads.
+  const provider = createProvider();
+  const harness = await openHarness(file, provider.provider);
+  const reader = scopeOf(OWNER);
+  let published;
+  let branch;
+  try {
+    const parent = await newParent(harness);
+    await harness.commit(async tx => {
+      Object.assign(await tx.doc(Sessions, reader, null), { conversationId: parent.id, isRoom: false, workSessions: true });
+    }, BACKGROUND_CONTEXT);
+    provider.answers.set('BRANCH:FIRST', `Private fork answer ${TOKEN}`);
+    ({ branch } = await quickBranch(harness, provider, parent, 'FIRST'));
+    published = await publishBranch(harness, {
+      branchId: branch.branchId, outcomeRevision: 1, summary: `First result ${TOKEN}`, reader,
+    });
+    const second = await quickBranch(harness, provider, parent, 'SECOND');
+    await publishBranch(harness, { branchId: second.branch.branchId, outcomeRevision: 1, summary: 'Second result', reader });
+    await cancelBranch(harness, second.branch.branchId);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+  }
+  let worker = startWorker(t, root);
+  const listening = await worker.waitListening();
+  const relayFor = async owner => {
+    const dataDir = join(root, owner);
+    await mkdir(dataDir);
+    return startRelay(t, { dataDir, workerUrl: listening.url, owners: [owner] });
+  };
+  const relay = await relayFor(OWNER);
+  const other = await relayFor(OTHER);
+  const path = '/api/agent-workspace/v2/branches';
+  const detail = `${path}/${published.traceEntryId}`;
+  assert.deepEqual(await (await fetch(other.base + path, { headers: basicFor(OTHER) })).json(), { branches: [] });
+  assert.equal((await fetch(other.base + detail, { headers: basicFor(OTHER) })).status, 404);
+  for (const suffix of ['?owner=other', '?before=0', '?before=1&before=2', '?before=9007199254740992']) {
+    assert.equal((await fetch(relay.base + path + suffix, { headers: basicFor(OWNER) })).status, 400);
+  }
+  const list = await (await fetch(relay.base + path, { headers: basicFor(OWNER) })).json();
+  assert.deepEqual(list.branches.map(row => row.summary), ['Second result', 'First result [redacted]']);
+  assert.doesNotMatch(JSON.stringify(list), /Private fork answer|entries|forkConversationId/);
+  const { command, run, security } = await workspaceChromium(t);
+  const wait = await createPageWait(run);
+  await command('Network.setExtraHTTPHeaders', { headers: basicFor(OWNER) });
+  const click = async label => {
+    const button = `[...document.querySelectorAll('#activity-panel button')].find(b => b.textContent.trim().startsWith('${label}'))`;
+    await wait(`Boolean(${button})`, `missing ${label}`);
+    await run(`${button}.click()`);
+  };
+  const content = "document.querySelector('#activity-panel')?.innerText";
+  for (const size of [DESKTOP, MOBILE]) {
+    await command('Emulation.setDeviceMetricsOverride', size);
+    await command('Page.navigate', { url: `${relay.base}/?section=activity` });
+    await click('Quick branches');
+    await wait(`${content}?.includes('Second result')`, 'no branch list');
+    assert.doesNotMatch(await run(content), /Private fork answer/);
+    await run(`(() => {
+      const field = document.querySelector('#activity-panel select');
+      field.value = 'published'; field.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await wait(`!${content}.includes('Second result')`, 'status filter');
+    const since = value => run(`(() => {
+      const field = document.querySelector('#activity-panel input[type=date]');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, '${value}');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await since('2999-01-01');
+    await wait(`${content}.includes('No branches match')`, 'time filter');
+    await since('');
+    await click('First result');
+    await wait(`${content}.includes('Private fork answer [redacted]')`, 'exact execution transcript');
+    assert.ok((await run(content)).includes(branch.executionId));
+    assert.doesNotMatch(await run(content), new RegExp(`SECOND|${TOKEN}`));
+    assert.equal(await run("document.querySelector('#activity-panel article').scrollWidth <= document.querySelector('#activity-panel article').clientWidth"), true);
+    if (size === DESKTOP) {
+      await click('Back to branches');
+      await wait(`${content}.includes('First result')`, 'return to filtered page');
+      assert.doesNotMatch(await run(content), /Second result|Private fork answer/);
+      await click('Task activity');
+    }
+  }
+  await worker.stop();
+  const reopened = await openHarness(file, provider.provider);
+  try {
+    await revokeBranchTraceAccess(reopened, branch.branchId);
+  } finally {
+    await reopened.close(BACKGROUND_CONTEXT);
+  }
+  worker = startWorker(t, root, { port: listening.port });
+  await worker.waitListening();
+  await click('Refresh');
+  await wait(`${content}.includes('access was withdrawn')`, 'revoked trace was not cleared');
+  assert.doesNotMatch(await run(content), /Private fork answer|First result/);
+  assert.deepEqual(security, []);
+});
 
 test(
   'Acceptance #1 & #3: Conversation, Work & Activity resolve identical #104 execution detail across restart, Inbox resume, context cut, and desktop/mobile links',
@@ -771,6 +874,8 @@ test(
       `/api/tasks/${ownerTaskId}?details=1`,
       `/api/tasks/${ownerTaskId}?image=1.0`,
       '/api/agent-workspace/v2/tasks',
+      '/api/agent-workspace/v2/branches',
+      '/api/agent-workspace/v2/branches/1',
       `/api/agent-workspace/v2/tasks/${ownerTaskId}`,
       '/api/sessions',
       '/api/turns',

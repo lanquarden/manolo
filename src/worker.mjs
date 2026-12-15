@@ -60,6 +60,7 @@ import { parsePlanDecision } from './plan-offer-view.mjs';
 import { readDispatchGrant, openBoardDispatch } from './board-dispatch.mjs';
 import { createTaskLoop } from './task-loop.mjs';
 import { clearBoardProjection, openBoardProjection, readBoardConfig } from './board-projection.mjs';
+import { branchActivity } from './branch-trace.mjs';
 import { createOwnerWorkspace, parseTaskListQuery } from './owner-workspace.mjs';
 import { ownerWorkspaceRoute } from './owner-workspace-contract.mjs';
 import { WORKER_EVENTS_PATH, STREAM_HEARTBEAT_MS, STREAM_ROTATE_MS, STREAM_REFUSED_RETRY_AFTER, STREAM_REFUSED_STATUS, mintEpoch } from './workspace-events-contract.mjs';
@@ -494,6 +495,13 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
   }
 
   return {
+    async branches(scope, options) {
+      const session = await harness.snapshot(Sessions, scope, context);
+      // A grant must name this exact owner+agent web scope, never a browser-supplied identity or the pilot's reader.
+      const origin = session?.isRoom === false && session.workSessions === true && session.conversationId
+        ? { id: session.conversationId } : undefined;
+      return branchActivity(harness, origin, scope, redact, options);
+    },
     async settings(sessionId) {
       const { selection, profiles } = await conversationSelection();
       const session = await harness.snapshot(Sessions, sessionId, context);
@@ -580,8 +588,7 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
       if (!turn) throw new RequestError(404, 'turn not found');
       return status(id, turn);
     },
-    // The turn's own prompt evidence, projected for the authorized owner detail (#104): a quick branch has an execution
-    // without a Task, so this is where its composition and attempt facts are read. It is scoped to the turn's own placed
+    // The turn's own prompt evidence, not the evidence of a fork. It is scoped to the turn's own placed
     // submission - another turn of the same session, a steered input and an earlier run all carry a different one and are
     // not shown - and every failure is an explicit reading rather than an empty list.
     async promptEvidence(id, { terminal = false } = {}) {
@@ -1016,6 +1023,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
   // authentication and the browser-owner check - and makes one call for the rest: route, method, parsed query, asserted
   // owner. The session key is the store's own derivation, so the scope here is the scope every other owner route uses.
   const ownerWorkspaceApi = createOwnerWorkspace({
+    branches: turns.branches,
     ledger, inbox, agentId, sessionKey: ({ owner, agent }) => store.sessionKey({ owner, agent }), activeOwners: owners,
   });
   // The delegated API refuses a bad filter the way the stores do (`statusCode` + message). That is the caller's answer, not
@@ -1505,7 +1513,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         const owner = ownerOf(req, { code: 'membership_revoked' });
         if (!isBrowserOwner(owner)) throw new RequestError(403, 'forbidden');
         const query = new URLSearchParams(new URL(req.url, 'http://local.invalid').search);
-        const answer = delegatedAnswer(() => ownerWorkspaceApi.read({
+        const answer = await delegatedAnswer(() => ownerWorkspaceApi.read({
           route: ownerWorkspace.route, params: ownerWorkspace, method: req.method, query, owner,
         }));
         for (const [name, value] of Object.entries(answer.headers ?? {})) res.setHeader(name, value);

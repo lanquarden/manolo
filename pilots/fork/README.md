@@ -11,8 +11,8 @@ is admitted through the real [#99](https://github.com/lanquarden/manolo/issues/9
 worker's slots before the submit and returning it only on Pi's confirmed terminal evidence; and the trace a finished
 branch publishes is opened from the Conversation through the real transcript reader with the process's redactor,
 resolved from the durable association and Pi's own fork record rather than from the pointer. It is **not** the running
-system. Nothing here is wired into a worker, relay, workspace route, deployment chart or the root package, and production
-still has no branch execution to charge.
+system. Production still has no branch execution to charge. The [Activity reader](../../docs/workspace.md#inspect-quick-branches)
+shares the [trace resolver](../../src/branch-trace.mjs) with the pilot, not its producers.
 
 The pilot reuses existing mechanisms instead of proposing a new execution table:
 
@@ -38,8 +38,8 @@ node pilots/fork/pilot.mjs --json   # one JSON summary
 node pilots/fork/pilot.mjs --keep   # leave the temporary SQLite directories for inspection
 ```
 
-The run is opt-in. `npm run check` does not invoke it, and it adds no `test/*.test.mjs`, dependency, script or discovery
-change to the root suite. The models are `@earendil-works/pi-ai` faux models; the forks, documents, submissions,
+The scenario suite is opt-in. The [Activity test](../../test/branch-activity.test.mjs) imports the fork and
+publication helpers without starting that suite. The models are `@earendil-works/pi-ai` faux models; the forks, documents, submissions,
 transcripts, SQLite reopen and the Task ledger (`openTaskStore`) are real.
 
 ## What the run proves
@@ -283,10 +283,8 @@ nothing checks its length beyond the entry itself.
 These are deliberate. The pilot is evidence for the measured halves of the four acceptance criteria it names, and a
 proposal for nothing.
 
-- **The trace access grant is a pilot invention.** `manolo.branch-trace-access`, the reader identity and the revocation
-  are here only to show what an open has to check and re-check; nothing in production records them, and no route or tool
-  consults them. Where a real grant lives, who may revoke it and what an owner sees after revocation are open decisions
-  for the shipped surface.
+- **Grant creation and revocation are pilot-only.** The workspace reader requires `manolo.branch-trace-access`
+  to name the owner's exact web session scope, not the pilot's placeholder reader. Only tests arrange this binding.
 - **A quick branch is not a Task.** No Task, plan (#95), Inbox decision (#92), Steer, Board projection or shared
   schedule is filed. Cancelling an already-filed obligation is therefore not implemented and remains a separate
   contract from aborting a fork.
@@ -311,17 +309,14 @@ proposal for nothing.
   beside `task_ledger` (unit-tested in `test/branch-reservations.test.mjs`): one durable row per branch execution and
   exact Pi request identity, counted in the same total and per-profile reads as a Task's slot, bound to the admitted
   submission, and released only by Pi's confirmed terminal evidence or a definite non-admission. This pilot is its only
-  caller. Production has no branch execution, no fork route and no worker dispatch that reserves one, so a production
+  caller. Production has no branch execution, no fork creation route and no worker dispatch that reserves one, so a production
   branch is not charged because it does not exist - not because the store cannot. Interactive capacity is still merely
   ungoverned rather than reserved, and nothing here turns a branch into a Task or adds a second scheduler.
 - **Interactive capacity is not reserved either.** The main-line turn completing beside a full ledger shows that the
   ledger's bound does not govern interactive work, not that a reservation exists for it.
-- **Acceptance 4 is the trace open, not workspace navigation.** The pointer resolves from an already-authorized
-  Conversation, through the real transcript reader, and delivers a redacted, bounded render. Opening it *in the web
-  workspace* - a Tasks or Chat view, a Board link, a route, a freshness event, or a URL that carries the entry ID - is
-  [#104](https://github.com/lanquarden/manolo/issues/104) and is not implemented here. The open takes a Conversation
-  handle the host already authorized; there is no route, no public path and nothing that would read a reader identity
-  or a branch ID out of a link, so this is evidence about resolution and refusal, not about an authenticated surface.
+- **Acceptance 4 is the trace open.** The separate [workspace test](../../test/execution-detail-unified-browser.test.mjs)
+  exercises #104 navigation from Activity on a seeded private session. There is no production dispatch, Chat
+  publication UI, Board link or branch freshness event.
 - **Timings are process-local.** They are wall-clock observations of faux-model work, not provider or workspace latency,
   and a restart is a close/reopen of SQLite, not a pod restart under a scheduler.
 - **The document key is borrowed.** Production `manolo.task-execution` records are keyed by Task ID. This pilot keys a

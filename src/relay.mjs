@@ -1768,6 +1768,8 @@ async function agentWorkspace(req, res, path, search, owner) {
   // The worker's answer is a single JSON object and nothing else. A list, a string, a null or a number is a contract this
   // relay does not have with that worker, so it is a 503 rather than a body the workspace would be the first to interpret.
   if (!isObject(payload)) throw fail(503);
+  // A slow worker can outlive the session that requested a private trace.
+  if (ownerAuth(req)?.name !== owner.name) throw fail(401);
   return respond(res, 200, payload);
 }
 

@@ -63,6 +63,10 @@ function pod({ owner, counts = COUNTS_BODY, tasks = TASKS_BODY }) {
       authorization: req.headers.authorization,
       headers: req.headers,
     });
+    if (state.delay) {
+      state.started.resolve();
+      return state.delay.then(() => send({ branch: WORKER_MARKER }));
+    }
     if (state.mode === 'unauthorised') return send({ error: 'unauthorised' }, 401);
     if (state.mode === 'forbidden') return send({ error: 'forbidden' }, 403);
     if (state.mode === 'missing') return send({ error: 'not_found' }, 404);
@@ -156,6 +160,29 @@ async function read(base, path, { auth = OWNER, method = 'GET', headers = {} } =
 }
 
 const jsonObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+test('logging out during a delegated branch read withholds the private transcript', { timeout: 15_000 }, async t => {
+  const primary = await startPod(t, { owner: 'owner' });
+  const secondary = await startPod(t, { owner: 'other' });
+  const { base } = await startRelay(t, { primary, secondary });
+  const login = await fetch(base + '/login', {
+    method: 'POST', redirect: 'manual', body: new URLSearchParams({ username: 'owner', password: PASSWORD }),
+  });
+  assert.equal(login.status, 303);
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const gate = Promise.withResolvers();
+  primary.state.started = Promise.withResolvers();
+  primary.state.delay = gate.promise;
+  const pending = fetch(base + '/api/agent-workspace/v2/branches/5', { headers: { cookie } });
+  try {
+    await primary.state.started.promise;
+    const logout = await fetch(base + '/logout', { method: 'POST', headers: { cookie, 'x-manolo-request': '1' } });
+    assert.equal(logout.status, 200);
+  } finally { gate.resolve(); }
+  const answer = await pending;
+  assert.equal(answer.status, 401);
+  assert.ok(!(await answer.text()).includes(WORKER_MARKER));
+});
 
 test('a delegated read reaches the owner’s worker as the relay, answers its object, and leaves the legacy routes alone', {
   timeout: 60_000,

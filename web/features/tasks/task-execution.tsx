@@ -36,6 +36,7 @@ import {
   taskExecutionImagePath,
   taskMetrics,
   type TaskDetail,
+  type TaskExecutionEntry,
   type TaskExecutionResult,
   type TranscriptEntry,
 } from "@/features/tasks/model";
@@ -266,26 +267,7 @@ export function TaskExecution({
         {/* Live activity first: the current round is what is happening now, in the same line the Chat transcript draws. */}
         {activity ? <ActivityLine activity={activity} /> : null}
         {transcript && transcript.entries.length > 0 ? (
-          <ol aria-label="Detailed execution transcript" className="flex min-w-0 flex-col gap-2 text-sm">
-            {transcript.entries.map((entry, index) => (
-              <li className="flex min-w-0 flex-col gap-1" key={entry.entryId ?? `row-${index}`}>
-                <strong className="text-xs text-muted-foreground">
-                  {entry.role === "assistant" ? "Manolo" : entry.role === "event" ? "Execution event" : "Task"}
-                </strong>
-                <ToolActivity
-                  // The current round is already shown as live activity above, so only its pending calls are withheld here.
-                  // An entry that also holds committed results keeps them: a mixed row is not a pending one.
-                  renderImages={(tool) => tool.images.map((image, imageIndex) => {
-                    const src = taskExecutionImagePath(task.id, image);
-                    return src ? <ExecutionImage key={`${src}-${imageIndex}`} src={src} /> : null;
-                  })}
-                  tools={entry === liveEntry ? entry.tools.filter((tool) => tool.status !== "pending") : entry.tools}
-                />
-                {entry.text ? <p className="whitespace-pre-wrap wrap-anywhere">{entry.text}</p> : null}
-                {entry.step ? <p className="text-xs text-muted-foreground">{stepText(entry.step)}</p> : null}
-              </li>
-            ))}
-          </ol>
+          <ExecutionTranscript entries={transcript.entries} liveEntry={liveEntry} taskId={task.id} />
         ) : showShort ? (
           <ol aria-label="Task transcript" className="flex min-w-0 flex-col gap-1.5 text-sm">
             {shortTranscript.map((entry, index) => (
@@ -299,6 +281,36 @@ export function TaskExecution({
         {transcript ? <ExecutionEvidenceView evidence={transcript.evidence} /> : null}
       </div>
     </details>
+  );
+}
+
+// Forks have no Task identity and therefore no authorized Task image route.
+export function ExecutionTranscript({ entries, liveEntry, taskId }: {
+  entries: TaskExecutionEntry[];
+  liveEntry?: TaskExecutionEntry;
+  taskId?: string;
+}) {
+  return (
+    <ol aria-label="Detailed execution transcript" className="flex min-w-0 flex-col gap-2 text-sm">
+      {entries.map((entry, index) => (
+        <li className="flex min-w-0 flex-col gap-1" key={entry.entryId ?? `row-${index}`}>
+          <strong className="text-xs text-muted-foreground">
+            {entry.role === "assistant" ? "Manolo" : entry.role === "event" ? "Execution event" : taskId ? "Task" : "User"}
+          </strong>
+          <ToolActivity
+            // The current round is already shown as live activity above, so only its pending calls are withheld here.
+            // An entry that also holds committed results keeps them: a mixed row is not a pending one.
+            renderImages={taskId ? (tool) => tool.images.map((image, imageIndex) => {
+              const src = taskExecutionImagePath(taskId, image);
+              return src ? <ExecutionImage key={`${src}-${imageIndex}`} src={src} /> : null;
+            }) : undefined}
+            tools={entry === liveEntry ? entry.tools.filter((tool) => tool.status !== "pending") : entry.tools}
+          />
+          {entry.text ? <p className="whitespace-pre-wrap wrap-anywhere">{entry.text}</p> : null}
+          {entry.step ? <p className="text-xs text-muted-foreground">{stepText(entry.step)}</p> : null}
+        </li>
+      ))}
+    </ol>
   );
 }
 

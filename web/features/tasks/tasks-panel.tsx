@@ -32,6 +32,7 @@ import { RefreshCwIcon } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
+import { BranchActivity } from "@/features/tasks/branch-activity";
 import { TaskDetailView, type TaskReadFailure } from "@/features/tasks/task-detail";
 import { TaskRow } from "@/features/tasks/task-row";
 import { requestTaskList } from "@/features/tasks/task-list";
@@ -168,6 +169,7 @@ export function TasksPanel({
   const [appliedHistoryText, setAppliedHistoryText] = useState("");
   // The Activity feed's filters. They are its own, and they narrow the loaded rows only: the feed's list query stays the
   // plain History page both views share, so changing one of these issues no read at all.
+  const [branchScope, setBranchScope] = useState(false);
   const [activityStatus, setActivityStatus] = useState<ActivityStatus>("all");
   const [activityBlueprint, setActivityBlueprint] = useState("");
   const [activityText, setActivityText] = useState("");
@@ -1159,6 +1161,16 @@ export function TasksPanel({
   const scopeBlueprints = scope === "active" ? activeBlueprint : historyBlueprint;
   const scopeText = scope === "active" ? activeText : historyText;
 
+  // Forks have their own bounded, on-demand read, not another Task query. Never keep a private snapshot
+  // mounted behind a hidden tab or let it cover a Task link.
+  if (branchScope) {
+    if (mode !== "activity" || selectedId !== undefined || ended || listErrorKind === "forbidden") {
+      setBranchScope(false);
+    } else {
+      return shown ? <BranchActivity onBack={() => setBranchScope(false)} /> : null;
+    }
+  }
+
   return (
     <section className="flex h-full min-h-0 flex-col gap-3">
       <header className="flex flex-wrap items-start justify-between gap-2">
@@ -1170,6 +1182,11 @@ export function TasksPanel({
               : "Follow active work and find finished tasks."}
           </p>
         </div>
+        {mode === "activity" && !selectedId && !ended && listErrorKind !== "forbidden" ? (
+          <Button variant="outline" size="sm" type="button" onClick={() => setBranchScope(true)}>
+            Quick branches
+          </Button>
+        ) : null}
         <Button
           aria-label={mode === "activity" ? "Refresh task activity" : "Refresh tasks"}
           className="max-[47rem]:h-[44px]"
@@ -1373,11 +1390,6 @@ export function TasksPanel({
                 <h2 className="text-sm font-semibold">Task activity</h2>
                 <span className="text-xs text-muted-foreground">Newest update first</span>
               </div>
-              {/* What this feed cannot show is stated, not implied: quick branches are executions the session store keeps
-                  without a timestamp this ledger can order them by, so they are opened where they were started. */}
-              <p className="text-xs text-muted-foreground" data-activity-branches="absent">
-                Only Tasks appear here. A quick branch without a Task opens from the Chat turn that started it.
-              </p>
               {resultsLoaded && activityRows.length === 0 ? (
                 <p className="text-xs text-muted-foreground">
                   {activityLoaded.length === 0

@@ -42,6 +42,8 @@ export const OWNER_WORKSPACE_PREFIX = '/v2/owner-workspace';
 export const OWNER_WORKSPACE_COUNTS_PATH = `${OWNER_WORKSPACE_PREFIX}/counts`;
 export const OWNER_WORKSPACE_TASKS_PATH = `${OWNER_WORKSPACE_PREFIX}/tasks`;
 export const OWNER_WORKSPACE_TASK_DETAIL_PATH = `${OWNER_WORKSPACE_TASKS_PATH}/{taskId}`;
+const BRANCHES_PATH = `${OWNER_WORKSPACE_PREFIX}/branches`;
+const BRANCH_DETAIL_ROUTE = new RegExp(`^${BRANCHES_PATH}/([1-9][0-9]{0,15})$`);
 const TASK_DETAIL_ROUTE = new RegExp(`^${OWNER_WORKSPACE_TASKS_PATH}/([0-9a-f]{32})$`);
 // Every route is a read. A method other than GET on a known route is a 405 with `allow: GET`; anything else under the
 // prefix, including a body, is not part of the contract and is a 404.
@@ -74,6 +76,7 @@ export const OWNER_WORKSPACE_TASK_STATUSES = Object.freeze(['history', 'done', '
 // rest are the per-field caps the workspace renders.
 export const OWNER_WORKSPACE_LIMITS = Object.freeze({
   tasks: MAX_TASK_LIST,
+  branchEntries: 50,
   blueprints: 32,
   title: MAX_TASK_TITLE,
   input: MAX_TASK_INPUT,
@@ -131,10 +134,15 @@ const CONTRACT = deepFreeze({
   routes: {
     counts: OWNER_WORKSPACE_COUNTS_PATH, tasks: OWNER_WORKSPACE_TASKS_PATH,
     taskDetail: OWNER_WORKSPACE_TASK_DETAIL_PATH,
+    branches: BRANCHES_PATH, branchDetail: `${BRANCHES_PATH}/{entryId}`,
     inboxBody: `${OWNER_WORKSPACE_BODY_PATH}?${OWNER_WORKSPACE_ITEM_PARAM}={itemId}`,
     inboxAsset: `${OWNER_WORKSPACE_ASSET_PATH}?${OWNER_WORKSPACE_ITEM_PARAM}={itemId}`,
   },
-  query: Object.freeze({ [OWNER_WORKSPACE_ITEM_PARAM]: '32-hex Inbox item id' }),
+  query: { [OWNER_WORKSPACE_ITEM_PARAM]: '32-hex Inbox item id', before: 'exclusive positive branch page entry id' },
+  branches: {
+    fields: ['branches', 'before'], row: ['entryId', 'executionId', 'status', 'publishedAt', 'summary'],
+    statuses: ['published', 'cancelled'], detail: ['branch', 'entries', 'truncated'],
+  },
   limits: OWNER_WORKSPACE_LIMITS,
   counts: Object.freeze({ tasks: Object.freeze(['running', 'paused']), inbox: Object.freeze(['questions', 'reports']) }),
   tasks: Object.freeze({
@@ -161,6 +169,9 @@ function deepFreeze(value) {
 export function ownerWorkspaceRoute(path) {
   if (path === OWNER_WORKSPACE_COUNTS_PATH) return { route: 'counts' };
   if (path === OWNER_WORKSPACE_TASKS_PATH) return { route: 'tasks' };
+  if (path === BRANCHES_PATH) return { route: 'branches' };
+  const branch = BRANCH_DETAIL_ROUTE.exec(path);
+  if (branch && Number.isSafeInteger(Number(branch[1]))) return { route: 'branch-detail', entryId: Number(branch[1]) };
   const taskDetail = TASK_DETAIL_ROUTE.exec(path);
   if (taskDetail !== null) return { route: 'task-detail', taskId: taskDetail[1] };
   const body = BODY_ROUTE.exec(path);
