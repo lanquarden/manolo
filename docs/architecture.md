@@ -143,8 +143,10 @@ it at the activity mirror. A reader grant alone enables no execution.
    A granted claim and an immutable approval receipt link one local Task to the original
    Conversation. Wait for room on `capacity`; retry an interrupted `claiming` with the
    same approval and turn. Never file replacement work from an ambiguous response.
-4. The worker [reconciles](../src/board-dispatch.mjs) outside the scheduler. It journals its
-   random claim token before sending, checks the granted expiry, fences new admission on
+4. The worker [reconciles](../src/board-dispatch.mjs) outside the scheduler. It journals the
+   decision and first approval hash before sending, not a claim token. The original worker key
+   re-derives the same token across restart. Drain before changing the signing key. The worker
+   checks the granted expiry, fences new admission on
    uncertainty, and checks Pi's exact submission before renewing or publishing. A Board
    outage does not prove death. A lost claim or explicit denial stops local progression;
    cancellation retains any owed abort. Private questions and holds stay local.
