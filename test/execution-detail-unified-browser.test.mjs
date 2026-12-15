@@ -362,6 +362,12 @@ test(
     assert.equal(fromWork.promptFingerprint, fromConversation.promptFingerprint);
     assert.equal(fromWork.transcriptCount, fromConversation.transcriptCount);
 
+    // Disable scheduling while still parked. The browser can submit a real answer,
+    // but no scheduler tick can consume it before we inspect the stopped worker's ledger.
+    await worker.stop();
+    worker = startWorker(t, workerDir, { blueprintsDir, port: listening.port, taskTickMs: 0 });
+    await worker.waitListening();
+
     // 3. Entry point C: ACTIVITY (?section=activity direct link -> click row).
     await command('Page.navigate', { url: `${relay.base}/?section=activity` });
     await wait(`document.querySelector('#activity-tab')?.getAttribute('aria-selected') === 'true'`, '?section=activity did not select Activity tab');
@@ -390,18 +396,47 @@ test(
     await run(`([...document.querySelectorAll('#activity-panel button[type="submit"]')].find(b => b.textContent?.includes('Submit')))?.click()`);
     await wait(`Boolean(document.querySelector('#activity-panel [data-decision-receipt="true"]'))`, 'Decision receipt did not render after submit');
 
-    // Restart the worker on the same data directory and same port to verify durability across restart + resume.
+    const answered = await readUnifiedDetailSnapshot(run, '#activity-panel');
+    assert.equal(answered.executionId, fromConversation.executionId);
+    assert.match(answered.receiptId, /^[0-9a-f]{32}$/);
+
     await worker.stop();
+    const ledger = new DatabaseSync(join(workerDir, 'harness.sqlite'), { readOnly: true });
+    try {
+      const queued = ledger.prepare(`
+        SELECT t.status, t.execution_kind, t.execution_id, t.resume_item_id, r.receipt_id, r.status AS decision, r.choice_id
+        FROM task_ledger t
+        JOIN task_inbox_items i ON i.task_id = t.id AND i.id = t.resume_item_id
+        JOIN task_inbox_receipts r ON r.receipt_id = i.receipt_id AND r.item_id = i.id
+          AND r.task_id = t.id AND r.execution_id = t.execution_id
+        WHERE t.id = ?
+      `).get(taskId);
+      assert.deepEqual({ ...queued }, {
+        status: 'queued',
+        execution_kind: 'resume',
+        execution_id: answered.executionId,
+        resume_item_id: createdTask.inboxItem.id,
+        receipt_id: answered.receiptId,
+        decision: 'answered',
+        choice_id: 'canary',
+      });
+    } finally {
+      ledger.close();
+    }
+
+    // Only this restart enables scheduling again.
     worker = startWorker(t, workerDir, { blueprintsDir, owners: [OWNER, OTHER], port: listening.port });
     await worker.waitListening();
 
-    // Wait for the resumed Task to settle `done` using the exact same executionId.
-    await until(async () => {
+    const settled = await until(async () => {
       const res = await fetch(`${relay.base}/api/tasks/${taskId}`, { headers: basicFor(OWNER) });
       if (!res.ok) return false;
       const body = await res.json();
-      return body.task?.status === 'done';
+      return body.task?.status === 'done' && body.task;
     }, 'resumed task did not settle done after worker restart');
+    assert.equal(settled.executionId, answered.executionId);
+    assert.equal(settled.activeItem.id, createdTask.inboxItem.id);
+    assert.equal(settled.activeItem.decision.receiptId, answered.receiptId);
 
     // Apply a Conversation context cut (commit durable `pi.system` head entry on the Chat conversation) and restart worker again.
     await worker.stop();
@@ -461,7 +496,7 @@ test(
     await openExecutionAndEvidence(run, wait, '#tasks-panel');
     const postRestartConversation = await readUnifiedDetailSnapshot(run, '#tasks-panel');
     assert.equal(postRestartConversation.executionId, fromConversation.executionId, 'restart+resume must preserve exact executionId');
-    assert.match(postRestartConversation.receiptId, /^[0-9a-f]{32}$/);
+    assert.equal(postRestartConversation.receiptId, answered.receiptId);
     assert.match(postRestartConversation.compositionId, /^[0-9a-f]{64}$/);
 
     // Same from Work after restart + context cut:

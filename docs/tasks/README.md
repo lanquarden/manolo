@@ -218,7 +218,9 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
    queues the **same Task** with `execution_kind='resume'`; an identical retry returns the recorded receipt, a
    conflicting one is refused, and no chat turn is inserted. The scheduler claims it and delivers the response to the
    parked call by execution ID. The run continues in the same child conversation, and an accepted `finish` followed by the
-   end of the run settles the Task.
+   end of the run settles the Task. The [browser restart test](../../test/execution-detail-unified-browser.test.mjs)
+   disables scheduler ticks while the Task is parked, verifies the exact receipt and queued resume on disk after
+   shutdown, then restarts with scheduling enabled and checks the same execution and receipt in all three views.
 6. A resume whose execution this pod no longer records is **not** replaced by a fresh child: the Task ends `failed` with
    a clear reason and the owner's response stays recorded on the item. A delivery that is only ambiguous - a child that
    has not parked yet, a signal whose acknowledgement was lost - is retried under the same execution and item IDs, and the
