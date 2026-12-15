@@ -17,7 +17,7 @@ conversation and is recorded in the worker's SQLite ledger.
 
 - **Tasks** shows active work grouped by state and Blueprint. **History**
   contains terminal Tasks with status, Blueprint, and text filters.
-- **Activity** is the same Tasks surface on its other view: one feed of this
+- **Activity** defaults to the same Tasks surface on its other view: one feed of this
   owner's private Task activity, the loaded Active rows and History pages
   merged into one row per Task and ordered by the ledger's last recorded
   update. Each row states when it last changed, or that no time was recorded.
@@ -34,6 +34,12 @@ conversation and is recorded in the worker's SQLite ledger.
   returns to the feed with its filters, loaded
   pages and keyboard; a reload of a bare `/?task=<taskId>` link opens the same detail on the Tasks
   tab, because the link names the Task and not the tab it was opened from.
+- [**Quick branches**](../workspace.md#inspect-quick-branches) in Activity reads only published #102 traces.
+  The delegated owner API (`GET /api/agent-workspace/v2/branches`, optional exclusive `before` entry ID,
+  and `GET /api/agent-workspace/v2/branches/<traceEntryId>`) derives the private Conversation and grant
+  reader from the owner's web session key, not the URL. The worker checks the host entry, association,
+  placed origin, Pi fork and submission, publication and unrevoked grant before listing a summary or
+  opening the fork. The grant is checked again after rendering. No production dispatch or grant writer ships.
 - Open a Task to see progress, a blocked reason if any, the Inbox item, and
   the outcome. The facts at the top name the Blueprint and its resolved
   revision, the catalog revision a create requested when it recorded one,
@@ -168,6 +174,7 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
 | Piece | Implementation | Test |
 | --- | --- | --- |
 | Task ledger, claim, Inbox items, progress, operation receipts, notice claims | [`src/task-store.mjs`](../../src/task-store.mjs) (the pod's own SQLite database) | [`test/task-flow.test.mjs`](../../test/task-flow.test.mjs), [`test/task-boundaries.test.mjs`](../../test/task-boundaries.test.mjs), [`test/task-capacity.test.mjs`](../../test/task-capacity.test.mjs), [`test/task-capacity-integration.test.mjs`](../../test/task-capacity-integration.test.mjs) |
+| Private Activity: authorized, bounded #102 publication pages and exact fork transcript, read only | [`src/branch-trace.mjs`](../../src/branch-trace.mjs), [`src/owner-workspace.mjs`](../../src/owner-workspace.mjs), [`web/features/tasks/branch-activity.tsx`](../../web/features/tasks/branch-activity.tsx) | [`test/branch-activity.test.mjs`](../../test/branch-activity.test.mjs), [`test/execution-detail-unified-browser.test.mjs`](../../test/execution-detail-unified-browser.test.mjs) |
 | Branch reservations beside the Task ledger: one durable row per branch execution and exact Pi request identity, counted in the same worker and profile bounds, bound to the admitted submission and released only on Pi's confirmed terminal evidence or a definite non-admission | [`src/task-store.mjs`](../../src/task-store.mjs) | [`test/branch-reservations.test.mjs`](../../test/branch-reservations.test.mjs) |
 | Orchestrator tools `create_task`, `list_tasks`, `get_task`, `cancel_task`, `steer_task` | [`src/task-tools.mjs`](../../src/task-tools.mjs#L66) | [`test/task-cancel-tool.test.mjs`](../../test/task-cancel-tool.test.mjs), [`test/steer-authority.test.mjs`](../../test/steer-authority.test.mjs), [`test/task-steer-pod.test.mjs`](../../test/task-steer-pod.test.mjs) |
 | Durable steer queue: `task_steers`, its boundaries, dedupe and supersede | [`src/task-store.mjs`](../../src/task-store.mjs), [`src/task-steer.mjs`](../../src/task-steer.mjs) | [`test/task-steer-store.test.mjs`](../../test/task-steer-store.test.mjs), [`test/task-steer-live.test.mjs`](../../test/task-steer-live.test.mjs) |

@@ -228,6 +228,13 @@ export const CLASSIFIED = {
     rationale: 'A parent may have at most the bound\'s children queued or running at once. The count is read and the child written inside one immediate transaction, so two creates in the same turn cannot both pass it. It bounds the worker\'s own concurrent child executions, which is capacity rather than authorisation; waiting children are excluded because a child parked on a person\'s answer consumes no run.',
     wayOut: 'create_task refuses with code fan_out_cap and the two legal moves: wait for one to finish with wait_for_children, or do that work in this Task yourself. A caller that needs a different number passes maxActiveChildren once at the openTaskStore boundary; a worker-wide change is the capacity decision tracked by #99, not a per-call retry.',
   },
+  'src/owner-workspace-contract.mjs::OWNER_WORKSPACE_LIMITS.branchEntries': {
+    class: 'physical-resource',
+    kind: 'projection-budget',
+    owner: 'Owner workspace contract (quick branch Activity)',
+    rationale: 'Bound one page of Chat entries examined for branch pointers, even if none are authorized, and the number of fork entries read for a private trace.',
+    wayOut: 'Follow the exclusive before cursor to older publications. A truncated trace is marked; increasing the cap also needs a check against the relay response budget.',
+  },
   'src/owner-workspace-contract.mjs::OWNER_WORKSPACE_LIMITS.slots': {
     class: 'physical-resource',
     kind: 'projection-budget',

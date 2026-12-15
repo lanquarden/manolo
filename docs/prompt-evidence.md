@@ -253,6 +253,6 @@ When an operator has recorded reviewed evaluation summaries (`eval-evidence.json
   epoch-millisecond `at`, and bounded control/bidi-free strings for `baseline`, `detail`, and (for `behavioral` only)
   `model`. Raw prompts, assistant answers, and recordings never enter the store or the wire view.
 
-Quick branches are not claimed here: [#102](https://github.com/lanquarden/manolo/issues/102) has not shipped, so a
-Conversation turn is a turn and not a fork with an execution of its own. When it lands, a branch's execution document
-names its own submission and reuses this document unchanged.
+The [quick branch reader](workspace.md#inspect-quick-branches) shows published fork transcripts, not prompt
+evidence. Production branch dispatch is not shipped. The originating turn's evidence belongs to that turn,
+not to the fork.

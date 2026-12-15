@@ -665,7 +665,7 @@ export type TaskExecutionTool = {
   refusal?: RefusalFacts;
 };
 
-type TaskExecutionEntry = {
+export type TaskExecutionEntry = {
   entryId?: number;
   role: TranscriptEntry["role"] | "event";
   text: string;

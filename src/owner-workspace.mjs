@@ -1,6 +1,6 @@
 /**
  * The delegated owner-workspace API: the worker's answer to `/v2/owner-workspace/...` - the sidebar counts, the Task
- * list, one Inbox item's Markdown body and one picture that body names.
+ * list, private branch pages and traces, one Inbox item's Markdown body and one picture that body names.
  *
  * This module is the *producer* half of `src/owner-workspace-contract.mjs`. It owns everything a delegated UI API needs
  * the pod to own - parsing the query, reading this owner's own state, and projecting it into the browser's shape and
@@ -9,7 +9,7 @@
  * The worker keeps a deliberately tiny adapter for it: bearer authentication and the browser-owner check live in
  * `src/worker.mjs` (they are its principal model, not this API's), and everything after that is one call -
  *
- *     ownerWorkspace.read({ route, params, method, query, owner })  ->  { status, body, headers? }
+ *     await ownerWorkspace.read({ route, params, method, query, owner })  ->  { status, body, headers? }
  *
  * or a `{ statusCode }` error the adapter maps to the worker's own error body. That interface is the stable part: the
  * internals below may change in place, the adapter should not have to.
@@ -213,7 +213,7 @@ export function taskDetailRow(row) {
  * that make a scope: this worker's agent id and the store's own session-key derivation. It reads nothing else and holds
  * nothing: every call is scoped by the owner the caller asserted.
  */
-export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey, activeOwners }) {
+export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey, activeOwners, branches }) {
   const scopeOf = owner => sessionKey({ owner, agent: agentId });
 
   // The sidebar's counts: one aggregate over this owner's scope for each store this pod owns, so a count is a total for
@@ -302,6 +302,14 @@ export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey, activ
     read({ route, params = {}, method, query, owner }) {
       if (method !== OWNER_WORKSPACE_METHOD) {
         return { status: 405, headers: { allow: OWNER_WORKSPACE_METHOD }, body: { error: 'method not allowed' } };
+      }
+      if (route === 'branches' || route === 'branch-detail') {
+        const before = query?.get('before') ?? undefined;
+        if (query?.size && (route !== 'branches' || query.size !== 1 || !/^[1-9][0-9]{0,15}$/.test(before) ||
+            !Number.isSafeInteger(Number(before)))) throw statusError(400, 'invalid branch page');
+        return branches(scopeOf(owner), {
+          entryId: params.entryId, before: before === undefined ? undefined : Number(before),
+        }).then(body => body ? { status: 200, body } : { status: 404, body: { error: 'trace unavailable' } });
       }
       if (route === 'counts') return { status: 200, body: counts(owner) };
       if (route === 'tasks') return { status: 200, body: tasks(owner, query) };

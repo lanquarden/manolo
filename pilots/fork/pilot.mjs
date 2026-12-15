@@ -52,6 +52,7 @@ import {
 } from '@earendil-works/pi-durable'
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node'
 import { PLAN_VERSION, REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED, evaluateOutcomeConditions } from '../../src/plan-declaration.mjs'
+import { BranchTrace, BranchTraceAccess, TaskExecution, openBranchTrace as readTrace, TRACE_PAGE, tracePage } from '../../src/branch-trace.mjs'
 import { openTaskStore } from '../../src/task-store.mjs'
 import { conversationTranscript } from '../../src/tool-transcript.mjs'
 import { runHangRecoveryScenarios } from './hang-recovery.mjs'
@@ -66,21 +67,6 @@ const PARENT_RULES = 'PARENT-RULES-MARKER: answer routine requests in the main C
 const BRANCH_RULES = 'BRANCH-RULES-MARKER: this is a bounded quick branch with no inherited tools, memory or approval.'
 const WAIT_MS = 10_000
 
-// The pod's existing execution document family. The branch association is one record in this family, not a new
-// execution table; a TaskExecution key is the Task ID in production and the branch ID here.
-const TaskExecution = defineDocFamily({
-  kind: 'manolo.task-execution',
-  scope: 'session',
-  version: 1,
-  family: true,
-  initial: () => ({}),
-  checkpointWhen: () => true,
-})
-
-// A host-recorded trace link, appended to the originating Conversation. It carries no model message, so it is
-// bookkeeping and never a branch instruction.
-const BranchTrace = defineEntry('manolo.branch-trace')
-
 // The second acceptance criterion's durable dedupe record. One document per qualified work plus outcome revision;
 // the document stores the exception entry the first delivery committed, so a replay returns it instead of appending.
 const PlanExceptionDelivery = defineDocFamily({
@@ -94,18 +80,6 @@ const PlanExceptionDelivery = defineDocFamily({
 
 // A scoped exception routed to the originating Conversation. Host-recorded, no model message, and report-only.
 const PlanException = defineEntry('manolo.plan-exception')
-
-// The fourth acceptance's access grant, one per branch. A trace entry is a pointer, not a credential: it names no reader
-// and grants nothing, so who may open the branch is a separate host decision, committed with the publication and re-read
-// on every open. Revoking it is a second host decision that takes effect on the next read.
-const BranchTraceAccess = defineDocFamily({
-  kind: 'manolo.branch-trace-access',
-  scope: 'session',
-  version: 1,
-  family: true,
-  initial: () => ({}),
-  checkpointWhen: () => true,
-})
 
 // Prototype identity of the reader the host authorized. It is never read from an entry or a link.
 const PILOT_READER = 'pilot:owner'
@@ -569,15 +543,6 @@ function pilotRedact(text) {
   return raw.split(TRACE_SECRET).join('[redacted]').split(escaped).join('[redacted]')
 }
 
-// The branch page a renderer reads, exactly the way the Task detail reads one (`src/task-tools.mjs`): the newest committed
-// entries in descending order, with Pi's own `next` cursor as the truncation flag. `conversationTranscript()` bounds that
-// page again on every read, so a long branch is only ever partly visible and says so.
-const TRACE_PAGE = 50
-
-function tracePage(conversation) {
-  return conversation.entries({ order: 'descending' }, TRACE_PAGE, undefined, context)
-}
-
 // A revocation is one host decision, durable in the same record the open path reads. It changes nothing about the branch,
 // its trace entry or the origin Conversation: only who may open it.
 async function revokeBranchTraceAccess(harness, branchId) {
@@ -590,78 +555,8 @@ async function revokeBranchTraceAccess(harness, branchId) {
   }, context)
 }
 
-// Resolve one host-recorded trace entry to the exact branch it names, from a Conversation the host has already authorized.
-//
-// Nothing the entry (or a link built from it) says is taken as authority. The origin is the handle's own ID, the reader is
-// the host's, and every other identity is re-read from the durable association and required to agree with the entry *and*
-// with Pi's own fork record: the allocation document, the publication, the fork point and the execution. A wrong
-// Conversation, a copied entry, an entry naming something else, a branch with no committed outcome and a reader who is not
-// the granted one are all refusals that return no identity and no text.
-async function resolveBranchTrace(harness, origin, { entryId, reader }) {
-  return harness.commit(async tx => {
-    if (entryId === undefined || entryId === null) return { opened: false, reason: 'no_trace_entry' }
-    const entry = await tx.entry(BranchTrace, entryId)
-    // The entry has to be committed *in this authorized Conversation*. An ID alone is not a place.
-    if (!entry || entry.conversationId !== origin.id) return { opened: false, reason: 'no_trace_entry' }
-    const data = entry.data ?? {}
-    if (typeof data.branchId !== 'string' || typeof data.executionId !== 'string') {
-      return { opened: false, reason: 'no_association' }
-    }
-    const record = await tx.doc(TaskExecution, data.branchId, null)
-    if (record.branchId === undefined) return { opened: false, reason: 'no_association' }
-    const originEntry = record.origin?.entryId
-    if (record.executionId !== data.executionId ||
-      record.forkConversationId !== data.traceConversationId ||
-      record.origin?.conversationId !== origin.id ||
-      record.origin?.turnRequestId !== data.originTurnId ||
-      originEntry !== data.originEntryId ||
-      record.forkEntryId !== originEntry) return { opened: false, reason: 'association_mismatch' }
-    // Pi's own fork record, not the document's claim: this branch really is a fork of this Conversation at this entry.
-    const fork = await tx.conversation(record.forkConversationId)
-    if (fork?.parent?.conversationId !== origin.id || fork.parent.at !== originEntry) {
-      return { opened: false, reason: 'fork_mismatch' }
-    }
-    const publication = record.publication
-    if (publication === undefined) return { opened: false, reason: 'uncommitted_outcome' }
-    if (publication.traceEntryId !== entry.id ||
-      publication.traceConversationId !== record.forkConversationId ||
-      String(publication.outcomeRevision) !== String(data.outcomeRevision)) {
-      return { opened: false, reason: 'publication_mismatch' }
-    }
-    const access = await tx.doc(BranchTraceAccess, record.branchId, null)
-    if (typeof access.reader !== 'string' || access.reader.trim().length === 0 ||
-      typeof reader !== 'string' || reader.trim().length === 0 ||
-      access.branchId === undefined || access.revokedAt !== undefined ||
-      access.originConversationId !== origin.id || access.reader !== reader) {
-      return { opened: false, reason: 'access_denied' }
-    }
-    return {
-      opened: true,
-      branchId: record.branchId,
-      executionId: record.executionId,
-      forkConversationId: record.forkConversationId,
-      forkParent: fork.parent,
-      originEntryId: originEntry,
-      turnRequestId: record.origin.turnRequestId,
-      outcomeRevision: String(publication.outcomeRevision),
-      summary: publication.summary,
-    }
-  }, context)
-}
-
-// Open the trace: resolve, render the branch through the real `src/tool-transcript.mjs` reader with the process's redactor,
-// then re-read the authorization so a revocation committed while the render was in flight discards it. A refusal never
-// reads the branch at all, so a wrong Conversation, a forged pointer or an ungranted reader cannot receive a single row.
-async function openBranchTrace(harness, origin, { entryId, reader, redact = pilotRedact, beforeRender }) {
-  const resolved = await resolveBranchTrace(harness, origin, { entryId, reader })
-  if (!resolved.opened) return resolved
-  if (beforeRender) await beforeRender()
-  const conversation = await harness.conversation(resolved.forkConversationId, context)
-  if (!conversation) return { opened: false, reason: 'fork_unavailable' }
-  const rendered = conversationTranscript(await tracePage(conversation), redact)
-  const confirmed = await resolveBranchTrace(harness, origin, { entryId, reader })
-  if (!confirmed.opened) return { opened: false, reason: 'access_changed' }
-  return { ...resolved, rendered }
+function openBranchTrace(harness, origin, options) {
+  return readTrace(harness, origin, { redact: pilotRedact, ...options })
 }
 
 // Qualified work is what an exception is about. Board, plan instance and step are the explicit work identity, and the
@@ -1912,73 +1807,78 @@ async function capacityScenario() {
   }
 }
 
-await scenario('queued origin, two concurrent branches, isolated cancellation', concurrentScenario)
-await scenario('restart and idempotent publication', restartAndPublicationScenario)
-await scenario('cancellation racing publication', cancellationRaceScenario)
-await scenario('routine and rejected outcome gates with one durable scoped exception', outcomeGateScenario)
-await scenario('handoff receipt timed apart from branch work', handoffReceiptScenario)
-await scenario('trace opened from the Conversation through the real transcript reader', traceNavigationScenario)
-await scenario('fork branch beside the real #99 capacity policy', capacityScenario)
-await runHangRecoveryScenarios({
-  check,
-  scenario,
-  scratchDir,
-  deferred,
-  until,
-  createProvider,
-  openHarness,
-  newParent,
-  createBranch,
-  submitReservedBranch,
-  terminalEvidence,
-  openBranchTrace,
-  readTranscript,
-  committedEntries,
-  submissionStatus,
-  waitSubmission,
-  entryText,
-  pilotRedact,
-  sha,
-  TaskExecution,
-  BranchTrace,
-  BranchTraceAccess,
-  PARENT_RULES,
-  parentTool,
-  PILOT_READER,
-  OTHER_READER,
-  TRACE_SECRET,
-})
+// The workspace integration test seeds real published forks, without running the scenario suite on import.
+export { createProvider, openHarness, newParent, quickBranch, publishBranch, cancelBranch, revokeBranchTraceAccess }
 
-if (!keep) {
-  await Promise.all(scratch.map(dir => rm(dir, { recursive: true, force: true })))
-}
+if (import.meta.main) {
+  await scenario('queued origin, two concurrent branches, isolated cancellation', concurrentScenario)
+  await scenario('restart and idempotent publication', restartAndPublicationScenario)
+  await scenario('cancellation racing publication', cancellationRaceScenario)
+  await scenario('routine and rejected outcome gates with one durable scoped exception', outcomeGateScenario)
+  await scenario('handoff receipt timed apart from branch work', handoffReceiptScenario)
+  await scenario('trace opened from the Conversation through the real transcript reader', traceNavigationScenario)
+  await scenario('fork branch beside the real #99 capacity policy', capacityScenario)
+  await runHangRecoveryScenarios({
+    check,
+    scenario,
+    scratchDir,
+    deferred,
+    until,
+    createProvider,
+    openHarness,
+    newParent,
+    createBranch,
+    submitReservedBranch,
+    terminalEvidence,
+    openBranchTrace,
+    readTranscript,
+    committedEntries,
+    submissionStatus,
+    waitSubmission,
+    entryText,
+    pilotRedact,
+    sha,
+    TaskExecution,
+    BranchTrace,
+    BranchTraceAccess,
+    PARENT_RULES,
+    parentTool,
+    PILOT_READER,
+    OTHER_READER,
+    TRACE_SECRET,
+  })
 
-const failed = results.filter(result => !result.ok)
-const summary = {
-  checks: results.length,
-  passed: results.length - failed.length,
-  failed: failed.length,
-  modelCalls: metrics.modelCalls,
-  branchHandoffMs: metrics.branchHandoffMs,
-  handoffReceiptMs: metrics.handoffReceiptMs,
-  branchWorkMs: metrics.branchWorkMs,
-  capacity: metrics.capacity,
-  ...(keep && { kept: scratch }),
-  ...(failed.length > 0 && { failures: failed }),
-}
-
-if (asJson) {
-  process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`)
-} else {
-  for (const result of results) {
-    process.stdout.write(`${result.ok ? 'PASS' : 'FAIL'} [${result.scope}] ${result.name}${result.detail ? ` - ${result.detail}` : ''}\n`)
+  if (!keep) {
+    await Promise.all(scratch.map(dir => rm(dir, { recursive: true, force: true })))
   }
-  process.stdout.write(`\n${summary.passed}/${summary.checks} checks passed, ${summary.failed} failed; ` +
-    `${summary.modelCalls} model calls; branch handoff ${JSON.stringify(summary.branchHandoffMs)} ms; ` +
-    `receipt ${JSON.stringify(summary.handoffReceiptMs)} ms; ` +
-    `branch work ${JSON.stringify(summary.branchWorkMs)} ms; ` +
-    `#99 capacity ${JSON.stringify(summary.capacity)}\n`)
-  if (keep) process.stdout.write(`Kept temporary state: ${scratch.join(', ')}\n`)
-}
 
-if (failed.length > 0) process.exitCode = 1
+  const failed = results.filter(result => !result.ok)
+  const summary = {
+    checks: results.length,
+    passed: results.length - failed.length,
+    failed: failed.length,
+    modelCalls: metrics.modelCalls,
+    branchHandoffMs: metrics.branchHandoffMs,
+    handoffReceiptMs: metrics.handoffReceiptMs,
+    branchWorkMs: metrics.branchWorkMs,
+    capacity: metrics.capacity,
+    ...(keep && { kept: scratch }),
+    ...(failed.length > 0 && { failures: failed }),
+  }
+
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`)
+  } else {
+    for (const result of results) {
+      process.stdout.write(`${result.ok ? 'PASS' : 'FAIL'} [${result.scope}] ${result.name}${result.detail ? ` - ${result.detail}` : ''}\n`)
+    }
+    process.stdout.write(`\n${summary.passed}/${summary.checks} checks passed, ${summary.failed} failed; ` +
+      `${summary.modelCalls} model calls; branch handoff ${JSON.stringify(summary.branchHandoffMs)} ms; ` +
+      `receipt ${JSON.stringify(summary.handoffReceiptMs)} ms; ` +
+      `branch work ${JSON.stringify(summary.branchWorkMs)} ms; ` +
+      `#99 capacity ${JSON.stringify(summary.capacity)}\n`)
+    if (keep) process.stdout.write(`Kept temporary state: ${scratch.join(', ')}\n`)
+  }
+
+  if (failed.length > 0) process.exitCode = 1
+}

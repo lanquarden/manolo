@@ -67,6 +67,25 @@ resending your answer. A recorded decision has no action buttons. If the executi
 ask for a new offer. An unavailable offer may belong to another turn or account, or private plans may
 be disabled. Hiding the page clears the review; returning reads it again.
 
+## Inspect quick branches
+
+In **Activity**, choose **Quick branches** for traces published to your private Web Chat without a Task.
+**Task activity** returns to the Task feed. The reader ships, but production does not yet create branches or
+issue grants. An ordinary Chat turn, delegated work session or capacity reservation will never fill this list.
+The [fork pilot](../pilots/fork/README.md) is the producer used by the browser test.
+
+- Each page checks up to 50 Chat entries, newest first. Even an empty page can have **Older entries**.
+  Filter that page by recorded branch state and publication date (since local midnight). A cancellation
+  after publication can leave a readable trace; it does not prove that the branch stopped.
+- Select a summary to read the exact execution ID and the same redacted transcript projection used for
+  Task executions. This is the latest 50 entries of the fork, including inherited history through the fork
+  point if still on that page. Truncation is indicated. There is no Task, Task evidence or image link.
+- The worker checks your private Chat and the exact trace grant again on every read. The relay
+  rechecks the browser session after delegated reads, so logging out also stops an in-flight trace.
+  **Refresh** rechecks
+  an open detail; a refusal clears it. Leaving the view drops the snapshot. There is no live branch stream
+  and no link from Shared.
+
 ## Inspect shared work
 
 Chat and Tasks stay personal. If your operator has configured a [Board reader](architecture.md#shared-board-readers)
