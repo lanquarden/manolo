@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { STEPS, exitCode, runChecks, skippedAlthoughInstalled, summarize } from '../scripts/check.mjs';
+import { passedWithoutSkips, suites } from '../scripts/check-workspace.mjs';
 
 // The check command's own behaviour: independent steps, an explicit skip for a missing prerequisite, a summary that names
 // every step, and one exit signal. The step list is injected here so these cases do not run the real suite; the last case
@@ -118,11 +120,43 @@ test('the command exits nonzero on a real failure and lists the steps', () => {
   assert.match(docs.stdout, /all steps passed\./);
 });
 
+test('the suite streams each line once and retains the same TAP for the skip guard', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'manolo-check-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { runChecks, STEPS } from './scripts/check.mjs';
+    const suite = STEPS.find(step => step.name === 'tests');
+    await runChecks([{ ...suite, command: [process.execPath, '-e', 'console.log("TAP version 13")'] }]);
+  `], { cwd: repoRoot, env: { ...process.env, RUNNER_TEMP: dir, CHROMIUM_BIN: process.execPath }, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(await readFile(join(dir, 'tests.tap'), 'utf8'), 'TAP version 13\n');
+  assert.deepEqual(result.stdout.match(/^TAP version 13$/gm), ['TAP version 13']);
+});
+
 test('the browser-skip guard fails only the skip that means nothing was rendered', () => {
   const tap = 'ok 1 - a workspace case # SKIP chromium unavailable\nok 2 - another\n';
   assert.equal(skippedAlthoughInstalled(tap, true), true, 'a skip with Chrome installed is a failure');
   assert.equal(skippedAlthoughInstalled(tap, false), false, 'a skip with no Chrome is the documented gap');
   assert.equal(skippedAlthoughInstalled('ok 1 - a workspace case # SKIP opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export', true), false, 'an opt-in skip is not a browser failure');
+});
+
+test('each opt-in export test belongs to exactly one browser suite', async () => {
+  const tests = join(repoRoot, 'test');
+  const expected = [];
+  for (const file of await readdir(tests)) {
+    if (!file.endsWith('.test.mjs') || file === 'check-command.test.mjs') continue;
+    const source = await readFile(join(tests, file), 'utf8');
+    if (source.includes('opt-in: set MANOLO_NEXT_WORKSPACE_DIR')) expected.push(file);
+  }
+  const scheduled = Object.values(suites).flat().flatMap(group => group.files.map(name => name + '.test.mjs'));
+  assert.deepEqual(scheduled.sort(), expected.sort());
+});
+
+test('the built workspace cannot pass on a missing, empty or partially skipped test report', () => {
+  const summary = '# pass 1\n# skipped 0\n# todo 0\n';
+  assert.ok(passedWithoutSkips(summary));
+  for (const report of ['', summary.replace('pass 1', 'pass 0'), summary.replace('skipped 0', 'skipped 1'),
+    summary.replace('todo 0', 'todo 1')]) assert.equal(passedWithoutSkips(report), false);
 });
 
 test('CI runs this command, so the local list and the workflow cannot drift apart', async () => {
@@ -134,6 +168,7 @@ test('CI runs this command, so the local list and the workflow cannot drift apar
   assert.equal(/--test-force-exit/.test(workflow), false, 'the suite flags are not duplicated in the workflow');
   assert.equal(/npm --prefix web run (lint|typecheck)/.test(workflow), false, 'the web checks are not duplicated in the workflow');
   // The packaging and signing steps stay in the workflow: they are not local checks.
-  assert.match(workflow, /test\/workspace-freshness-evidence\.test\.mjs/);
+  assert.ok(workflow.includes(`suite: [strict, ${Object.keys(suites).join(', ')}]`));
+  assert.match(workflow, /node scripts\/check-workspace\.mjs/);
   assert.match(workflow, /Build and sign the Next workspace artifact/);
 });

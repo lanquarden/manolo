@@ -6,7 +6,7 @@ Next is the only workspace renderer. Use a signed `next-v2` artifact to try a UI
 
 ## Review a PR offline
 
-On a pull request, **Workspace preview (unsigned)** waits for **Tests** to pass, then uploads `workspace-next-preview-<Actions SHA>` containing `workspace.json`. Use the SHA of the tested Actions run (which can be a synthetic merge commit), not the PR head SHA.
+On a pull request, **Workspace preview (unsigned)** waits for [all four **Tests** jobs](local-development.md#run-the-built-workspace-tests) to pass, then uploads `workspace-next-preview-<Actions SHA>` containing `workspace.json`. Use the SHA of the tested Actions run (which can be a synthetic merge commit), not the PR head SHA.
 
 From a **trusted checkout** with dependencies installed, download by Actions run ID and start the read-only fixture server:
 
@@ -47,7 +47,7 @@ To enable signed hot updates, set `inPlaceUpdates` on Pepijn in Helm and set `wo
 
 ## Activate a signed Next workspace on Pepijn
 
-After a merge to `main`, **Next workspace artifact (signed)** signs and uploads `workspace-next-<full merged sha>` containing `workspace.json`. This job runs independently of **Image**, including for UI-only changes that skip the image build. Require **Tests** on the PR before merging; those tests do not run again on `main`.
+After a merge to `main`, **Next workspace artifact (signed)** signs and uploads `workspace-next-<full merged sha>` containing `workspace.json`. This job runs independently of **Image**, including for UI-only changes that skip the image build. Require all **Tests** jobs on the PR before merging; those tests do not run again on `main`.
 
 A signed artifact is a candidate, not an instruction to apply it. The procedure has three separate phases: a read-only preflight (including the backend comparison), an explicitly authorized UI-only activation, and verification or operator handoff. Being signed, green, and compatible is still not authority to activate. An activation only selects a compatible override for the Next workspace the image already serves at `/`; it changes no route, image, or Helm value, and an image rollout never needs a second step to serve its own bundled UI.
 
