@@ -10,6 +10,7 @@ This page documents the shipped pure validator/compiler contract in [`src/plan-d
 | --- | --- | --- |
 | Pure plan validator, `#98` pin resolver, deterministic Board batch compiler, outcome gates, and bounded read validator | [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) | [`test/plan-declaration.test.mjs`](../test/plan-declaration.test.mjs) |
 | Local worker declarative plan ledger (`task_plans`, `task_plan_steps`), idempotent `filePlan`, deterministic `reconcilePlanSteps` (0 supervisory model calls), and scheduler reconciliation | [`src/task-store.mjs`](../src/task-store.mjs), [`src/task-loop.mjs`](../src/task-loop.mjs) | [`test/plan-runtime.test.mjs`](../test/plan-runtime.test.mjs) |
+| [Owner proposal and review](#owner-api-for-private-offers), not approval | [`src/relay.mjs`](../src/relay.mjs), [`src/plan-offer-view.mjs`](../src/plan-offer-view.mjs), [`src/worker.mjs`](../src/worker.mjs) | [`test/relay-worker-plan-offers.test.mjs`](../test/relay-worker-plan-offers.test.mjs), [`test/plan-offer-view.test.mjs`](../test/plan-offer-view.test.mjs) |
 | Authorized owner-scoped plan read projections (`GET /v1/tasks/:id`, `/v2/owner-workspace/tasks/:id`, `GET /api/tasks/:id`) and `#104` Plan view + `#98` Capabilities link | [`src/owner-workspace.mjs`](../src/owner-workspace.mjs), [`src/relay.mjs`](../src/relay.mjs), [`web/features/tasks/plan-view.tsx`](../web/features/tasks/plan-view.tsx), [`web/features/tasks/task-detail.tsx`](../web/features/tasks/task-detail.tsx), [`web/features/tasks/task-meta.tsx`](../web/features/tasks/task-meta.tsx), [`web/app/capabilities-target.ts`](../web/app/capabilities-target.ts) | [`test/plan-runtime.test.mjs`](../test/plan-runtime.test.mjs), [`test/task-plan-browser.test.mjs`](../test/task-plan-browser.test.mjs) |
 | Named plan limits (`MAX_PLAN_TASKS`, `MAX_PLAN_NEEDS`, `MAX_PLAN_ASSIGNMENT`, `MAX_PLAN_IDEMPOTENCY_KEY`) | [`scripts/limit-inventory.data.mjs`](../scripts/limit-inventory.data.mjs) | [`test/limit-inventory.test.mjs`](../test/limit-inventory.test.mjs) |
 | Pure plan declaration digest (the exact legacy receipt bytes), the `plan.file` filing digest and the shared execution preparation used by `filePlan` | [`src/plan-declaration.mjs`](../src/plan-declaration.mjs) | [`test/plan-filing-digest.test.mjs`](../test/plan-filing-digest.test.mjs) |
@@ -225,8 +226,27 @@ Use an offer ID of 1–128 ASCII letters, digits, underscores or hyphens.
   the worker refuses review rather than silently showing different work under the original digest.
 
 [Ledger tests](../test/signed-plan-offers.test.mjs) cover action separation and scoped review.
-[Worker tests](../test/worker-private-plan-preview.test.mjs) use a fixture signer. No relay endpoint
-issues a proposal or decision signature, and neither worker route creates a Task.
+[Worker tests](../test/worker-private-plan-preview.test.mjs) use a fixture signer. Neither worker route
+creates a Task.
+
+### Owner API for private offers
+
+The relay serves these routes to authenticated browser owners on agents with work sessions enabled.
+The worker must also have the [private grant](#worker-preview-read-only). The relay chooses the worker
+and owner from the authenticated session, not from headers or fields supplied with the proposal.
+
+1. `POST /api/turns/:clientId/plan-offers` with `Content-Type: application/json` and `X-Manolo-Request: 1`.
+   Send exactly `{offerId, declaration}` (256 KiB maximum). Use the same ID and body after a lost response.
+   The relay asks the worker to preview that proposal, signs **only** `plan.offer` over the resulting digest,
+   and sends the identical proposal to the worker. The worker must return the same ID and digest. The owner
+   gets `{offerId, digest}`, not the signature. Changing the work requires a new offer ID.
+2. `GET /api/turns/:clientId/plan-offers/:offerId` to review the saved proposal on its original turn.
+   The relay checks the worker response against the review schema before returning it. No query parameters
+   are accepted. If the worker refuses review because the pins changed, prepare a new proposal instead.
+
+[Relay boundary tests](../test/relay-plan-offers.test.mjs) cover the signature and response checks.
+[End-to-end tests](../test/relay-worker-plan-offers.test.mjs) drive both services. Saving or viewing an
+offer is not a decision. The browser cannot request a standalone signature, approve or decline work.
 
 ## Deterministic runtime gates (zero model turns)
 
@@ -318,4 +338,4 @@ page through the shipped Inbox Markdown profile, so the proof also covers bracke
 
 - Shared Board dispatch (`@vercel/board` multi-worker routing), Helm chart configuration for shared Boards, and a conversational `file_plan` agent tool remain unshipped.
 - The evidence snapshot is produced on request only: nothing schedules it, posts it as an Inbox item, or commits it.
-- No relay route mints a plan signature, no UI or model tool creates an offer, and no worker endpoint answers one.
+- No relay route signs `plan.file` or `plan.decline`, no UI or model tool creates an offer, and no worker endpoint answers one.
