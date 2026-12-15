@@ -11,8 +11,9 @@ reopens conversations and resumes unfinished runs. Worker submissions are
 deduplicated by turn ID; interrupted side-effecting tools are not replayed.
 See the [messaging guide](messaging.md) for outbound delivery limits.
 An optional [private plan preview](plans.md#worker-preview-read-only) checks an admitted browser turn
-against the worker's local grant and active catalog. The worker can [store and review an offer](plans.md#worker-offers-and-owner-review)
-with a separate `plan.offer` signature required for storage. It cannot sign a decision or file work through these routes.
+against the worker's local grant and active catalog. The [owner API](plans.md#owner-api-for-private-offers)
+uses that preview to sign `plan.offer` for storage on the same worker. The relay stores no proposal state.
+Neither saving nor reviewing an offer authorizes execution.
 
 ## Inter-agent inbox
 

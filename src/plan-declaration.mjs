@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { MAX_TASK_NOTE, REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED, TASK_STATUSES } from './view-limits.mjs';
 import {
   blueprintSnapshot as buildBlueprintSnapshot, isSafeBranch, sealBlueprintSnapshot, verifyBlueprintSnapshot,
@@ -375,6 +376,104 @@ function validateLabels(rawLabels, key) {
   return { ok: true, labels };
 }
 
+function planEdges(raw, seenKeys, maxNeedsPerTask) {
+  const { key } = raw;
+  const needsRaw = raw.needs ?? [];
+  if (!Array.isArray(needsRaw)) return refuse('invalid_needs', { key });
+  if (needsRaw.length > maxNeedsPerTask) {
+    return refuse('too_many_dependencies', { key, count: needsRaw.length, max: maxNeedsPerTask });
+  }
+  const needSet = new Set();
+  const needs = [];
+  for (const dep of needsRaw) {
+    if (!isSafePlanKey(dep)) {
+      return refuse('invalid_dependency_reference', { key });
+    }
+    if (dep === key) return refuse('self_dependency', { key });
+    if (!seenKeys.has(dep)) return refuse('unknown_dependency', { key, dependency: dep });
+    if (needSet.has(dep)) return refuse('duplicate_dependency', { key, dependency: dep });
+    needSet.add(dep);
+    needs.push(dep);
+  }
+
+  // Inputs allowlist: only `reviewOf: "<key>.handoff"` where `<key>` is in `needs`.
+  const inputs = {};
+  if (raw.inputs !== undefined) {
+    if (!isPlainObject(raw.inputs)) return refuse('invalid_inputs', { key });
+    for (const [inputKey, inputValue] of Object.entries(raw.inputs)) {
+      if (!ALLOWED_INPUT_BINDINGS.includes(inputKey)) {
+        return refuse('unknown_input_binding', { key, binding: inputKey });
+      }
+      if (typeof inputValue !== 'string' || UNSAFE_VALUE.test(inputValue) || inputValue.includes('/') || inputValue.includes('\\')) {
+        return refuse('invalid_input_binding', { key, binding: inputKey });
+      }
+      const match = INPUT_HANDOFF_REF.exec(inputValue);
+      if (!match) {
+        return refuse('invalid_input_binding', { key, binding: inputKey });
+      }
+      const sourceKey = match[1];
+      if (sourceKey === key) return refuse('self_dependency', { key });
+      if (!needSet.has(sourceKey)) {
+        return refuse('input_not_in_needs', { key, binding: inputKey, sourceKey });
+      }
+      inputs[inputKey] = `${sourceKey}.handoff`;
+    }
+  }
+
+  // Requires allowlist: only `<depKey>.verdict` against closed REVIEW_VERDICTS (never `unstated`).
+  const requires = {};
+  if (raw.requires !== undefined) {
+    if (!isPlainObject(raw.requires)) return refuse('invalid_requires', { key });
+    for (const [reqKey, reqValue] of Object.entries(raw.requires)) {
+      const match = REQUIRES_VERDICT_KEY.exec(reqKey);
+      if (!match) {
+        return refuse('unknown_requires_key', { key, condition: reqKey });
+      }
+      const depKey = match[1];
+      if (!needSet.has(depKey)) {
+        return refuse('requires_not_in_needs', { key, condition: reqKey, dependency: depKey });
+      }
+      if (!Array.isArray(reqValue) || reqValue.length === 0) {
+        return refuse('invalid_requires_value', { key, condition: reqKey });
+      }
+      const allowedSet = new Set();
+      for (const candidate of reqValue) {
+        if (typeof candidate !== 'string' || !REVIEW_VERDICTS.includes(candidate)) {
+          return refuse('invalid_requires_value', { key, condition: reqKey });
+        }
+        allowedSet.add(candidate);
+      }
+      requires[reqKey] = [...allowedSet].sort();
+    }
+  }
+  return { ok: true, needs, inputs, requires };
+}
+
+// A review describes already resolved steps, not a declaration to authorize. Reuse the declaration
+// grammar without fabricating a catalog or accepting a different normalization on the read path.
+export function isNormalizedPlanGraph(steps) {
+  if (!Array.isArray(steps) || !steps.length || steps.length > MAX_PLAN_TASKS) return false;
+  const keys = new Set();
+  for (const step of steps) {
+    if (!isPlainObject(step) || !isSafePlanKey(step.key) || keys.has(step.key)) return false;
+    keys.add(step.key);
+  }
+  for (const step of steps) {
+    if (typeof step.assignment !== 'string' || cleanSafeText(step.assignment, MAX_PLAN_ASSIGNMENT) !== step.assignment
+        || !Array.isArray(step.needs) || !isPlainObject(step.inputs) || !isPlainObject(step.requires)) return false;
+    if (typeof step.blueprint !== 'string' || !BLUEPRINT_PATTERN.test(step.blueprint) || UNSAFE_VALUE.test(step.blueprint)
+        || !isPlainObject(step.model)) return false;
+    const { profile, model, thinkingLevel } = step.model;
+    if (typeof profile !== 'string' || !PROFILE_PATTERN.test(profile) || UNSAFE_VALUE.test(profile)
+        || typeof model !== 'string' || !MODEL_PATTERN.test(model) || UNSAFE_VALUE.test(model)
+        || model.includes('..') || model.includes('//') || model.endsWith('/')
+        || (Object.hasOwn(step.model, 'thinkingLevel') && !THINKING_LEVELS.has(thinkingLevel))) return false;
+    const edges = planEdges(step, keys, MAX_PLAN_NEEDS);
+    if (!edges.ok || !isDeepStrictEqual(edges.inputs, step.inputs) || !isDeepStrictEqual(edges.requires, step.requires)) return false;
+  }
+  return topologicalOrder(steps).ok;
+}
+
 function topologicalOrder(tasks) {
   const keys = tasks.map(t => t.key);
   const inDegree = new Map(keys.map(k => [k, 0]));
@@ -508,74 +607,9 @@ export function validatePlanDeclaration(plan, options = {}) {
     const labelCheck = validateLabels(raw.labels, key);
     if (!labelCheck.ok) return labelCheck;
 
-    const needsRaw = raw.needs ?? [];
-    if (!Array.isArray(needsRaw)) return refuse('invalid_needs', { key });
-    if (needsRaw.length > policy.maxNeedsPerTask) {
-      return refuse('too_many_dependencies', { key, count: needsRaw.length, max: policy.maxNeedsPerTask });
-    }
-    const needSet = new Set();
-    const needs = [];
-    for (const dep of needsRaw) {
-      if (!isSafePlanKey(dep)) {
-        return refuse('invalid_dependency_reference', { key });
-      }
-      if (dep === key) return refuse('self_dependency', { key });
-      if (!seenKeys.has(dep)) return refuse('unknown_dependency', { key, dependency: dep });
-      if (needSet.has(dep)) return refuse('duplicate_dependency', { key, dependency: dep });
-      needSet.add(dep);
-      needs.push(dep);
-    }
-
-    // Inputs allowlist: only `reviewOf: "<key>.handoff"` where `<key>` is in `needs`.
-    const inputs = {};
-    if (raw.inputs !== undefined) {
-      if (!isPlainObject(raw.inputs)) return refuse('invalid_inputs', { key });
-      for (const [inputKey, inputValue] of Object.entries(raw.inputs)) {
-        if (!ALLOWED_INPUT_BINDINGS.includes(inputKey)) {
-          return refuse('unknown_input_binding', { key, binding: inputKey });
-        }
-        if (typeof inputValue !== 'string' || UNSAFE_VALUE.test(inputValue) || inputValue.includes('/') || inputValue.includes('\\')) {
-          return refuse('invalid_input_binding', { key, binding: inputKey });
-        }
-        const match = INPUT_HANDOFF_REF.exec(inputValue);
-        if (!match) {
-          return refuse('invalid_input_binding', { key, binding: inputKey });
-        }
-        const sourceKey = match[1];
-        if (sourceKey === key) return refuse('self_dependency', { key });
-        if (!needSet.has(sourceKey)) {
-          return refuse('input_not_in_needs', { key, binding: inputKey, sourceKey });
-        }
-        inputs[inputKey] = `${sourceKey}.handoff`;
-      }
-    }
-
-    // Requires allowlist: only `<depKey>.verdict` against closed REVIEW_VERDICTS (never `unstated`).
-    const requires = {};
-    if (raw.requires !== undefined) {
-      if (!isPlainObject(raw.requires)) return refuse('invalid_requires', { key });
-      for (const [reqKey, reqValue] of Object.entries(raw.requires)) {
-        const match = REQUIRES_VERDICT_KEY.exec(reqKey);
-        if (!match) {
-          return refuse('unknown_requires_key', { key, condition: reqKey });
-        }
-        const depKey = match[1];
-        if (!needSet.has(depKey)) {
-          return refuse('requires_not_in_needs', { key, condition: reqKey, dependency: depKey });
-        }
-        if (!Array.isArray(reqValue) || reqValue.length === 0) {
-          return refuse('invalid_requires_value', { key, condition: reqKey });
-        }
-        const allowedSet = new Set();
-        for (const candidate of reqValue) {
-          if (typeof candidate !== 'string' || !REVIEW_VERDICTS.includes(candidate)) {
-            return refuse('invalid_requires_value', { key, condition: reqKey });
-          }
-          allowedSet.add(candidate);
-        }
-        requires[reqKey] = [...allowedSet].sort();
-      }
-    }
+    const edges = planEdges(raw, seenKeys, policy.maxNeedsPerTask);
+    if (!edges.ok) return edges;
+    const { needs, inputs, requires } = edges;
 
     pins[key] = pinned.pin;
     normalizedTasks.push({
