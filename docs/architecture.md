@@ -51,7 +51,7 @@ aliases match `[a-z][a-z0-9_-]{0,62}`. Use empty arrays or maps to publish no na
 Remove the binding and restart the relay to remove discovery; revoke access on the Board itself.
 
 `GET /api/session` advertises only the owner's configured aliases. For every
-`GET /api/shared/:board/tasks` (optional exact `blueprint` and decimal `after`) or
+`GET /api/shared/:board/tasks` (optional exact `blueprint`, `state` and decimal `after`) or
 `GET /api/shared/:board/tasks/:id`, [the reader](../src/board-reader.mjs) checks `/me` for the
 exact person, matching actor, no profile and only the channel read grant. Both requests use
 `x-board-can: <channel>=read`, no redirects, a combined 2.5 s deadline and at most 1 MiB per
@@ -62,7 +62,46 @@ web session before returning a successful read.
 closed cards for the [Shared view](workspace.md#inspect-shared-work). Completed results other than
 `approved`, `changes_requested`, `passed` and `rejected` are suppressed. No upstream text, thread,
 token or raw identity is forwarded. Denial (403), unavailable root (404) and upstream failure (503)
-are not empty lists. There is no write, signing or scheduling path.
+are not empty lists. The reader rejects mismatched filtered rows, including a lapsed claim
+returned as `claimed` by a `ready` query. Use the unfiltered list to inspect stored state.
+Only the number of dependencies and two reported hold kinds (`execution-hold` and
+`awaiting-decision`) can appear, never the upstream IDs or reasons.
+
+### Optional worker evidence
+
+Only the [isolated pilot](../pilots/board/README.md#contributor-inspection) publishes signed results.
+The relay has no write, signing or scheduling path. Without a trusted publisher, omit
+`verification` from the Board entry. To understand the format, the following is the **shape**
+inside the example `team` entry above, not usable keys:
+
+```json
+{
+  "verification": {
+    "instance": "<64 lowercase hex characters>",
+    "publishers": [{
+      "actor": "implementer",
+      "agent": "ada",
+      "publicKey": "<Ed25519 public JWK x>",
+      "pins": [{ "blueprint": "impl", "profile": "standard", "model": "pilot-model" }]
+    }]
+  }
+}
+```
+
+Generate a fresh 32-byte instance identifier per Board dataset; retain it across restarts and
+replace it if IDs can be reused. Trust only a dedicated, independently authenticated worker public
+key (canonical unpadded base64url), never an admission, UI signing or Board key. Map each assigned
+actor alias once; only allow public names and exact Blueprint/profile/model combinations.
+Removing the key or a combination and restarting removes verification on the next read, including
+for old outcomes. It does not revoke the reader's underlying Board access.
+
+[Verification](../src/board-outcome.mjs) binds the Board instance and alias, channel, root ID,
+claim epoch, raw assignee and exact signed result. Only a completed root, no current claim,
+and the matching configured publisher can yield `verified`. The two revisions are the worker's
+[catalog and sealed snapshot](tasks/blueprints.md#pinning-and-revision), not the editable label.
+The relay checks attribution and policy; it doesn't rerun the worker's checks. Missing, malformed,
+off-policy or invalid proofs expose neither a signed result nor a fallback code. Legacy plain codes
+remain separate reports. Neither kind of evidence admits work, proves consent or opens a trace.
 
 ## Inter-agent inbox
 

@@ -47,8 +47,10 @@ backup, so availability and history are deployment work rather than application 
 
 **Separate shipped reader, off by default.** [Shared inspection](architecture.md#shared-board-readers)
 can read Board-native task metadata and closed outcome codes from a personal-principal Board.
-The [loopback test](../pilots/board/inspection.mjs) proves read access and revocation, not a
-production outcome publisher, verified assignment, cross-owner execution access or dispatch.
+The [loopback test](../pilots/board/inspection.mjs) proves read access and revocation. An optional
+[verification policy](architecture.md#optional-worker-evidence) checks a signed completion against
+the assignee and shows the worker's pin. The [issuer](../pilots/board/public-finish.mjs) exists only
+in isolation. There is no production publisher, cross-owner execution access or shared dispatch.
 
 ## Ownership matrix
 
@@ -393,9 +395,7 @@ generated workload file is not edited by hand.
 
 ## Unproven and open
 
-- No Board pilot has run. Claim races, profile assignment, narrowing, task assignment to an owner's profile and the
-  `tasks` group's readiness behavior are known from the pinned package's documentation and from conformance runs, not
-  from a shared deployment.
+- The isolated Board pilots above exercise claims, narrowing and outcomes, not a live shared deployment.
 - The cluster side is desired state. The board service, its credential, its network policy and the projection variables
   are not verified against a live cluster here.
 - The board's own `tasks` capability has never been exercised through this deployment: its ingestion route accepts

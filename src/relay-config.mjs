@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createPublicKey } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { BROWSER_OWNER } from './principal.mjs';
 import { isRoomChatId, isRoomMemberId, normalizeRoomInstructions } from './telegram-room.mjs';
@@ -41,12 +41,47 @@ function browserOwner(value, label) {
 // A reader is an existing browser owner, not a way to acquire an agent. The public
 // names are operator-chosen aliases; Board-authored prose is never a display name.
 const alias = value => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,62}$/.test(value);
+
+// Only public verification material. The configured actor maps to one personal
+// agent and a closed set of public Blueprint / profile / model combinations.
+function boardVerification(config, actors, blueprints) {
+  object(config, 'Board verification', ['instance', 'publishers']);
+  const { instance, publishers: entries } = config;
+  invariant(typeof instance === 'string' && /^[a-f0-9]{64}$/.test(instance), 'Invalid Board instance');
+  invariant(Array.isArray(entries) && entries.length, 'Expected Board publishers');
+  const publishers = new Map();
+  const keyOwners = new Map();
+  const identities = new Map([...actors].map(([id, name]) => [name, id]));
+  for (const entry of entries) {
+    object(entry, 'Board publisher', ['actor', 'agent', 'publicKey', 'pins']);
+    const { actor, agent, publicKey, pins } = entry;
+    invariant(identities.has(actor) && !publishers.has(actor) && alias(agent), 'Invalid Board publisher');
+    invariant(typeof publicKey === 'string' && /^[A-Za-z0-9_-]{43}$/.test(publicKey)
+      && Buffer.from(publicKey, 'base64url').toString('base64url') === publicKey
+      && publicKey !== 'A'.repeat(43) && publicKey !== 'AQ' + 'A'.repeat(41), 'Invalid Board verification key');
+    invariant(!keyOwners.has(publicKey) || keyOwners.get(publicKey) === agent, 'Shared publisher key');
+    keyOwners.set(publicKey, agent);
+    const key = createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x: publicKey } });
+    invariant(Array.isArray(pins) && pins.length, 'Expected Board publisher pins');
+    const allowed = new Set();
+    for (const pin of pins) {
+      object(pin, 'Board publisher pin', ['blueprint', 'profile', 'model']);
+      invariant(blueprints.includes(pin.blueprint) && alias(pin.profile) && alias(pin.model), 'Invalid public pin');
+      allowed.add([pin.blueprint, pin.profile, pin.model].join(':'));
+    }
+    invariant(allowed.size === pins.length, 'Duplicate public pin');
+    publishers.set(actor, { agent, key, identity: identities.get(actor), allowed });
+  }
+  return { instance, publishers };
+}
+
 function boardReaders(entries, owners, credential) {
   const grants = new Map();
   const identities = new Map();
   for (const [board, entry] of Object.entries(object(entries, 'sharedBoards'))) {
     invariant(alias(board), 'Invalid shared Board name');
-    object(entry, 'shared Board', ['url', 'channel', 'blueprints', 'actors', 'readers']);
+    const verify = Object.hasOwn(entry ?? {}, 'verification');
+    object(entry, 'shared Board', ['url', 'channel', 'blueprints', 'actors', 'readers', ...(verify ? ['verification'] : [])]);
     const { url, channel, blueprints } = entry;
     const base = typeof url === 'string' && URL.parse(url);
     invariant(base && (base.protocol === 'https:' || (base.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(base.hostname)))
@@ -58,6 +93,7 @@ function boardReaders(entries, owners, credential) {
     const actors = new Map(Object.entries(object(entry.actors, 'shared Board actors')));
     invariant([...actors].every(([actor, name]) => /^[a-zA-Z0-9:_.@+/-]{1,256}$/.test(actor) && alias(name))
       && new Set(actors.values()).size === actors.size, 'Invalid public Board actor aliases');
+    const verification = verify ? boardVerification(entry.verification, actors, blueprints) : undefined;
     const readers = Object.entries(object(entry.readers, 'shared Board readers'));
     invariant(readers.length, 'Expected Board readers');
     for (const [owner, reader] of readers) {
@@ -72,7 +108,7 @@ function boardReaders(entries, owners, credential) {
       const token = credential(tokenEnv);
       invariant(CREDENTIAL.test(token), 'Invalid Board credential');
       if (!grants.has(owner)) grants.set(owner, new Map());
-      grants.get(owner).set(board, { url, channel, principal, token, actors, blueprints });
+      grants.get(owner).set(board, { url, channel, principal, token, actors, blueprints, board, verification });
     }
   }
   return grants;

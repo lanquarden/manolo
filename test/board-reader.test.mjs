@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { readBoard } from '../src/board-reader.mjs';
+import { inspectBoard } from '../src/shared-board.mjs';
 
 const channel = 'team-a/work_2';
 const principal = 'pilot:user:alice';
@@ -44,7 +45,7 @@ test('each resource read binds the exact actor and narrowed grant afresh under t
     res.end(JSON.stringify(me ? identity : data));
   });
   const filtered = `${list}&label=manolo.blueprint%3Dimpl&after=12`;
-  const resources = [list, filtered, detail];
+  const resources = [list, filtered, filtered.replace('state=all', 'state=claimed'), detail];
   for (const resource of resources) {
     assert.deepEqual(await readBoard({ ...config, headers: { cookie: 'private' } }, resource), data);
   }
@@ -82,11 +83,27 @@ test('reject arbitrary paths, malformed grants and noncanonical handles before n
     `${config.url}${detail}`, '//localhost/me', '/me', '/tasks/../me', '/messages/02', '/messages/0',
     '/messages/9007199254740992', '/messages/2?other', `${list}&after=01`, `${list}&after=9007199254740992`,
     `${list}&label=private`, `${list}&channel=other`, list.replace('team-a%2Fwork_2', 'other'), `${list}#fragment`,
+    list.replace('state=all', 'state=open'), list.replace('state=all', 'state=Ready'),
+    list.replace('state=all', 'state=%72eady'), list.replace('state=all', 'state=ready&state=failed'),
+    list.replace('limit=26', 'limit=026'), list.replace('limit=26', 'limit=27'), `${list}&state=claimed`,
   ]) await fails(readBoard(config, resource), 503);
   for (const invalid of ['team/', 'team//a', 'team=write,other', 'A', 'a'.repeat(64)]) {
     await fails(readBoard({ ...config, channel: invalid }, detail), 503);
   }
   assert.deepEqual(requests, []);
+});
+
+test('Shared rejects even a lookahead row whose stored state differs from the requested state', async t => {
+  const tasks = Array.from({ length: 26 }, (_, i) => ({
+    message: { id: String(i + 1), channel, re: null, deleted: false, task: { state: 'ready', epoch: 1 } },
+  }));
+  const { config, requests } = await board(t, (me, res) => res.end(JSON.stringify(me ? identity : { tasks })));
+  const grants = new Map([['team', { ...config, blueprints: [], actors: new Map() }]]);
+  const read = () => inspectBoard(grants, '/api/shared/team/tasks', '?state=ready');
+  assert.equal((await read()).next, '25');
+  tasks.at(-1).message.task = { state: 'claimed', epoch: 1, claim: { until: '2000-01-01T00:00:00.000Z' } };
+  await fails(read(), 503);
+  assert.equal(requests.length, 4);
 });
 
 test('map failures without disclosing upstream errors or following redirects on either leg', async t => {
