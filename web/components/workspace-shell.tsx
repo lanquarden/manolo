@@ -15,6 +15,7 @@ import {
 } from "@/app/capabilities-target";
 import { inboxKey, inboxLinkRequest, INBOX_LINK_EVENT } from "@/app/inbox-target";
 import { executionLinks, namesExecution } from "@/app/execution-link";
+import { linkSearch } from "@/app/link-param";
 import { isSessionId, sessionKey, sessionLink } from "@/app/session-target";
 import { isTaskId, taskKey, taskLink } from "@/app/task-target";
 import { BrowserPanel } from "@/features/browser/browser-panel";
@@ -28,6 +29,7 @@ import { ConversationsPanel, type ConversationSelection } from "@/features/conve
 import type { ConversationSummary } from "@/features/conversations/model";
 import { createSessionListReader, indexSessions, INITIAL_SESSION_LIST, type SessionSummary } from "@/features/sessions/session-list";
 import { requestSessions } from "@/features/sessions/sessions-api";
+import { PlanOfferDialog } from "@/features/tasks/plan-offer-dialog";
 import { TasksPanel, type TaskSurfaceMode } from "@/features/tasks/tasks-panel";
 import { createCountsReader, INITIAL_COUNTS, type CountsSnapshot } from "@/features/workspace/counts";
 import { requestWorkspaceCounts } from "@/features/workspace/counts-api";
@@ -116,6 +118,7 @@ function setTheme(value: string) {
 
 export function WorkspaceShell() {
   const [view, setView] = useState<View>("chat");
+  const [planOffer, setPlanOffer] = useState<string>();
   // The card a link named (`/?inbox=task:<itemId>`). It is shell state because the tab the owner is on is: the link opens
   // the Inbox, and the panel only has to say whether it holds that row. What is tracked is exactly what the address bar
   // says, including *nothing*: a URL without a link clears the target, so going back to `/` cannot leave the tab naming a row
@@ -350,8 +353,14 @@ export function WorkspaceShell() {
 
   useEffect(() => {
     const readAddress = () => {
-      const section = sectionTarget(window.location.search);
-      if (namesExecution(window.location.search)) {
+      const search = window.location.search;
+      const section = sectionTarget(search);
+      // One original turn and one saved offer. An execution link takes precedence.
+      const offers = new URLSearchParams(search).getAll("planOffer");
+      const execution = namesExecution(search);
+      setPlanOffer(!execution && section === TASKS_SECTION && offers.length === 1 &&
+        /^[A-Za-z0-9_-]{1,128}:[A-Za-z0-9_-]{1,128}$/.test(offers[0]) ? offers[0] : undefined);
+      if (execution) {
         if (section !== CAPABILITIES_SECTION) {
           setCapabilitiesRequest((current) => (current.blueprint === undefined && current.revision === undefined ? current : { nav: current.nav }));
         }
@@ -814,6 +823,15 @@ export function WorkspaceShell() {
       {mobile && rail}
     </dialog>
     {!mobile && rail}
+    {view === "tasks" && planOffer && session && !ended && (
+      <PlanOfferDialog key={planOffer} target={planOffer} onClose={() => {
+        const { pathname, search, hash } = window.location;
+        const cleaned = linkSearch(search, ["planOffer"], "planOffer", undefined);
+        window.history.replaceState(window.history.state, "", pathname + cleaned + hash);
+        setPlanOffer(undefined);
+        (mobile ? menuButton.current : tabs.current.tasks)?.focus();
+      }} />
+    )}
     <main className="workspace-main" aria-label="Manolo workspace">
       {/* The one prompt an ended sign-in gets. It sits above the panels rather than inside one, because the cause is the
           workspace's session and not any panel's read; the only control is this origin's own sign-in entry. */}
