@@ -44,6 +44,7 @@ const asJson = args.has('--json')
 
 const BOARD = 'pilot-board:private-plan'
 const CHANNEL = 'private/plan'
+// Board actors are not Manolo principals. Each pod's ledger names its browser owner.
 const ADA = 'pilot:user:ada'
 const GRACE = 'pilot:user:grace'
 const SCOPE_ADA = 'pilot:scope:ada'
@@ -315,7 +316,7 @@ async function boundary1CrashWindows() {
         check(scope, `${win.label}: deterministic requestId binds (board, task, epoch)`, receipt.request_id === expectedReqId, receipt.request_id)
 
         const ensureLocalTask = ({ boardTask }) => pod.localStore.create({
-          owner: ADA,
+          owner: 'ada',
           agent: 'ada',
           scope: SCOPE_ADA,
           originTurnId: `board:${boardTask.id}:epoch:${claim.epoch}`,
@@ -434,7 +435,7 @@ async function boundary1CrashWindows() {
         boardId: BOARD, boardTaskId: spBoardId, claimEpoch: spClaim.epoch, actor: ADA, workerId: 'worker-ada',
       })
       const spEnsureLocal = ({ boardTask }) => sameProcPod.localStore.create({
-        owner: ADA, agent: 'ada', scope: SCOPE_ADA, originTurnId: `board:${boardTask.id}`,
+        owner: 'ada', agent: 'ada', scope: SCOPE_ADA, originTurnId: `board:${boardTask.id}`,
         title: `Board ${boardTask.id}`, input: 'same-proc retry', key: `b1-sp:${boardTask.id}`,
       })
       let threw = false
@@ -483,7 +484,7 @@ async function boundary1CapacitySovereignty() {
 
     // Occupy the single local #99 slot with Task 1 (running + admitted).
     const t1 = pod.localStore.create({
-      owner: ADA, agent: 'ada', scope: SCOPE_ADA, originTurnId: 'local-1', title: 'Local slot holder', input: 'occupy slot',
+      owner: 'ada', agent: 'ada', scope: SCOPE_ADA, originTurnId: 'local-1', title: 'Local slot holder', input: 'occupy slot',
     })
     const c1 = pod.localStore.claim(Date.now())
     pod.localStore.beginAdmission({ taskId: c1.id, executionId: c1.execution_id, now: Date.now() })
@@ -497,7 +498,7 @@ async function boundary1CapacitySovereignty() {
     })
     const opId = receipt.operation_id
     const ensureLocalTask = ({ boardTask }) => pod.localStore.create({
-      owner: ADA, agent: 'ada', scope: SCOPE_ADA, originTurnId: `board:${boardTask.id}`, title: `Board ${boardTask.id}`,
+      owner: 'ada', agent: 'ada', scope: SCOPE_ADA, originTurnId: `board:${boardTask.id}`, title: `Board ${boardTask.id}`,
       input: 'Wait for #99 slot', key: `board-cap:${boardTask.id}`,
     })
 
@@ -564,7 +565,7 @@ async function boundary2LiveFencingAndRace() {
       boardId: BOARD, boardTaskId, claimEpoch: claim1.epoch, actor: ADA, workerId: 'worker-ada',
     })
     const ensureLocal1 = ({ boardTask }) => pod1.localStore.create({
-      owner: ADA, agent: 'ada', scope: SCOPE_ADA, originTurnId: `board:${boardTask.id}`, title: 'Worker 1 live task',
+      owner: 'ada', agent: 'ada', scope: SCOPE_ADA, originTurnId: `board:${boardTask.id}`, title: 'Worker 1 live task',
       input: 'HOLD_LIVE work in progress', key: `b2-ada:${boardTask.id}`,
     })
     const adm1 = await reconcileClaimAdmission(pod1.receipts, rec1.operation_id, {
@@ -589,7 +590,7 @@ async function boundary2LiveFencingAndRace() {
       readBoardTask: () => client.readTask(parkedBoardId),
       localStore: pod1.localStore, harness: pod1.harness, context,
       ensureLocalTask: ({ boardTask }) => pod1.localStore.create({
-        owner: ADA, agent: 'ada', scope: SCOPE_ADA, originTurnId: `board:${boardTask.id}`, title: 'Worker 1 parked task',
+        owner: 'ada', agent: 'ada', scope: SCOPE_ADA, originTurnId: `board:${boardTask.id}`, title: 'Worker 1 parked task',
         input: 'parked task', key: `b2-parked:${boardTask.id}`,
       }),
       ensureConversation: makeEnsureConversation(pod1),
@@ -680,7 +681,7 @@ async function boundary2LiveFencingAndRace() {
       readBoardTask: () => client.readTask(boardTaskId, 'grace'),
       localStore: pod2.localStore, harness: pod2.harness, context,
       ensureLocalTask: ({ boardTask }) => pod2.localStore.create({
-        owner: GRACE, agent: 'grace', scope: SCOPE_GRACE, originTurnId: `board:${boardTask.id}:epoch2`,
+        owner: 'grace', agent: 'grace', scope: SCOPE_GRACE, originTurnId: `board:${boardTask.id}:epoch2`,
         title: 'Worker 2 epoch 2 task', input: 'execute epoch 2 cleanly', key: `b2-grace:${boardTask.id}`,
       }),
       ensureConversation: makeEnsureConversation(pod2),
@@ -740,7 +741,7 @@ async function boundary2LiveFencingAndRace() {
     // 8. Racing cancellation with finish yields one winner and rejects the conflicting write cleanly:
     // (a) Local ledger race: finish wins -> cancel rejected 409; cancel wins -> settle rejected 409.
     const rTaskA = pod2.localStore.create({
-      owner: GRACE, agent: 'grace', scope: SCOPE_GRACE, originTurnId: 'race-a', title: 'Race finish wins', input: 'race a',
+      owner: 'grace', agent: 'grace', scope: SCOPE_GRACE, originTurnId: 'race-a', title: 'Race finish wins', input: 'race a',
     })
     const rClaimA = pod2.localStore.claim(Date.now())
     pod2.localStore.beginAdmission({ taskId: rClaimA.id, executionId: rClaimA.execution_id, now: Date.now() })
@@ -756,7 +757,7 @@ async function boundary2LiveFencingAndRace() {
     check(scope, 'local race (finish wins): cancel after terminal finish is rejected with 409', cancelAfterFinishRejected && pod2.localStore.task(rTaskA.id).status === 'done')
 
     const rTaskB = pod2.localStore.create({
-      owner: GRACE, agent: 'grace', scope: SCOPE_GRACE, originTurnId: 'race-b', title: 'Race cancel wins', input: 'race b',
+      owner: 'grace', agent: 'grace', scope: SCOPE_GRACE, originTurnId: 'race-b', title: 'Race cancel wins', input: 'race b',
     })
     const rClaimB = pod2.localStore.claim(Date.now())
     pod2.localStore.beginAdmission({ taskId: rClaimB.id, executionId: rClaimB.execution_id, now: Date.now() })
@@ -819,7 +820,7 @@ async function boundary3DeliveryAndOutage() {
       readBoardTask: () => client.readTask(boardTaskId),
       localStore: pod.localStore, harness: pod.harness, context,
       ensureLocalTask: ({ boardTask }) => pod.localStore.create({
-        owner: ADA, agent: 'ada', scope: SCOPE_ADA, originTurnId: 'origin-turn-1',
+        owner: 'ada', agent: 'ada', scope: SCOPE_ADA, originTurnId: 'origin-turn-1',
         parentSessionId: String(originConvId),
         title: 'Root deliverable', input: `Deliver ${boardTask.id}`, key: `b3-create:${boardTask.id}`,
       }),
@@ -932,7 +933,7 @@ async function boundary3DeliveryAndOutage() {
 
     // Same-process delivery exception-then-retry regression (no pod.close()): reservation must release on throw.
     const spDeliveryTask = pod.localStore.create({
-      owner: ADA, agent: 'ada', scope: SCOPE_ADA, originTurnId: 'origin-turn-sp', parentSessionId: String(originConvId),
+      owner: 'ada', agent: 'ada', scope: SCOPE_ADA, originTurnId: 'origin-turn-sp', parentSessionId: String(originConvId),
       title: 'Same-proc delivery throw', input: 'deliver throw test',
     })
     const spClaimed = pod.localStore.claim(Date.now())
@@ -974,7 +975,7 @@ async function boundary3DeliveryAndOutage() {
       readBoardTask: () => client.readTask(out409BoardId),
       localStore: pod.localStore, harness: pod.harness, context,
       ensureLocalTask: ({ boardTask }) => pod.localStore.create({
-        owner: ADA, agent: 'ada', scope: SCOPE_ADA, originTurnId: `board:${boardTask.id}`,
+        owner: 'ada', agent: 'ada', scope: SCOPE_ADA, originTurnId: `board:${boardTask.id}`,
         title: 'Outage 409 task', input: 'verify 409 gating', key: `b3-409:${boardTask.id}`,
       }),
       ensureConversation: makeEnsureConversation(pod),

@@ -60,6 +60,9 @@ jobs:
         run: |
           npm --prefix pilots/board ci
           npm --prefix pilots/board run plans -- --evidence "$RUNNER_TEMP/plans.md"
+      - name: Verify claim expiry against a live Pi submission and parked owner question
+        if: matrix.suite == 'workspace'
+        run: timeout -k 5s 120s npm --prefix pilots/board run admission
       - name: Run an explicitly approved assignment through the relay, worker and isolated Board
         if: matrix.suite == 'workspace'
         run: MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" npm --prefix pilots/board run dispatch

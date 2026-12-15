@@ -1,7 +1,7 @@
 // An operator pins one first-generation assignment. Only a separate, signed
 // owner decision for a placed Conversation turn can commit it to this worker.
 // No discovery, handover, background claiming or authority from Board text.
-import { createHash, createPrivateKey, createPublicKey, randomBytes, sign } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot } from './work-blueprints.mjs';
 import { isBrowserOwner } from './principal.mjs';
@@ -58,6 +58,14 @@ function resolvePin(g, catalog) {
   }));
 }
 
+// The first approval hash is durable, the bearer capability is not. Ed25519
+// is deterministic. A restart can reproduce the 32 random-looking bytes only
+// with this worker's original key. Never send the signature itself to Board.
+function claimToken(g, decision, approvalHash) {
+  const challenge = Buffer.from(JSON.stringify(['manolo.board.claim.v1', decision, approvalHash]));
+  return createHash('sha256').update(sign(null, challenge, g.privateKey)).digest('base64url');
+}
+
 function holds(g, message, lease, now) {
   const t = message?.task;
   return matchesAssignment(g, message) && t.state === 'claimed' && lease?.epoch === 1 && t.epoch === lease.epoch
@@ -93,7 +101,8 @@ export function openBoardDispatch({ grant: g, ledger, catalog, admission, eviden
   const receipt = () => db.prepare('SELECT * FROM board_dispatch WHERE root=?').get(g.root);
   const local = record => db.prepare('SELECT * FROM task_ledger WHERE id=?').get(record.task_id);
   const setState = state => db.prepare('UPDATE board_dispatch SET state=? WHERE root=?').run(state, g.root);
-  const saveLease = lease => db.prepare('UPDATE board_dispatch SET lease=? WHERE root=?').run(JSON.stringify(lease), g.root);
+  const saveLease = ({ epoch, until }) => db.prepare('UPDATE board_dispatch SET lease=? WHERE root=?')
+    .run(JSON.stringify({ epoch, until }), g.root);
   let liveUntil = 0;
   let unavailable = false;
   let busy = false;
@@ -150,12 +159,12 @@ export function openBoardDispatch({ grant: g, ledger, catalog, admission, eviden
     requireThat(ledger.boardCapacity(pin.profile.id, now()));
     busy = true;
     try {
-      // 0.75.0 accepts a caller-generated claim token. Commit it BEFORE
-      // sending: the same token retrieves a live claim after an ambiguous POST.
-      let lease = record ? JSON.parse(record.lease) : { token: randomBytes(32).toString('base64url') };
-      if (!record) db.prepare("INSERT INTO board_dispatch(root,grant_hash,decision,approval_hash,snapshot,lease,state) " +
-        "VALUES(?,?,?,?,?,?,'claiming')").run(g.root, g.grantHash, view.digest, hash(token),
-          JSON.stringify(pin), JSON.stringify(lease));
+      // 0.75.0 accepts a caller-generated claim token. Commit the
+      // derivation inputs first, so an ambiguous POST can be recovered.
+      const approvalHash = record?.approval_hash ?? hash(token);
+      let lease = { ...JSON.parse(record?.lease ?? '{}'), token: claimToken(g, view.digest, approvalHash) };
+      if (!record) db.prepare("INSERT INTO board_dispatch(root,grant_hash,decision,approval_hash,snapshot,state) " +
+        "VALUES(?,?,?,?,?,'claiming')").run(g.root, g.grantHash, view.digest, approvalHash, JSON.stringify(pin));
       if (!lease.epoch) {
         const message = await transport.read();
         const t = message?.task;
@@ -204,7 +213,7 @@ export function openBoardDispatch({ grant: g, ledger, catalog, admission, eviden
     if (!record || record.grant_hash !== g.grantHash || !['linked', 'publishing'].includes(record.state)) return;
     busy = true;
     try {
-      const lease = JSON.parse(record.lease);
+      const lease = { ...JSON.parse(record.lease), token: claimToken(g, record.decision, record.approval_hash) };
       const message = await transport.read();
       if (!active()) return;
       const task = local(record);
@@ -236,7 +245,7 @@ export function openBoardDispatch({ grant: g, ledger, catalog, admission, eviden
       }
       if (lease.until - now() < 20_000) {
         const renewed = await transport.renew(lease);
-        requireThat(renewed.epoch === lease.epoch && renewed.until > now() + 2500);
+        requireThat(renewed.epoch === lease.epoch && renewed.token === lease.token && renewed.until > now() + 2500);
         saveLease(renewed);
         observe(renewed);
         return;

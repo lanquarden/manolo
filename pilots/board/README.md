@@ -119,7 +119,8 @@ that viewer is **fixture data**. The production reader ignores it.
 The pilot issuer above stays isolated. Separately, `npm run dispatch` runs the [wire checks](transport.mjs)
 and [real relay and worker](dispatch.mjs) with an ephemeral private Board and fixture model.
 It verifies the [single-assignment path](../../docs/architecture.md#one-shared-assignment), including
-claim token recovery, owner approval, private scheduling, signed completion, contributor inspection
+claim token recovery (re-derived on the worker, never stored as a bearer in SQLite),
+owner approval, private scheduling, signed completion, contributor inspection
 and retry. It provisions no live credentials or readers.
 
 ## What the pilot proves
@@ -456,6 +457,10 @@ is a crash: it is repaired by reading the key first. `linked` and `conflict` are
   recreated rather than migrated.
 
 ## Claim → admission, live Pi fencing, and delivery reconciliation (#100, third slice)
+
+The workspace CI job runs this separately from the root test suite. In this fixture, `ada`
+and `grace` own local Tasks and Inbox offers. The qualified Board actors `pilot:user:ada`
+and `pilot:user:grace` are never Manolo principals.
 
 `npm run admission` is an opt-in fault-injection run for the remaining #100 boundaries in the isolated
 pilot: **claim → admission reconciliation**, **live Pi fencing through stale Board lease & ownership

@@ -4,7 +4,7 @@ import { createPrivateKey, generateKeyPairSync } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { authority, privateKeyJwk, workerEnv } from '../fixtures/admission.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import { openBoardDispatch, readDispatchGrant } from '../src/board-dispatch.mjs';
@@ -46,7 +46,7 @@ function setup(t) {
   const transport = {
     read: async () => structuredClone(message),
     claim: async token => { calls.claim++; return { ...lease(), token }; },
-    renew: async () => { calls.renew++; return lease(); },
+    renew: async original => { calls.renew++; return { ...lease(), token: original.token }; },
     release: async () => { calls.release++; task.state = 'ready'; task.claim = null; },
     complete: async (_, result) => {
       calls.complete++;
@@ -57,6 +57,11 @@ function setup(t) {
   };
   const evidence = { current: true };
   const f = { calls, recipe, profile, task, message, transport, clock, now, evidence };
+  f.noToken = token => {
+    for (const file of readdirSync(dir)) {
+      assert.equal(readFileSync(join(dir, file)).includes(token), false, 'no claim capability in ' + file);
+    }
+  };
   f.reopen = (enabled = true) => {
     f.dispatch?.stop();
     f.db?.close();
@@ -168,11 +173,23 @@ test('a lost claim acknowledgment recovers only the same durable token under fre
   let proof;
   f.transport.claim = async token => { proof = await claim(token); throw new Error('lost ack'); };
   await assert.rejects(f.approve());
+  assert.match(proof.token, /^[\w-]{43}$/);
+  f.noToken(proof.token);
   f.reopen();
   await f.dispatch.reconcile();
   assert.equal(f.count(), 0);
   f.transport.claim = async token => { assert.equal(proof.token, token); return proof; };
   assert.equal((await f.approve()).state, 'running');
+  f.noToken(proof.token);
+  f.reopen();
+  await f.dispatch.reconcile();
+  f.admit();
+  f.clock.value += 45_000;
+  const renew = f.transport.renew;
+  f.transport.renew = async original => { assert.equal(original.token, proof.token); return renew(original); };
+  await f.dispatch.reconcile();
+  assert.equal(f.calls.renew, 1);
+  f.noToken(proof.token);
   assert.equal(f.calls.claim, 1);
   assert.equal(f.count(), 1);
 });
