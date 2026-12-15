@@ -209,7 +209,7 @@ const userInputs = entries => entries
   .map(item => (item.model ?? []).filter(message => message.role === 'user').map(textOf).join('\n'))
   .filter(text => text.length > 0);
 
-test('restart after accepted finish settles the exact Pi submission without another generation', { timeout: 20_000 }, async t => {
+async function recoverAcceptedFinish(t, expired) {
   const pod = await createPod(t);
   const pin = orchestratorSnapshot();
   const { id } = pod.store.create({
@@ -234,6 +234,7 @@ test('restart after accepted finish settles the exact Pi submission without anot
   await pod.close();
   await pod.open();
   assert.ok(before.claim_expires > Date.now());
+  if (expired) pod.store.db.prepare('UPDATE task_ledger SET claim_expires=0 WHERE id=?').run(id);
   const opened = [];
   const submission = pod.harness.submission.bind(pod.harness);
   pod.harness.submission = (id, ctx) => {
@@ -243,7 +244,7 @@ test('restart after accepted finish settles the exact Pi submission without anot
   await pod.loop.start();
   await pod.loop.idle();
   await until(() => rowOf(pod, id).status === 'done', 'recovered accepted finish', 3000);
-  assert.ok(opened.length > 0, 'restart must inspect Pi before lease expiry');
+  assert.ok(opened.length > 0, 'restart must inspect Pi');
   assert.ok(opened.every(id => id === attempted.submissionId), 'use Pi’s native submission ID');
   const after = rowOf(pod, id);
   assert.equal(after.outcome, CHILD_OUTCOME);
@@ -253,7 +254,11 @@ test('restart after accepted finish settles the exact Pi submission without anot
   assert.equal(pod.requests.length, requests);
   assert.equal(pod.store.db.prepare("SELECT count(*) n FROM task_events WHERE task_id=? AND kind='outcome'").get(id).n, 1);
   assert.deepEqual(pod.errors, []);
-});
+}
+for (const expired of [false, true]) {
+  test(`restart after accepted finish settles the exact Pi submission with a ${expired ? 'spent' : 'fresh'} lease`,
+    { timeout: 20_000 }, t => recoverAcceptedFinish(t, expired));
+}
 
 test('a real pod restart wakes a parked Orchestrator exactly once on its child outcome, in the same execution and conversation', { timeout: 60_000 }, async t => {
   const pod = await createPod(t);

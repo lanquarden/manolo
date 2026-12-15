@@ -501,6 +501,161 @@ test('a replaced admission drops a pending watch retry before another Pi read', 
   assert.equal(pod.row(id).admitted_submission_id, 'new');
 });
 
+test('restart refuses a settled result from a different conversation even for the same submission ID', async t => {
+  const pod = await createTaskPod(t);
+  const id = pod.createTask();
+  await pod.dispatch(pod.claim());
+  await new Promise(resolve => setImmediate(resolve));
+  const row = pod.row(id);
+  const submission = pod.pi.submissions.get(row.admitted_submission_id);
+  submission.waiters = [];
+  submission.conversationId = 'another-session';
+  pod.pi.settle(submission.id);
+  pod.restart();
+  await pod.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pod.row(id).status, 'running');
+  pod.clock.advance(CLAIM_LEASE_MS + 1);
+  assert.equal((await pod.reattach()).outcome, 'retry');
+  assert.equal(pod.row(id).claim_expires, row.claim_expires);
+  assert.deepEqual(pod.pi.aborts, []);
+});
+
+test('lease recovery confirms missing Pi records without replacing the lost execution', async t => {
+  const pod = await createTaskPod(t);
+  const id = pod.createTask();
+  await pod.dispatch(pod.claim());
+  await new Promise(resolve => setImmediate(resolve));
+  pod.docs.delete(`manolo.task-execution:${id}`);
+  pod.pi.submissions.delete(pod.row(id).admitted_submission_id);
+  pod.clock.advance(CLAIM_LEASE_MS + 1);
+  assert.equal((await pod.reattach()).outcome, 'lost');
+  assert.equal(pod.row(id).failure_code, 'worker_lost');
+  assert.equal(pod.pi.admissions.length, 1);
+});
+
+test('lease recovery cannot adopt, probe or promote another Task, execution, session or submission', async t => {
+  const pod = await createTaskPod(t);
+  const id = pod.createTask();
+  await pod.dispatch(pod.claim());
+  const original = { ...pod.document(id) };
+  pod.pi.place('other', original.conversationId);
+  pod.clock.advance(CLAIM_LEASE_MS + 1);
+  const [expired] = pod.store.dueLease(pod.clock.now);
+  for (const change of [
+    { submissionId: 'other' },
+    { taskId: 'another-task' },
+    { executionId: 'another-execution', state: 'blocked' },
+    { conversationId: 'another-session' },
+  ]) {
+    Object.assign(pod.document(id), original, change);
+    assert.equal((await pod.reattach(expired)).outcome, 'retry', JSON.stringify(change));
+    assert.deepEqual(pod.row(id), expired);
+  }
+  assert.deepEqual(pod.pi.aborts, []);
+  assert.equal(pod.pi.admissions.length, 1);
+});
+
+test('a lease read superseded while opening the Pi handle cannot withdraw the old queued input', async t => {
+  const pod = await createTaskPod(t);
+  const id = pod.createTask();
+  await pod.dispatch(pod.claim());
+  await new Promise(resolve => setImmediate(resolve));
+  pod.clock.advance(CLAIM_LEASE_MS + 1);
+  const [expired] = pod.store.dueLease(pod.clock.now);
+  const original = pod.harness.submission;
+  pod.harness.submission = async (key, ctx) => {
+    const handle = await original(key, ctx);
+    pod.pi.submissions.get(key).state = 'queued';
+    pod.store.recordAdmission({ taskId: id, executionId: expired.execution_id, submissionId: 'new', now: pod.clock.now });
+    return handle;
+  };
+  assert.equal((await pod.reattach(expired)).outcome, 'retry');
+  assert.deepEqual(pod.pi.aborts, []);
+  assert.equal(pod.row(id).admitted_submission_id, 'new');
+});
+
+for (const state of ['placed', 'queued']) {
+  test(`lease recovery rechecks Pi after a slow status read of a ${state} submission`, async t => {
+    const pod = await createTaskPod(t);
+    const id = pod.createTask();
+    await pod.dispatch(pod.claim());
+    await new Promise(resolve => setImmediate(resolve));
+    const before = pod.row(id);
+    pod.pi.submissions.get(before.admitted_submission_id).state = state;
+    const open = pod.harness.submission;
+    pod.harness.submission = async (...args) => {
+      const handle = await open(...args);
+      const status = handle.status;
+      handle.status = async () => {
+        const result = await status();
+        pod.document(id).submissionId = 'superseded';
+        return result;
+      };
+      return handle;
+    };
+    pod.clock.advance(CLAIM_LEASE_MS + 1);
+    assert.equal((await pod.reattach()).outcome, 'retry');
+    assert.deepEqual(pod.pi.aborts, []);
+    assert.deepEqual(pod.row(id), before);
+  });
+}
+
+for (const fault of ['unavailable', 'foreign']) {
+  test(`watcher checks the post-workspace execution fence when Pi is ${fault}`, async t => {
+    const pod = await createTaskPod(t);
+    const id = pod.createTask();
+    await pod.dispatch(pod.claim());
+    await new Promise(resolve => setImmediate(resolve));
+    const key = pod.row(id).admitted_submission_id;
+    pod.pi.submissions.get(key).waiters = [];
+    pod.pi.settle(key);
+    pod.restart();
+    let reads = 0;
+    pod.controls.snapshotError = (kind, taskId) => {
+      // Attach, read after wait, then fence the asynchronous workspace check.
+      if (kind === 'manolo.task-execution' && taskId === id && ++reads === 3) {
+        if (fault === 'unavailable') return true;
+        pod.document(id).conversationId = 'different';
+      }
+      return false;
+    };
+    await pod.start();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(reads, 3);
+    assert.equal(pod.row(id).status, 'running');
+    pod.clock.advance(1000);
+    await pod.loop.tick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(pod.row(id).status, fault === 'unavailable' ? 'done' : 'running');
+    assert.equal(pod.pi.admissions.length, 1);
+  });
+}
+
+test('restart after a confirmed withdrawal reopens only that admission once', async t => {
+  const pod = await createTaskPod(t);
+  const id = pod.createTask();
+  await pod.dispatch(pod.claim());
+  await new Promise(resolve => setImmediate(resolve));
+  const row = pod.row(id);
+  pod.pi.submissions.get(row.admitted_submission_id).state = 'queued';
+  pod.clock.advance(CLAIM_LEASE_MS + 1);
+  pod.store.reclaimResubmit = () => { throw new Error('cut before ledger withdrawal'); };
+  await assert.rejects(pod.reattach(), /cut before ledger withdrawal/);
+  assert.equal(pod.document(id).withdrawnSubmissionId, row.admitted_submission_id);
+  assert.equal(pod.document(id).submissionId, undefined);
+  assert.equal(pod.row(id).admitted_submission_id, row.admitted_submission_id);
+  pod.restart();
+  await pod.start();
+  pod.clock.advance(2000);
+  await pod.loop.tick();
+  assert.equal(pod.row(id).execution_id, row.execution_id);
+  assert.equal(pod.row(id).admitted_submission_id, 'submission-2');
+  assert.equal(pod.document(id).withdrawnSubmissionId, undefined);
+  assert.equal(pod.pi.aborts.length, 1);
+  assert.equal(pod.pi.admissions.length, 2);
+});
+
 // The claim lease: it answers "may this settle", never "did this die" (design §11 D5). An expired lease asks Pi, and Pi's
 // `already_placed` renews the horizon for the live submission without admitting anything.
 test('lease: an expired lease asks Pi, and a live submission is renewed without a second admission', async t => {

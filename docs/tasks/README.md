@@ -374,10 +374,13 @@ waits on the original Pi submission without aborting queued input, renewing the 
 If Pi already finished, the watcher can settle from the accepted finish immediately. If a Pi read or wait throws
 before reporting starts, the scheduler retries observation after a second, in bounded batches and only while
 the admission is still current and unexpired. This neither retries a refused settlement nor starts a new run.
-A tick asks Pi about each
-expired lease before it reclaims anything: a lease is
-not evidence of death, so only Pi's own abort answer - `already_placed`, `aborted` or `settled` - may authorise a renewal,
-a restart submission or an outcome. A record that is genuinely gone ends the Task with that reason.
+A tick asks Pi about each expired lease before reclaiming anything. A conflicting Task, execution, session or
+submission cannot replace a recorded admission. The worker checks the binding again after opening the Pi handle,
+before attempting withdrawal. Only Pi's `aborted` answer permits resubmission; a placed or settled input keeps
+its watcher. Pi's execution record retains the exact withdrawal ID until the restart admission so a crash
+before the ledger update cannot strand the old claim. A blank submission alone proves nothing.
+A confirmed missing submission ends the Task with that reason. An admission still awaiting its
+first ledger stamp is a separate intent: a retry recovers the submission from Pi rather than admitting it twice.
 
 ### Failure categories, and the children a parent leaves behind
 
