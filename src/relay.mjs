@@ -1821,7 +1821,11 @@ async function web(req, res, path, search = '') {
   if (path === '/api/shared' || path.startsWith('/api/shared/')) {
     if (req.method !== 'GET') return respond(res, 405, { error: 'Method not allowed' }, { allow: 'GET' });
     if (hasBody(req) || req.url !== path + search) throw fail(400);
-    const view = await inspectBoard(config.sharedBoards.get(owner.name), path, search);
+    const view = await inspectBoard(config.sharedBoards.get(owner.name), path, search, {
+      agent: owner.agent,
+      lookup: workSessionsEnabled(owner.agent) && (locator => workerApi(owner.agent,
+        '/v1/board-dispatch/receipts/' + locator, { owner: owner.name, maxBytes: 512, timeout: 1500 })),
+    });
     if (ownerAuth(req)?.name !== owner.name) throw fail(401);
     return respond(res, 200, view);
   }

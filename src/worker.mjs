@@ -1239,6 +1239,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const match = TURN_PATH.exec(path);
       const live = TURN_LIVE_PATH.exec(req.url);
       const turnUsage = TURN_USAGE_PATH.exec(req.url);
+      const boardLink = boardDispatch && /^\/v1\/board-dispatch\/receipts\/([a-f0-9]{64})$/.exec(req.url);
       const boardRoute = boardDispatch && /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/board-dispatch$/.exec(req.url);
       const planPreview = planGrant && PLAN_PREVIEW_PATH.exec(req.url);
       const planOffers = planGrant && PLAN_OFFERS_PATH.exec(req.url);
@@ -1279,7 +1280,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const executePath = runtimeSurface && path === '/v1/runtime/execute';
       const ownerRuntimes = runtimeSurface && (path === '/api/runtimes' || path === '/api/runtimes/enroll' ||
         /^\/api\/runtimes\/[0-9a-f-]{36}\/revoke$/.test(path) || /^\/api\/runtimes\/pending\/[0-9a-f-]{36}\/deny$/.test(path));
-      if (!match && !live && !turnUsage && !planRoute && !boardRoute && !chatSettings && !image && !scope && !conversationsPath && !turnEntriesPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
+      if (!match && !live && !turnUsage && !planRoute && !boardRoute && !boardLink && !chatSettings && !image && !scope && !conversationsPath && !turnEntriesPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
           !mcpMatch && !capabilitiesPath && !workspacePath && !dashboardPath && !globalPath && !blueprintPath && !executePath && !ownerRuntimes &&
           !inboxPath && !inboxAsk && !inboxRespond && !countsPath && !ownerWorkspace && !eventsPath) {
         throw new RequestError(404, 'not found');
@@ -1322,6 +1323,13 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         // no legacy shell bytes are reachable from this route.
         const preview = workspacePreview ? workspacePreview.serve() : undefined;
         return reply(res, 200, preview ?? { format: 'bundled' });
+      }
+      if (boardLink) {
+        if (req.method !== 'GET') throw new RequestError(405, 'method not allowed');
+        if (ownerOf(req) !== boardDispatch.owner) throw new RequestError(403, 'forbidden');
+        const taskId = boardDispatch.ownerTaskId(boardLink[1]);
+        if (!taskId) throw new RequestError(404, 'receipt unavailable');
+        return reply(res, 200, { taskId, locator: boardLink[1] });
       }
       if (boardRoute) {
         const owner = ownerOf(req);

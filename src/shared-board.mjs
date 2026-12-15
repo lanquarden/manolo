@@ -1,6 +1,7 @@
 import { isBoardState, pageSize, readBoard } from './board-reader.mjs';
-import { isOutcomeCode, verifiedOutcome } from './board-outcome.mjs';
-import { isObject } from './http-body.mjs';
+import { isOutcomeCode, outcomeLocator, verifiedOutcome } from './board-outcome.mjs';
+import { ownsPublisher } from './board-dispatch-view.mjs';
+import { isObject, ownFields } from './http-body.mjs';
 
 const route = /^\/api\/shared\/([a-z][a-z0-9_-]{0,62})\/tasks(?:\/([1-9]\d{0,15}))?$/;
 const id = value => typeof value === 'string' && /^[1-9]\d{0,15}$/.test(value) && Number.isSafeInteger(Number(value));
@@ -41,7 +42,7 @@ function card(grant, message, expectedId) {
   return item;
 }
 
-export async function inspectBoard(grants, path, search) {
+export async function inspectBoard(grants, path, search, { agent, lookup } = {}) {
   const match = route.exec(path);
   if (!match || (match[2] && !id(match[2]))) reject(404);
   const [, board, taskId] = match;
@@ -50,7 +51,19 @@ export async function inspectBoard(grants, path, search) {
   if (taskId) {
     if (search) reject(400);
     const thread = await readBoard(grant, '/messages/' + taskId);
-    return { board, task: card(grant, thread?.message, taskId) };
+    const task = card(grant, thread?.message, taskId);
+    const publisher = task.verified && grant.verification.publishers.get(task.verified.actor);
+    if (lookup && publisher && ownsPublisher(grant, publisher, agent)) {
+      const locator = outcomeLocator(grant.url, thread.message.task.result);
+      // A stale or offline personal worker cannot suppress the shared
+      // outcome or substitute a URL. Never send it the task or Board id.
+      const link = await lookup(locator).catch(() => undefined);
+      if (ownFields(link, 'locator', 'taskId') && link.locator === locator &&
+          typeof link.taskId === 'string' && /^[a-f0-9]{32}$/.test(link.taskId)) {
+        return { board, task, ownerTaskId: link.taskId };
+      }
+    }
+    return { board, task };
   }
 
   const query = new URLSearchParams(search);

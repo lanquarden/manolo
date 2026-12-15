@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { authority, privateKeyJwk, workerEnv } from '../fixtures/admission.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
 import { openBoardDispatch, readDispatchGrant } from '../src/board-dispatch.mjs';
-import { verifiedOutcome } from '../src/board-outcome.mjs';
+import { verifiedOutcome, outcomeLocator } from '../src/board-outcome.mjs';
 
 const assignment = { agent: 'primary', owner: 'owner', channel: 'private/plan', board: 'team',
   id: '18', principal: 'pilot:user:ada', profile: 'impl', actor: 'ada_impl', url: 'https://board.invalid',
@@ -259,9 +259,15 @@ test('accepted pinned finish is published once; restart requires both exact root
   f.transport.confirmed = async () => false;
   await f.dispatch.reconcile();
   assert.equal(f.view().state, 'unavailable');
+  const locator = outcomeLocator(grant.url, f.task.result);
+  assert.equal(f.dispatch.ownerTaskId(locator), undefined, 'no links on missing event proof');
   f.transport.confirmed = async () => true;
   await f.dispatch.reconcile();
   assert.equal((await f.approve()).state, 'published');
+  assert.equal(f.dispatch.ownerTaskId(locator), taskId);
+  assert.equal(f.dispatch.ownerTaskId(outcomeLocator(grant.url + '/other', f.task.result)), undefined);
+  f.db.prepare('UPDATE task_ledger SET admitted_submission_id=?').run('different');
+  assert.equal(f.dispatch.ownerTaskId(locator), undefined);
   assert.equal(f.count(), 1);
   assert.equal(f.calls.complete, 1);
 });

@@ -1,4 +1,4 @@
-import { verify } from 'node:crypto';
+import { createHash, verify } from 'node:crypto';
 
 // A v1 result is one bounded Board task note. No JSON objects, extension
 // fields or identity strings from the thread enter the presentation model.
@@ -41,6 +41,13 @@ export function parseOutcome(result) {
   } catch {
     return null;
   }
+}
+
+// The only locator that may cross from the relay to its owner's worker.
+// Include the endpoint too: a clone of the same Board at another address
+// cannot supply the receipt for an unchanged worker grant.
+export function outcomeLocator(url, result) {
+  return createHash('sha256').update(JSON.stringify(['manolo.board.link.v1', url, result])).digest('hex');
 }
 
 // Only called on authorized, validated roots. No trust, unsupported format,

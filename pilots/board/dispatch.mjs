@@ -6,7 +6,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { launchWorker, startRelay, until } from '../../fixtures/workspace-freshness.mjs'
+import { workspaceChromium } from '../../fixtures/workspace-chromium.mjs'
+import { builtDir, launchWorker, startRelay, until } from '../../fixtures/workspace-freshness.mjs'
 import { newTokens, startBoard } from './server.mjs'
 
 const channel = 'private/plan'
@@ -99,7 +100,7 @@ const { base } = await startRelay(fixture, {
     grace: { agent: 'grace', passwordEnv: 'GRACE_PASSWORD' },
   },
   passwords: { ADA_PASSWORD: passwords.ada, GRACE_PASSWORD: passwords.grace }, workAgents: [agent, 'grace'],
-  env: { ADA_BOARD_TOKEN: tokens.ada, GRACE_BOARD_TOKEN: tokens.grace, MANOLO_NEXT_WORKSPACE_DIR: undefined },
+  env: { ADA_BOARD_TOKEN: tokens.ada, GRACE_BOARD_TOKEN: tokens.grace },
   sharedBoards: { team: {
     url: board.url, channel, blueprints: [pin.blueprint], actors: { [assigned]: actor },
     readers: {
@@ -210,4 +211,37 @@ assert.equal(retry.digest, approved.digest)
 assert.equal(retry.taskId, approved.taskId)
 assert.deepEqual(tasks(), [local], 'retry must not create another Task or execution')
 assert.deepEqual(await inspect(), card)
+const sharedPath = '/api/shared/team/tasks'
+assert.deepEqual(await request('ada', sharedPath + '/' + id), { ...card, ownerTaskId: approved.taskId })
+assert.ok(!JSON.stringify(await request('ada', sharedPath)).includes(approved.taskId))
+if (builtDir) {
+  // Independent browser profiles: no shared Basic-auth cache or local state.
+  for (const owner of ['grace', 'ada']) {
+    const { command, run } = await workspaceChromium(fixture)
+    const authorization = 'Basic ' + Buffer.from(owner + ':' + passwords[owner]).toString('base64')
+    await command('Network.setExtraHTTPHeaders', { headers: { authorization } })
+    if (owner === 'grace') await command('Emulation.setDeviceMetricsOverride',
+      { width: 375, height: 800, mobile: true, deviceScaleFactor: 1 })
+    const panel = 'document.querySelector("#shared-panel:not([hidden]) article")'
+    const open = async () => {
+      await command('Page.navigate', { url: base + '/?section=shared&board=team&sharedTask=' + id })
+      await until(() => run(panel + '?.innerText.includes("Worker-verified outcome")'), 'verified Shared detail', 8000)
+    }
+    await open()
+    if (owner === 'grace') {
+      assert.equal(await run(panel + '.querySelectorAll("a").length'), 0)
+      assert.ok(!(await run('document.documentElement.outerHTML')).includes(approved.taskId))
+      continue
+    }
+    const click = href => run(panel + '.querySelector(\'a[href*="' + href + '"]\').click()')
+    await click('task=' + approved.taskId)
+    await until(() => run('document.querySelector("[data-task-heading]")?.textContent.includes("Board team #' + id + '")'),
+      'exact private execution', 8000)
+    await open()
+    await click('blueprint=impl')
+    await until(() => run(`document.querySelector('[data-testid="capability-row-impl"]')?.open`), 'authorized Blueprint', 8000)
+    assert.equal(await run('new URL(location.href).searchParams.get("revision")'), review.catalogRevision)
+  }
+  console.log('PASS browser: owner execution and Blueprint links; contributor metadata only')
+}
 console.log('PASS dispatch: two workers, owner approval, one scheduled Task, verified contributor outcome, crash and idempotent retry')

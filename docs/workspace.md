@@ -93,7 +93,10 @@ even if the requested label has changed. Open the task for the separate agent an
 inference profile and model aliases, and full catalog and resolved revisions. Without verified evidence,
 the pin stays unavailable; the workspace never infers it from the label. The [opt-in worker](architecture.md#one-shared-assignment)
 can attest that one approved Task passed its finish gate. Neither kind of outcome, including `approved`, records a Manolo decision.
-There is no thread, raw result, execution or private workspace link.
+For your own published assignment the detail can link to your Task execution and the catalog
+Blueprint revision. Both links require your personal worker's matching receipt and open through
+ordinary owner authorization. A contributor gets neither link. Lists contain no private IDs.
+Neither view includes raw results or thread contents.
 
 This is a snapshot, not a live feed. **Refresh** checks access again. Leaving or hiding the view
 discards its contents; returning reads again. Revocation takes effect on the next read, not by

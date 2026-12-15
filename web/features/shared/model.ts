@@ -1,3 +1,6 @@
+import { capabilitiesLink } from "../../app/capabilities-target.ts";
+import { isTaskId, taskLink } from "../../app/task-target.ts";
+
 export const states = ["waiting", "ready", "claimed", "blocked", "completed", "failed", "canceled"] as const;
 const outcomes = ["approved", "changes_requested", "passed", "rejected"] as const;
 
@@ -28,7 +31,7 @@ export type Card = {
 };
 
 type Page = { board: string; blueprints: string[]; tasks: Card[]; next: string | null };
-type Detail = { board: string; task: Card };
+type Detail = { board: string; task: Card; ownerTaskId?: string };
 export type SharedTarget = { board: string; id?: string; blueprint?: string; state?: State; after?: string };
 
 function isState(value: unknown): value is State {
@@ -128,10 +131,21 @@ function card(value: unknown): value is Card {
       value.lead === null && verified(value.verified) && value.assigned === value.verified.actor));
 }
 
+// Only the relay's owner projection permits either link. Start with a clean search, never the Board address.
+export function ownerLinks({ task, ownerTaskId }: Detail) {
+  if (!isTaskId(ownerTaskId) || !task.verified) return null;
+  const blueprint = capabilitiesLink(task.verified.blueprint, task.verified.catalogRevision);
+  return { execution: `/${taskLink("", ownerTaskId)}`, blueprint: blueprint && `/${blueprint}` };
+}
+
 export function sharedResponse(value: unknown, target: SharedTarget): Page | Detail | null {
   if (target.id) {
-    if (!exact(value, ["board", "task"]) || value.board !== target.board || !card(value.task) || value.task.id !== target.id) return null;
-    return { board: target.board, task: value.task };
+    if (!exact(value, ["board", "task"], ["ownerTaskId"]) || value.board !== target.board ||
+        !card(value.task) || value.task.id !== target.id) return null;
+    const detail = { board: target.board, task: value.task };
+    if (!Object.hasOwn(value, "ownerTaskId")) return detail;
+    if (!Object.hasOwn(value.task, "verified") || !isTaskId(value.ownerTaskId)) return null;
+    return { ...detail, ownerTaskId: value.ownerTaskId };
   }
   if (!exact(value, ["board", "blueprints", "tasks", "next"]) || value.board !== target.board || !aliases(value.blueprints) ||
       !Array.isArray(value.tasks) || !value.tasks.every(card) ||

@@ -161,6 +161,16 @@ before removing the three dispatch variables and restarting. Grant removal cance
 linked work; it does not retract a result or erase a receipt. Do not downgrade to a build without
 these fences with a live obligation. Remove relay trust separately to stop displaying verification.
 
+### Personal links on a shared outcome
+
+A verified **detail**, never a list, can include `ownerTaskId`. Only when the signed-in reader's
+principal owns the exact publishing actor and their personal agent is the publisher does the
+relay ask that same worker for a receipt. It sends a digest of the Board endpoint and signed
+result, never a Board ID as a Task ID. The worker rechecks the owner, active grant, published
+receipt and terminal submission evidence. A missing receipt, mismatch or outage omits the links
+without hiding the public result. The Task and Capabilities pages enforce their normal access
+checks. A copied URL grants no access. This lookup is not a shared-agent trace grant.
+
 ## Inter-agent inbox
 
 `send_inbox` delivers text along explicitly enabled directed edges in

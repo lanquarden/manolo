@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { sharedBoards, sharedFilter, sharedLink, sharedPath, sharedResponse, sharedTarget } from "./model.ts";
+import { capabilitiesTarget } from "../../app/capabilities-target.ts";
+import { taskKey } from "../../app/task-target.ts";
+import { ownerLinks, sharedBoards, sharedFilter, sharedLink, sharedPath, sharedResponse, sharedTarget } from "./model.ts";
 
 const boards = ["team", "my-board_2"];
 const board = "team";
@@ -163,6 +165,48 @@ test("verified data is closed and bound to the completed claim, not a second rep
     for (const value of [null, "", [verified[key]], ...invalid]) {
       checkCard({ ...pinned, verified: { ...verified, [key]: value } }, false);
     }
+  }
+});
+
+const ownerTaskId = "0123456789abcdef".repeat(2);
+const ownerDetail = { board, task: pinned, ownerTaskId };
+
+test("only owner detail links to the execution and the verified catalog pin, never the editable label", () => {
+  const result = sharedResponse(ownerDetail, detail);
+  assert.deepEqual(result, ownerDetail);
+  const links = ownerLinks(result);
+  assert.equal(links.execution, `/?task=${ownerTaskId}`);
+  assert.equal(links.blueprint, `/?section=capabilities&blueprint=review&revision=${verified.catalogRevision}`);
+  assert.equal(taskKey(links.execution.slice(1)), ownerTaskId);
+  assert.deepEqual(capabilitiesTarget(links.blueprint.slice(1)), { blueprint: "review", revision: verified.catalogRevision });
+
+  for (const card of [task, pinned]) {
+    const contributor = sharedResponse({ board, task: card }, detail);
+    assert.deepEqual(contributor, { board, task: card });
+    assert.equal(ownerLinks(contributor), null);
+  }
+  // Board aliases are broader than Capabilities IDs. Do not fall back to the requested label.
+  const alias = { ...pinned, verified: { ...verified, blueprint: "review_only" } };
+  assert.equal(ownerLinks(sharedResponse({ ...ownerDetail, task: alias }, detail)).blueprint, undefined);
+});
+
+test("owner links cannot be injected into shared addresses, lists, cards or evidence", () => {
+  for (const search of [list, `${list}&sharedTask=2`]) {
+    assert.equal(sharedTarget(`${search}&ownerTaskId=${ownerTaskId}`, boards), null);
+    assert.equal(sharedTarget(`${search}&task=${ownerTaskId}`, boards), null);
+  }
+  assert.equal(sharedResponse({ ...catalog, tasks: [pinned], ownerTaskId }, { board }), null);
+  checkCard({ ...pinned, ownerTaskId }, false);
+  checkCard({ ...pinned, verified: { ...verified, ownerTaskId } }, false);
+  assert.equal(sharedResponse({ ...ownerDetail, url: "https://example.org" }, detail), null);
+  for (const id of [null, undefined, 2, [ownerTaskId], "", ownerTaskId.toUpperCase(), "g".repeat(32),
+    "a".repeat(31), "a".repeat(33), `/?task=${ownerTaskId}`, `${ownerTaskId}&section=shared`]) {
+    assert.equal(sharedResponse({ ...ownerDetail, ownerTaskId: id }, detail), null);
+  }
+  for (const card of [task, { ...task, outcome: null }, { ...pinned, state: "claimed" },
+    { ...pinned, verified: { ...verified, blueprint: "review&task=x" } },
+    { ...pinned, verified: { ...verified, catalogRevision: verified.catalogRevision + "&task=x" } }]) {
+    assert.equal(sharedResponse({ ...ownerDetail, task: card }, detail), null);
   }
 });
 
