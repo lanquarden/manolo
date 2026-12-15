@@ -54,6 +54,7 @@ function setup(t) {
       throw new Error('dropped acknowledgement');
     },
     confirmed: async () => true,
+    released: async () => true,
   };
   const evidence = { current: true };
   const f = { calls, recipe, profile, task, message, transport, clock, now, evidence };
@@ -304,6 +305,42 @@ test('contradictory local and remote evidence cannot certify success', async t =
   assert.equal(f.calls.complete, 1);
 });
 
+test('lost release acknowledgment needs exact event proof after restart; never re-release a free root', async t => {
+  const f = setup(t);
+  const { taskId } = await f.approve();
+  f.ledger.cancel(scope, taskId);
+  const release = f.transport.release;
+  f.transport.release = async lease => { await release(lease); throw new Error('dropped acknowledgment'); };
+  await f.dispatch.reconcile();
+  assert.equal(f.view().state, 'unavailable');
+  f.reopen();
+  assert.equal(f.view().state, 'releasing');
+  f.clock.value += 90_000;
+  f.transport.released = async () => false;
+  await f.dispatch.reconcile();
+  assert.equal(f.view().state, 'unavailable');
+  f.transport.released = async lease => lease.epoch === 1;
+  await f.dispatch.reconcile();
+  assert.equal(f.view().state, 'cancelled');
+  assert.equal(f.db.prepare('SELECT state FROM board_dispatch').get().state, 'released');
+  assert.equal(f.calls.release, 1);
+  assert.equal(f.calls.claim, 1);
+});
+
+test('expiry is not proof of release, and another generation never receives the old proof', async t => {
+  for (const later of [false, true]) {
+    const f = setup(t);
+    const { taskId } = await f.approve();
+    f.ledger.cancel(scope, taskId);
+    if (later) await f.dispatch.reconcile();
+    Object.assign(f.task, { state: 'ready', claim: null, epoch: later ? 2 : 1 });
+    f.transport.released = async () => assert.fail('must not ask about a different claim');
+    await f.dispatch.reconcile();
+    assert.equal(f.view().state, 'conflict');
+    assert.equal(f.calls.release, Number(later));
+  }
+});
+
 test('cancellation before execution releases only the original lease, no publication or replacement', async t => {
   const f = setup(t);
   const { taskId } = await f.approve();
@@ -311,6 +348,8 @@ test('cancellation before execution releases only the original lease, no publica
   await f.dispatch.reconcile();
   assert.equal(f.calls.release, 1);
   assert.equal(f.calls.complete, 0);
+  assert.equal(f.view().state, 'releasing');
+  await f.dispatch.reconcile();
   assert.equal((await f.approve()).state, 'cancelled');
   assert.equal(f.count(), 1);
 });

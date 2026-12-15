@@ -94,9 +94,11 @@ test('only the owner sees the closed view; approval is over a fresh worker diges
       });
     }
   }
+  state.GET = { ...workerView, ...running, state: 'releasing' };
+  assert.deepEqual(await request(200), { ...view, ...running, state: 'releasing' });
   state.GET = { ...workerView, digest: '1'.repeat(64) };
   await request(409, { body: approve });
-  assert.deepEqual(state.calls.slice(3).map(call => call.method), ['GET']);
+  assert.deepEqual(state.calls.slice(4).map(call => call.method), ['GET']);
 });
 
 test('no dispatch via Shared, agent credentials, cross-origin requests, caller routing or ambiguous approvals', async t => {
