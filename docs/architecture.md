@@ -151,6 +151,11 @@ it at the activity mirror. A reader grant alone enables no execution.
    uncertainty, and checks Pi's exact submission before renewing or publishing. A Board
    outage does not prove death. A lost claim or explicit denial stops local progression;
    cancellation retains any owed abort. Private questions and holds stay local.
+   Once a failed or cancelled Task owes no abort or slot, the worker records `releasing`
+   before returning its exact live claim. A lost response is repaired only from the same
+   ready root and a unique attributed release in the latest 100 thread events. Missing
+   proof shows `unavailable`, not a successful release. Do not retry the Task or take
+   another claim. A later epoch is a conflict, not a reason to release that new claim.
    `passed` certifies the pinned Task's accepted finish only, not correctness, review or consent.
    A v2 signature additionally binds exact root text, first epoch, owner and empty dependencies;
    edits invalidate verification. Older pilot v1 signatures have no text binding.

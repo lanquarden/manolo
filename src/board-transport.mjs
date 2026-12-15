@@ -146,27 +146,30 @@ export function boardTransport(config) {
     });
   }
 
+  // Historical proof needs no live token. The caller separately verifies the current root.
+  function confirmed(type, lease, result) {
+    const epoch = lease?.epoch;
+    if (!validEpoch(epoch) || (type === 'task.completed' && !note(result))) return false;
+    return operation(false, async send => {
+      const page = await send(`/events?channel=${encodeURIComponent(channel)}&re=${id}&last=${EVENTS}`);
+      if (!Array.isArray(page?.events) || page.events.length > EVENTS) return false;
+      const matches = page.events.filter(event => event?.type === type
+        && event.payload?.id === id && event.payload.epoch === epoch);
+      if (matches.length !== 1) return false;
+      const { message, payload } = matches[0];
+      return message?.channel === channel && message.id === id && (type === 'task.released' || payload.result === result) && payload.by?.actor === actor
+        && (payload.by.principal === undefined || payload.by.principal === principal)
+        && (payload.by.profile === undefined || payload.by.profile === profile);
+    });
+  }
+
   return {
     read: () => operation(false, read),
     claim: token => mutate('claim', { token }),
     renew: lease => mutate('renew', lease),
     complete: (lease, result) => mutate('complete', lease, result),
     release: lease => mutate('release', lease),
-    // Historical proof needs no live token. The caller separately verifies the current root.
-    async confirmed(lease, result) {
-      const epoch = lease?.epoch;
-      if (!validEpoch(epoch) || !note(result)) return false;
-      return operation(false, async send => {
-        const page = await send(`/events?channel=${encodeURIComponent(channel)}&re=${id}&last=${EVENTS}`);
-        if (!Array.isArray(page?.events) || page.events.length > EVENTS) return false;
-        const matches = page.events.filter(event => event?.type === 'task.completed'
-          && event.payload?.id === id && event.payload.epoch === epoch);
-        if (matches.length !== 1) return false;
-        const { message, payload } = matches[0];
-        return message?.channel === channel && message.id === id && payload.result === result && payload.by?.actor === actor
-          && (payload.by.principal === undefined || payload.by.principal === principal)
-          && (payload.by.profile === undefined || payload.by.profile === profile);
-      });
-    },
+    confirmed: (lease, result) => confirmed('task.completed', lease, result),
+    released: lease => confirmed('task.released', lease),
   };
 }
