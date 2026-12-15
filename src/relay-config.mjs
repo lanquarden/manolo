@@ -38,6 +38,46 @@ function browserOwner(value, label) {
   return value;
 }
 
+// A reader is an existing browser owner, not a way to acquire an agent. The public
+// names are operator-chosen aliases; Board-authored prose is never a display name.
+const alias = value => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,62}$/.test(value);
+function boardReaders(entries, owners, credential) {
+  const grants = new Map();
+  const identities = new Map();
+  for (const [board, entry] of Object.entries(object(entries, 'sharedBoards'))) {
+    invariant(alias(board), 'Invalid shared Board name');
+    object(entry, 'shared Board', ['url', 'channel', 'blueprints', 'actors', 'readers']);
+    const { url, channel, blueprints } = entry;
+    const base = typeof url === 'string' && URL.parse(url);
+    invariant(base && (base.protocol === 'https:' || (base.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(base.hostname)))
+      && (url === base.origin || (url === base.origin + base.pathname && /^(?:\/[a-zA-Z0-9_-]+)+$/.test(base.pathname))),
+    'Use a canonical HTTPS Board base URL without credentials, query, fragment or trailing slash');
+    invariant(typeof channel === 'string' && channel.length <= 255 && channel.split('/').every(alias), 'Invalid shared Board channel');
+    invariant(Array.isArray(blueprints) && blueprints.every(alias) && new Set(blueprints).size === blueprints.length,
+      'Invalid public Blueprint names');
+    const actors = new Map(Object.entries(object(entry.actors, 'shared Board actors')));
+    invariant([...actors].every(([actor, name]) => /^[a-zA-Z0-9:_.@+/-]{1,256}$/.test(actor) && alias(name))
+      && new Set(actors.values()).size === actors.size, 'Invalid public Board actor aliases');
+    const readers = Object.entries(object(entry.readers, 'shared Board readers'));
+    invariant(readers.length, 'Expected Board readers');
+    for (const [owner, reader] of readers) {
+      invariant(owners.has(owner), 'Unknown Board reader');
+      object(reader, 'Board reader', ['principal', 'tokenEnv']);
+      const { principal, tokenEnv } = reader;
+      invariant(typeof principal === 'string' && /^[a-zA-Z0-9:_.@/-]{1,256}$/.test(principal)
+        && !principal.startsWith('board:') && principal !== 'everyone', 'Invalid Board principal');
+      const identity = JSON.stringify([base.origin, principal]);
+      invariant(!identities.has(identity) || identities.get(identity) === owner, 'Do not share a Board principal');
+      identities.set(identity, owner);
+      const token = credential(tokenEnv);
+      invariant(CREDENTIAL.test(token), 'Invalid Board credential');
+      if (!grants.has(owner)) grants.set(owner, new Map());
+      grants.get(owner).set(board, { url, channel, principal, token, actors, blueprints });
+    }
+  }
+  return grants;
+}
+
 /**
  * `demo` relaxes only the 32-character minimum on owner passwords. The relay
  * enables it for loopback-only listeners so a local smoke test can use short
@@ -46,7 +86,8 @@ function browserOwner(value, label) {
 export function loadRelayConfig(path, env = process.env, { demo = false } = {}) {
   if (!path) throw new Error('Set MANOLO_RELAY_CONFIG to a JSON config file');
   const raw = object(JSON.parse(readFileSync(path, 'utf8')), 'config');
-  object(raw, 'config', ['agents', 'owners', 'routes', 'inbox', ...(Object.hasOwn(raw, 'rooms') ? ['rooms'] : [])]);
+  object(raw, 'config', ['agents', 'owners', 'routes', 'inbox', ...(Object.hasOwn(raw, 'rooms') ? ['rooms'] : []),
+    ...(Object.hasOwn(raw, 'sharedBoards') ? ['sharedBoards'] : [])]);
   const secrets = new Set();
   function credential(name) {
     invariant(typeof name === 'string' && ENV_NAME.test(name), 'Invalid credentials env var name');
@@ -114,5 +155,6 @@ export function loadRelayConfig(path, env = process.env, { demo = false } = {}) 
   }
   const transports = new Set(raw.routes.map(route => route.transport));
   if (rooms.size) transports.add('telegram');
-  return { agents, owners, routes, rooms, inbox, transports };
+  const sharedBoards = boardReaders(Object.hasOwn(raw, 'sharedBoards') ? raw.sharedBoards : {}, owners, credential);
+  return { agents, owners, routes, rooms, inbox, transports, sharedBoards };
 }

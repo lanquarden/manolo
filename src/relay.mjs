@@ -20,7 +20,8 @@ import { createDeviceIngress, createRuntimeIngress } from './relay-proxy.mjs';
 import { isBrowserOwner, isPrincipal, transportPrincipal } from './principal.mjs';
 import { createSpeechFromEnv, readBounded, VOICE_TURN_SOURCE } from './speech.mjs';
 import { COMPONENT, healthz, protocolWatch } from './protocol.mjs';
-import { isObject, matchingContentType, ownFields, parseUtf8Json, readBoundedBody } from './http-body.mjs';
+import { inspectBoard } from './shared-board.mjs';
+import { hasBody, isObject, matchingContentType, ownFields, parseUtf8Json, readBoundedBody } from './http-body.mjs';
 import {
   MAX_TURN_INPUT, MAX_TURN_HISTORY, MAX_TURN_TOOLS, MAX_TOOL_DIAGNOSTICS, MAX_TOOL_IMAGES,
   MAX_TOOL_IMAGE_BASE64, MAX_TURN_IMAGE_BASE64, TOOL_IMAGE_TYPE, TASK_STATUSES,
@@ -123,6 +124,7 @@ function admissionAuthority(env) {
 }
 
 const config = loadRelayConfig(process.env.MANOLO_RELAY_CONFIG, process.env, { demo });
+if (config.sharedBoards.size && demo && !loopbackOnly) throw new Error('Shared Boards cannot use network-exposed demo credentials');
 const browserUrls = readBrowserUrls(process.env.MANOLO_BROWSER_URLS);
 for (const agent of browserUrls.keys()) {
   if (!config.agents.has(agent)) throw new Error(`MANOLO_BROWSER_URLS references an unknown agent: ${agent}`);
@@ -1783,8 +1785,18 @@ async function web(req, res, path, search = '') {
   // The delegated owner-workspace surface, reserved under `/api/agent-workspace`: it is claimed before any other API route so
   // nothing below can answer a path in it, and the browser comes through the owner check above like every other API read.
   if (reservedAgentWorkspace(path)) return agentWorkspace(req, res, path, search, owner);
+  // Inspection is a separate, read-only namespace. Never route a Board ID to a worker.
+  if (path === '/api/shared' || path.startsWith('/api/shared/')) {
+    if (req.method !== 'GET') return respond(res, 405, { error: 'Method not allowed' }, { allow: 'GET' });
+    if (hasBody(req) || req.url !== path + search) throw fail(400);
+    const view = await inspectBoard(config.sharedBoards.get(owner.name), path, search);
+    if (ownerAuth(req)?.name !== owner.name) throw fail(401);
+    return respond(res, 200, view);
+  }
   if (req.method === 'GET' && path === '/api/session') {
-    return respond(res, 200, { user: owner.name, agent: owner.agent, via: owner.via, browser: browserUrls.has(owner.agent) });
+    const boards = config.sharedBoards.get(owner.name);
+    return respond(res, 200, { user: owner.name, agent: owner.agent, via: owner.via, browser: browserUrls.has(owner.agent),
+      ...(boards && { sharedBoards: [...boards.keys()] }) });
   }
   // The Conversations browser: a read-only view of the retained conversations of the signed-in owner's own agent. The
   // agent, the owner and every principal come from the authenticated session and from the relay's own routing rows; the
@@ -2217,11 +2229,21 @@ async function internal(req, res, path) {
   throw fail(404);
 }
 
+// Match the path as sent, including on upgrade. URL normalization must never
+// turn a Shared request into a request for a different workspace surface.
+function webUrl(target) {
+  const url = URL.parse(target, 'http://local.invalid');
+  if (!url) throw fail(400);
+  // Static resources have always treated noncanonical names as missing.
+  if (url.pathname !== target.split('?', 1)[0]) throw fail(target.startsWith('/api/') ? 400 : 404);
+  return url;
+}
+
 function serve(handler, port, host, onUpgrade) {
   const server = createServer({ requestTimeout: 15000, headersTimeout: 10000, connectionsCheckingInterval: 1000 }, async (req, res) => {
     limits(res, handler === web);
     try {
-      const url = new URL(req.url, 'http://local.invalid');
+      const url = handler === web ? webUrl(req.url) : new URL(req.url, 'http://local.invalid');
       if (handler !== device && url.pathname === '/healthz' && req.method === 'GET') {
         return respond(res, 200, healthz(COMPONENT.relay));
       }
@@ -2243,7 +2265,7 @@ function serve(handler, port, host, onUpgrade) {
 function webUpgrade(req, socket, head) {
   const reject = (status, headers = '') => socket.end(`HTTP/1.1 ${status}\r\n${headers}connection: close\r\ncontent-length: 0\r\n\r\n`);
   let url;
-  try { url = new URL(req.url, 'http://local.invalid'); } catch { return reject('400 Bad Request'); }
+  try { url = webUrl(req.url); } catch { return reject('400 Bad Request'); }
   if (!isDesktopPath(url.pathname)) return reject('404 Not Found');
   const owner = ownerAuth(req);
   if (!owner) return reject('401 Unauthorized', 'www-authenticate: Basic realm="Manolo", charset="UTF-8"\r\n');

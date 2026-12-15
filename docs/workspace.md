@@ -67,6 +67,27 @@ resending your answer. A recorded decision has no action buttons. If the executi
 ask for a new offer. An unavailable offer may belong to another turn or account, or private plans may
 be disabled. Hiding the page clears the review; returning reads it again.
 
+## Inspect shared work
+
+Chat and Tasks stay personal. If your operator has configured a [Board reader](architecture.md#shared-board-readers)
+for your account, choose **Shared** and a Board. The tab means the relay knows a Board alias, not that
+the Board has granted access. The list shows up to 25 Board tasks per page, oldest first. Filter by
+**Blueprint** to match the requested label, not a worker's pinned recipe. Open a task number for its
+read-only detail. Browser Back restores your page and filter; **Back to Board** starts over.
+
+- List: `/?section=shared&board=team` (optionally `&blueprint=impl` or `&after=25`).
+- Detail: `/?section=shared&board=team&sharedTask=2`. Share this link, not a private Task link.
+  The recipient needs their own reader and current Board access.
+
+The state, claim epoch, public lead and assignment aliases and reported outcome come from the Board.
+An unknown alias stays unknown. Only a completed task can show an outcome code; a reported
+`approved` is **not** a Manolo approval. There is no thread, raw result, execution or private workspace link.
+
+This is a snapshot, not a live feed. **Refresh** checks access again. Leaving or hiding the view
+discards its contents; returning reads again. Revocation takes effect on the next read, not by
+erasing an already delivered page. If access is denied or the Board is offline, the workspace does
+not substitute cached results or your own Tasks.
+
 ## Conversations
 
 **Conversations** lists every retained conversation the signed-in owner's own

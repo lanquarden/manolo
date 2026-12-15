@@ -169,7 +169,7 @@ export async function startRelay(t, options = {}) {
   const config = join(dataDir, 'relay.json');
   await writeFile(config, JSON.stringify({
     agents: Object.fromEntries(Object.entries(agents).map(([name, url]) => [name, { url, tokenEnv: tokenEnvOf(name) }])),
-    owners, routes: [], inbox: options.inbox ?? [],
+    owners, routes: [], inbox: options.inbox ?? [], sharedBoards: options.sharedBoards,
   }));
   const child = spawn(process.execPath, [relayPath], {
     cwd: app, stdio: ['ignore', 'pipe', 'pipe'],

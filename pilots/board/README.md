@@ -82,6 +82,16 @@ scripts, both are isolated pilot proofs only: shared Board dispatch remains disa
 is a symlink to another checkout, remove it with `unlink` and run `npm ci` here; a shared pilot install is
 not evidence about this revision.
 
+## Contributor inspection
+
+From the repository root, `npm --prefix pilots/board run inspection` exercises the real relay and
+pinned Board with temporary personal credentials. The API pass traps worker calls, checks exact
+narrowing, sibling denial, a nonmember, paging, label filtering and redaction, then revokes a
+grant and stops Board. With `MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out"` set, it also opens the
+built workspace in Chromium with its own fixture worker and checks the filtered list, completed
+detail and denial on Refresh after real revocation. See [local checks](../../docs/local-development.md#run-the-built-workspace-tests).
+Only the relay reader ships. This does not publish an authentic Manolo result or enable shared execution.
+
 ## What the pilot proves
 
 The runner starts the pinned board over a temporary SQLite directory and talks to it with real

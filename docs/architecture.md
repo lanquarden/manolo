@@ -19,6 +19,51 @@ Neither saving nor reviewing an offer authorizes execution. Only an explicit own
 revision lets the relay sign `plan.file` or `plan.decline`. The worker rechecks the offer and records
 the receipt in the same transaction as any local Tasks.
 
+## Shared Board readers
+
+The relay can read Board-native tasks for a signed-in browser owner without asking a worker.
+This does not read the [activity mirror](board-projection.md), enable dispatch or grant another
+owner's workspace access. Omit `sharedBoards` (the default) to disable it. Example entry for the
+JSON file named by `MANOLO_RELAY_CONFIG`, assuming `grace` is already in `owners`:
+
+```json
+{
+  "sharedBoards": {
+    "team": {
+      "url": "https://board.example/api/board",
+      "channel": "private/plan",
+      "blueprints": ["impl", "review"],
+      "actors": { "pilot:user:ada+impl": "implementer" },
+      "readers": {
+        "grace": { "principal": "pilot:user:grace", "tokenEnv": "GRACE_BOARD_TOKEN" }
+      }
+    }
+  }
+}
+```
+
+Use a trusted canonical HTTPS base (no trailing slash; HTTP only on loopback IPs) and one exact
+channel. Bind each person to their own Board identity. Use a distinct token per entry, 32–256
+non-space printable ASCII characters, supplied only to the relay. Give the token only the intended
+read access. Never reuse the mirror writer or a worker credential. The same principal at a Board
+origin cannot serve two owners. Board names, channel segments, public Blueprint names and actor
+aliases match `[a-z][a-z0-9_-]{0,62}`. Use empty arrays or maps to publish no names.
+Remove the binding and restart the relay to remove discovery; revoke access on the Board itself.
+
+`GET /api/session` advertises only the owner's configured aliases. For every
+`GET /api/shared/:board/tasks` (optional exact `blueprint` and decimal `after`) or
+`GET /api/shared/:board/tasks/:id`, [the reader](../src/board-reader.mjs) checks `/me` for the
+exact person, matching actor, no profile and only the channel read grant. Both requests use
+`x-board-can: <channel>=read`, no redirects, a combined 2.5 s deadline and at most 1 MiB per
+decoded response. Board must enforce authorization on the resource too. The relay rechecks the
+web session before returning a successful read.
+
+[The projection](../src/shared-board.mjs) accepts only matching, undeleted task roots and constructs
+closed cards for the [Shared view](workspace.md#inspect-shared-work). Completed results other than
+`approved`, `changes_requested`, `passed` and `rejected` are suppressed. No upstream text, thread,
+token or raw identity is forwarded. Denial (403), unavailable root (404) and upstream failure (503)
+are not empty lists. There is no write, signing or scheduling path.
+
 ## Inter-agent inbox
 
 `send_inbox` delivers text along explicitly enabled directed edges in
