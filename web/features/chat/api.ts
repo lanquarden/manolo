@@ -107,6 +107,7 @@ export type Live = {
 export type TurnReply = {
   status?: "pending" | "done" | "failed";
   text?: string;
+  planOfferId?: string;
   usage?: TurnTokens;
   activity?: "queued" | "running";
   live?: Live;
@@ -127,6 +128,7 @@ export type HistoryTurn = {
   status: "pending" | "done" | "failed";
   activity?: "queued" | "running";
   reply?: string;
+  planOfferId?: string;
   tools?: Tool[];
   live?: Live;
   images?: PromptImageRef[];

@@ -557,9 +557,16 @@ function relayLive(value) {
 }
 
 
+// A failed (unanswered) submission cannot pass the review route's placement check.
+function planLink(turn, agent) {
+  return turn.status === 'done' && workSessionsEnabled(agent)
+    && typeof turn.planOfferId === 'string' && /^[a-f0-9]{64}$/.test(turn.planOfferId)
+    ? { planOfferId: turn.planOfferId } : {};
+}
+
 // The browser's history, from the worker's own projection of the owner's turns. Same rows, same field names, same order;
 // a row that does not survive the checks is dropped rather than rendered, and a response with no list at all is an outage.
-function relayHistory(payload) {
+function relayHistory(payload, agent) {
   if (!Array.isArray(payload?.turns)) throw fail(503);
   return payload.turns.slice(0, MAX_TURN_HISTORY).flatMap(row => {
     if (!row || typeof row !== 'object' || Array.isArray(row) || typeof row.id !== 'string' || !ID.test(row.id) ||
@@ -572,6 +579,7 @@ function relayHistory(payload) {
     // shows the totals without a per-turn ledger read; a row that reports none carries no `usage` at all.
     const usage = relayTurnTokens(row.usage);
     return [{
+      ...planLink(row, agent),
       id: row.id, text: row.text.slice(0, MAX_TURN_INPUT), createdAt: row.createdAt.slice(0, 40), status: row.status,
       ...(images.length > 0 && { images }),
       ...(row.status === 'pending' && { activity: row.activity === 'running' ? 'running' : 'queued' }),
@@ -1212,7 +1220,7 @@ async function worker(agent, id, input, owner, clientId = id, inspect = false) {
   // build cannot validate is dropped rather than failing the whole turn: the execution is the answer, the evidence is
   // additive detail about it.
   const evidence = inspect ? boundedPromptEvidence(turn.evidence) : undefined;
-  const detail = evidence !== undefined ? { evidence } : {};
+  const detail = { ...planLink(turn, agent), ...(evidence !== undefined && { evidence }) };
   if (turn.status === 'done' && typeof turn.text === 'string') {
     const tools = relayTools(turn.tools, 'result');
     const usage = relayTurnTokens(turn.usage);
@@ -2005,7 +2013,7 @@ async function web(req, res, path, search = '') {
   // worker's answer: a browser sees the ID it generated, never the relay-scoped key underneath it.
   if (req.method === 'GET' && path === '/api/turns') {
     const payload = await workerApi(owner.agent, '/v1/conversations', { owner: owner.name, maxBytes: 2_097_152, timeout: 8000 });
-    return respond(res, 200, { turns: relayHistory(payload) });
+    return respond(res, 200, { turns: relayHistory(payload, owner.agent) });
   }
   const image = /^\/api\/turn-image\/([A-Za-z0-9_-]{1,128})\/(\d{1,3})$/.exec(path);
   if (req.method === 'GET' && image) {

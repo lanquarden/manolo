@@ -13,6 +13,8 @@ See the [messaging guide](messaging.md) for outbound delivery limits.
 An optional [private plan preview](plans.md#worker-preview-read-only) checks an admitted browser turn
 against the worker's local grant and active catalog. The [owner API](plans.md#owner-api-for-private-offers)
 uses that preview to sign `plan.offer` for storage on the same worker. The relay stores no proposal state.
+A [Conversation proposal](plans.md#propose-from-a-conversation) instead uses the worker's own placed
+input and ledger, with no HTTP save or model signing authority.
 Neither saving nor reviewing an offer authorizes execution. Only an explicit owner decision on that
 revision lets the relay sign `plan.file` or `plan.decline`. The worker rechecks the offer and records
 the receipt in the same transaction as any local Tasks.

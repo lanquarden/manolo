@@ -10,7 +10,35 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { foldActivity } from '../activity/model.ts';
-import { applyPatch, applyReply, evidenceOffered, mergeHistory, replyPatch } from './turn.ts';
+import { applyPatch, applyReply, evidenceOffered, mergeHistory, planReviewHref, replyPatch } from './turn.ts';
+
+test('a settled reply and a reloaded history row link only their own private plan', () => {
+  const planOfferId = 'ab12'.repeat(16);
+  const href = `/?section=tasks&planOffer=turn-one:${planOfferId}`;
+  for (const [status, link] of [['done', href], ['failed', undefined]]) {
+    const result = { status, planOfferId, url: 'https://example.org', digest: 'c'.repeat(64) };
+    const turns = applyReply([pending({ relayConfirmed: undefined }), pending({ id: 'other' })], 'turn-one', result);
+    assert.deepEqual(turns.map(planReviewHref), [link, undefined]);
+    const [reloaded] = mergeHistory([], [{ ...historyRow(), ...result }]);
+    assert.equal(planReviewHref(reloaded), link);
+  }
+});
+
+test('private review requires a confirmed settlement and two valid IDs, never prose or tool output', () => {
+  const planOfferId = 'a'.repeat(64);
+  const turn = pending({ status: 'done', planOfferId });
+  assert.equal(planReviewHref({ ...turn, relayConfirmed: undefined }), undefined);
+  assert.equal(planReviewHref(mergeHistory([], [{ ...historyRow(), planOfferId }])[0]), undefined);
+  const [running] = applyReply([pending()], 'turn-one', { status: 'pending', planOfferId });
+  const [done] = applyReply([running], 'turn-one', { status: 'done', text: planOfferId, tools: [{ output: planOfferId }] });
+  assert.equal(planReviewHref(done), undefined);
+  for (const id of ['', 'bad:id', 'x&section=chat', 'a'.repeat(129), ['turn-one']]) {
+    assert.equal(planReviewHref({ ...turn, id }), undefined);
+  }
+  for (const invalid of [planOfferId.toUpperCase(), planOfferId.slice(1), planOfferId + '0', [planOfferId]]) {
+    assert.equal(planReviewHref({ ...turn, planOfferId: invalid }), undefined);
+  }
+});
 
 const read = {
   name: 'read',

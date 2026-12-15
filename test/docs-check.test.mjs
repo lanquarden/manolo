@@ -60,7 +60,7 @@ test('the real repository is clean', async () => {
 test('every shipped tool in this repository names a behavior test', async () => {
   const { problems, report } = await checkDocs(repoRoot);
   assert.deepEqual(problems, []);
-  assert.equal(report.tools, 10, 'create_task, wait_for_children, steer_task, list_tasks, get_task, cancel_task, subscription_usage, report_progress, post_inbox and finish');
+  assert.equal(report.tools, 11, 'propose_plan, create_task, wait_for_children, steer_task, list_tasks, get_task, cancel_task, subscription_usage, report_progress, post_inbox and finish');
 });
 
 test('a link to a page that does not exist fails with the file, the line and the missing target', async t => {

@@ -21,6 +21,7 @@ export type Turn = {
   // later poll. A restored local draft and a row only this screen settled carry nothing, and a row that carries nothing may not
   // ask the relay for the turn's evidence.
   relayConfirmed?: true;
+  planOfferId?: string;
   activity?: "queued" | "running";
   reply?: string;
   tools?: Tool[];
@@ -52,6 +53,7 @@ export function fromHistory(row: HistoryTurn): Turn {
     text: row.text,
     createdAt: row.createdAt,
     status: row.status,
+    ...(row.status === "done" && row.planOfferId !== undefined && { planOfferId: row.planOfferId }),
     relayConfirmed: true,
     ...(row.activity !== undefined && { activity: row.activity }),
     ...(typeof row.reply === "string" && { reply: row.reply }),
@@ -105,6 +107,7 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
       status: "done",
       relayConfirmed: true,
       reply: result.text ?? "",
+      planOfferId: result.planOfferId,
       tools: result.tools,
       // The worker's own settled aggregate for this turn. An answer that carries none leaves whatever the screen already
       // holds rather than replacing a reported total with a guess.
@@ -195,6 +198,14 @@ export function mergeHistory(turns: Turn[], rows: HistoryTurn[]): Turn[] {
 // running turn has no composition, attempt or budget to read yet.
 export function evidenceOffered(turn: Turn): boolean {
   return turn.relayConfirmed === true && turn.status !== "pending";
+}
+
+// Only the relay's structured offer ID can point a settled Chat turn at the private review.
+export function planReviewHref({ id, status, relayConfirmed, planOfferId }: Turn): string | undefined {
+  if (relayConfirmed !== true || status !== "done") return;
+  if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return;
+  if (typeof planOfferId !== "string" || !/^[a-f0-9]{64}$/.test(planOfferId)) return;
+  return `/?section=tasks&planOffer=${id}:${planOfferId}`;
 }
 
 // A pending row, if the transcript holds one. The composer stays closed until it settles, so only one turn is in flight.

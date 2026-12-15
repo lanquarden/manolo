@@ -24,6 +24,7 @@ import { conversationTranscript, validToolImage } from './tool-transcript.mjs';
 import { executionHealthView, EXECUTION_HEALTH_VIEW_SCHEMA, foreignExecutionEntry } from './execution-health-view.mjs';
 import { refusal, refusalError, refusalResult } from './refusals.mjs';
 import { conversationUsage, modelLabel } from './model-usage.mjs';
+import { PLAN_EXTENSION } from './conversation-plan.mjs';
 import { placedUserInput } from './run-inputs.mjs';
 import { PROMPT_EVIDENCE_BOUNDS, PromptEvidence } from './prompt-evidence.mjs';
 import { PROMPT_EVIDENCE_VIEW_REASON, attachPromptEvaluation, promptEvidenceUnavailable, promptEvidenceView } from './prompt-evidence-view.mjs';
@@ -844,6 +845,7 @@ export function installTasks(registry, {
     const available = new Map(registry.snapshot().tools()
       .filter(entry => entry.extension.name !== 'manolo-task-orchestrator'
         || (orchestrator && ORCHESTRATOR_TASK_TOOLS.includes(entry.tool.name)))
+      .filter(entry => entry.extension.name !== PLAN_EXTENSION)
       .filter(entry => entry.extension.name !== TASK_WAIT_EXTENSION || waiting)
       .filter(entry => entry.extension.name !== MEMINI_EXTENSION || (pinned && memini?.enabled && blueprint.memoryNamespace !== undefined))
       .map(entry => [entry.tool.name, entry.tool]));

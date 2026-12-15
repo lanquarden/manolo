@@ -54,6 +54,7 @@ import { openInboxStore } from './inbox-store.mjs';
 import { createInboxDrainer } from './inbox-drain.mjs';
 import { openTaskStore } from './task-store.mjs';
 import { createPrivatePlanAuthority, createPrivatePlanPolicy, readPrivatePlanGrant } from './private-plan-policy.mjs';
+import { PLAN_EXTENSION, conversationPlanExtension, conversationOfferId } from './conversation-plan.mjs';
 import { planFilingDigest } from './plan-declaration.mjs';
 import { parsePlanDecision } from './plan-offer-view.mjs';
 import { createTaskLoop } from './task-loop.mjs';
@@ -436,7 +437,7 @@ function redactSecrets(secrets) {
   return text => text.replace(pattern, '[redacted]');
 }
 
-export function turnService(harness, model, thinkingLevel, instructions, redact, runtimeExec, workExtension, taskExtension, readSkillSection, conversationSelection, models, subscriptionGuidance, attachments, contextPrune, memini, evaluationFor) {
+export function turnService(harness, model, thinkingLevel, instructions, redact, runtimeExec, workExtension, taskExtension, readSkillSection, conversationSelection, models, subscriptionGuidance, attachments, contextPrune, memini, evaluationFor, proposals) {
   async function status(id, turn) {
     const submission = await harness.commit(async tx => {
       const result = await tx.submission(turn.submissionId);
@@ -612,6 +613,7 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
       const { selection, profiles } = isRoom || !conversationSelection ? {} : await conversationSelection();
       const memoryNamespace = memini?.enabled ? selection?.memoryNamespace : undefined;
       const extensions = workSessions ? [workExtension, taskExtension] : [];
+      if (workSessions && !isRoom && proposals && sessionId === proposals.scope) extensions.push(proposals.extension);
       if (memoryNamespace !== undefined) extensions.push(memini.extension);
       const contextSelection = isRoom ? '' : await readSkillSection(selection, text);
       const { revision: globalRevision, text: skillText } = typeof contextSelection === 'string'
@@ -946,7 +948,7 @@ async function readJsonBody(req, maxBytes = 32 * 1024, parse = parseUtf8Json) {
 }
 
 function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
-  store, ledger, dashboard, globalContext, blueprintBundles, planGrant, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance, feed,
+  store, ledger, dashboard, globalContext, blueprintBundles, planGrant, policyFor, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance, feed,
 }) {
   const expected = digest(token);
   // Inbox questions are pod state, opened on the turn store's own connection: a question is scoped to a turn this pod
@@ -976,6 +978,16 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       throw error;
     }
   }
+  // Rebuild the link from the ledger even after a crash or transcript truncation. Never parse
+  // a model reply or a tool transcript as an offer. The review route still checks current pins.
+  function withProposal(owner, id, row) {
+    if (owner !== planGrant?.owner || row.status !== 'done') return row;
+    const originTurnId = store.key({ owner, agent: agentId, id });
+    const offerId = conversationOfferId(originTurnId);
+    const scope = store.sessionKey({ owner, agent: agentId });
+    return ledger.hasPlanOffer({ scope, originTurnId, offerId }) ? { ...row, planOfferId: offerId } : row;
+  }
+
   // Ledger refusals for private plan offers are fixed, status-only answers: no store message, token or offer detail
   // crosses the route. A malformed policy input is the same 400; anything unexpected stays the worker's generic 500.
   function planOfferFailure(error) {
@@ -1324,11 +1336,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           if (planPreview) throw new RequestError(403, 'plan preview unavailable');
           throw new RequestError(404, 'turn not found');
         }
-        const policy = createPrivatePlanPolicy({
-          owner, agent: agentId, planAgent: planGrant.planAgent, admission, turnStore: store,
-          current: () => ({ turn, grant: planGrant, catalog: blueprintBundles.current(),
-            globalContextRevision: globalContext.activeRevision() }),
-        });
+        const policy = policyFor(turn);
         if (planPreview) {
           let result;
           try {
@@ -1832,7 +1840,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             listed.push(outcome === 'recorded'
               ? store.entry({ owner, agent: agentId, id: row.id }) ?? row : row);
           }
-          reply(res, 200, { turns: listed });
+          reply(res, 200, { turns: listed.map(row => withProposal(owner, row.id, row)) });
           return;
         }
         if (sessionsPath || sessionPath) {
@@ -1982,7 +1990,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         const evidence = wantsEvidence
           ? await turns.promptEvidence(store.piTurn(row), { terminal: result.status !== 'pending' }) : undefined;
         return reply(res, 200, {
-          ...view,
+          ...withProposal(owner, match[1], view),
           ...(result.status === 'pending' && result.live !== undefined && { live: result.live }),
           ...(evidence !== undefined && { evidence }),
         });
@@ -2194,6 +2202,12 @@ async function main() {
     },
     scopeOfOwner: owner => ({ owner, scope: turnStore.sessionKey({ owner, agent: cfg.agentId }) }),
   });
+  const policyFor = turn => createPrivatePlanPolicy({
+    owner: cfg.planGrant.owner, agent: cfg.agentId, planAgent: cfg.planGrant.planAgent,
+    admission: cfg.admission, turnStore,
+    current: () => ({ turn, grant: cfg.planGrant, catalog: blueprintBundles.current(),
+      globalContextRevision: globalContext.activeRevision() }),
+  });
   // A conversation Blueprint is read for each new turn. Profile selection is resolved against this worker's reachable
   // catalog; an unavailable profile fails the turn instead of substituting another one. The read is the Blueprint source's,
   // so a local bundle revision published by the owner applies to the next turn exactly as an operator edit of the GitOps
@@ -2225,7 +2239,7 @@ async function main() {
     let tools;
     if (Array.isArray(blueprint.tools)) {
       const available = new Map(registry.snapshot().tools()
-        .filter(entry => entry.extension.name !== 'manolo-task-orchestrator')
+        .filter(entry => entry.extension.name !== 'manolo-task-orchestrator' && entry.extension.name !== PLAN_EXTENSION)
         // The Orchestrator's yield is selectable only by an exact pinned Orchestrator (see `toolsFor`), never by a chat
         // manifest, even on a pod that installed the wait extension because a parent-event transport is ready.
         .filter(entry => entry.extension.name !== TASK_WAIT_EXTENSION)
@@ -2242,7 +2256,7 @@ async function main() {
       model: selectedModel, thinkingLevel: selectedThinking, ...(tools !== undefined && { tools }) } };
   }
   // Orchestration and Memini are opt-in; omit them from the default, including old and shared sessions.
-  const optInExtensions = new Set([workSessions.extension.name, tasks.orchestrator.name, tasks.worker.name, MEMINI_EXTENSION,
+  const optInExtensions = new Set([PLAN_EXTENSION, workSessions.extension.name, tasks.orchestrator.name, tasks.worker.name, MEMINI_EXTENSION,
     ...(tasks.waitExtension ? [tasks.waitExtension.name] : [])]);
   const db = await openNodeSqliteDatabase(join(cfg.dataDir, 'harness.sqlite'));
   await db.exec('PRAGMA synchronous = FULL');
@@ -2254,6 +2268,11 @@ async function main() {
   } catch (error) {
     throw new ConfigurationError(`MANOLO_DATA_DIR does not hold a usable turn store: ${error.message}`);
   }
+  const proposals = cfg.planGrant && {
+    scope: turnStore.sessionKey({ owner: cfg.planGrant.owner, agent: cfg.agentId }),
+    extension: conversationPlanExtension({ grant: cfg.planGrant, Turns, policyFor, ledger }),
+  };
+  if (proposals) registry.install(proposals.extension);
   const storage = await SqliteStorage.open(db);
   const binding = { agentId: cfg.agentId, provider: model.provider, modelId: model.modelId };
   // Check before Harness.open() runs recovery, so a misconfigured process cannot charge interrupted attempts.
@@ -2354,7 +2373,7 @@ async function main() {
     // nobody can open.
     cfg.codingTools ? createDocumentStore({ workspaceDir: cfg.workspaceDir, remoteTargets }) : undefined,
     // The Conversation context cut: the admission marks the conversations it owns and reports its marks.
-    contextPrune, memini, evaluationFor);
+    contextPrune, memini, evaluationFor, proposals);
   const server = httpWorker(
     turns,
     workSessions, tasks, cfg.token, mcp,
@@ -2372,7 +2391,7 @@ async function main() {
         workSessionRules: WORK_PARENT_RULES, redact: capabilityRedact });
     },
     {
-      store: turnStore, ledger, dashboard, globalContext, blueprintBundles, planGrant: cfg.planGrant, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
+      store: turnStore, ledger, dashboard, globalContext, blueprintBundles, planGrant: cfg.planGrant, policyFor, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
       device: cfg.device, runtimeAgent: cfg.runtimeAgent, signal: runtimeStop.signal, runtimeHost,
       inboxDrainMs: cfg.inboxDrainMs, execEnabled: cfg.runtimeExec, maintenance, feed,
     },
