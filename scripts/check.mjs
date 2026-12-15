@@ -66,21 +66,20 @@ async function browserGuard(strict, log) {
   return { ok: true };
 }
 
-// One command, streamed as it runs, and optionally written whole to a log file - the tests step's TAP, which the guards
-// re-read so the check and the human see the same bytes. The full text is kept only for a sink; the in-memory copy that a
-// failure summary reads is a bounded tail, because a TAP run is 300 KB and the summary wants its last lines.
-function runCommand({ command, env, sink }, log) {
+const writeOutput = (text, error) => (error ? process.stderr : process.stdout).write(text);
+
+// Stream once, optionally retaining the TAP for the test guards. The failure summary only needs a bounded tail.
+export function runCommand({ command, env, sink, capture = sink !== undefined }, log = writeOutput) {
   return new Promise(resolve => {
     const child = spawn(command[0], command.slice(1), { cwd: root, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
     let full = '';
     const kept = [];
     const onData = error => chunk => {
       const text = chunk.toString('utf8');
-      if (sink !== undefined) full += text;
+      if (capture) full += text;
       kept.push(text);
       if (kept.join('').length > 16_384) kept.splice(0, Math.max(1, kept.length - 8));
-      if (error) process.stderr.write(text); else process.stdout.write(text);
-      log?.(text, error);
+      log(text, error);
     };
     child.stdout.on('data', onData(false));
     child.stderr.on('data', onData(true));
@@ -193,7 +192,7 @@ export const exitCode = (results, strict = false) =>
  * Run the steps and return one result per step. `steps` is injectable so the runner's own behaviour - independent
  * failures, skipped prerequisites, the summary - is tested without running the real suite.
  */
-export async function runChecks(steps = STEPS, { only, strict = false, log = () => {} } = {}) {
+export async function runChecks(steps = STEPS, { only, strict = false, log = writeOutput } = {}) {
   if (only !== undefined) {
     if (only.length === 0) throw new Error('--only needs at least one step name, for example --only docs,tests.');
     const unknown = only.filter(name => !steps.some(step => step.name === name));
@@ -211,7 +210,7 @@ export async function runChecks(steps = STEPS, { only, strict = false, log = () 
       continue;
     }
     process.stdout.write(`\n== ${step.name}: ${step.summary}\n   $ ${step.command.join(' ')}\n\n`);
-    const result = step.run ? await step.run(step, process.stdout.write.bind(process.stdout), strict) : await runCommand(step);
+    const result = step.run ? await step.run(step, log, strict) : await runCommand(step, log);
     const seconds = (Date.now() - started) / 1000;
     if (result.code === 0) {
       results.push({ step, outcome: 'ok', seconds });

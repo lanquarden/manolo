@@ -48,9 +48,30 @@ which reports the prompt budget of every composition offline; run it with `--jso
 to read the numbers while changing a prompt. [`mise.toml`](../mise.toml) pins Node 24 and the Chrome headless
 shell the workspace tests drive. `mise exec` puts both on the path and sets
 `CHROMIUM_BIN`; without Chrome those cases skip, which `npm run check`
-reports and CI treats as a failure.
-Integration tests use a local fake Telegram API and restart real processes
-against their SQLite stores.
+reports and CI treats as a failure. Integration tests use a local fake Telegram API and restart real
+processes against their SQLite stores.
+
+## Run the built workspace tests
+
+The strict suite runs before it builds the web export. On pull requests three other **Tests** jobs
+each build a demo export and exercise it in Chromium. `workspace` covers navigation, Tasks, Inbox and
+the generated plan report. `freshness` and `evidence` measure real idle windows and response times on
+separate runners. The unsigned preview waits for all four jobs.
+
+To reproduce the browser jobs locally after `npm run check`, run them one at a time:
+
+```sh
+mise exec -- npm --prefix pilots/board ci
+evidence=$(mktemp -d)
+mise exec -- npm --prefix pilots/board run plans -- --evidence "$evidence/plans.md"
+MANOLO_PLAN_EVIDENCE_FILE="$evidence/plans.md" mise exec -- node scripts/check-workspace.mjs workspace
+mise exec -- node scripts/check-workspace.mjs freshness
+mise exec -- node scripts/check-workspace.mjs evidence
+```
+
+The [browser runner](../scripts/check-workspace.mjs) sets `MANOLO_NEXT_WORKSPACE_DIR` to `web/out`.
+Unlike the default suite, these jobs fail on any skipped test. The `workspace` job then builds a
+SHA-namespaced export for the packaging, bundled workspace and signed activation tests.
 
 The [CI workflow](../.github/workflows/ci.yaml) runs the check list on PRs
 before building the unsigned workspace preview. Backend image builds run separately;

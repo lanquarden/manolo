@@ -21,12 +21,16 @@ env:
 
 jobs:
   test:
-    name: Tests
+    name: Tests (${{ matrix.suite }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    # The full browser sequence can take the job past 15 minutes (#177). Keep the per-test timeouts
-    # to identify hangs by name; this backstop covers the whole job, including setup and cleanup.
-    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [strict, workspace, freshness, evidence]
+    timeout-minutes: 12
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,78 +45,50 @@ jobs:
         run: npm ci
       - name: Install the Next.js workspace dependencies
         run: npm --prefix web ci
-      # One list, the same one `npm run check` runs locally. The suite step keeps the two guards this job has always had:
-      # it fails when CHROMIUM_BIN does not resolve, and it fails when a workspace test skips itself with "chromium
-      # unavailable" although Chrome is installed - a run that renders nothing must not read green. `--strict` also makes a
-      # step skipped for a missing prerequisite a failure, so the list cannot pass by verifying less than it claims.
+      # Keep the canonical strict checks, including the Chromium prerequisite and skip guards.
       - name: Run the check list
-        env:
-          NEXT_TELEMETRY_DISABLED: '1'
+        if: matrix.suite == 'strict'
         run: npm run check -- --strict
 
-      # The export `npm run check` just built is the one the browser cases drive, so it is not rebuilt here.
-      - name: Test the Next.js static export through the relay
-        env:
-          NEXT_TELEMETRY_DISABLED: '1'
+      # Independent runners keep the real-time measurements isolated. Each builds the demo namespace
+      # from the same checkout; none consumes untrusted build output from a different job.
+      - name: Build the demo export for browser tests
+        if: matrix.suite != 'strict'
+        run: npm run check -- --strict --only web-export
+      - name: Generate the plan report for the Inbox browser proof
+        if: matrix.suite == 'workspace'
         run: |
-          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=120000 test/next-workspace.test.mjs
-          # The Tasks hierarchy and the report card: the loaded children nested under the parent the page verifies, a
-          # keyboard-operable disclosure whose choice survives a refresh, the ancestor and "parent not in this view" paths a
-          # filter can leave behind, and the Inbox deep link a report card carries - at 1280 and at 420.
-          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/tasks-hierarchy-browser.test.mjs
-          # The normal suite runs before the export exists. Exercise the live Execution pane and retained refusal
-          # redaction here, against the same built workspace as the navigation tests.
-          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 --test-concurrency=2 \
-            test/activity-surfaces.test.mjs test/task-refusal-browser.test.mjs \
-            test/task-capacity-waiting-browser.test.mjs test/task-execution-health-browser.test.mjs \
-            test/task-execution-evidence-browser.test.mjs test/turn-evidence-browser.test.mjs
-          # The built workspace opens a Markdown report from the real worker through the relay and records an anchored review.
-          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/inbox-body-relay.test.mjs
-          # The Inbox's own polish, measured in a real browser against a real relay: the comment marker's hover, focus and
-          # commented-block behaviour at three pointer widths, the Resolved group's dates and outcomes, and the deep link
-          # `?inbox=<key>` - its row, a reload, a same-document navigation, a repeat press, a location with no link, a history
-          # traversal that only keeps a stale link, and the honesty of a key this Inbox does not hold.
-          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/inbox-polish-browser.test.mjs
-          # Typed Inbox decisions in a real browser against a real relay: the choices render with none pre-selected and the
-          # recommended badge shown, Submit stays disabled until a choice is made, the request carries that choice's
-          # `choiceId` and the offer revision it answers, and Task detail displays the recorded decision receipt. Its own
-          # invocation, after the polish suite, so the two never compete for the runner's browser.
-          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/inbox-typed-decisions-browser.test.mjs
-          # The built workspace is driven by the freshness stream: zero routine list/count/Inbox reads while it is healthy,
-          # a committed external change visible inside a second, a receipt confirmed inside a quarter of one, and the bounded
-          # fallback (with no hidden-tab reads) when the stream is missing. Long by design - it measures cadences - so it gets
-          # its own timeout.
-          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=300000 test/workspace-freshness-browser.test.mjs
-          # The browser-level evidence: a hidden-but-running page issues nothing of any class and re-arms on show, a stale
-          # read overtaken by a receipt cannot reopen a card, Chat questions and Task reports answer and decline, a lost
-          # receipt is verified rather than replayed, owner state survives a dirty refresh and an epoch reset, the relay's
-          # caps are refusals, and a revoked cookie ends exactly its own stream.
-          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=300000 test/workspace-freshness-evidence.test.mjs
-          # The capability inventory as the owner sees it: every Blueprint row, its provenance labels, the native
-          # disclosure opened and closed by real key events, no horizontal overflow at 390 px, and the Global context
-          # editor's save/restore/conflict still behaving exactly as before. Synthetic fixtures only.
-          MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test --test-timeout=180000 test/capabilities-inventory-browser.test.mjs
+          npm --prefix pilots/board ci
+          npm --prefix pilots/board run plans -- --evidence "$RUNNER_TEMP/plans.md"
+      - name: Test the Next.js static export through the relay
+        if: matrix.suite != 'strict'
+        env:
+          MANOLO_PLAN_EVIDENCE_FILE: ${{ runner.temp }}/plans.md
+        run: node scripts/check-workspace.mjs "${{ matrix.suite }}"
 
       # A packaged build, not the demo one: the assets are named by this commit. `npm run build` also runs
       # `scripts/check-static-export.mjs`, which fails the build if the page addresses anything outside
       # `/workspace-next/<sha>/` or carries the demo namespace.
       - name: Build the packaged Next.js export
+        if: matrix.suite == 'workspace'
         env:
           NEXT_WORKSPACE_REVISION: ${{ github.sha }}
           CI: '1'
-          NEXT_TELEMETRY_DISABLED: '1'
         run: npm --prefix web run build
       # The export has to pack into a signed-format artifact with no rewriting and no stray paths: the tool reads only
       # `index.html` and the typed chunks, refuses another revision's namespace and enforces the wire budget.
       - name: Pack the packaged export into a next-v2 artifact
+        if: matrix.suite == 'workspace'
         run: node tools/workspace-artifact.mjs build "$GITHUB_SHA" --next web/out > "$RUNNER_TEMP/workspace-next.json"
       - name: Test the image-bundled Next workspace at the root
+        if: matrix.suite == 'workspace'
         run: |
           node tools/build-bundled-next.mjs pack web/out "$RUNNER_TEMP/bundled-next.json" "$GITHUB_SHA"
           MANOLO_TEST_BUNDLED_NEXT="$RUNNER_TEMP/bundled-next.json" node --test --test-timeout=120000 test/signed-next-relay.test.mjs
       # Activation, not just packing: the artifacts the tests build and sign below are served by a relay that is not
       # restarted, and rollback is exercised on the same processes. No signing key exists on a pull request.
       - name: Test the signed Next.js workspace through the relay
+        if: matrix.suite == 'workspace'
         env:
           MANOLO_SIGNED_NEXT_WORKSPACE_DIR: ${{ github.workspace }}/web/out
           MANOLO_SIGNED_NEXT_WORKSPACE_REVISION: ${{ github.sha }}

@@ -438,7 +438,9 @@ test('the Task detail shows the same line, keeps it through the gap, and unfolds
   fixture.task.live = {
     turns: 2,
     attempt: 0,
-    thinking: `${LONG_THINKING} ${'More of the reasoning, streamed while the pane is closed. '.repeat(60)}${SECOND_NEWEST}`,
+    // Both tails hit the character cap. Force extra lines: reflowing more prose can leave the
+    // scroll height unchanged on a runner with different fonts, even when the scroll never moved.
+    thinking: `${LONG_THINKING}\n${'Another line while closed.\n'.repeat(100)}${SECOND_NEWEST}`,
   };
   await wait(`(${thinkingText})?.textContent.endsWith(${JSON.stringify(SECOND_NEWEST)})`,
     'the closed pane never received the longer reasoning');
@@ -447,6 +449,7 @@ test('the Task detail shows the same line, keeps it through the gap, and unfolds
     return { top: node.scrollTop, height: node.clientHeight, scroll: node.scrollHeight, visible: node.checkVisibility() };
   })()`);
   assert.equal(closed.visible, false, 'the folded pane still showed its live content');
+  assert.ok(closed.scroll > opened.scroll, 'the closed pane fixture must grow beyond the old end');
   // Chrome lays a closed disclosure's content out even though it does not paint it, so the rule cannot be a size check
   // alone: the block must still be short of the *new* end. The proof that unfolding does the work is below - the reopened
   // pane is at the end of the longer reasoning, not at the old one it was left on.
