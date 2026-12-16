@@ -59,7 +59,7 @@ export function TurnView({ turn, visible, busy, onCheck }: TurnViewProps) {
             </a>
           ) : null}
           {evidenceOffered(turn) ? <TurnEvidence turnId={turn.id} visible={visible} /> : null}
-          {visible && turn.status === "done" && evidenceOffered(turn) ? <QuickBranch key={turn.id} turnId={turn.id} /> : null}
+          {visible && turn.quickBranch === true && turn.status === "done" && evidenceOffered(turn) ? <QuickBranch key={turn.id} turnId={turn.id} /> : null}
           {turn.status === "pending" && !busy ? (
             <Button onClick={() => onCheck(turn.id)} size="sm" type="button" variant="outline">
               Check status

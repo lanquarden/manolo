@@ -127,7 +127,7 @@ function startWorker(t, dir, { blueprintsDir, owners = [OWNER, OTHER], port = 0,
   };
 }
 
-async function startRelay(t, { dataDir, workerUrl, owners = [OWNER] }) {
+async function startRelay(t, { dataDir, workerUrl, owners = [OWNER], workSessions = true }) {
   const config = join(dataDir, 'relay.json');
   const passwordEnvFor = (name) => `${name.toUpperCase()}_PASSWORD`;
   const ownersConfig = Object.fromEntries(owners.map((name) => [name, { agent: AGENT, passwordEnv: passwordEnvFor(name) }]));
@@ -149,7 +149,7 @@ async function startRelay(t, { dataDir, workerUrl, owners = [OWNER] }) {
       MANOLO_DEMO: '1',
       MANOLO_COOKIE_SECURE: '0',
       MANOLO_NEXT_WORKSPACE_DIR: builtDir,
-      MANOLO_WORK_SESSION_AGENT: AGENT,
+      MANOLO_WORK_SESSION_AGENT: workSessions ? AGENT : '',
       PRIMARY_TOKEN: TOKEN,
       ...passwordEnvs,
       PORT: '0',
@@ -369,6 +369,26 @@ test('owner authorizes one real quick branch in Chat and revokes its Activity ex
     const view = await fetchView();
     return view.state === 'ready' && view;
   }, 'branch preview');
+  const checkHint = async (enabled, base = relay.base, owner = OWNER) => {
+    const read = async suffix => (await fetch(base + '/api/turns' + suffix, { headers: basicFor(owner) })).json();
+    for (const turn of [await read('/quick'), (await read('')).turns.find(row => row.id === 'quick')]) {
+      assert.equal(turn.status, 'done');
+      assert.equal(Object.hasOwn(turn, 'quickBranch'), enabled);
+      if (enabled) assert.equal(turn.quickBranch, true);
+    }
+  };
+  await checkHint(true);
+  const noWorkDir = join(root, 'no-work');
+  await mkdir(noWorkDir);
+  const noWork = await startRelay(t, { dataDir: noWorkDir, workerUrl: url, workSessions: false });
+  await checkHint(false, noWork.base);
+  const otherHeaders = { ...headers, ...basicFor(OTHER) };
+  assert.equal((await fetch(other.base + '/api/turns', {
+    headers: otherHeaders, method: 'POST', body: JSON.stringify({ id: 'quick', text: 'Another owner' }),
+  })).status, 200);
+  await until(async () => (await (await fetch(other.base + '/api/turns/quick', { headers: otherHeaders })).json()).status === 'done',
+    'other owner completed turn');
+  await checkHint(false, other.base, OTHER);
   const body = JSON.stringify({ action: 'authorize', digest: preview.digest });
   assert.equal((await fetch(path.replace(relay.base, other.base), { headers: basicFor(OTHER) })).status, 404);
   assert.equal((await fetch(path, { headers: basicFor(OWNER), method: 'POST', body })).status, 403);
@@ -405,6 +425,16 @@ test('owner authorizes one real quick branch in Chat and revokes its Activity ex
   worker = startWorker(t, root, { port });
   await worker.waitListening();
   assert.equal((await fetch(path, { headers })).status, 404, 'off by default');
+  await checkHint(false);
+  const disclosure = `[...document.querySelectorAll('summary')].some(e => e.textContent.trim() === 'Quick branch')`;
+  await click('Refresh history');
+  await wait(`!(${disclosure}) && !!document.querySelector('[data-turn-evidence="quick"]')`, 'history removes branch action');
+  await run('window.beforeReload = true');
+  await command('Page.reload');
+  await wait(`!window.beforeReload && document.body?.innerText.includes('Consider my request') &&
+    !!document.querySelector('[data-turn-evidence="quick"]')`, 'reloaded completed Chat turn');
+  assert.equal(await run(disclosure), false);
+  assert.deepEqual(await run(`performance.getEntriesByType('resource').filter(e => e.name.endsWith('/quick-branch'))`), []);
   assert.equal((await fetch(activity + '/' + row.entryId, { headers })).status, 404);
   assert.deepEqual(await list(), []);
   await worker.stop();

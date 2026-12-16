@@ -1015,6 +1015,18 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
     return ledger.hasPlanOffer({ scope, originTurnId, offerId }) ? { ...row, planOfferId: offerId } : row;
   }
 
+  // Recompute availability only for the configured owner. A hint is not a placement
+  // check or a grant: the quick-branch route still verifies both on demand.
+  async function turnView(owner, id, row) {
+    const view = withProposal(owner, id, row);
+    if (!quickOwner || owner !== quickOwner || row.status !== 'done') return view;
+    const key = store.key({ owner, agent: agentId, id });
+    if (store.piTurn(storedTurn(owner, id)) !== key) return view;
+    const scope = store.sessionKey({ owner, agent: agentId });
+    const turn = await turns.branchTurn(scope, key).catch(() => undefined);
+    return turn?.workSessions === true && turn.isRoom === false ? { ...view, quickBranch: true } : view;
+  }
+
   // Ledger refusals for private plan offers are fixed, status-only answers: no store message, token or offer detail
   // crosses the route. A malformed policy input is the same 400; anything unexpected stays the worker's generic 500.
   function planOfferFailure(error) {
@@ -1921,7 +1933,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             listed.push(outcome === 'recorded'
               ? store.entry({ owner, agent: agentId, id: row.id }) ?? row : row);
           }
-          reply(res, 200, { turns: listed.map(row => withProposal(owner, row.id, row)) });
+          reply(res, 200, { turns: await Promise.all(listed.map(row => turnView(owner, row.id, row))) });
           return;
         }
         if (sessionsPath || sessionPath) {
@@ -2071,7 +2083,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         const evidence = wantsEvidence
           ? await turns.promptEvidence(store.piTurn(row), { terminal: result.status !== 'pending' }) : undefined;
         return reply(res, 200, {
-          ...withProposal(owner, match[1], view),
+          ...await turnView(owner, match[1], view),
           ...(result.status === 'pending' && result.live !== undefined && { live: result.live }),
           ...(evidence !== undefined && { evidence }),
         });

@@ -73,7 +73,11 @@ In **Activity**, choose **Quick branches** for traces published to your private 
 **Task activity** returns to the Task feed. An ordinary Chat turn, delegated session or slot reservation
 never grants access or creates a branch.
 
-For a second opinion, expand **Quick branch** under a completed private Chat request. Check the model,
+Only the configured owner sees **Quick branch** under eligible completed private Chat requests.
+Chat uses the optional `quickBranch: true` hint on the reply or history row, without a separate preview
+request. Removing the owner setting hides the disclosure on reload. The hint never authorizes a run.
+
+For a second opinion, expand **Quick branch**. Check the model,
 then choose **Authorize and run**. This explicitly permits one fork and its private trace, not future runs.
 The worker sends the selected request and its inherited Chat prefix to its default model, **not** the later
 answer or subsequent turns. This is a fixed text-only instruction with no tools, extensions, workspace

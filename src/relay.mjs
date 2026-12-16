@@ -557,11 +557,12 @@ function relayLive(value) {
 }
 
 
-// A failed (unanswered) submission cannot pass the review route's placement check.
-function planLink(turn, agent) {
-  return turn.status === 'done' && workSessionsEnabled(agent)
-    && typeof turn.planOfferId === 'string' && /^[a-f0-9]{64}$/.test(turn.planOfferId)
-    ? { planOfferId: turn.planOfferId } : {};
+function turnActions(turn, agent) {
+  if (turn.status !== 'done' || !workSessionsEnabled(agent)) return {};
+  return {
+    ...(typeof turn.planOfferId === 'string' && /^[a-f0-9]{64}$/.test(turn.planOfferId) && { planOfferId: turn.planOfferId }),
+    ...(turn.quickBranch === true && { quickBranch: true }),
+  };
 }
 
 // The browser's history, from the worker's own projection of the owner's turns. Same rows, same field names, same order;
@@ -579,7 +580,7 @@ function relayHistory(payload, agent) {
     // shows the totals without a per-turn ledger read; a row that reports none carries no `usage` at all.
     const usage = relayTurnTokens(row.usage);
     return [{
-      ...planLink(row, agent),
+      ...turnActions(row, agent),
       id: row.id, text: row.text.slice(0, MAX_TURN_INPUT), createdAt: row.createdAt.slice(0, 40), status: row.status,
       ...(images.length > 0 && { images }),
       ...(row.status === 'pending' && { activity: row.activity === 'running' ? 'running' : 'queued' }),
@@ -1220,11 +1221,11 @@ async function worker(agent, id, input, owner, clientId = id, inspect = false) {
   // build cannot validate is dropped rather than failing the whole turn: the execution is the answer, the evidence is
   // additive detail about it.
   const evidence = inspect ? boundedPromptEvidence(turn.evidence) : undefined;
-  const detail = { ...planLink(turn, agent), ...(evidence !== undefined && { evidence }) };
+  const detail = { ...(evidence !== undefined && { evidence }) };
   if (turn.status === 'done' && typeof turn.text === 'string') {
     const tools = relayTools(turn.tools, 'result');
     const usage = relayTurnTokens(turn.usage);
-    return { status: 'done', text: turn.text.slice(0, 16000), ...(tools.length > 0 && { tools }), ...(usage && { usage }), ...detail };
+    return { ...turnActions(turn, agent), status: 'done', text: turn.text.slice(0, 16000), ...(tools.length > 0 && { tools }), ...(usage && { usage }), ...detail };
   }
   if (turn.status === 'pending') {
     const live = relayLive(turn.live);
