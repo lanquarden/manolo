@@ -327,6 +327,54 @@ It also tests that the plan and the legacy family cannot settle each other's obl
 This exercises local store and loop recovery, not Pi, a live worker or a shared Board. It does not establish Board
 equivalence or authorize removal of any legacy path.
 
+### Offline drain evidence for #106
+
+The worker still owns Orchestrator execution, child waits, notice selection, receipts, Inbox resumes and aborts.
+The operator owns evidence collection, **not** settlement. The [reader](../scripts/legacy-drain.mjs) is an offline
+inventory for the corresponding checklist rows above. It is not a worker startup check, scheduler or migration.
+
+1. With the owner's permission, use a protected, consistent SQLite backup for each worker. Have the backup owner
+   produce a new, standalone SQLite `VACUUM INTO` export from the complete recovered **offline backup**, in a private
+   directory. Keep the original backup intact. Never copy a live main file alone, combine files from different
+   instants, remove sidecars, or point the reader at the worker. Keep the export unchanged, with no writers. A
+   well-formed file cannot prove provenance, freshness or that a WAL was included in the backup.
+2. On the matching checkout with Node 24, run:
+   `node scripts/legacy-drain.mjs /absolute/private/path/to/export.sqlite`.
+   No default path. It opens read-only, checks the standalone rollback format, integrity and required ledger
+   structures, then reads in one transaction without opening the migrating store. Only aggregate JSON goes to
+   stdout. Keep even counts private; record build, coverage and snapshot time separately. Do not attach the
+   database or private paths to an issue.
+3. Exit **2** (`unavailable`, including an empty ledger), missing output or any unexpected failure means no usable
+   evidence. This includes a resume missing its Inbox anchor or an unresolved receipt reference.
+   Obtain a fresh supported export; never repair or upgrade rows to get a reading. Exit **1** (`blocked`)
+   means obligations or uncertainty remain. Exit **0** (`none-observed`) means only that the measured conditions
+   were absent in that file. **No result authorizes deletion.**
+
+Counts overlap; do not sum them. Active means queued, running or waiting, regardless of lease or retry time.
+
+- `activeOrchestrators` reads the pinned flag, not a catalog name. `activeUnpinned` includes bare Tasks
+  (`legacyNameHints` is the subset named `orchestrator`); `activeLegacyPins` counts legacy pins and any pin with the
+  runtime default tool set (`tools: null`), even without a legacy marker.
+  These conservatively block retirement; they do not prove delegation rights. `unknownPins` includes unreadable,
+  inconsistent or unverifiable snapshots even on historical rows. Active children use the bound parent session
+  and matching scope, owner and agent.
+- Armed and parked waits count separately from frozen wakes awaiting admission. A historical woken row is not a
+  pending wake. Child outcomes require the matching parent receipt; an unreceived outcome after parent closure
+  blocks for manual review separately, **not** an instruction to re-drive a cancelled or orphaned family.
+- Root Conversation outcomes include deferrals; only a matching submission-bearing receipt pays them. Notice
+  counts follow the model partition. Frozen notice claims (even before that partition), open Task items, resume
+  anchors, unconsumed answers on closed Tasks and `abort_pending` also block. The [restart test](../test/task-coexistence-restart.test.mjs) exercises
+  the CLI before and after the store records consumption, including retry backoff. The file cannot verify Pi,
+  repair the turn projection, prove receipt authenticity, or detect every logically missing row.
+
+Before retiring **one** path, stop new intake for that path under change control, retain its existing single
+writer to drain, and repeat across all affected workers after recovery. Separately establish remaining callers,
+including configuration and external producers, directed messages and mirror consumers: this report does not
+measure them. Require the row's replacement and restart proofs and owner review. On uncertainty or regression
+hold the cutover; if already switched, stop the replacement writer before restoring the compatible legacy path.
+Keep pins, receipts, waits and journals intact. Never restore an old snapshot over newer effects, clear debt by
+hand, broaden a private audience or run both writers.
+
 ## Rollout and rollback
 
 The gates are sequential on the Board side and independent on the private side:

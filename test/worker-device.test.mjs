@@ -599,10 +599,13 @@ test('a receipt outlives any amount of traffic and is pruned by age only', { tim
 
   // A busy worker: far more receipts than the old fixed bound allowed, all younger than the first one and all still inside
   // the token window. Under a count bound this traffic evicts the first receipt while its token still verifies.
+  // Commit the fixture in one transaction: 5000 synchronous commits can block the event loop past HTTP keep-alive.
   const at = Date.now();
+  api.store.db.exec('BEGIN');
   for (let index = 0; index < 5000; index += 1) {
     receipts.run(`filler-${index}`, row.id, 'beast-test', String(index).padStart(64, '0'), at);
   }
+  api.store.db.exec('COMMIT');
   assert.ok(receiptCount() > 4096, 'more receipts than the removed count bound');
   // Any further invocation is a `takeReceipt` call, which is where the count bound used to evict the oldest rows.
   await runOnce('uptime');

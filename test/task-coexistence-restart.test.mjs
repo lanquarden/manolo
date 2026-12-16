@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { sealBlueprintSnapshot } from '../src/work-blueprints.mjs';
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { createTaskLedgerHarness } from '../fixtures/task-ledger-harness.mjs';
 import { createTaskLoop } from '../src/task-loop.mjs';
 
@@ -26,7 +32,10 @@ const SCOPE = 'scope';
 const OWNER = 'owner';
 // The worker's agent identity is a principal, which is also what the plan declaration's actor pin requires.
 const AGENT = 'pilot:user:owner';
-const ORCHESTRATOR = { id: 'orchestrator', revision: 'r1', orchestrator: true };
+const ORCHESTRATOR = sealBlueprintSnapshot({
+  id: 'coordinator', role: 'task', description: 'private recipe', instructions: 'Delegate.',
+  tools: ['create_task', 'wait_for_children', 'finish'], orchestrator: true,
+});
 const CONVERSATION = 4242;
 const PLAN_CONVERSATION = 4343;
 const CLAIM_LEASE_MS = 120_000;
@@ -198,6 +207,125 @@ function recoveredLoop(h, attempts = []) {
   });
 }
 
+const script = fileURLToPath(new URL('../scripts/legacy-drain.mjs', import.meta.url));
+
+function probe(path, expected) {
+  const { status, stdout, stderr } = spawnSync(process.execPath, ['--no-warnings', script, ...(path ? [path] : [])],
+    { encoding: 'utf8' });
+  assert.equal(stderr, '');
+  assert.equal(status, expected, stdout);
+  assert.doesNotMatch(stdout, /private|pi-parent|coordinator|submission|release|owner|Tuesday|4242|[a-f0-9]{32}/);
+  const report = JSON.parse(stdout);
+  assert.equal(report.authorizesDeletion, false);
+  assert.equal(report.status, ['none-observed', 'blocked', 'unavailable'][expected]);
+  if (expected === 2) assert.deepEqual(report, { status: 'unavailable', authorizesDeletion: false });
+  return report.blockers;
+}
+
+function snapshot(h, expected = 1) {
+  const path = join(h.dir, 'private snapshot ' + readdirSync(h.dir).length);
+  h.store.db.prepare('VACUUM INTO ?').run(path);
+  const bytes = readFileSync(path);
+  const files = readdirSync(h.dir);
+  const counts = probe(path, expected);
+  assert.deepEqual(readFileSync(path), bytes);
+  assert.deepEqual(readdirSync(h.dir), files);
+  return counts;
+}
+
+test('legacy names, legacy pins and unverifiable pins cannot establish absence', async t => {
+  const h = await createTaskLedgerHarness(t);
+  const legacy = sealBlueprintSnapshot({
+    id: 'legacy', role: 'task', description: '', instructions: 'Build.', tools: null, legacy: true,
+  });
+  const implicit = sealBlueprintSnapshot({
+    id: 'implicit', role: 'task', description: '', instructions: 'Build.', tools: null,
+  });
+  h.createTask({ key: 'implicit', blueprint: implicit, blueprintSnapshot: implicit });
+  assert.equal(snapshot(h).activeLegacyPins, 1);
+  h.createTask({ key: 'name', blueprint: { id: 'orchestrator', revision: 'old' } });
+  h.createTask({ key: 'legacy', blueprint: legacy, blueprintSnapshot: legacy });
+  h.createTask({ key: 'bad', blueprint: ORCHESTRATOR, blueprintSnapshot: { ...ORCHESTRATOR, instructions: 'changed' } });
+  const result = snapshot(h);
+  assert.equal(result.legacyNameHints, 1);
+  assert.equal(result.activeLegacyPins, 2);
+  assert.equal(result.activeOrchestrators, 1);
+  assert.equal(result.unknownPins, 1);
+});
+
+test('abort debt survives retry and restart independently of exact Conversation delivery', async t => {
+  const h = await createTaskLedgerHarness(t, { scope: SCOPE });
+  const now = h.clock.now;
+  const { id } = h.store.create({ owner: OWNER, agent: AGENT, scope: SCOPE, originTurnId: 'private',
+    title: 'private', input: 'private', key: 'abort', parentSessionId: String(CONVERSATION), now });
+  const executionId = h.store.claim(now).execution_id;
+  h.store.recordAdmission({ taskId: id, executionId, submissionId: 'private', now });
+  h.store.cancel(SCOPE, id, now);
+  h.store.retryAbort({ taskId: id, now });
+  h.die();
+  h.restart();
+  assert.deepEqual(h.store.dueAbort(now), []);
+  await recoveredLoop(h).pumpConversationOutcomes();
+  assert.equal(snapshot(h).aborts, 1);
+  h.store.dischargeAbort({ taskId: id, reason: 'aborted', now });
+  assert.equal(snapshot(h, 0).aborts, 0);
+
+  // A pre-partition claim remains a separate obligation, even for an accepted Conversation outcome.
+  h.store.db.prepare('INSERT INTO task_notice_claims(seq,turn,created_at,before_admission) VALUES(?,?,?,1)')
+    .run(h.events(id)[0].seq, 'private', new Date(now).toISOString());
+  assert.equal(snapshot(h).noticeClaims, 1);
+  h.store.stampNotices({ seqs: [h.events(id)[0].seq], turn: 'private', turnId: 'private', submissionId: 'private', now });
+  assert.equal(snapshot(h, 0).noticeClaims, 0);
+
+  // Damage a previously negative snapshot one fact at a time.
+  for (const sql of [
+    "UPDATE task_conversation_receipts SET submission_id=''",
+    "UPDATE task_conversation_receipts SET scope='private'",
+    "UPDATE task_ledger SET blueprint_snapshot='{private'",
+    "UPDATE task_ledger SET stop_confirmed_at=NULL",
+    'DELETE FROM task_events',
+    'DROP TABLE task_notice_claims',
+    'DROP TABLE task_inbox_receipts',
+    'ALTER TABLE task_events DROP COLUMN turn_id',
+    'ALTER TABLE task_ledger DROP COLUMN execution_kind',
+    "UPDATE task_ledger SET execution_kind='resume',resume_item_id=NULL",
+    'ALTER TABLE task_child_waits DROP COLUMN wake_seq',
+  ]) {
+    const file = join(h.dir, 'private broken ' + readdirSync(h.dir).length);
+    h.store.db.prepare('VACUUM INTO ?').run(file);
+    const copy = new DatabaseSync(file);
+    copy.exec(sql);
+    copy.close();
+    if (sql.includes('blueprint_snapshot')) assert.equal(probe(file, 1).unknownPins, 1);
+    else probe(file, 2);
+  }
+});
+
+test('missing, empty, corrupt and non-standalone input fails closed without creation or recovery', async t => {
+  const h = await createTaskLedgerHarness(t);
+  probe(undefined, 2);
+  const file = join(h.dir, 'private');
+  probe(file, 2);
+  assert.ok(!readdirSync(h.dir).includes('private'));
+  writeFileSync(file, 'private');
+  probe(file, 2);
+  snapshot(h, 2);
+  h.createTask({ blueprint: ORCHESTRATOR, blueprintSnapshot: ORCHESTRATOR });
+  const copy = join(h.dir, 'private copy');
+  h.store.db.prepare('VACUUM INTO ?').run(copy);
+  writeFileSync(copy + '-wal', 'private');
+  probe(copy, 2);
+  assert.equal(readFileSync(copy + '-wal', 'utf8'), 'private');
+  const wal = join(h.dir, 'private wal');
+  h.store.db.prepare('VACUUM INTO ?').run(wal);
+  const db = new DatabaseSync(wal);
+  db.exec('PRAGMA journal_mode=WAL');
+  db.close();
+  const files = readdirSync(h.dir);
+  probe(wal, 2);
+  assert.deepEqual(readdirSync(h.dir), files);
+});
+
 const parentReceipts = (h, seq) => h.store.db.prepare('SELECT * FROM task_parent_receipts WHERE seq=?').all(seq);
 const conversationReceipts = (h, seq) => h.store.db.prepare('SELECT * FROM task_conversation_receipts WHERE seq=?').all(seq);
 
@@ -233,6 +361,18 @@ test('a restart over a legacy family, a pending answer, an undelivered outcome a
   assert.deepEqual(h.store.pendingNotices(SCOPE).map(note => note.seq), [itemSeq]);
   assert.ok(!h.store.pendingNotices(SCOPE).some(note => note.seq === childOutcomeSeq));
   assert.ok(!h.store.dueConversationOutcomes(h.clock.now).some(outcome => outcome.taskId === f.childFinished));
+
+  assert.deepEqual(snapshot(h), {
+    activeOrchestrators: 1, activeUnpinned: 1, legacyNameHints: 0, activeLegacyPins: 0, unknownPins: 0,
+    activeChildren: 1, armedWaits: 0, parkedWaits: 1, frozenWakes: 0,
+    parentOutcomes: 1, conversationOutcomes: 1, notices: 1, noticeClaims: 0,
+    openItems: 1, pendingResumes: 0, aborts: 0,
+  });
+  // Backoff hides an outcome from this pass, not from drain evidence.
+  h.store.recordConversationOutcome({ seq: rootOutcomeSeq, sessionId: SCOPE, conversationId: CONVERSATION, now: h.clock.now });
+  assert.deepEqual(h.store.dueConversationOutcomes(h.clock.now), []);
+  assert.equal(snapshot(h).conversationOutcomes, 1);
+  h.clock.advance(60_000);
 
   const attempts = [];
   const loop = recoveredLoop(h, attempts);
@@ -275,6 +415,12 @@ test('a restart over a legacy family, a pending answer, an undelivered outcome a
 
   // Recovery step: the undelivered notice is claimed for one turn only, and delivered by the admission that carried it.
   const claimed = h.store.claimNotices(SCOPE, { turn: 'turn-restarted', beforeAdmission: true, now: h.clock.now });
+  const promoted = snapshot(h);
+  assert.equal(promoted.noticeClaims, 1);
+  assert.equal(promoted.notices, 1);
+  assert.equal(promoted.conversationOutcomes, 0);
+  assert.equal(promoted.frozenWakes, 1);
+  assert.equal(promoted.parentOutcomes, 1);
   assert.deepEqual(claimed.map(note => note.seq), [itemSeq]);
   assert.deepEqual(h.store.claimNotices(SCOPE, { turn: 'turn-restarted', beforeAdmission: true }).map(note => note.seq), [itemSeq]);
   assert.deepEqual(h.store.claimNotices(SCOPE, { turn: 'turn-later', beforeAdmission: true }), [], 'a claimed notice is not offered twice');
@@ -311,6 +457,9 @@ test('a restart over a legacy family, a pending answer, an undelivered outcome a
   // parent are not touched by it.
   const answered = h.store.respond(SCOPE, item.itemId, 'Tuesday', h.clock.now);
   assert.deepEqual([answered.taskStatus, h.row(childParked).execution_id, h.row(childParked).resume_item_id], ['queued', parkedExecution, item.itemId]);
+  const pending = snapshot(h);
+  assert.equal(pending.pendingResumes, 1);
+  assert.equal(pending.openItems + pending.frozenWakes + pending.notices + pending.parentOutcomes, 0);
   const resumed = h.store.claim(h.clock.now);
   assert.deepEqual([resumed.id, resumed.execution_id], [childParked, parkedExecution]);
   assert.equal(h.store.recordAdmission({
@@ -402,6 +551,35 @@ test('a restart over a legacy family, a pending answer, an undelivered outcome a
   h.clock.advance(2 * CLAIM_LEASE_MS);
   assert.deepEqual(h.store.dueLease(h.clock.now).map(row => row.id).sort(), [childParked, parent].sort());
   assert.equal(h.store.claim(h.clock.now), undefined);
+
+  // The second wake also needs an admission, then the legacy root (no Conversation id) owes a notice.
+  const now = h.clock.now;
+  const wait = {
+    taskId: parent, executionId: parentExecution, submissionId: 'sub-parent-wake', key: 'wait-again',
+    pendingEvent: args => h.store.parentEvents.pending(args), now,
+  };
+  h.store.waits.armChildWait(wait);
+  assert.equal(snapshot(h).armedWaits, 1);
+  h.store.settle({ taskId: childParked, executionId: parkedExecution, submissionId: 'sub-child-resume',
+    outcome: 'done', summary: 'answered', key: 'settle-resumed', now });
+  const queued = h.store.waits.completeChildWait(wait);
+  assert.equal(h.store.claim(now).id, parent);
+  const last = { taskId: parent, executionId: parentExecution, submissionId: 'last-wake', now };
+  h.store.recordAdmission({ ...last, workflowWakeSeq: queued.wakeSeq });
+  h.store.acceptFinish({ ...last, summary: 'complete', key: 'finish-parent' });
+  h.store.settle({ ...last, outcome: 'done', summary: 'complete', key: 'settle-parent' });
+  assert.equal(snapshot(h).notices, 1);
+  const notices = h.store.claimNotices(SCOPE, { turn: 'final', beforeAdmission: true, now });
+  h.store.stampNotices({ seqs: notices.map(n => n.seq), submissionId: 'last', turnId: 'final', turn: 'final', now });
+  assert.ok(Object.values(snapshot(h, 0)).every(n => n === 0));
+
+  // Fault injection only after the final restart assertions. Neither a foreign receipt nor
+  // a projection stamp without a submission can turn an incomplete snapshot into evidence.
+  h.store.db.exec("UPDATE task_parent_receipts SET parent_task_id='private'");
+  snapshot(h, 2);
+  h.store.db.prepare('UPDATE task_parent_receipts SET parent_task_id=?').run(parent);
+  h.store.db.exec('UPDATE task_events SET submission_id=NULL WHERE delivered_at IS NOT NULL');
+  snapshot(h, 2);
 });
 
 test('the coexisting plan and legacy family never widen authority or settle each other\'s obligations', async t => {
