@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { authority, privateKeyJwk, workerEnv } from '../fixtures/admission.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
+import { createOwnerWorkspace } from '../src/owner-workspace.mjs';
 import { openBoardDispatch, readDispatchGrant } from '../src/board-dispatch.mjs';
 import { verifiedOutcome, outcomeLocator } from '../src/board-outcome.mjs';
 
@@ -71,12 +72,15 @@ function setup(t, joined) {
       boardAdmission: (link, task) => f.dispatch?.canAdmit(link, task),
       boardQueue: () => f.dispatch?.queue });
     f.dispatch = openBoardDispatch({ grant: enabled ? (joined?.grant ?? grant) : undefined, ledger: f.ledger, catalog,
-      admission: authority, transport: joined ? undefined : transport, transportFor: joined?.transportFor, scope, now, evidence: async () => evidence.current });
+      admission: authority, transport: joined ? undefined : transport, transportFor: joined?.transportFor, scope, now, evidence: async () => typeof evidence.current === 'function' ? evidence.current() : evidence.current });
   };
   t.after(() => { f.dispatch?.stop(); f.db.close(); rmSync(dir, { recursive: true, force: true }); });
   f.reopen();
   f.view = () => f.dispatch.preview(context);
   f.count = () => f.db.prepare('SELECT count(*) n FROM task_ledger').get().n;
+  f.status = (taskId, viewer = owner) => createOwnerWorkspace({
+    ledger: f.ledger, boardDispatch: f.dispatch, agentId: agent, sessionKey: () => scope, activeOwners: new Set([owner, 'other']),
+  }).read({ route: 'task-detail', method: 'GET', owner: viewer, params: { taskId } }).body.task.boardDispatch;
   f.approve = (patch, ctx = context) => {
     const { digest } = f.view();
     const token = authority.mintApproval({ owner, agent, action: 'board.dispatch', digest, ...patch });
@@ -133,8 +137,9 @@ function joinedSetup(t, list = [east, west]) {
       claim: async token => {
         claims.push([key, token]);
         const until = f.now() + 60_000;
-        Object.assign(task, { state: 'claimed', epoch: 1, claim: { actor: g.assigned, until: new Date(until).toISOString() } });
-        return { epoch: 1, token, until };
+        const epoch = task.epoch + 1;
+        Object.assign(task, { state: 'claimed', epoch, claim: { actor: g.assigned, until: new Date(until).toISOString() } });
+        return { epoch, token, until };
       },
       release: async () => Object.assign(task, { state: 'ready', claim: null }),
       released: async () => true,
@@ -154,6 +159,401 @@ function joinedSetup(t, list = [east, west]) {
     claim: () => f.ledger.claim(f.now()), idle: () => f.dispatch.queue.idle() });
 }
 
+test('owner Task detail samples only current local dispatch receipts, never the transport', async t => {
+  const f = setup(t);
+  const { taskId } = await f.approve();
+  let reads = 0;
+  f.transport.read = async () => { reads++; throw new Error('private outage'); };
+  const changes = () => f.db.prepare('SELECT total_changes() n').get().n;
+  const before = changes();
+  assert.equal(f.status(taskId, 'other'), undefined);
+  assert.equal(f.status(taskId), 'queued');
+  assert.equal(changes(), before);
+  f.admit();
+  assert.equal(f.status(taskId), 'running');
+  f.clock.value += 11_000;
+  assert.equal(f.status(taskId), 'unknown');
+  assert.equal(reads, 0);
+  f.reopen();
+  assert.equal(f.status(taskId), 'unknown');
+  await f.dispatch.reconcile();
+  assert.equal(f.status(taskId), 'unavailable');
+  assert.equal(reads, 1);
+  f.db.prepare("UPDATE board_dispatch SET grant_hash='obsolete'").run();
+  assert.equal(f.status(taskId), undefined);
+});
+
+async function startJoined(t) {
+  const f = joinedSetup(t);
+  const { taskId } = await f.approve(east);
+  const transport = f.channels.get('east/' + id);
+  const { task } = transport;
+  f.claim();
+  await f.idle();
+  const attempt = { taskId, executionId: f.claim().execution_id, submissionId: '121' };
+  assert.ok(f.ledger.recordAdmission(attempt));
+  const calls = [];
+  transport.block = async (lease, stop, before) => {
+    assert.equal(before(), true);
+    assert.equal(lease.token, f.claims.at(-1)[1]);
+    calls.push('block');
+    Object.assign(task, { state: 'blocked', claim: null, blocked: { kind: stop.kind, reason: stop.reason } });
+    throw new Error('lost block acknowledgement');
+  };
+  transport.inspectHold = async (_, released) => released ? '8' : '7';
+  transport.unblock = async (_, reserve) => {
+    assert.equal(reserve(), true);
+    calls.push('unblock');
+    Object.assign(task, { state: 'ready', blocked: null });
+    throw new Error('lost unblock acknowledgement');
+  };
+  return Object.assign(f, { attempt, remote: task, boardTransport: transport, mutations: calls });
+}
+
+test('joined diagnostic hold fences the cached lease; only an owner release and proven unblock rejoin capacity', async t => {
+  const f = await startJoined(t);
+  const { taskId, executionId } = f.attempt;
+  const receipt = () => f.db.prepare('SELECT decision,approval_hash FROM board_dispatch').get();
+  const initial = receipt();
+  f.ledger.hold({ ...f.attempt, code: 'unexpected_stop_hold', reason: 'sensitive diagnostic' });
+  assert.throws(() => f.ledger.releaseHold({ scope: 'different', taskId }), { statusCode: 404 });
+  f.evidence.current = false;
+  await f.dispatch.reconcile();
+  assert.deepEqual(f.mutations, []);
+  f.evidence.current = true;
+  await f.dispatch.reconcile();
+  assert.equal(f.remote.blocked.kind, 'execution-hold');
+  assert.match(f.remote.blocked.reason, /^manolo\.hold\.v1:[a-f0-9]{64}$/);
+  assert.equal(f.ledger.task(taskId).slot_held, 0);
+  f.reopen();
+  await f.dispatch.reconcile();
+  assert.deepEqual(f.mutations, ['block']);
+  assert.equal(f.status(taskId), 'held');
+  f.ledger.releaseHold({ scope, taskId, holdEpoch: f.ledger.get(scope, taskId).hold.epoch });
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.equal(f.claims.length, 1);
+  await f.dispatch.reconcile();
+  f.reopen();
+  await f.dispatch.reconcile();
+  assert.deepEqual(f.mutations, ['block', 'unblock']);
+  const branch = { branchExecutionId: 'private', requestId: 'branch', profileId: 'standard' };
+  assert.ok(f.ledger.reserveBranch(branch).admitted);
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.equal(f.claims.length, 1);
+  f.ledger.settleBranchReservation({ ...branch, evidence: { kind: 'not_admitted', requestId: 'branch' } });
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.notEqual(f.claims[0][1], f.claims[1][1]);
+  f.noToken(f.claims[1][1]);
+  assert.equal(f.claim().execution_id, executionId);
+  assert.deepEqual(receipt(), initial);
+  assert.equal(f.count(), 1);
+});
+
+test('a joined owner release cannot advance a later stop on the same execution', async t => {
+  const f = await startJoined(t);
+  const { taskId } = f.attempt;
+  const stop = () => f.ledger.hold({ ...f.attempt, code: 'unexpected_stop_hold' }).hold;
+  const reconcile = async () => {
+    for (let i = 0; i < 3; i++) await f.dispatch.reconcile();
+  };
+  const first = { scope, taskId, holdEpoch: stop().epoch };
+  f.ledger.releaseHold(first);
+  await reconcile();
+  f.claim();
+  await f.idle();
+  assert.ok(f.claim());
+  f.attempt.submissionId = '122';
+  assert.ok(f.ledger.recordAdmission(f.attempt));
+  const second = stop();
+  f.reopen();
+  assert.throws(() => f.ledger.releaseHold(first), { statusCode: 409, code: 'stale_hold' });
+  assert.throws(() => f.ledger.releaseHold({ scope, taskId }), { statusCode: 409, code: 'stale_hold' });
+  await reconcile();
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.equal(f.remote.epoch, 2);
+  assert.deepEqual(f.mutations, ['block', 'unblock', 'block']);
+  assert.equal(f.ledger.task(taskId).status, 'waiting');
+  assert.equal(f.db.prepare('SELECT released_at FROM board_hold WHERE epoch=2').get().released_at, null);
+
+  f.ledger.releaseHold({ scope, taskId, holdEpoch: second.epoch });
+  await reconcile();
+  f.claim();
+  await f.idle();
+  assert.equal(f.claim().execution_id, f.attempt.executionId);
+  assert.equal(f.remote.epoch, 3);
+});
+
+test('joined fast Inbox response cannot skip publication or substitute a different decision receipt', async t => {
+  const f = await startJoined(t);
+  const { itemId } = f.ledger.park({ ...f.attempt, key: 'park', kind: 'question', title: 'Private', body: 'Secret' });
+  assert.throws(() => f.ledger.respond(scope, itemId, 'yes', { actorKind: 'agent' }), { statusCode: 403 });
+  assert.throws(() => f.ledger.respond(scope, itemId, 'yes', { offerRevision: 'stale' }), { statusCode: 409 });
+  f.ledger.respond(scope, itemId, 'private answer');
+  assert.equal(f.claim(), undefined, 'cached observation of first lease cannot admit the answer');
+  await f.idle();
+  assert.equal(f.claims.length, 1);
+  f.reopen();
+  await f.dispatch.reconcile();
+  assert.equal(f.remote.blocked.kind, 'awaiting-decision');
+  f.db.prepare("UPDATE task_inbox_receipts SET execution_id='other'").run();
+  await f.dispatch.reconcile();
+  assert.deepEqual(f.mutations, ['block']);
+  assert.equal(f.view(east).state, 'unavailable');
+  assert.equal(f.claim(), undefined);
+});
+
+test('joined cancellation before block waits for abort and repairs a releasing receipt after restart', async t => {
+  for (const drift of [false, true]) {
+    const f = await startJoined(t);
+    const { taskId } = f.attempt;
+    f.ledger.hold({ ...f.attempt, code: 'unexpected_stop_hold' });
+    f.ledger.cancel(scope, taskId);
+    await f.dispatch.reconcile();
+    assert.equal(f.remote.state, 'claimed');
+    f.ledger.dischargeAbort({ taskId, reason: 'stopped' });
+    await f.dispatch.reconcile();
+    assert.equal(f.remote.state, 'ready');
+    f.reopen();
+    let proofs = 0;
+    f.boardTransport.released = async lease => {
+      assert.equal(lease.epoch, 1);
+      return ++proofs === 2;
+    };
+    if (drift) f.remote.epoch++;
+    await f.dispatch.reconcile();
+    assert.equal(f.view(east).state, drift ? 'conflict' : 'unavailable');
+    await f.dispatch.reconcile();
+    assert.equal(proofs, drift ? 0 : 2);
+    assert.equal(f.view(east).state, drift ? 'conflict' : 'cancelled');
+    assert.deepEqual(f.mutations, []);
+  }
+});
+
+test('joined answer fails only on definitive Pi loss across block, scheduler and restart boundaries', async t => {
+  for (const phase of ['claimed', 'blocked', 'ready', 'prepare', 'pending', 'reacquired']) {
+    const f = await startJoined(t);
+    const { taskId } = f.attempt;
+    const { itemId } = f.ledger.park({ ...f.attempt, key: 'park', kind: 'question', title: 'Private', body: 'Secret' });
+    f.ledger.respond(scope, itemId, 'saved');
+    const passes = phase === 'claimed' ? 0 : phase === 'blocked' ? 1 : 3;
+    for (let i = 0; i < passes; i++) await f.dispatch.reconcile();
+    if (phase === 'pending' || phase === 'reacquired') {
+      if (phase === 'pending') {
+        const claim = f.boardTransport.claim;
+        f.boardTransport.claim = async token => { await claim(token); throw new Error('lost claim acknowledgement'); };
+      }
+      assert.equal(f.claim(), undefined);
+      await f.idle();
+      assert.equal(f.remote.epoch, 2);
+    }
+    f.reopen();
+    const check = async () => {
+      if (phase !== 'prepare') return f.dispatch.reconcile();
+      assert.equal(f.claim(), undefined);
+      await f.idle();
+      f.clock.value += 6000;
+    };
+    for (const uncertain of [undefined, () => { throw Object.assign(new Error('Pi unavailable'), { statusCode: 404 }); }]) {
+      f.evidence.current = uncertain;
+      await check();
+      assert.equal(f.ledger.task(taskId).status, 'queued', phase);
+    }
+    f.evidence.current = false;
+    await check();
+    f.reopen();
+    for (let i = 0; i < 3; i++) await f.dispatch.reconcile();
+    const row = f.ledger.task(taskId);
+    assert.equal(row.status, 'failed', phase);
+    assert.equal(row.failure_code, 'execution_lost');
+    assert.match(row.failure, /no longer available/);
+    assert.equal(row.slot_held, 0);
+    assert.equal(row.abort_pending, 0);
+    assert.equal(f.ledger.inboxItem(itemId).response, 'saved');
+    assert.equal(f.ledger.inboxItem(itemId).delivered_at, null);
+    assert.equal(f.claim(), undefined);
+    await f.idle();
+    assert.equal(f.claims.length, ['pending', 'reacquired'].includes(phase) ? 2 : 1);
+    assert.equal(f.remote.state, phase === 'blocked' ? 'blocked' : 'ready');
+    assert.equal(f.view(east).state, phase === 'blocked' ? 'conflict' : 'failed');
+  }
+});
+
+test('cancellation during the Pi probe retains its abort debt and wins over lost-answer failure', async t => {
+  const f = await startJoined(t);
+  const { taskId } = f.attempt;
+  const { itemId } = f.ledger.park({ ...f.attempt, key: 'park', kind: 'question', title: 'Private', body: 'Secret' });
+  f.ledger.respond(scope, itemId, 'saved');
+  f.evidence.current = () => {
+    f.ledger.cancel(scope, taskId);
+    return false;
+  };
+  await f.dispatch.reconcile();
+  f.reopen();
+  await f.dispatch.reconcile();
+  const task = f.ledger.task(taskId);
+  assert.equal(task.status, 'cancelled');
+  assert.equal(task.abort_pending, 1);
+  assert.equal(f.remote.state, 'claimed');
+  assert.deepEqual(f.mutations, []);
+});
+
+test('joined answer survives restart but a skipped claim generation cannot deliver it', async t => {
+  for (const skip of [false, true]) {
+    const f = await startJoined(t);
+    const { taskId, executionId } = f.attempt;
+    const { itemId } = f.ledger.park({ ...f.attempt, key: 'park', kind: 'question', title: 'Private', body: 'Secret' });
+    await f.dispatch.reconcile();
+    f.ledger.respond(scope, itemId, 'private answer');
+    f.reopen();
+    await f.dispatch.reconcile();
+    f.reopen();
+    await f.dispatch.reconcile();
+    assert.equal(f.claim(), undefined);
+    await f.idle();
+    assert.equal(f.remote.epoch, 2);
+    f.reopen();
+    if (skip) f.remote.epoch++;
+    await f.dispatch.reconcile();
+    const row = f.claim();
+    if (skip) {
+      assert.equal(row, undefined);
+      assert.equal(f.view(east).state, 'conflict');
+    } else {
+      assert.deepEqual([row.id, row.execution_id, row.resume_item_id], [taskId, executionId, itemId]);
+      assert.equal(f.ledger.recordAdmission({ ...f.attempt, itemId }), true);
+      assert.ok(f.ledger.inboxItem(itemId).delivered_at);
+    }
+    assert.equal(f.claims.length, 2);
+    assert.deepEqual(f.mutations, ['block', 'unblock']);
+  }
+});
+
+test('unblock alone or an uncertain sent unblock never advances a joined hold or repeats the POST', async t => {
+  for (const foreign of [true, false]) {
+    const f = await startJoined(t);
+    const { taskId } = f.attempt;
+    f.ledger.hold({ ...f.attempt, code: 'repeated_refusal_hold' });
+    await f.dispatch.reconcile();
+    await f.dispatch.reconcile();
+    if (foreign) Object.assign(f.remote, { state: 'ready', blocked: null });
+    else {
+      f.ledger.releaseHold({ scope, taskId, holdEpoch: f.ledger.get(scope, taskId).hold.epoch });
+      f.boardTransport.unblock = async (_, reserve) => {
+        assert.equal(reserve(), true);
+        f.mutations.push('uncertain');
+        throw new Error('disconnected');
+      };
+      await f.dispatch.reconcile();
+    }
+    f.reopen();
+    await f.dispatch.reconcile();
+    await f.dispatch.reconcile();
+    assert.equal(f.view(east).state, foreign ? 'conflict' : 'unavailable');
+    assert.equal(f.status(taskId), foreign ? 'conflict' : 'unblock_unknown');
+    assert.deepEqual(f.mutations, foreign ? ['block'] : ['block', 'uncertain']);
+    assert.equal(f.claim(), undefined);
+    assert.equal(f.claims.length, 1);
+  }
+});
+
+// Opt in after installing the isolated pilot dependencies. Runtime never
+// imports the pilot; this test uses only its loopback server and random tokens.
+if (process.env.MANOLO_TEST_BOARD_HOLD === '1') test('joined hold on real Board: two cycles, lost replies and verified completion', async t => {
+  const { newTokens, startBoard } = await import('../pilots/board/server.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'board-hold-'));
+  const keys = newTokens();
+  const posts = [];
+  const server = await startBoard({ dir, tokens: keys, wrapFetch: send => async request => {
+    const response = await send(request);
+    if (request.method === 'POST' && request.headers.has('x-board-can')) {
+      const action = new URL(request.url).pathname.split('/').at(-1);
+      posts.push(action);
+      if (response.ok && (['block', 'unblock'].includes(action)
+          || (action === 'claim' && posts.filter(op => op === 'claim').length === 2))) {
+        await response.body?.cancel();
+        return new Response(null, { status: 503 });
+      }
+    }
+    return response;
+  } });
+  t.after(async () => { await server.close(); rmSync(dir, { recursive: true, force: true }); });
+  const post = async (path, body, asProfile = false) => {
+    const response = await fetch(server.url + path, { method: 'POST',
+      headers: { authorization: 'Bearer ' + keys.ada, 'content-type': 'application/json',
+        ...(asProfile && { 'x-board-profile': 'impl' }) }, body: JSON.stringify(body) });
+    assert.ok(response.ok);
+    return response.json();
+  };
+  await post('/grants', { principals: [{ kind: 'user', userId: 'ada' }], can: { [channel + '/']: 'all' } });
+  await post('/channels', { path: channel });
+  const root = (await post('/tasks', { channel, text: input, for: grant.assigned }, true)).task;
+  const config = joinGrant([{ ...east, url: server.url, id: root.id }], { east: keys.ada });
+  const f = setup(t, { grant: config });
+  const ctx = { ...context, board: east.board, id: root.id };
+  const view = () => f.dispatch.preview(ctx);
+  const { digest } = view();
+  const token = authority.mintApproval({ owner, agent, action: 'board.dispatch', digest });
+  const { taskId } = await f.dispatch.approve(ctx, { decision: 'approve', digest }, token);
+  const acquire = async () => {
+    assert.equal(f.ledger.claim(f.now()), undefined);
+    await f.dispatch.queue.idle();
+    const row = f.ledger.claim(f.now());
+    assert.equal(row?.id, taskId, view().state);
+    return row.execution_id;
+  };
+  const executionId = await acquire();
+  const attempt = { taskId, executionId, submissionId: '121' };
+  assert.ok(f.ledger.recordAdmission(attempt));
+  for (const diagnostic of [false, true]) {
+    let itemId;
+    if (diagnostic) f.ledger.hold({ ...attempt, code: 'unexpected_stop_hold' });
+    else ({ itemId } = f.ledger.park({ ...attempt, key: 'park', kind: 'question', title: 'Private', body: 'Secret' }));
+    await f.dispatch.reconcile();
+    f.reopen();
+    await f.dispatch.reconcile();
+    assert.equal(view().state, 'held');
+    await post('/messages', { re: root.id, text: 'I agree' });
+    await f.dispatch.reconcile();
+    assert.equal(view().state, 'held');
+    if (diagnostic) f.ledger.releaseHold({ scope, taskId, holdEpoch: f.ledger.get(scope, taskId).hold.epoch });
+    else f.ledger.respond(scope, itemId, 'private answer');
+    f.reopen();
+    await f.dispatch.reconcile();
+    assert.equal(view().state, 'unavailable');
+    f.reopen();
+    await f.dispatch.reconcile();
+    assert.equal(view().state, 'queued');
+    if (!diagnostic) {
+      // Board took the second generation but the worker saw only a 503.
+      assert.equal(f.ledger.claim(f.now()), undefined);
+      await f.dispatch.queue.idle();
+      assert.equal(view().state, 'unavailable');
+      f.reopen();
+    }
+    assert.equal(await acquire(), executionId);
+    if (diagnostic) attempt.submissionId = '122';
+    assert.ok(f.ledger.recordAdmission({ ...attempt, itemId }));
+  }
+  f.finish(attempt);
+  await f.dispatch.reconcile();
+  f.reopen();
+  await f.dispatch.reconcile();
+  assert.equal(view().state, 'published');
+  assert.deepEqual(posts, ['claim', 'block', 'unblock', 'claim', 'claim', 'block', 'unblock', 'claim', 'complete']);
+  const { result } = f.db.prepare('SELECT result FROM board_dispatch').get();
+  const verify = epoch => verifiedOutcome({ board: east.board, channel,
+    verification: { instance: east.instance, publishers: new Map([[grant.actor,
+      { agent, key: publicKey, identity: grant.assigned, allowed: new Set(['impl:standard:fixture-deep']) }]]) } },
+  { ...root, task: { ...root.task, state: 'completed', epoch, result } });
+  assert.equal(verify(3)?.outcome, 'passed');
+  assert.equal(verify(2), null);
+  assert.equal(f.dispatch.ownerTaskId(outcomeLocator(server.url, result)), taskId);
+});
+
 test('joined approvals persist without slots or claims; one fair ledger rotates private, east and west across restart', async t => {
   const list = [east, { ...east, id: '19' }, west, { ...west, id: '19' }];
   const f = joinedSetup(t, list);
@@ -166,6 +566,8 @@ test('joined approvals persist without slots or claims; one fair ledger rotates 
   for (const g of list) {
     const view = await f.approve(g);
     assert.equal(view.state, 'queued');
+    assert.equal(f.status(view.taskId), 'queued');
+    assert.equal(f.status(first.id), undefined);
     ids.push(view.taskId);
   }
   assert.equal((await f.approve(east)).taskId, ids[0]);
@@ -275,7 +677,9 @@ test('a joined lost claim acknowledgement restarts with one token and no second 
   await f.idle();
   assert.equal(f.view(east).state, 'unavailable');
   f.noToken(f.claims[0][1]);
+  assert.equal(f.status(taskId), 'unavailable');
   f.reopen();
+  assert.equal(f.status(taskId), 'unknown');
   transport.claim = async token => {
     assert.equal(token, f.claims[0][1]);
     return { token, epoch: 1, until: Date.parse(transport.task.claim.until) };
@@ -420,6 +824,22 @@ test('a lost claim acknowledgment recovers only the same durable token under fre
   assert.equal(f.count(), 1);
 });
 
+test('single-mode cold recovery cannot adopt a persisted later generation without a hold', async t => {
+  const f = setup(t);
+  const read = f.transport.read;
+  f.transport.read = async () => {
+    if (f.calls.claim) throw new Error('offline');
+    return read();
+  };
+  await assert.rejects(f.approve());
+  f.db.prepare("UPDATE board_dispatch SET lease=json_set(lease, '$.epoch', 2)").run();
+  f.task.epoch = 2;
+  f.reopen();
+  f.transport.read = read;
+  assert.equal((await f.approve()).state, 'conflict');
+  assert.equal(f.count(), 0);
+});
+
 test('a raced later generation is relinquished without starting another execution', async t => {
   const f = setup(t);
   f.transport.claim = async token => ({ epoch: 2, until: f.now() + 30_000, token });
@@ -499,15 +919,18 @@ test('accepted pinned finish is published once; restart requires both exact root
   assert.equal(verified.outcome, 'passed');
   for (const secret of [scope, input, taskId, 'Secret', 'private-claim']) assert.ok(!f.task.result.includes(secret));
   f.reopen();
+  assert.equal(f.status(taskId), 'unknown', 'local finish is not confirmed publication');
   f.transport.confirmed = async () => false;
   await f.dispatch.reconcile();
   assert.equal(f.view().state, 'unavailable');
+  assert.equal(f.status(taskId), 'unavailable');
   const locator = outcomeLocator(grant.url, f.task.result);
   assert.equal(f.dispatch.ownerTaskId(locator), undefined, 'no links on missing event proof');
   f.transport.confirmed = async () => true;
   await f.dispatch.reconcile();
   assert.equal((await f.approve()).state, 'published');
   assert.equal(f.dispatch.ownerTaskId(locator), taskId);
+  assert.equal(f.status(taskId), 'published');
   assert.equal(f.dispatch.ownerTaskId(outcomeLocator(grant.url + '/other', f.task.result)), undefined);
   f.db.prepare('UPDATE task_ledger SET admitted_submission_id=?').run('different');
   assert.equal(f.dispatch.ownerTaskId(locator), undefined);
@@ -540,6 +963,7 @@ test('lost release acknowledgment needs exact event proof after restart; never r
   assert.equal(f.view().state, 'unavailable');
   f.reopen();
   assert.equal(f.view().state, 'releasing');
+  assert.equal(f.status(taskId), 'releasing');
   f.clock.value += 90_000;
   f.transport.released = async () => false;
   await f.dispatch.reconcile();
@@ -548,6 +972,7 @@ test('lost release acknowledgment needs exact event proof after restart; never r
   await f.dispatch.reconcile();
   assert.equal(f.view().state, 'cancelled');
   assert.equal(f.db.prepare('SELECT state FROM board_dispatch').get().state, 'released');
+  assert.equal(f.status(taskId), 'released');
   assert.equal(f.calls.release, 1);
   assert.equal(f.calls.claim, 1);
 });

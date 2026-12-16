@@ -892,9 +892,8 @@ export function TasksPanel({
     }
   }, [loadTasks]);
 
-  const releaseHoldTask = useCallback(async () => {
-    const id = selectedIdRef.current;
-    if (!id || releasePendingRef.current?.taskId === id || cancelPendingRef.current?.taskId === id) return;
+  const releaseHoldTask = useCallback(async (id: string, holdEpoch: number) => {
+    if (id !== selectedIdRef.current || releasePendingRef.current?.taskId === id || cancelPendingRef.current?.taskId === id) return;
     const attempt: CancelAttempt = { taskId: id, attempt: ++releaseSeq.current };
     releasePendingRef.current = attempt;
     setReleasePending(attempt);
@@ -910,11 +909,11 @@ export function TasksPanel({
     try {
       await workspaceRequest<unknown>(
         `${TASKS_PATH}/${encodeURIComponent(id)}/release-hold`,
-        { method: "POST", body: {} }
+        { method: "POST", body: { holdEpoch } }
       );
       note("Hold released. Task is queued for admission.");
       setDetail((current) =>
-        current && current.id === id
+        current && current.id === id && current.hold?.epoch === holdEpoch
           ? { ...current, status: "queued", hold: undefined, permittedActions: undefined }
           : current
       );
@@ -1490,8 +1489,8 @@ export function TasksPanel({
               onNotice={setDetailStatus}
               onOpenBlueprint={onOpenBlueprint}
               onOpenTask={openTask}
-              onReleaseHold={() => {
-                void releaseHoldTask();
+              onReleaseHold={(epoch) => {
+                void releaseHoldTask(selectedId, epoch);
               }}
               onSettled={(attempt) => {
                 // The form holds its lock until this resolves: the read that decides whether the item is still open is what

@@ -64,6 +64,8 @@ To reproduce the browser jobs locally after `npm run check`, run them one at a t
 mise exec -- npm --prefix pilots/board ci
 mise exec -- npm --prefix pilots/board run admission
 mise exec -- npm --prefix pilots/board run dispatch:joined
+mise exec -- npm --prefix pilots/board run dispatch:hold
+MANOLO_TEST_BOARD_HOLD=1 timeout -k 5s 60s mise exec -- node --test --test-name-pattern='on real Board' test/board-dispatch.test.mjs
 MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" mise exec -- npm --prefix pilots/board run dispatch
 MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" mise exec -- npm --prefix pilots/board run inspection
 MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" mise exec -- npm --prefix pilots/board run e2e

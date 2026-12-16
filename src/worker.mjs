@@ -48,7 +48,7 @@ import { inboxDecisionDigest, normalizeRespondPayload } from './inbox-decision.m
 import { isBrowserOwner, isPrincipal } from './principal.mjs';
 import { createDashboard, dashboardApprovalDigest, dashboardConfirmation } from './dashboard.mjs';
 import { COMPONENT, healthz } from './protocol.mjs';
-import { matchingContentType, ownFields, parseUtf8Json, readBoundedBody } from './http-body.mjs';
+import { hasBody, matchingContentType, ownFields, parseUtf8Json, readBoundedBody } from './http-body.mjs';
 import { openTurnStore, promptImages } from './turn-store.mjs';
 import { openInboxStore } from './inbox-store.mjs';
 import { createInboxDrainer } from './inbox-drain.mjs';
@@ -1050,7 +1050,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
     branches: (scope, options) => turns.branches(scope, {
       ...options, quickScope: quickOwner && store.sessionKey({ owner: quickOwner, agent: agentId }),
     }),
-    ledger, inbox, agentId, sessionKey: ({ owner, agent }) => store.sessionKey({ owner, agent }), activeOwners: owners,
+    ledger, inbox, boardDispatch, agentId, sessionKey: ({ owner, agent }) => store.sessionKey({ owner, agent }), activeOwners: owners,
   });
   // The delegated API refuses a bad filter the way the stores do (`statusCode` + message). That is the caller's answer, not
   // this process's fault, so it becomes the worker's own error body without restating the API's rules here - and the legacy
@@ -1738,6 +1738,8 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             });
             return res.end(blob.data);
           }
+          const state = boardDispatch?.taskState(owner, taskId);
+          if (state) detail.boardDispatch = state;
           const [transcript, evidence] = await Promise.all([
             tasks.transcript(taskId, { showLive: query.get('live') === '1' && detail.status === 'running' }).catch(() => undefined),
             tasks.promptEvidence(taskId),
@@ -1771,12 +1773,14 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           return reply(res, 200, result.task);
         }
         if (action === 'release-hold') {
+          const request = hasBody(req) ? await readJsonBody(req, 512) : {};
+          if (!ownFields(request) && !ownFields(request, 'holdEpoch')) throw new RequestError(400, 'invalid release');
           let result;
           try {
-            result = ledger.releaseHold({ taskId, scope });
+            result = ledger.releaseHold({ taskId, scope, holdEpoch: request.holdEpoch });
           } catch (error) {
             if (error?.statusCode === 404) throw new RequestError(404, 'task not found');
-            if (error?.statusCode === 409) throw new RequestError(409, 'task is not held', error?.code ?? 'not_held');
+            if (error?.statusCode === 409) throw new RequestError(409, 'hold changed', error?.code ?? 'not_held');
             throw new RequestError(error?.statusCode ?? 400, 'task request rejected');
           }
           return reply(res, 200, result.task);

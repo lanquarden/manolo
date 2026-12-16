@@ -255,6 +255,7 @@ const delay = attempts => Math.min(2 ** Math.min(attempts, 8) * 1000, 120_000);
 function holdView(row) {
   if (row.status !== 'waiting' || !row.hold_code) return undefined;
   return {
+    epoch: row.hold_epoch,
     code: row.hold_code,
     reason: row.hold_reason ?? '',
     at: row.hold_at ?? row.updated_at,
@@ -506,6 +507,16 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       task_id TEXT UNIQUE,
       result TEXT,
       state TEXT NOT NULL CHECK(state IN ('claiming','linked','publishing','published','conflict','released'))
+    );
+    -- One operation per surrendered claim generation, never a copy of the
+    -- remote root. The stop and owner release are journalled in the very
+    -- transactions that change the Task; Inbox answers have their own receipts.
+    CREATE TABLE IF NOT EXISTS board_hold (
+      task_id TEXT NOT NULL, epoch INTEGER NOT NULL,
+      execution_id TEXT NOT NULL, submission_id TEXT NOT NULL,
+      hold_epoch INTEGER NOT NULL, code TEXT, item_id TEXT, revision TEXT,
+      released_at TEXT, receipt_id TEXT, block_cursor TEXT, unblock_at INTEGER, unblock_cursor TEXT,
+      PRIMARY KEY(task_id,epoch)
     );
     -- One turn counter per joined Board instance and one for the private
     -- queue. Both a remote attempt and a local claim consume a turn.
@@ -1917,7 +1928,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       const live = boardAllows(task);
       if (!live && !queue.eligible(root, task)) continue;
       choices.push({ task, lane: instance, served: served.get(instance)?.served ?? 0,
-        prepare: live ? undefined : root, acquired: live && !task.execution_id });
+        prepare: live ? undefined : root, acquired: live });
     }
     // Complete a winning acquisition before starting another. Otherwise
     // least recently served wins; within one Board keep ledger order.
@@ -2600,6 +2611,14 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // here - before anything is asked of Pi, and never by consulting Pi's document, which the abort debt updates later
   // (design §4 T6).
   const boardLink = db.prepare('SELECT root, decision FROM board_dispatch WHERE task_id=?');
+  function journalBoardStop(task, code, itemId = null, revision = null) {
+    const link = boardLink.get(task.id);
+    if (!link || !boardQueue?.()?.assignments.some(g => g.root === link.root)) return;
+    const { lease } = db.prepare('SELECT lease FROM board_dispatch WHERE task_id=?').get(task.id);
+    db.prepare(`INSERT INTO board_hold(task_id,epoch,execution_id,submission_id,hold_epoch,code,item_id,revision)
+      VALUES(?,?,?,?,?,?,?,?)`).run(task.id, JSON.parse(lease).epoch, task.execution_id, task.admitted_submission_id,
+      task.hold_epoch, code, itemId, revision);
+  }
   function admissionTarget(taskId, executionId) {
     const task = row.get(taskId);
     if (!task) return { allowed: false, reason: 'missing' };
@@ -3889,6 +3908,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           .run(id, taskId, kind, storedTitle, iso(now), storedBody,
             normalizedChoices ? JSON.stringify(normalizedChoices) : null,
             offerRevision, offerAuthor, JSON.stringify(normalizedAudience));
+        journalBoardStop(task, null, id, offerRevision);
         // The body is now the item's, so its pictures survive the unattached retention pass until the review window ends:
         // each was bound to this item at insert, before the row exists, and the whole thing is one transaction.
         // A parked Task is waiting for a person, and a person may take a day: the lease is released rather than allowed to
@@ -4388,6 +4408,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         const count = Number.isSafeInteger(attempts) && attempts >= 0 ? attempts : 0;
         const holdReason = plain(reason ?? 'Task held after bounded recovery attempts.', MAX_NOTE);
         const holdAt = iso(now);
+        journalBoardStop(task, code);
         db.prepare(`UPDATE task_ledger SET status='waiting', hold_code=?, hold_reason=?, hold_at=?, hold_failure_class=?,
           hold_attempts=?, execution_kind='start', resume_item_id=NULL, context=NULL,
           admitted_submission_id=NULL, admission_withdrawn=1, admission_pending=0, slot_held=0,
@@ -4406,7 +4427,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // Explicit owner recovery action: move a held Task back to `queued` with `slot_held=0` so re-admission obeys #99
     // capacity limits, increment `hold_epoch` so the runtime resets its bounded recovery counters for the next attempt,
     // and preserve execution identity, bound conversation, durable history, and receipts.
-    releaseHold({ taskId, scope, now = Date.now() } = {}) {
+    releaseHold({ taskId, scope, holdEpoch, now = Date.now() } = {}) {
       if (typeof taskId !== 'string' || taskId.length === 0 || typeof scope !== 'string' || scope.length === 0) {
         throw bad(400, 'A Task and its scope are required');
       }
@@ -4416,7 +4437,14 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         if (task.status !== 'waiting' || !task.hold_code) {
           throw Object.assign(bad(409, 'This Task is not currently held'), { code: 'not_held' });
         }
+        // Compare the generation the owner actually saw, not a fresh read by the relay.
+        if (!Number.isSafeInteger(holdEpoch) || holdEpoch < 0 || holdEpoch !== task.hold_epoch) {
+          throw Object.assign(bad(409, 'Review the current hold before releasing'), { code: 'stale_hold' });
+        }
         const releasedAt = iso(now);
+        db.prepare(`UPDATE board_hold SET released_at=? WHERE task_id=? AND execution_id=?
+          AND code=? AND hold_epoch=? AND released_at IS NULL`)
+          .run(releasedAt, taskId, task.execution_id, task.hold_code, task.hold_epoch);
         db.prepare(`UPDATE task_ledger SET status='queued', hold_code=NULL, hold_reason=NULL, hold_at=NULL,
           hold_failure_class=NULL, hold_attempts=NULL, hold_epoch=COALESCE(hold_epoch, 0) + 1,
           execution_kind='start', resume_item_id=NULL, context=NULL,
@@ -4585,6 +4613,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           response, actor, actor_kind, approval_digest, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
           .run(receiptId, itemId, task.id, task.execution_id ?? null, record.offer_revision ?? null, status,
             requestedChoiceId ?? null, response, actor, actorKind, approvalDigest, respondedAt);
+        db.prepare(`UPDATE board_hold SET receipt_id=? WHERE task_id=? AND execution_id=?
+          AND item_id=? AND revision=? AND receipt_id IS NULL`)
+          .run(receiptId, task.id, task.execution_id, itemId, record.offer_revision);
         let context;
         if (status === 'declined') {
           context = `The owner declined the ${record.kind} “${record.title}”. Continue without that input, or finish and explain what is blocked.`;

@@ -31,6 +31,7 @@ import { PlanView } from "@/features/tasks/plan-view";
 import { TaskStateBadge } from "@/features/tasks/task-row";
 import {
   deliveryCue,
+  dispatchNotes,
   formatTime,
   holdCodeLabel,
   inboxItemLink,
@@ -71,7 +72,7 @@ export type TaskDetailViewProps = {
   backLabel?: string;
   onBack: () => void;
   onCancel: () => void;
-  onReleaseHold?: () => void;
+  onReleaseHold?: (holdEpoch: number) => void;
   onOpenTask?: (taskId: string) => void;
   onOpenBlueprint?: (blueprintId: string, revision?: string) => void;
   onNotice: (message: string) => void;
@@ -474,6 +475,17 @@ export function TaskDetailView({
         <p className="text-xs text-muted-foreground">Outside current results.</p>
       ) : null}
       {task ? <TaskMeta onOpenBlueprint={onOpenBlueprint} revisions task={task} variant="facts" /> : null}
+      {task?.boardDispatch ? (
+        <section
+          aria-label="Board dispatch"
+          className="rounded-lg border bg-background px-2.5 py-2 text-sm"
+          data-board-dispatch={task.boardDispatch}
+        >
+          <strong>Board dispatch · {dispatchNotes[task.boardDispatch][0]}</strong>
+          <p>{dispatchNotes[task.boardDispatch][1]}</p>
+          <p className="text-xs text-muted-foreground">Local receipt at last read · not live</p>
+        </section>
+      ) : null}
       {task && !task.plan ? (
         <p className="text-xs text-muted-foreground" data-plan-metadata="unavailable">
           Standalone or legacy Task — no declarative plan metadata recorded.
@@ -517,7 +529,7 @@ export function TaskDetailView({
             {held.attempts !== undefined ? ` · ${held.attempts} attempts` : ""}
             {held.at && formatTime(held.at) ? ` · Held ${formatTime(held.at)}` : ""}
           </p>
-          {task.permittedActions?.includes("release_hold") && onReleaseHold ? (
+          {task.permittedActions?.includes("release_hold") && held.epoch !== undefined && onReleaseHold ? (
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 className="max-[47rem]:h-[44px]"
@@ -525,7 +537,7 @@ export function TaskDetailView({
                 disabled={actionPending}
                 onClick={() => {
                   releaseHeldFocus.current = true;
-                  onReleaseHold();
+                  if (held.epoch !== undefined) onReleaseHold(held.epoch);
                 }}
                 onFocus={() => {
                   releaseHeldFocus.current = true;

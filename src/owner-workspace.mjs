@@ -113,7 +113,8 @@ function holdRow(hold) {
   if (at === undefined || Number.isNaN(Date.parse(at))) return undefined;
   const reason = clipText(hold.reason, LIMITS.note);
   if (reason === undefined) return undefined;
-  return { code: hold.code, reason, at, failureClass: hold.failureClass, attempts: hold.attempts };
+  return { code: hold.code, reason, at, failureClass: hold.failureClass, attempts: hold.attempts,
+    ...(Number.isSafeInteger(hold.epoch) && hold.epoch >= 0 && { epoch: hold.epoch }) };
 }
 
 // One Task row of the browser's list: the fields the workspace renders, bounded, and nothing else. A row that is not a
@@ -213,7 +214,7 @@ export function taskDetailRow(row) {
  * that make a scope: this worker's agent id and the store's own session-key derivation. It reads nothing else and holds
  * nothing: every call is scoped by the owner the caller asserted.
  */
-export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey, activeOwners, branches }) {
+export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey, activeOwners, branches, boardDispatch }) {
   const scopeOf = owner => sessionKey({ owner, agent: agentId });
 
   // The sidebar's counts: one aggregate over this owner's scope for each store this pod owns, so a count is a total for
@@ -253,6 +254,8 @@ export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey, activ
     if (!detail) throw statusError(404, 'task not found');
     const projected = taskDetailRow(detail);
     if (!projected) throw statusError(404, 'task not found');
+    const state = boardDispatch?.taskState(owner, params.taskId);
+    if (state) projected.boardDispatch = state;
     return { task: projected };
   }
 

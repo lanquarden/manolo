@@ -4,13 +4,15 @@ import { createHash, verify } from 'node:crypto';
 // fields or identity strings from the thread enter the presentation model.
 const legacy = 'manolo.outcome.v1';
 const bound = 'manolo.outcome.v2';
+const resumed = 'manolo.outcome.v3';
+const versions = [legacy, bound, resumed];
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const alias = value => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,62}$/.test(value);
 const codes = new Set(['passed', 'approved', 'changes_requested', 'rejected']);
 export const isOutcomeCode = value => codes.has(value);
 
 export function outcomeNote({ agent, actor, blueprint, catalogRevision, revision, profile, model, outcome }, commitment, version = legacy) {
-  if (![legacy, bound].includes(version) || ![agent, actor, blueprint, profile, model].every(alias)
+  if (!versions.includes(version) || ![agent, actor, blueprint, profile, model].every(alias)
       || ![catalogRevision, revision, commitment].every(digest) || !isOutcomeCode(outcome)) {
     throw new Error('Invalid public outcome');
   }
@@ -23,14 +25,14 @@ export function outcomeNote({ agent, actor, blueprint, catalogRevision, revision
 export function outcomeBytes({ instance, board, channel, id, epoch, assigned, input }, note) {
   const bytes = [instance, board, channel, id, epoch, assigned, note];
   // Bind the exact root text, not an editable label or a digest published separately.
-  if (note.startsWith(bound + ':')) bytes.push(input);
+  if (!note.startsWith(legacy + ':')) bytes.push(input);
   return Buffer.from(JSON.stringify(bytes));
 }
 
 export function parseOutcome(result) {
   if (typeof result !== 'string' || result.length > 1000) return null;
   const fields = result.split(':');
-  if (fields.length !== 11 || ![legacy, bound].includes(fields[0])) return null;
+  if (fields.length !== 11 || !versions.includes(fields[0])) return null;
   const [, agent, actor, blueprint, catalogRevision, revision, profile, model, outcome, commitment, signature] = fields;
   const facts = { agent, actor, blueprint, catalogRevision, revision, profile, model, outcome };
   if (!/^[\w-]{86}$/.test(signature)) return null;
@@ -60,7 +62,8 @@ export function verifiedOutcome({ board, channel, verification }, { id, task, te
   const publisher = verification.publishers.get(facts.actor);
   if (!publisher || publisher.agent !== facts.agent || publisher.identity !== task.for
       || !publisher.allowed.has([facts.blueprint, facts.profile, facts.model].join(':'))) return null;
-  if (note.startsWith(bound + ':') && (typeof text !== 'string' || task.epoch !== 1
+  if (!note.startsWith(legacy + ':') && (typeof text !== 'string' || !Number.isSafeInteger(task.epoch)
+      || (note.startsWith(bound + ':') ? task.epoch !== 1 : task.epoch < 2)
       || task.owner !== task.for.split('+')[0] || !Array.isArray(task.needs) || task.needs.length)) return null;
   const scope = { instance: verification.instance, board, channel, id, epoch: task.epoch, assigned: task.for, input: text };
   return verify(null, outcomeBytes(scope, note), publisher.key, signature) ? facts : null;

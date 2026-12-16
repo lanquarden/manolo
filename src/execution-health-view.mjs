@@ -110,6 +110,7 @@ function holdProjection(raw, redact) {
     at: raw.at,
     failureClass: raw.failureClass,
     attempts: raw.attempts,
+    ...(Number.isSafeInteger(raw.epoch) && raw.epoch >= 0 && { epoch: raw.epoch }),
   };
 }
 

@@ -1,6 +1,6 @@
-// node pilots/board/dispatch.mjs [--joined]. Only the model is a fixture. No live credentials or services.
+// node pilots/board/dispatch.mjs [--joined | --hold]. Only the model is a fixture. No live credentials or services.
 import assert from 'node:assert/strict'
-import { generateKeyPairSync, randomBytes } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -16,6 +16,9 @@ const assigned = `${principal}+impl`
 const actor = 'ada_impl'
 const agent = 'primary'
 const joined = process.argv.includes('--joined')
+const hold = process.argv.includes('--hold')
+const queued = joined || hold
+assert.ok(!(joined && hold))
 const pin = { blueprint: 'impl', profile: 'standard', model: 'fixture-deep' }
 const { privateKey, publicKey } = generateKeyPairSync('ed25519')
 const workers = newTokens(['primary', 'grace'])
@@ -30,13 +33,21 @@ const fixture = { after: fn => cleanup.defer(fn) }
 const dir = await mkdtemp(join(tmpdir(), 'manolo-board-dispatch-'))
 cleanup.defer(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }))
 const gate = join(dir, 'release')
-const input = joined ? `fixture:gate:${gate}\nfixture:finish` : 'fixture:finish'
+const question = 'PRIVATE: Which build?'
+const answer = 'PRIVATE-BUILD-' + randomBytes(8).toString('hex')
+const script = join(dir, 'question.json')
+if (hold) await writeFile(script, JSON.stringify({ steps: [
+  { name: 'post_inbox', args: { kind: 'question', title: question, body: 'Select a build' } },
+  { name: 'finish', args: { summary: '$0.response' } },
+] }))
+const input = hold ? 'fixture-tool-script:' + script : joined ? `fixture:gate:${gate}\nfixture:finish` : 'fixture:finish'
 
 async function fileRoots(board, tokens) {
   async function post(path, body) {
     const response = await fetch(board.url + path, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
-      headers: { authorization: `Bearer ${tokens.ada}`, 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${tokens.ada}`, 'content-type': 'application/json',
+        ...(hold && path === '/tasks' && { 'x-board-profile': 'impl' }) },
       body: JSON.stringify(body),
     })
     assert.ok(response.ok, `Board POST ${path}: ${response.status}`)
@@ -82,19 +93,37 @@ const intercept = send => async request => {
   return response
 }
 
+// Cut worker reads immediately after upstream lifts the block. The owner
+// decision is durable, but a new claim cannot yet authorize Pi delivery.
+const writes = []
+let beforeClaim
+const claimSnapshots = []
+const traceHold = send => async request => {
+  if (!request.headers.has('x-board-can')) return send(request)
+  if (request.method === 'POST') writes.push(new URL(request.url).pathname.split('/').at(-1))
+  if (cuts.offline) {
+    cuts.refused++
+    return new Response(null, { status: 503 })
+  }
+  if (request.url.endsWith('/claim')) claimSnapshots.push(beforeClaim())
+  const response = await send(request)
+  if (response.ok && request.url.endsWith('/unblock')) cuts.offline = true
+  return response
+}
+
 // Keep the channel, principal, pin and input identical. Only the Board binding distinguishes the roots.
 const targets = []
 const sharedBoards = {}
 const readerEnv = {}
 const writerTokens = {}
-const secrets = [dir, instructions, input, clientId, 'pilot:user:', channel, 'PRIVATE KEY', 'manolo.outcome.',
+const secrets = [dir, instructions, question, answer, input, clientId, 'pilot:user:', channel, 'PRIVATE KEY', 'manolo.outcome.',
   ...Object.values(workers), ...Object.values(passwords)]
 for (const alias of joined ? ['east', 'west'] : ['team']) {
   const tokens = newTokens(['ada', 'grace'])
   const instance = randomBytes(32).toString('hex')
   const boardDir = join(dir, alias)
   await mkdir(boardDir)
-  const board = await startBoard({ dir: boardDir, tokens, wrapFetch: alias === 'east' ? intercept : undefined })
+  const board = await startBoard({ dir: boardDir, tokens, wrapFetch: hold ? traceHold : alias === 'east' ? intercept : undefined })
   cleanup.defer(() => board.close())
   const ids = await fileRoots(board, tokens)
   const common = {
@@ -120,7 +149,7 @@ for (const alias of joined ? ['east', 'west'] : ['team']) {
   // Deliberately queue all of east before any of west. FIFO across
   // Boards would produce six consecutive east admissions, not rotation.
   for (const id of ids) {
-    const path = joined ? `${dispatch}/${alias}/${id}` : dispatch
+    const path = queued ? `${dispatch}/${alias}/${id}` : dispatch
     const shared = `/api/shared/${alias}/tasks`
     targets.push({ grant: { ...common, id }, path, shared, inspect: () => request('grace', shared + '/' + id) })
   }
@@ -155,8 +184,8 @@ const start = port => launchWorker(fixture, data, {
   env: {
     PATH: process.env.PATH, MANOLO_RELAY_URL: 'http://127.0.0.1:1', MANOLO_FIXTURE_TOOLS: '1',
     MANOLO_BLUEPRINTS_DIR: bundles, MANOLO_TASK_TICK_MS: '100', MANOLO_TASK_SLOTS: '1',
-    MANOLO_BOARD_DISPATCH: JSON.stringify(joined ? targets.map(t => t.grant) : first.grant),
-    MANOLO_BOARD_DISPATCH_TOKEN: joined ? JSON.stringify(writerTokens) : writerTokens.team,
+    MANOLO_BOARD_DISPATCH: JSON.stringify(queued ? targets.map(t => t.grant) : first.grant),
+    MANOLO_BOARD_DISPATCH_TOKEN: queued ? JSON.stringify(writerTokens) : writerTokens.team,
     MANOLO_BOARD_DISPATCH_KEY: privateKey.export({ format: 'pem', type: 'pkcs8' }),
   },
 })
@@ -171,7 +200,7 @@ async function replaceWorker() {
 }
 // The relay needs one agent identity per owner. Joined mode needs no second process:
 // Grace's reader and dispatch denial must work even with her personal worker offline.
-const other = joined ? null : launchWorker(fixture, join(dir, 'other'), {
+const other = queued ? null : launchWorker(fixture, join(dir, 'other'), {
   agent: 'grace', owners: ['grace'], token: workers.grace, env: { PATH: process.env.PATH },
 })
 const { base } = await startRelay(fixture, {
@@ -249,17 +278,21 @@ if (joined) {
 }
 await noWork()
 
+if (hold) beforeClaim = () => {
+  const [row] = tasks()
+  return [row.status, row.slot_held, row.execution_id, row.admitted_submission_id]
+}
 for (const target of targets) {
   const { review, approve } = target
   const approved = await approve(review.digest)
   assert.equal(approved.digest, review.digest)
   assert.equal(approved.board, review.board)
   assert.equal(approved.id, review.id)
-  assert.equal(approved.state, joined ? 'queued' : 'running')
+  assert.equal(approved.state, queued ? 'queued' : 'running')
   assert.match(approved.taskId, /^[a-f0-9]{32}$/)
   secrets.push(approved.taskId)
   target.approved = approved
-  if (!joined) await request('grace', '/api/tasks/' + approved.taskId, undefined, 404)
+  if (!queued) await request('grace', '/api/tasks/' + approved.taskId, undefined, 404)
   if (joined && target === first) {
     // Board committed the claim but the worker saw only a 503. Reopen
     // without another approval: the same claim token must recover epoch 1.
@@ -316,6 +349,105 @@ if (joined) {
   await writeFile(gate, '')
 }
 
+let checkCompletion
+let awaitToolResults
+if (hold) {
+  const { approved, grant, inspect, review } = first
+  const stop = () => db.prepare('SELECT * FROM board_hold').get()
+  const decision = () => db.prepare('SELECT task_id, decision, approval_hash FROM board_dispatch').all()
+  const receipts = () => db.prepare('SELECT * FROM task_inbox_receipts').all()
+  const item = () => db.prepare('SELECT * FROM task_inbox_items').get()
+  const held = await until(() => stop()?.block_cursor && stop(), 'worker confirms attributed block')
+  const [parked] = tasks()
+  // A completion notice may admit an owner turn, never another Task submission.
+  const submissions = () => db.prepare(`SELECT CAST(id AS TEXT) AS id FROM submissions
+    WHERE conversation_id=(SELECT conversation_id FROM submissions WHERE id=?)`)
+    .all(parked.admitted_submission_id).map(row => row.id)
+  const toolResults = () => db.prepare(`SELECT count(*) AS n FROM entries
+    WHERE conversation_id=(SELECT conversation_id FROM submissions WHERE id=?)
+    AND json_extract(record, '$.kind')='pi.tool-result'`).get(parked.admitted_submission_id).n
+  assert.deepEqual(submissions(), [parked.admitted_submission_id])
+  assert.equal(toolResults(), 0)
+  assert.deepEqual(claimSnapshots, [['queued', 0, null, null]])
+  first.admission = parked
+  assert.ok(parked.execution_id && parked.admitted_submission_id)
+  assert.deepEqual([parked.id, parked.status, parked.slot_held], [approved.taskId, 'waiting', 0])
+  const path = '/api/tasks/' + approved.taskId
+  const { activeItem } = (await request('ada', path)).task
+  assert.equal(activeItem.title, question)
+  assert.equal(activeItem.kind, 'question')
+  assert.ok(activeItem.offerRevision)
+  assert.deepEqual([held.task_id, held.execution_id, held.submission_id, held.item_id, held.revision, held.epoch],
+    [parked.id, parked.execution_id, parked.admitted_submission_id, activeItem.id, activeItem.offerRevision, 1])
+  const approval = decision()
+  assert.equal(approval.length, 1)
+  assert.equal(approval[0].decision, review.digest)
+  const commitment = [review.digest, approval[0].approval_hash, parked.id, 1, parked.execution_id,
+    parked.admitted_submission_id, 0, null, activeItem.id, activeItem.offerRevision]
+  const reason = 'manolo.hold.v1:' + createHash('sha256').update(JSON.stringify(commitment)).digest('hex')
+  const events = async () => {
+    const response = await fetch(grant.url + '/events?channel=' + encodeURIComponent(channel) + '&re=' + id + '&last=100',
+      { headers: { authorization: 'Bearer ' + writerTokens.team }, redirect: 'error', signal: AbortSignal.timeout(5000) })
+    assert.ok(response.ok)
+    return (await response.json()).events.filter(event => event.payload?.id === id)
+  }
+  const blocks = (await events()).filter(event => event.type === 'task.blocked')
+  assert.equal(blocks.length, 1)
+  const [block] = blocks
+  assert.equal(block.cursor, held.block_cursor)
+  assert.deepEqual([block.payload.by.actor, block.payload.by.principal, block.payload.by.profile], [assigned, principal, 'impl'])
+  assert.deepEqual([block.payload.kind, block.payload.reason], ['awaiting-decision', reason])
+  assert.deepEqual([block.message.task.epoch, block.message.task.state, block.message.task.claim], [1, 'blocked', null])
+  assert.equal((await inspect()).task.state, 'blocked')
+  assert.deepEqual(writes, ['claim', 'block'])
+  assert.deepEqual(receipts(), [])
+  const respond = () => request('ada', path + '/inbox/' + activeItem.id + '/respond',
+    { answer, offerRevision: activeItem.offerRevision })
+  await respond()
+  await until(() => cuts.refused, 'reacquisition fenced after unblock')
+  const accepted = receipts()
+  assert.equal(accepted.length, 1)
+  const [receipt] = accepted
+  assert.deepEqual([receipt.task_id, receipt.execution_id, receipt.item_id, receipt.offer_revision, receipt.response,
+    receipt.actor_kind, receipt.actor, receipt.status], [parked.id, parked.execution_id, activeItem.id,
+    activeItem.offerRevision, answer, 'human', 'ada', 'answered'])
+  const checkDecision = () => {
+    assert.deepEqual(submissions(), [parked.admitted_submission_id])
+    assert.deepEqual(decision(), approval)
+    assert.deepEqual(receipts(), accepted)
+    assert.equal(stop().receipt_id, receipt.receipt_id)
+  }
+  const pending = () => {
+    assert.equal(toolResults(), 0)
+    checkDecision()
+    assert.deepEqual(writes, ['claim', 'block', 'unblock'])
+    assert.deepEqual(tasks().map(row => ({ ...row })), [{ ...parked, status: 'queued' }])
+    assert.equal(item().delivered_at, null)
+  }
+  pending()
+  await replaceWorker()
+  await until(async () => (await request('ada', first.path)).state === 'unavailable', 'worker reopened offline')
+  pending()
+  await respond()
+  pending()
+  // Observe the actual claim boundary before the host accepts epoch 2.
+  beforeClaim = () => [tasks()[0].slot_held, item().delivered_at, toolResults(), submissions()]
+  cuts.offline = false
+  awaitToolResults = () => until(() => toolResults() === 2, 'Pi records the answer and finish results')
+  checkCompletion = async () => {
+    checkDecision()
+    assert.deepEqual(claimSnapshots[1], [0, null, 0, [parked.admitted_submission_id]])
+    assert.ok(item().delivered_at)
+    assert.equal(toolResults(), 2, 'one Inbox response and one finish')
+    const history = await events()
+    const lifts = history.filter(event => event.type === 'task.unblocked')
+    assert.deepEqual(lifts.map(event => [event.cursor, event.payload.by.actor]), [[stop().unblock_cursor, assigned]])
+    const finishes = history.filter(event => event.type === 'task.completed')
+    assert.deepEqual(finishes.map(event => [event.payload.epoch, event.payload.by.actor]), [[2, assigned]])
+    assert.equal(finishes[0].payload.result, db.prepare('SELECT result FROM board_dispatch').get().result)
+  }
+}
+
 const locals = await until(() => {
   const rows = tasks()
   assert.equal(rows.length, targets.length)
@@ -342,7 +474,7 @@ for (const target of targets) {
     assert.equal(local.execution_id, target.admission.execution_id)
     assert.equal(local.admitted_submission_id, target.admission.admitted_submission_id)
   }
-  assert.equal(local.outcome, 'selected:fixture-deep:medium')
+  assert.equal(local.outcome, hold ? answer : 'selected:fixture-deep:medium')
   assert.equal(local.blueprint_revision, review.revision)
   assert.equal(JSON.parse(local.blueprint_snapshot).catalogRevision, review.catalogRevision)
   // Short numeric Pi submission IDs can occur inside public hashes; check the closed card shape instead.
@@ -354,11 +486,12 @@ for (const target of targets) {
     return result.task.state === 'completed' && result
   }, `worker publishes a signed completion on ${grant.board}`)
   assert.deepEqual(card, { board: grant.board, task: {
-    ...ready, id: grant.id, state: 'completed', epoch: 1,
+    ...ready, id: grant.id, state: 'completed', epoch: hold ? 2 : 1,
     verified: { agent, actor, ...pin, outcome: 'passed', revision: review.revision, catalogRevision: review.catalogRevision },
   } })
   target.card = card
 }
+if (hold) await awaitToolResults()
 // Restart even if the worker has not recorded the completion event yet. Reopening
 // a finished Task must never run another submission or re-post its outcome.
 await replaceWorker()
@@ -386,7 +519,7 @@ if (joined) {
 }
 assert.equal(db.prepare("SELECT count(DISTINCT result) AS n FROM board_dispatch WHERE state='published'").get().n,
   targets.length, 'each Board must have its own signed result')
-if (builtDir && !joined) {
+if (builtDir && !queued) {
   const { approved, review } = first
   // Independent browser profiles: no shared Basic-auth cache or local state.
   for (const owner of ['grace', 'ada']) {
@@ -422,6 +555,10 @@ if (builtDir && !joined) {
   }
   console.log('PASS browser: owner execution and Blueprint links; contributor metadata only')
 }
-console.log(joined
+if (hold) {
+  await checkCompletion()
+  assert.deepEqual(writes, ['claim', 'block', 'unblock', 'claim', 'complete'])
+  console.log('PASS hold: attributed block, one human decision across restart, same Task and Pi submission, verified epoch 2')
+} else console.log(joined
   ? 'PASS joined dispatch: two Boards, equal root IDs, crossed approvals refused, 12 alternating Tasks, interactive reply under load, one worker slot, verified outcomes, private links and restart retry'
   : 'PASS dispatch: two workers, owner approval, one scheduled Task, verified contributor outcome, crash and idempotent retry')

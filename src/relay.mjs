@@ -21,7 +21,7 @@ import { isBrowserOwner, isPrincipal, transportPrincipal } from './principal.mjs
 import { createSpeechFromEnv, readBounded, VOICE_TURN_SOURCE } from './speech.mjs';
 import { COMPONENT, healthz, protocolWatch } from './protocol.mjs';
 import { inspectBoard } from './shared-board.mjs';
-import { boardDispatchView, canDispatch } from './board-dispatch-view.mjs';
+import { boardDispatchView, boundedDispatchState, canDispatch } from './board-dispatch-view.mjs';
 import { hasBody, isObject, matchingContentType, ownFields, parseUtf8Json, readBoundedBody } from './http-body.mjs';
 import {
   MAX_TURN_INPUT, MAX_TURN_HISTORY, MAX_TURN_TOOLS, MAX_TOOL_DIAGNOSTICS, MAX_TOOL_IMAGES,
@@ -748,7 +748,8 @@ function relayTaskHold(hold) {
   if (at === undefined || Number.isNaN(Date.parse(at))) return undefined;
   const reason = clipText(hold.reason, MAX_TASK_NOTE);
   if (reason === undefined) return undefined;
-  return { code: hold.code, reason, at, failureClass: hold.failureClass, attempts: hold.attempts };
+  return { code: hold.code, reason, at, failureClass: hold.failureClass, attempts: hold.attempts,
+    ...(Number.isSafeInteger(hold.epoch) && hold.epoch >= 0 && { epoch: hold.epoch }) };
 }
 function relayPermittedActions(raw, hold) {
   if (!hold || !Array.isArray(raw)) return undefined;
@@ -809,6 +810,7 @@ function taskRowView(row, detail = false) {
   const activeItem = taskItemView(row.activeItem);
   const permittedActions = relayPermittedActions(row.permittedActions, hold);
   const plan = row.plan !== undefined ? boundedTaskPlan(row.plan) : undefined;
+  const boardDispatch = boundedDispatchState(row.boardDispatch);
   return {
     ...summary,
     ...(permittedActions !== undefined && { permittedActions }),
@@ -821,6 +823,7 @@ function taskRowView(row, detail = false) {
         ? [{ note: note.note.slice(0, MAX_TASK_NOTE), at: note.at.slice(0, 40) }] : []))
       : [],
     ...(plan !== undefined && { plan }),
+    ...(boardDispatch && { boardDispatch }),
   };
 }
 // The Tasks half of the browser Inbox: the open items of this owner's own conversation, in the shape the panel already
@@ -2124,7 +2127,10 @@ async function web(req, res, path, search = '') {
     const taskReleaseHold = /^\/api\/tasks\/([0-9a-f]{32})\/release-hold$/.exec(path);
     if (req.method === 'POST' && taskReleaseHold) {
       if (!workSessionsEnabled(owner.agent)) throw fail(404);
+      const release = hasBody(req) ? await readJson(req, 512) : {};
+      if (!ownFields(release) && !ownFields(release, 'holdEpoch')) throw fail(400);
       const released = await workerApi(owner.agent, `/v1/tasks/${taskReleaseHold[1]}/release-hold`, {
+        body: release,
         method: 'POST', owner: owner.name, maxBytes: 131_072, timeout: 8000,
       });
       const projected = taskRowView(released);

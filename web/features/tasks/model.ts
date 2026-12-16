@@ -53,6 +53,7 @@ export const TASK_PERMITTED_ACTIONS = ["release_hold", "cancel"] as const;
 export type TaskPermittedAction = (typeof TASK_PERMITTED_ACTIONS)[number];
 
 export type TaskHold = {
+  epoch?: number;
   code: TaskHoldCode;
   reason: string;
   at?: string;
@@ -221,7 +222,26 @@ export type TaskPlan = {
   steps: TaskPlanStep[];
 };
 
+// Only local receipt codes cross the wire. Neither labels nor instructions come from Board.
+export const dispatchNotes = {
+  queued: ["Queued", "Waiting locally for a scheduler turn. No new approval is needed."],
+  claiming: ["Claiming", "The worker is checking the claim. Wait for confirmation."],
+  running: ["Running", "The worker recently observed the claim. Publication is not confirmed."],
+  waiting: ["Waiting", "The Task is paused. Check for an open Inbox item."],
+  held: ["Held", "Work is paused. Review the hold or Inbox item. Use only the actions offered here, not a manual Board unblock."],
+  publishing: ["Publishing", "The Task finished locally. Wait for evidence of publication."],
+  published: ["Published", "The worker confirmed publication. This is not a live Board check."],
+  release_pending: ["Release pending", "The Task stopped locally. Wait for claim cleanup; cancellation cannot undo prior effects."],
+  releasing: ["Releasing", "Release is not confirmed. Wait for evidence; do not release manually."],
+  released: ["Released", "Claim cleanup is complete. This does not mean a result was published."],
+  unknown: ["Unknown", "Claim evidence is stale or missing. Wait for reconciliation and reopen this Task. Do not resubmit."],
+  unavailable: ["Unavailable", "The worker could not verify the outcome. Check service availability and reopen this Task after recovery. If uncertainty persists, inspect both records separately. Do not resubmit."],
+  conflict: ["Conflict", "Access or assignment evidence no longer agrees. Ask the operator to compare this Task and Board independently. Do not clear the receipt, unblock or start a replacement."],
+  unblock_unknown: ["Unblock uncertain", "An unblock was reserved but not confirmed. The worker will not resend it. Inspect the Task and Board independently. Do not unblock manually, clear the receipt or start a replacement."],
+} as const;
+
 export type TaskDetail = Omit<TaskSummary, "progress"> & {
+  boardDispatch?: keyof typeof dispatchNotes;
   input: string;
   items: TaskItem[];
   activeItem?: TaskItem;
@@ -488,6 +508,9 @@ export function parseTaskDetail(payload: unknown): { task: TaskDetail; transcrip
     ? parsedActions.value
     : undefined;
   const plan = parseTaskPlan((payload.task as Record<string, unknown>).plan);
+  const state = (payload.task as Record<string, unknown>).boardDispatch;
+  const boardDispatch = typeof state === "string" && Object.prototype.hasOwnProperty.call(dispatchNotes, state)
+    ? state as keyof typeof dispatchNotes : undefined;
   // The list's newest-note string is replaced by the full note array; `taskMetaLines` reads either shape safely.
   return {
     task: {
@@ -500,6 +523,7 @@ export function parseTaskDetail(payload: unknown): { task: TaskDetail; transcrip
       progress,
       ...(permittedActions && permittedActions.length > 0 && { permittedActions }),
       ...(live && { live }),
+      ...(boardDispatch && { boardDispatch }),
       ...(plan && { plan }),
     },
     transcript,
@@ -809,6 +833,7 @@ function parseTaskHold(raw: unknown): { ok: true; value: TaskHold | undefined } 
       ...(at !== undefined && { at }),
       ...(failureClass !== undefined && { failureClass }),
       ...(attempts !== undefined && { attempts }),
+      ...(isCount(raw.epoch) && { epoch: raw.epoch }),
     },
   };
 }

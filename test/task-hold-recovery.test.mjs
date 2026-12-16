@@ -297,6 +297,11 @@ test('1b. 2nd context_overflow after 1 safe recovery enters context_overflow_hol
   assert.deepEqual(held.hold.code, 'context_overflow_hold');
   assert.equal(held.hold.failureClass, 'context_overflow');
   assert.equal(held.hold.attempts, 2);
+  const execution = await pod.harness.snapshot(executionDoc, t1.id, context);
+  const stopped = { execution_id: execution.executionId, submission_id: String(execution.submissionId),
+    hold_epoch: 0, code: held.hold.code };
+  assert.equal(await pod.tasks.boardEvidence(pod.store.task(t1.id), stopped), true);
+  assert.equal(await pod.tasks.boardEvidence(pod.store.task(t1.id), { ...stopped, hold_epoch: 1 }), false);
   assert.equal(pod.store.task(t1.id).slot_held, 0, 'holding a Task releases #99 slot immediately');
   assert.equal(held.waiting, undefined);
 
@@ -361,6 +366,7 @@ test('2. 3 identical provider_refusal -> repeated_refusal_hold; different refusa
   assert.equal(heldDetails.health?.hold?.code, 'repeated_refusal_hold');
   assert.equal(heldDetails.health?.hold?.failureClass, 'provider_refusal');
   assert.equal(heldDetails.health?.hold?.attempts, 3);
+  assert.equal(heldDetails.health?.hold?.epoch, 0);
   assert.deepEqual(heldDetails.health?.permittedActions, ['release_hold', 'cancel']);
 
   // 2b: 2 safety + 3 policy = 5 total refusal attempts before holding on 3rd consecutive policy refusal
@@ -496,7 +502,7 @@ test('5. releaseHold obeys #99 maxRunningTasks, resets hold counters, and preser
 
   // Step 3: Release hold on Task 1 -> must become queued with slot_held = 0 and STAY queued while Blocker holds the slot!
   phase = 'released_t1';
-  const released = pod.store.releaseHold({ taskId: id1, scope: 'scope', now: pod.now() });
+  const released = pod.store.releaseHold({ taskId: id1, scope: 'scope', holdEpoch: pod.store.get('scope', id1).hold.epoch, now: pod.now() });
   assert.equal(released.task.status, 'queued');
   assert.equal(released.task.hold, undefined);
   assert.equal(pod.store.task(id1).slot_held, 0);
@@ -672,9 +678,19 @@ test('7. worker + relay HTTP routes project hold/permittedActions in #104 and en
   const notHeldBody = await notHeldRes.json();
   assert.equal(notHeldBody.code, 'not_held');
 
+  assert.equal(detailBody.task.hold.epoch, 0);
+  for (const body of [undefined, {}, { holdEpoch: 1 }, { holdEpoch: '0' }]) {
+    const stale = await fetch(`${base}/api/tasks/${heldTask.id}/release-hold`, {
+      method: 'POST', headers: { ...AUTH, 'x-manolo-request': '1', 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json()).code, 'stale_hold');
+  }
   // Authorized POST releases hold -> 200 queued without hold or permittedActions
   const releaseRes = await fetch(`${base}/api/tasks/${heldTask.id}/release-hold`, {
-    method: 'POST', headers: { ...AUTH, 'x-manolo-request': '1' },
+    method: 'POST', headers: { ...AUTH, 'x-manolo-request': '1', 'content-type': 'application/json' },
+    body: JSON.stringify({ holdEpoch: detailBody.task.hold.epoch }),
   });
   assert.equal(releaseRes.status, 200);
   const releaseBody = await releaseRes.json();
@@ -742,12 +758,27 @@ test('8. existing finish, post_inbox park, and bare-final corrective turn produc
   );
   assert.equal(parked.hold, undefined);
   assert.ok(parked.activeItem?.id);
+  const row = pod.store.task(parkId);
+  const stop = { execution_id: row.execution_id, submission_id: row.admitted_submission_id,
+    item_id: parked.activeItem.id, hold_epoch: 0 };
+  await until(() => pod.tasks.boardEvidence(row, stop), 'Pi confirms this exact parked Inbox call');
+  assert.equal(await pod.tasks.boardEvidence(row, { ...stop, item_id: 'other' }), false);
+  // Probe a wiped execution with an absent exact submission, and a still
+  // placed submission whose execution binding cannot yet be verified.
+  const queued = { ...row, status: 'queued' };
+  assert.equal(await pod.tasks.boardEvidence(queued, stop), true);
+  const missing = String(Number.MAX_SAFE_INTEGER);
+  assert.equal(await pod.tasks.boardEvidence({ ...queued, id: 'wiped', admitted_submission_id: missing },
+    { ...stop, submission_id: missing }), false);
+  assert.equal(await pod.tasks.boardEvidence({ ...queued, id: 'wiped' }, stop), undefined);
+  assert.equal(await pod.tasks.boardEvidence(queued, { ...stop, submission_id: missing }), undefined);
   pod.store.respond('scope', parked.activeItem.id, 'owner-answer', pod.now());
   const resumedDone = await until(() => {
     const r = pod.store.get('scope', parkId);
     return r?.status === 'done' ? r : undefined;
   }, 'parked Task resumes and finishes');
   assert.equal(resumedDone.outcome, 'Finish after answer');
+  assert.equal(await pod.tasks.boardEvidence(queued, stop), false, 'the exact submission ended');
 
   // 8c. Bare final -> 1 corrective turn -> finish (3 requests: initial bare, corrective finish tool call, post-finish text)
   const beforeBare = pod.requests.length;
@@ -810,7 +841,7 @@ test('9. restart preserves refusal streak & hold state without extra retries and
   // Exercise 6 additional bounded cycles (21 refusal requests total across cycles) via explicit releaseHold ->
   // each cycle must hold cleanly at 3 attempts, resetting cleanly each release without leaking slots or firing duplicates.
   for (let cycle = 2; cycle <= 6; cycle++) {
-    pod2.store.releaseHold({ taskId: task.id, scope: 'scope', now: pod2.now() });
+    pod2.store.releaseHold({ taskId: task.id, scope: 'scope', holdEpoch: pod2.store.get('scope', task.id).hold.epoch, now: pod2.now() });
     await until(() => pod2.store.get('scope', task.id)?.hold, `hold cycle ${cycle}`);
     const row = pod2.store.get('scope', task.id);
     assert.equal(row.hold.code, 'repeated_refusal_hold');
@@ -821,7 +852,7 @@ test('9. restart preserves refusal streak & hold state without extra retries and
 
   // Finally switch provider to succeed and release hold once more -> completes cleanly.
   mode = 'finish';
-  pod2.store.releaseHold({ taskId: task.id, scope: 'scope', now: pod2.now() });
+  pod2.store.releaseHold({ taskId: task.id, scope: 'scope', holdEpoch: pod2.store.get('scope', task.id).hold.epoch, now: pod2.now() });
   const finished = await until(() => {
     const r = pod2.store.get('scope', task.id);
     return r?.status === 'done' ? r : undefined;
@@ -871,7 +902,7 @@ test('10. context_overflow in epoch 1 after releaseHold commits a second Context
 
   // Release hold -> epoch 1 hits context_overflow after heavy turns -> MUST commit a second ContextCutEntry for epoch 1!
   inEpoch1 = true;
-  pod.store.releaseHold({ taskId: task.id, scope: 'scope', now: pod.now() });
+  pod.store.releaseHold({ taskId: task.id, scope: 'scope', holdEpoch: pod.store.get('scope', task.id).hold.epoch, now: pod.now() });
   const done = await until(() => {
     const r = pod.store.get('scope', task.id);
     return r?.status === 'done' ? r : undefined;

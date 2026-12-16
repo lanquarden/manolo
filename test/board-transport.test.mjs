@@ -134,6 +134,49 @@ test('no retry on malformed, conflicting or missing acknowledgements; sanitize e
   }
 });
 
+test('holds require a unique attributed claim and block; no owner impersonation or unfenced retry', async t => {
+  const { requests, responses, board } = fixture(t);
+  const stop = { epoch: 1, kind: 'awaiting-decision', reason: 'manolo.hold.v1:' + 'b'.repeat(64), block_cursor: '7' };
+  const by = { actor, principal, profile };
+  const blocked = { kind: stop.kind, reason: stop.reason };
+  const message = { ...root, task: { ...binding, state: 'blocked', epoch: 1, by: actor, blocked, claim: null } };
+  const claim = { type: 'task.claimed', cursor: '5', message, payload: { id: root.id, by, epoch: 1 } };
+  const block = { type: 'task.blocked', cursor: '7', message, payload: { id: root.id, by, ...blocked } };
+  for (const events of [[block], [claim, block, block], [claim, { ...block, cursor: '4' }],
+    [claim, { ...block, payload: { ...block.payload, by: { ...by, actor: principal } } }],
+    [claim, { ...block, payload: { ...block.payload, reason: 'foreign' } }]]) {
+    responses.push(read, { events });
+    await assert.rejects(board.inspectHold(stop, false));
+  }
+  for (const change of [{ by: principal }, { epoch: 2 }, { blocked: { ...blocked, reason: 'other' } }]) {
+    responses.push(write, { events: [claim, block] }, { message: { ...message, task: { ...message.task, ...change } } });
+    await fails(board.unblock(stop, () => assert.fail('must not reserve')), 409);
+  }
+  responses.push(write, { events: [claim, block] }, { message });
+  await board.unblock(stop, () => false);
+  assert.ok(requests.every(r => r.method === 'GET'));
+  assert.ok(requests.every(r => r.headers['x-board-profile'] === profile));
+});
+
+test('release proof uses claim and block cursors, not the hydrated epoch or a ready root', async t => {
+  const { requests, responses, board } = fixture(t);
+  const stop = { epoch: 2, block_cursor: '9', unblock_at: Date.now() };
+  const by = { actor, principal, profile };
+  const message = { ...root, task: { ...root.task, epoch: 2, blocked: null } };
+  const claim = { type: 'task.claimed', cursor: '8', message, payload: { id: root.id, by, epoch: 2 } };
+  const lift = { type: 'task.unblocked', cursor: '10', message, payload: { id: root.id, by },
+    createdAt: new Date(stop.unblock_at).toISOString() };
+  for (const events of [[claim], [claim, lift, lift], [claim, { ...lift, cursor: '9' }],
+    [claim, { ...lift, payload: { ...lift.payload, by: { ...by, actor: principal } } }],
+    [claim, { ...lift, createdAt: new Date(stop.unblock_at - 1).toISOString() }]]) {
+    responses.push(read, { events });
+    await assert.rejects(board.inspectHold(stop, true));
+  }
+  responses.push(read, { events: [{ ...lift, cursor: '7' }, claim, lift] }, { message });
+  assert.equal(await board.inspectHold(stop, true), '10');
+  assert.ok(requests.every(r => r.method === 'GET'));
+});
+
 test('release proof is read-only and cannot be supplied by an expiry, another actor or a later epoch', async t => {
   const { requests, responses, board } = fixture(t);
   const payload = { id: root.id, epoch: 1, by: { actor } };
