@@ -132,7 +132,13 @@ approves each on one placed turn at `/api/turns/:clientId/board-dispatch/:board/
 approve either, and swapping the review digests must fail without a claim or a local Task.
 Each fresh approval returns `queued` and a distinct Task ID. Approve six east roots before
 six west roots. The fixture model holds the first submission while an interactive turn finishes,
-the only background slot stays occupied and eleven roots stay ready. Durable finish order must
+the only background slot stays occupied and eleven roots stay ready. On the first east root,
+the loopback host returns 503 after committing the claim. Kill the worker; require the same
+epoch after exactly one recovery POST, without reapproving. Kill it again with Pi live and
+deny east's worker requests. The slot, execution and submission must survive unchanged, even
+while the interactive turn finishes. Reconnect and return 503 after committing completion:
+the signed outcome must be confirmed from Board evidence without another completion POST.
+Durable finish order must
 alternate east/west for all twelve, FIFO within each Board. After verifying every completion,
 restart the worker, retry every approval and check that only Ada's detail views link to the
 exact private Tasks. No browser or live Board is needed.

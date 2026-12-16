@@ -60,6 +60,28 @@ async function fileRoots(board, tokens) {
   return ids
 }
 
+// Faults are injected on the loopback host, not in the worker. Lose two
+// acknowledgements only AFTER upstream committed the writes. Withhold the
+// worker's profiled reads separately from the contributor's inspection.
+const cuts = { claims: 0, completions: 0, offline: false, refused: 0 }
+const intercept = send => async request => {
+  const path = new URL(request.url).pathname
+  const root = targets[0]?.grant.id
+  if (cuts.offline && request.headers.has('x-board-profile')) {
+    cuts.refused++
+    return new Response(null, { status: 503 })
+  }
+  const response = await send(request)
+  if (request.method !== 'POST' || !root) return response
+  const action = path.endsWith('/tasks/' + root + '/claim') ? 'claims'
+    : path.endsWith('/tasks/' + root + '/complete') ? 'completions' : null
+  if (action && ++cuts[action] === 1 && response.ok) {
+    await response.body?.cancel()
+    return new Response(null, { status: 503 })
+  }
+  return response
+}
+
 // Keep the channel, principal, pin and input identical. Only the Board binding distinguishes the roots.
 const targets = []
 const sharedBoards = {}
@@ -72,7 +94,7 @@ for (const alias of joined ? ['east', 'west'] : ['team']) {
   const instance = randomBytes(32).toString('hex')
   const boardDir = join(dir, alias)
   await mkdir(boardDir)
-  const board = await startBoard({ dir: boardDir, tokens })
+  const board = await startBoard({ dir: boardDir, tokens, wrapFetch: alias === 'east' ? intercept : undefined })
   cleanup.defer(() => board.close())
   const ids = await fileRoots(board, tokens)
   const common = {
@@ -138,8 +160,15 @@ const start = port => launchWorker(fixture, data, {
     MANOLO_BOARD_DISPATCH_KEY: privateKey.export({ format: 'pem', type: 'pkcs8' }),
   },
 })
-const worker = start()
+let worker = start()
 const workerUrl = await worker.url()
+async function replaceWorker() {
+  const stopped = once(worker.child, 'exit')
+  worker.child.kill('SIGKILL')
+  await stopped
+  worker = start(Number(new URL(workerUrl).port))
+  assert.equal(await worker.url(), workerUrl)
+}
 // The relay needs one agent identity per owner. Joined mode needs no second process:
 // Grace's reader and dispatch denial must work even with her personal worker offline.
 const other = joined ? null : launchWorker(fixture, join(dir, 'other'), {
@@ -232,6 +261,14 @@ for (const target of targets) {
   target.approved = approved
   if (!joined) await request('grace', '/api/tasks/' + approved.taskId, undefined, 404)
   if (joined && target === first) {
+    // Board committed the claim but the worker saw only a 503. Reopen
+    // without another approval: the same claim token must recover epoch 1.
+    await until(async () => (await request('ada', first.path)).state === 'unavailable', 'lost claim acknowledgement')
+    assert.equal(cuts.claims, 1)
+    assert.equal((await first.inspect()).task.state, 'claimed')
+    const pending = tasks()[0]
+    assert.deepEqual([pending.status, pending.execution_id, pending.slot_held], ['queued', null, 0])
+    await replaceWorker()
     // Gate the fixture provider, not the scheduler. Approve the second assignment
     // only after the first has a live Pi submission occupying the sole slot.
     await until(() => {
@@ -254,14 +291,28 @@ if (joined) {
     assert.deepEqual([waiting.status, waiting.slot_held, waiting.execution_id], ['queued', 0, null])
     assert.deepEqual((await target.inspect()).task, { ...ready, id: target.grant.id }, 'queued work must not hold an idle claim')
   }
+  // Replace the worker again, with Pi live, eleven queued assignments
+  // and its Board unreachable. Uncertainty must retain the one slot.
+  const before = rows.find(row => row.id === first.approved.taskId)
+  cuts.offline = true
+  await replaceWorker()
+  await until(async () => (await request('ada', first.path)).state === 'unavailable', 'Board outage after restart')
+  assert.ok(cuts.refused > 0)
+  assert.deepEqual(tasks(), rows)
   // A full background slot must not gate a new interactive turn on the
   // same personal agent. Keep the provider blocked until the reply lands.
   const followup = clientId + '-interactive'
   await request('ada', '/api/turns', { id: followup, text: 'fixture:hello' })
   await until(async () => (await request('ada', '/api/turns/' + followup)).status === 'done',
     'interactive reply while the background slot is full')
-  assert.equal(tasks().find(row => row.id === first.approved.taskId).slot_held, 1)
+  assert.deepEqual(tasks(), rows)
   assert.deepEqual((await second.inspect()).task, ready)
+  cuts.offline = false
+  await until(async () => (await request('ada', first.path)).state === 'running', 'reconnected Board')
+  const recovered = tasks().find(row => row.id === first.approved.taskId)
+  assert.deepEqual(recovered, before)
+  assert.equal(cuts.claims, 2)
+  first.admission = before
   await writeFile(gate, '')
 }
 
@@ -287,6 +338,10 @@ for (const target of targets) {
   assert.equal(local.status, 'done')
   assert.deepEqual([local.owner, local.agent, local.input], ['ada', agent, input])
   assert.ok(local.execution_id && local.admitted_submission_id && local.finish_accepted_at)
+  if (target.admission) {
+    assert.equal(local.execution_id, target.admission.execution_id)
+    assert.equal(local.admitted_submission_id, target.admission.admitted_submission_id)
+  }
   assert.equal(local.outcome, 'selected:fixture-deep:medium')
   assert.equal(local.blueprint_revision, review.revision)
   assert.equal(JSON.parse(local.blueprint_snapshot).catalogRevision, review.catalogRevision)
@@ -306,11 +361,7 @@ for (const target of targets) {
 }
 // Restart even if the worker has not recorded the completion event yet. Reopening
 // a finished Task must never run another submission or re-post its outcome.
-const stopped = once(worker.child, 'exit')
-worker.child.kill('SIGKILL')
-await stopped
-const restarted = start(Number(new URL(workerUrl).port))
-assert.equal(await restarted.url(), workerUrl)
+await replaceWorker()
 for (const { path, shared, inspect, review, approve, approved, card } of targets) {
   await until(async () => (await request('ada', path)).state === 'published', 'matching completion event')
   const retry = await approve(review.digest)
@@ -328,6 +379,11 @@ for (const { path, shared, inspect, review, approve, approved, card } of targets
   for (const target of targets) assert.ok(!list.includes(target.approved.taskId))
 }
 assert.deepEqual(tasks(), locals, 'retry must not create another Task or execution')
+if (joined) {
+  assert.equal(cuts.claims, 2, 'one lost acknowledgement, one exact recovery')
+  assert.equal(cuts.completions, 1, 'completion receipt repaired without another POST')
+  console.log('PASS recovery: lost claim and completion acknowledgements; same live admission across offline restart')
+}
 assert.equal(db.prepare("SELECT count(DISTINCT result) AS n FROM board_dispatch WHERE state='published'").get().n,
   targets.length, 'each Board must have its own signed result')
 if (builtDir && !joined) {
