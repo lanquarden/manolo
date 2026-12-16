@@ -188,7 +188,7 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
   let stopped = false;
   let timer;
   const active = () => !stopped && !paused();
-  const stops = joined && boardHolds({ db, transport, evidence, active, now, local, grant: g, scope });
+  const stops = joined && boardHolds({ ledger, transport, evidence, active, now, local, grant: g, scope });
   let observedEpoch;
   function observe(lease) {
     observedEpoch = lease.epoch;
@@ -330,7 +330,7 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
       const epoch = (stop?.epoch ?? 0) + 1;
       const token = claimToken(g, record.decision, record.approval_hash, epoch);
       const current = () => active() && local(record).status === 'queued' && (!stop || stops.matches(local(record), stop));
-      if (stop && (!await evidence(local(record), stop) || !current())) {
+      if (stop && (!await stops.prove(record, stop) || !current())) {
         unavailable = true;
         retryAt = now() + 5000;
         return;
@@ -372,10 +372,17 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
     const generation = stop ? stop.epoch + (stop.unblock_cursor ? 1 : 0) : 1;
     const saved = JSON.parse(record.lease);
     if (joined && (!saved || saved.pending || (stop?.unblock_cursor && saved.epoch === stop.epoch))) {
-      // A cancellation before the first POST owes no release. After an
-      // ambiguous POST never acquire to clean up: release only a matching
-      // generation with this receipt's derived token.
-      if (local(record)?.status !== 'cancelled') return;
+      // After unblock the scheduler may not get capacity for a long time.
+      // Resolve a lost answer even here, without acquiring a new claim.
+      if (stop?.item_id && local(record)?.status === 'queued') {
+        busy = true;
+        try { unavailable = !await stops.prove(record, stop); }
+        finally { busy = false; }
+        return;
+      }
+      // Before the first POST there is no release debt. After an ambiguous
+      // POST never acquire to clean up: release only the matching generation.
+      if (!['cancelled', 'failed'].includes(local(record)?.status)) return;
       if (!saved?.pending) return setState('released');
       busy = true;
       try {
@@ -399,6 +406,17 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
       if (!task || !matchesAssignment(g, message) || message.task.epoch !== generation
           || lease.epoch !== generation || (stop && stop.execution_id !== task.execution_id)) return conflict(task);
       const stoppedTask = task.status === 'failed' || task.status === 'cancelled';
+      if (lease.releasing) {
+        liveUntil = 0;
+        if (!stoppedTask || task.abort_pending || task.slot_held) return conflict(task);
+        // A ready root alone may mean expiry. Only the exact attributed
+        // release repairs the receipt, even when the response was lost.
+        if (message.task.state === 'ready' && message.task.claim === null) {
+          if (await transport.released(lease)) setState('released');
+          else unavailable = true;
+          return;
+        }
+      }
       if (stop && !stop.unblock_cursor && (!stoppedTask || message.task.state !== 'claimed')) {
         liveUntil = 0;
         if (stoppedTask || (message.task.state === 'blocked' && (message.task.claim !== null
@@ -411,17 +429,6 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
             || resolvePin(g, catalog()).revision !== pin.revision) return conflict(task);
         unavailable = !await stops.reconcile(record, stop, lease, message.task.state);
         return;
-      }
-      if (lease.releasing) {
-        liveUntil = 0;
-        if (!stoppedTask || task.abort_pending || task.slot_held) return conflict(task);
-        // A ready root alone may mean expiry. Only the exact attributed
-        // release repairs the receipt, even when the response was lost.
-        if (message.task.state === 'ready' && message.task.claim === null) {
-          if (await transport.released(lease)) setState('released');
-          else unavailable = true;
-          return;
-        }
       }
       if (message.task.state === 'completed') {
         if (!record.result || record.result !== message.task.result || message.task.claim !== null
@@ -442,7 +449,8 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
       // Restart after a successful reacquisition but before the scheduler
       // spent it: the stop must still name this exact parked Pi execution.
       if (stop && task.status === 'queued') {
-        requireThat(stops.matches(task, stop) && await evidence(task, stop)
+        liveUntil = 0;
+        requireThat(await stops.prove(record, stop)
           && active() && stops.matches(local(record), stop) && holds(g, message, lease, now()));
       } else if (task.status === 'done' || lease.until - now() < 20_000) {
         requireThat(!task.admission_pending && !task.admission_withdrawn && task.admitted_submission_id

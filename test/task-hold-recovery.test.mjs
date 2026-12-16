@@ -752,12 +752,22 @@ test('8. existing finish, post_inbox park, and bare-final corrective turn produc
     item_id: parked.activeItem.id, hold_epoch: 0 };
   await until(() => pod.tasks.boardEvidence(row, stop), 'Pi confirms this exact parked Inbox call');
   assert.equal(await pod.tasks.boardEvidence(row, { ...stop, item_id: 'other' }), false);
+  // Probe a wiped execution with an absent exact submission, and a still
+  // placed submission whose execution binding cannot yet be verified.
+  const queued = { ...row, status: 'queued' };
+  assert.equal(await pod.tasks.boardEvidence(queued, stop), true);
+  const missing = String(Number.MAX_SAFE_INTEGER);
+  assert.equal(await pod.tasks.boardEvidence({ ...queued, id: 'wiped', admitted_submission_id: missing },
+    { ...stop, submission_id: missing }), false);
+  assert.equal(await pod.tasks.boardEvidence({ ...queued, id: 'wiped' }, stop), undefined);
+  assert.equal(await pod.tasks.boardEvidence(queued, { ...stop, submission_id: missing }), undefined);
   pod.store.respond('scope', parked.activeItem.id, 'owner-answer', pod.now());
   const resumedDone = await until(() => {
     const r = pod.store.get('scope', parkId);
     return r?.status === 'done' ? r : undefined;
   }, 'parked Task resumes and finishes');
   assert.equal(resumedDone.outcome, 'Finish after answer');
+  assert.equal(await pod.tasks.boardEvidence(queued, stop), false, 'the exact submission ended');
 
   // 8c. Bare final -> 1 corrective turn -> finish (3 requests: initial bare, corrective finish tool call, post-finish text)
   const beforeBare = pod.requests.length;

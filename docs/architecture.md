@@ -225,6 +225,16 @@ or compacted evidence, clock skew, cancellation on a blocked root or a changed o
 can leave `unavailable` or `conflict`. Inspect the owner Task and Board independently;
 do not clear the receipt, manually unblock to force a resume or file a replacement.
 
+For a queued Inbox answer, the worker checks the exact recorded Pi submission
+before blocking, unblocking or reacquiring, and on restart. A failed read, a
+mismatched binding or a missing park marker is not proof of loss. If Pi confirms
+the submission is absent or ended, the Task fails with `execution_lost`; the
+answer stays on the item. No replacement runs and no slot is taken. A blocked
+root stays blocked for inspection. If the worker still holds the exact claim,
+failure or cancellation releases it only after any abort debt and slot are clear.
+Even before a block was posted, restart repairs a releasing receipt only from
+the matching generation's attributed release event, never from readiness alone.
+
 Only a new scheduler win can reacquire exactly the next epoch with a new derived token,
 the original approval and pin, and the same Task and execution. A resumed finish uses
 v3, binding the actual later epoch and the same root facts as v2; a first-epoch v2

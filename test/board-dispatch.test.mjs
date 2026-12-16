@@ -71,7 +71,7 @@ function setup(t, joined) {
       boardAdmission: (link, task) => f.dispatch?.canAdmit(link, task),
       boardQueue: () => f.dispatch?.queue });
     f.dispatch = openBoardDispatch({ grant: enabled ? (joined?.grant ?? grant) : undefined, ledger: f.ledger, catalog,
-      admission: authority, transport: joined ? undefined : transport, transportFor: joined?.transportFor, scope, now, evidence: async () => evidence.current });
+      admission: authority, transport: joined ? undefined : transport, transportFor: joined?.transportFor, scope, now, evidence: async () => typeof evidence.current === 'function' ? evidence.current() : evidence.current });
   };
   t.after(() => { f.dispatch?.stop(); f.db.close(); rmSync(dir, { recursive: true, force: true }); });
   f.reopen();
@@ -240,6 +240,101 @@ test('joined fast Inbox response cannot skip publication or substitute a differe
   assert.deepEqual(f.mutations, ['block']);
   assert.equal(f.view(east).state, 'unavailable');
   assert.equal(f.claim(), undefined);
+});
+
+test('joined cancellation before block waits for abort and repairs a releasing receipt after restart', async t => {
+  for (const drift of [false, true]) {
+    const f = await startJoined(t);
+    const { taskId } = f.attempt;
+    f.ledger.hold({ ...f.attempt, code: 'unexpected_stop_hold' });
+    f.ledger.cancel(scope, taskId);
+    await f.dispatch.reconcile();
+    assert.equal(f.remote.state, 'claimed');
+    f.ledger.dischargeAbort({ taskId, reason: 'stopped' });
+    await f.dispatch.reconcile();
+    assert.equal(f.remote.state, 'ready');
+    f.reopen();
+    let proofs = 0;
+    f.boardTransport.released = async lease => {
+      assert.equal(lease.epoch, 1);
+      return ++proofs === 2;
+    };
+    if (drift) f.remote.epoch++;
+    await f.dispatch.reconcile();
+    assert.equal(f.view(east).state, drift ? 'conflict' : 'unavailable');
+    await f.dispatch.reconcile();
+    assert.equal(proofs, drift ? 0 : 2);
+    assert.equal(f.view(east).state, drift ? 'conflict' : 'cancelled');
+    assert.deepEqual(f.mutations, []);
+  }
+});
+
+test('joined answer fails only on definitive Pi loss across block, scheduler and restart boundaries', async t => {
+  for (const phase of ['claimed', 'blocked', 'ready', 'prepare', 'pending', 'reacquired']) {
+    const f = await startJoined(t);
+    const { taskId } = f.attempt;
+    const { itemId } = f.ledger.park({ ...f.attempt, key: 'park', kind: 'question', title: 'Private', body: 'Secret' });
+    f.ledger.respond(scope, itemId, 'saved');
+    const passes = phase === 'claimed' ? 0 : phase === 'blocked' ? 1 : 3;
+    for (let i = 0; i < passes; i++) await f.dispatch.reconcile();
+    if (phase === 'pending' || phase === 'reacquired') {
+      if (phase === 'pending') {
+        const claim = f.boardTransport.claim;
+        f.boardTransport.claim = async token => { await claim(token); throw new Error('lost claim acknowledgement'); };
+      }
+      assert.equal(f.claim(), undefined);
+      await f.idle();
+      assert.equal(f.remote.epoch, 2);
+    }
+    f.reopen();
+    const check = async () => {
+      if (phase !== 'prepare') return f.dispatch.reconcile();
+      assert.equal(f.claim(), undefined);
+      await f.idle();
+      f.clock.value += 6000;
+    };
+    for (const uncertain of [undefined, () => { throw Object.assign(new Error('Pi unavailable'), { statusCode: 404 }); }]) {
+      f.evidence.current = uncertain;
+      await check();
+      assert.equal(f.ledger.task(taskId).status, 'queued', phase);
+    }
+    f.evidence.current = false;
+    await check();
+    f.reopen();
+    for (let i = 0; i < 3; i++) await f.dispatch.reconcile();
+    const row = f.ledger.task(taskId);
+    assert.equal(row.status, 'failed', phase);
+    assert.equal(row.failure_code, 'execution_lost');
+    assert.match(row.failure, /no longer available/);
+    assert.equal(row.slot_held, 0);
+    assert.equal(row.abort_pending, 0);
+    assert.equal(f.ledger.inboxItem(itemId).response, 'saved');
+    assert.equal(f.ledger.inboxItem(itemId).delivered_at, null);
+    assert.equal(f.claim(), undefined);
+    await f.idle();
+    assert.equal(f.claims.length, ['pending', 'reacquired'].includes(phase) ? 2 : 1);
+    assert.equal(f.remote.state, phase === 'blocked' ? 'blocked' : 'ready');
+    assert.equal(f.view(east).state, phase === 'blocked' ? 'conflict' : 'failed');
+  }
+});
+
+test('cancellation during the Pi probe retains its abort debt and wins over lost-answer failure', async t => {
+  const f = await startJoined(t);
+  const { taskId } = f.attempt;
+  const { itemId } = f.ledger.park({ ...f.attempt, key: 'park', kind: 'question', title: 'Private', body: 'Secret' });
+  f.ledger.respond(scope, itemId, 'saved');
+  f.evidence.current = () => {
+    f.ledger.cancel(scope, taskId);
+    return false;
+  };
+  await f.dispatch.reconcile();
+  f.reopen();
+  await f.dispatch.reconcile();
+  const task = f.ledger.task(taskId);
+  assert.equal(task.status, 'cancelled');
+  assert.equal(task.abort_pending, 1);
+  assert.equal(f.remote.state, 'claimed');
+  assert.deepEqual(f.mutations, []);
 });
 
 test('joined answer survives restart but a skipped claim generation cannot deliver it', async t => {

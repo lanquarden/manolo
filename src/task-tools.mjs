@@ -4118,20 +4118,35 @@ export function installTasks(registry, {
     // Passive proof for Board renewal/publication. Never abort a submission
     // to learn whether the exact execution is still present.
     async boardEvidence(task, stop) {
+      // For a queued Inbox answer false means definitively gone; undefined
+      // means uncertain. Probe the ledger's exact Pi ID even if the execution
+      // document disappeared. Pi IDs are numbers, the ledger stores text.
+      const answer = stop?.item_id && task.status === 'queued';
+      const uncertain = answer ? undefined : false;
+      const id = Number(task.admitted_submission_id);
+      if (answer && (stop.execution_id !== task.execution_id || stop.item_id !== task.resume_item_id
+          || !Number.isSafeInteger(id) || id <= 0 || !sameSubmission(id, task.admitted_submission_id)
+          || !sameSubmission(id, stop.submission_id))) return uncertain;
       const record = await harness.snapshot(TaskExecution, task.id, context);
-      if (record?.taskId !== task.id || !boundToLedger(record, task) || record.state === 'cancelled'
-          || !sameSubmission(record.submissionId, stop?.submission_id ?? task.admitted_submission_id)) return false;
-      const submission = await harness.commit(tx => tx.submission(record.submissionId), context);
-      if (submission?.id !== record.submissionId || submission.conversationId !== record.conversationId) return false;
+      const bound = record?.taskId === task.id && boundToLedger(record, task) && record.state !== 'cancelled'
+        && sameSubmission(record.submissionId, stop?.submission_id ?? task.admitted_submission_id);
+      if (!answer && !bound) return false;
+      const submissionId = answer ? id : record.submissionId;
+      const submission = await harness.commit(tx => tx.submission(submissionId), context);
+      if (!submission) return false;
+      if (submission.id !== submissionId || sessionIdentity(task.task_session_id) === undefined
+          || sessionIdentity(submission.conversationId) !== sessionIdentity(task.task_session_id)) return uncertain;
+      if (answer && ['done', 'unanswered'].includes(submission.status)) return false;
+      if (!bound || submission.conversationId !== record.conversationId) return uncertain;
       if (!stop) return task.status !== 'done' || (record.finishAccepted === true && submission.status === 'done');
-      if (record.executionId !== stop.execution_id || Number(record.holdEpoch ?? 0) !== stop.hold_epoch) return false;
+      if (record.executionId !== stop.execution_id || Number(record.holdEpoch ?? 0) !== stop.hold_epoch) return uncertain;
       if (stop.code) return record.state === 'held' && record.hold?.code === stop.code
         && ['done', 'unanswered'].includes(submission.status);
       // SQLite park precedes the durable sleep marker. Never infer it from
       // the Inbox row, even if an answer already arrived.
       const run = await harness.snapshot(TaskRun, record.conversationId, context);
       return submission.status === 'placed' && run?.executionId === stop.execution_id
-        && run.state === 'parked' && run.itemId === stop.item_id && run.yielded !== undefined;
+        && run.state === 'parked' && run.itemId === stop.item_id && run.yielded !== undefined ? true : uncertain;
     },
     restoreWatch(task) { watch(task.id, task.execution_id, task.admitted_submission_id); },
     reattach,

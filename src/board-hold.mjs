@@ -2,7 +2,8 @@
 // resumes. Only the stop commitment (never a reason, answer or ID) leaves here.
 import { createHash } from 'node:crypto';
 
-export function boardHolds({ db, transport, evidence, active, now, local, grant, scope }) {
+export function boardHolds({ ledger, transport, evidence, active, now, local, grant, scope }) {
+  const { db } = ledger;
   const latest = db.prepare('SELECT * FROM board_hold WHERE task_id=? ORDER BY epoch DESC LIMIT 1');
   const offer = db.prepare(`SELECT i.status, r.receipt_id FROM task_inbox_items i
     LEFT JOIN task_inbox_receipts r ON r.receipt_id=i.receipt_id AND r.item_id=i.id
@@ -42,9 +43,25 @@ export function boardHolds({ db, transport, evidence, active, now, local, grant,
       : !stop.receipt_id && item?.status === 'open';
   }
 
+  // Only a negative exact lookup for an already answered offer is final.
+  // Never turn a Pi exception (even a 403/404) into a Board denial.
+  async function prove(record, stop) {
+    const task = local(record);
+    if (!active() || !matches(task, stop)) return false;
+    let proof;
+    try { proof = await evidence(task, stop); }
+    catch { return false; }
+    if (!active() || !matches(local(record), stop)) return false;
+    if (proof === false && !stop.code && task.status === 'queued') {
+      ledger.resumeUnavailable({ taskId: task.id, executionId: stop.execution_id, itemId: stop.item_id,
+        reason: 'The execution this answer was for is no longer available; the Task was stopped.', now: now() });
+    }
+    return proof === true;
+  }
+
   async function reconcile(record, stop, lease, state) {
     const current = () => active() && matches(local(record), stop);
-    if (!current() || !await evidence(local(record), stop) || !current()) return false;
+    if (!await prove(record, stop) || !current()) return false;
     if (state === 'claimed') {
       if (stop.block_cursor) return false;
       await transport.block(lease, stop, current);
@@ -74,5 +91,5 @@ export function boardHolds({ db, transport, evidence, active, now, local, grant,
         AND block_cursor=? AND unblock_at IS NULL`).run(now(), stop.task_id, stop.epoch, stop.block_cursor).changes === 1);
     return true;
   }
-  return { read, matches, reconcile };
+  return { read, matches, prove, reconcile };
 }
