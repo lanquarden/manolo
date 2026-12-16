@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { openTaskStore } from '../src/task-store.mjs';
 import { workspaceChromium } from '../fixtures/workspace-chromium.mjs';
 import { basic, builtDir, launchWorker, startRelay, until } from '../fixtures/workspace-freshness.mjs';
 
@@ -21,7 +22,7 @@ const tasks = [
   { key: 'last', blueprint: 'implementation', assignment: 'Summarize the result', needs: ['second'], requires: { 'second.verdict': ['go', 'go_with_nits'] } },
 ];
 
-async function fixture(t, target) {
+async function fixture(t, target, privateGrant = grant) {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-offer-browser-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const bundle = join(dir, 'bundle');
@@ -49,11 +50,11 @@ async function fixture(t, target) {
       MANOLO_RELAY_URL: 'http://127.0.0.1:1', MANOLO_FIXTURE_TOOLS: '1',
       ...(target && { MANOLO_TASK_TICK_MS: '5000', MANOLO_TASK_SLOTS: '1',
         MANOLO_SHARED_PLAN_GRANT: JSON.stringify(target), MANOLO_SHARED_PLAN_TOKEN: 'x'.repeat(40) }),
-      ...(enabled && { MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(grant) }),
+      ...(enabled && { MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(privateGrant) }),
     } });
     return (await startRelay(t, { workerUrl: await worker.url() })).base;
   }
-  const base = await start();
+  let base = await start();
   async function api(path, body) {
     const response = await fetch(base + path, {
       headers: { ...basic, 'content-type': 'application/json', 'x-manolo-request': '1' },
@@ -73,8 +74,141 @@ async function fixture(t, target) {
   t.after(() => db.close());
   const counts = () => ['task_plan_decisions', 'task_plans', 'task_ledger'].map(table =>
     db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n);
-  return { base, api, save, counts, start, instructions };
+  return { base, api, save, counts, start, instructions, dir,
+    async restart(enabled) { base = await start(enabled); },
+  };
 }
+
+function finishReview(dir, verdict, commit = 'a'.repeat(40)) {
+  const db = new DatabaseSync(join(dir, 'harness.sqlite'));
+  try {
+    const ledger = openTaskStore(db);
+    const finish = fields => {
+      const claimed = ledger.claim(Date.now());
+      const ids = { taskId: claimed.id, executionId: claimed.execution_id, submissionId: 'sub-' + claimed.id };
+      ledger.recordAdmission(ids);
+      ledger.acceptFinish({ ...ids, summary: 'private finish', key: 'finish-' + claimed.id, ...fields });
+      ledger.settle({ ...ids, outcome: 'done', summary: 'private finish', key: 'done-' + claimed.id });
+    };
+    if (verdict === 'failed') {
+      const task = ledger.claim(Date.now());
+      ledger.reclaimLost({ taskId: task.id, executionId: task.execution_id, reason: 'private failure' });
+      return;
+    }
+    finish({ evidence: { repository: '/private/fixture-project', base: 'b'.repeat(40), commit } });
+    finish({ verdict });
+  } finally { db.close(); }
+}
+
+test('private blocked outcomes are one durable report per step on the placed turn only', async t => {
+  const { dir, api, save, restart, counts } = await fixture(t);
+  const approve = async id => {
+    const { digest } = await save(id);
+    return api(offers + '/' + id + '/decision', { digest, decision: 'approve' });
+  };
+  await api('/api/turns', { id: 'other', text: 'fixture:hello' });
+  await until(async () => (await api('/api/turns/other')).status === 'done', 'other settles');
+  const reports = async () => {
+    const { turns } = await api('/api/turns');
+    assert.equal(turns.length, 2);
+    assert.equal(turns.find(row => row.id === 'other').planReports, undefined);
+    return turns.find(row => row.id === turn).planReports;
+  };
+  const db = new DatabaseSync(join(dir, 'harness.sqlite'));
+  t.after(() => db.close());
+  const entries = () => db.prepare("SELECT record FROM entries WHERE json_extract(record,'$.kind')='manolo.plan-exception'")
+    .all().map(row => JSON.parse(row.record));
+  await approve('rejected');
+  assert.equal(await reports(), undefined);
+  finishReview(dir, 'no_go');
+  const submissionCount = () => db.prepare('SELECT count(*) n FROM submissions').get().n;
+  const before = submissionCount();
+  const [first, concurrent] = await Promise.all([reports(), reports()]);
+  assert.deepEqual(first, concurrent);
+  assert.equal(first?.length, 1);
+  assert.deepEqual(first, [{ taskId: first[0].taskId, revision: first[0].revision, step: 'last', reasons: ['no_go'] }]);
+  assert.match(first[0].revision, /^[a-f0-9]{64}$/);
+  assert.deepEqual((await api('/api/turns/' + turn)).planReports, first);
+  assert.equal(submissionCount(), before);
+  await restart(true);
+  const resumed = submissionCount();
+  assert.deepEqual(await reports(), first);
+  assert.equal(entries().length, 1);
+  const origin = db.prepare('SELECT origin_turn_id, parent_session_id FROM task_plan_offers WHERE offer_id=?').get('rejected');
+  assert.equal(entries()[0].data.origin.turnRequestId, origin.origin_turn_id);
+  assert.equal(String(entries()[0].data.origin.conversationId), origin.parent_session_id);
+  assert.equal(entries()[0].model, undefined);
+  assert.deepEqual(entries()[0].data.report, first[0]);
+  assert.equal(submissionCount(), resumed);
+  await approve('silent');
+  finishReview(dir, undefined, 'c'.repeat(40));
+  const blocked = await reports();
+  assert.equal(blocked.length, 2);
+  assert.deepEqual(blocked[1].reasons, ['unstated']);
+  assert.notEqual(blocked[1].revision, first[0].revision);
+  await restart(false);
+  assert.equal(await reports(), undefined);
+  await restart(true);
+  await approve('corrected');
+  finishReview(dir, 'go', 'd'.repeat(40));
+  assert.deepEqual(await reports(), blocked);
+  assert.deepEqual(counts(), [3, 3, 9]);
+  assert.equal(entries().length, 2);
+  assert.equal(db.prepare("SELECT count(*) n FROM task_ledger WHERE status='queued'").get().n, 1);
+  db.prepare("UPDATE task_ledger SET parent_session_id='wrong' WHERE id=?").run(first[0].taskId);
+  assert.deepEqual(await reports(), blocked.slice(1));
+  db.prepare("UPDATE task_ledger SET agent='wrong' WHERE id=?").run(blocked[1].taskId);
+  assert.equal(await reports(), undefined);
+  assert.equal(entries().length, 2);
+});
+
+test('more than one page of blocked outcomes reaches the original turn across restart', { timeout: 90000 }, async t => {
+  const { dir, api, restart } = await fixture(t, undefined, { ...grant, maxTasks: 100 });
+  // The page boundary splits a single offer. Each root failure blocks all of its dependents.
+  for (const [id, count] of [['one', 51], ['two', 50]]) {
+    const steps = [tasks[0], ...Array.from({ length: count }, (_, i) =>
+      ({ ...tasks[0], key: 'dependent-' + i, needs: ['first'] }))];
+    const { digest } = await api(offers, { offerId: id, declaration: {
+      board: grant.board, idempotencyKey: 'key-' + id, tasks: steps,
+    } });
+    await api(offers + '/' + id + '/decision', { digest, decision: 'approve' });
+    finishReview(dir, 'failed');
+  }
+  const db = new DatabaseSync(join(dir, 'harness.sqlite'), { readOnly: true });
+  t.after(() => db.close());
+  const count = () => db.prepare("SELECT count(*) n FROM entries WHERE json_extract(record,'$.kind')='manolo.plan-exception'").get().n;
+  const read = async () => (await api('/api/turns')).turns.find(row => row.id === turn).planReports;
+  const first = await read();
+  assert.equal(first.length, 100);
+  assert.equal(count(), 100);
+  await restart(true);
+  const next = await read();
+  assert.equal(count(), 101);
+  assert.equal(new Set([...first, ...next].map(r => r.revision)).size, 101);
+  assert.deepEqual(await read(), first);
+  assert.equal(count(), 101);
+});
+
+test('a failed prerequisite reports the blocked step without the private failure text', async t => {
+  const { dir, api, save } = await fixture(t);
+  const { digest } = await save('failed');
+  await api(offers + '/failed/decision', { digest, decision: 'approve' });
+  finishReview(dir, 'failed');
+  const read = async () => (await api('/api/turns/' + turn)).planReports;
+  const reports = await read();
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].step, 'second');
+  assert.deepEqual(reports[0].reasons, ['prerequisite_failed']);
+  assert.doesNotMatch(JSON.stringify(reports), /private failure/);
+  assert.deepEqual(await read(), reports);
+  // A dangling receipt is not permission to append a replacement.
+  const db = new DatabaseSync(join(dir, 'harness.sqlite'));
+  t.after(() => db.close());
+  const remove = db.prepare("DELETE FROM entries WHERE json_extract(record,'$.kind')='manolo.plan-exception'");
+  assert.equal(remove.run().changes, 1);
+  assert.equal(await read(), undefined);
+  assert.equal(remove.run().changes, 0);
+});
 
 const optIn = { timeout: 90_000, skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export' };
 
@@ -193,7 +327,7 @@ test('shared review link: a lost Board acknowledgement allows only the same appr
 });
 
 test('Chat links a real Conversation proposal to the exact owner review after reload', optIn, async t => {
-  const { base, api, counts } = await fixture(t);
+  const { base, api, counts, dir } = await fixture(t);
   const { command, run, visible, click, panel, writes } = await browser(t);
   await command('Page.navigate', { url: base + '/' });
   const area = '#chat-panel textarea';
@@ -226,6 +360,14 @@ test('Chat links a real Conversation proposal to the exact owner review after re
   await until(() => counts()[0] === 1, 'recorded owner approval');
   assert.equal(writes().length, 1);
   assert.deepEqual(counts(), [1, 1, 3]);
+  finishReview(dir, 'no_go');
+  const [report] = (await api('/api/turns/' + id)).planReports;
+  await command('Page.navigate', { url: base + '/' });
+  const blocked = `document.querySelectorAll('[data-turn-id] a[href="/?task=${report.taskId}"]')`;
+  await until(() => run(`${blocked}.length === 1`), 'one report on reload');
+  assert.equal(await run(`${blocked}[0].closest('[data-turn-id]').dataset.turnId`), id);
+  assert.match(await run(`${blocked}[0].parentElement.innerText`), /last blocked: no_go/);
+  assert.equal(writes().length, 1);
 });
 
 test('owner reviews the exact private plan before filing, recovers a lost reply by reading, and cannot decide twice', optIn, async t => {

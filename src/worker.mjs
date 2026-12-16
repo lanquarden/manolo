@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
-import { AgentDoc, AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, Harness, LiveDoc, UserEntry } from '@earendil-works/pi-durable';
+import { AgentDoc, AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, defineEntry, Harness, LiveDoc, UserEntry } from '@earendil-works/pi-durable';
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
 import { createNodePhotonImages } from '@earendil-works/pi-durable/images/node';
 import { SqliteStorage } from '@earendil-works/pi-durable/storage/sqlite';
@@ -162,6 +162,9 @@ function index(kind) {
 // admitted turn was filed under, and nothing outside this module can admit through it.
 export const Sessions = index('manolo.sessions');
 const Turns = index('manolo.turns');
+const PlanReportPage = index('manolo.plan-report-page');
+const PlanExceptionDelivery = index('manolo.plan-exception-delivery');
+const PlanException = defineEntry('manolo.plan-exception');
 
 class ConfigurationError extends Error {}
 
@@ -460,6 +463,18 @@ function redactSecrets(secrets) {
 }
 
 export function turnService(harness, model, thinkingLevel, instructions, redact, runtimeExec, workExtension, taskExtension, readSkillSection, conversationSelection, models, subscriptionGuidance, attachments, contextPrune, memini, evaluationFor, proposals) {
+  // A stored turn key alone does not establish placement. Match the user entry and its exact Pi
+  // submission, including after the originating turn has finished. Never substitute the latest turn.
+  async function placedInput(tx, id, turn) {
+    if (!turn?.submissionId || !turn.conversationId || turn.workSessions !== true || turn.isRoom !== false) return;
+    const input = await tx.submission(turn.submissionId);
+    if (input?.id !== turn.submissionId || input.type !== 'input' || input.requestId !== id
+        || input.conversationId !== turn.conversationId || input.entry === undefined
+        || !['placed', 'done'].includes(input.status)) return;
+    const entry = await tx.entry(UserEntry, input.entry);
+    if (entry?.id === input.entry && entry.conversationId === turn.conversationId && UserEntry.is(entry)) return input;
+  }
+
   async function status(id, turn) {
     const submission = await harness.commit(async tx => {
       const result = await tx.submission(turn.submissionId);
@@ -567,20 +582,42 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
       }, context);
       return { profile };
     },
-    // A stored turn key alone does not establish placement. Match the user entry and its exact Pi
-    // submission, including after the originating turn has finished. Never substitute the latest turn.
+    // Only the placed, private turn can receive a report. A history retry reopens the
+    // same host entry; neither path submits input, appends model content or wakes a run.
+    async deliverPlanReports(id, readReports) {
+      const turn = await harness.snapshot(Turns, id, context);
+      return harness.commit(async tx => {
+        const input = await placedInput(tx, id, turn);
+        if (input?.status !== 'done') return [];
+        const session = await tx.doc(Sessions, turn.sessionId, null);
+        if (session.conversationId !== turn.conversationId || session.isRoom !== false || session.workSessions !== true) return [];
+        const cursor = await tx.doc(PlanReportPage, id, null);
+        const { reports, next } = readReports(turn, cursor.after);
+        if (next || cursor.after) cursor.after = next;
+        const delivered = [];
+        for (const report of reports) {
+          const receipt = await tx.doc(PlanExceptionDelivery, report.revision, null);
+          const origin = { conversationId: input.conversationId, turnRequestId: id, entryId: input.entry };
+          if (receipt.entryId === undefined) {
+            const entry = await tx.appendEntry(PlanException, turn.conversationId, {
+              data: { origin, report, reportOnly: true },
+            });
+            receipt.entryId = entry.id;
+          } else {
+            const prior = await tx.entry(PlanException, receipt.entryId);
+            if (!PlanException.is(prior) || prior.conversationId !== turn.conversationId || prior.model !== undefined ||
+                prior.data?.reportOnly !== true || prior.data.origin?.turnRequestId !== id ||
+                prior.data.origin.entryId !== input.entry || prior.data.origin.conversationId !== turn.conversationId ||
+                JSON.stringify(prior.data.report) !== JSON.stringify(report)) continue;
+          }
+          delivered.push(report);
+        }
+        return delivered;
+      }, context);
+    },
     async planPlacement(id) {
       const turn = await harness.snapshot(Turns, id, context);
-      if (!turn?.submissionId || !turn.conversationId || !turn.workSessions || turn.isRoom !== false) return;
-      return harness.commit(async tx => {
-        const input = await tx.submission(turn.submissionId);
-        if (input?.id !== turn.submissionId || input.type !== 'input' || input.requestId !== id
-            || input.conversationId !== turn.conversationId || input.entry === undefined
-            || !['placed', 'done'].includes(input.status)) return;
-        const entry = await tx.entry(UserEntry, input.entry);
-        if (entry?.id !== input.entry || entry.conversationId !== turn.conversationId || !UserEntry.is(entry)) return;
-        return turn;
-      }, context);
+      return harness.commit(async tx => (await placedInput(tx, id, turn)) ? turn : undefined, context);
     },
     async usage(id) {
       const turn = await harness.snapshot(Turns, id, context);
@@ -1025,7 +1062,29 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
   // Recompute availability only for the configured owner. A hint is not a placement
   // check or a grant: the quick-branch route still verifies both on demand.
   async function turnView(owner, id, row) {
-    const view = withProposal(owner, id, row);
+    const view = { ...withProposal(owner, id, row) };
+    if (owner === planGrant?.owner && row.status === 'done') {
+      const origin = store.key({ owner, agent: agentId, id });
+      const scope = store.sessionKey({ owner, agent: agentId });
+      if (store.piTurn(storedTurn(owner, id)) === origin && ledger.hasPlanReports(scope, origin)) {
+        const delivered = await turns.deliverPlanReports(origin, (placement, after) => {
+          const { next, offers } = ledger.reportPage(scope, origin, after);
+          const reports = [];
+          for (const { offerId, board, revisions } of offers) {
+            try {
+              if (board !== 'private/plan' && board !== sharedPlan?.target.board) continue;
+              const policy = policyFor(placement, board === 'private/plan' ? undefined : sharedPlan.target);
+              const current = ledger.planReports(policy.reviewInput(origin, offerId));
+              reports.push(...current.filter(report => revisions.has(report.revision)));
+            } catch {
+              // Missing or changed placement, grant or pins never widen the history read.
+            }
+          }
+          return { reports, next };
+        }).catch(() => []);
+        if (delivered.length) view.planReports = delivered;
+      }
+    }
     if (!quickOwner || owner !== quickOwner || row.status !== 'done') return view;
     const key = store.key({ owner, agent: agentId, id });
     if (store.piTurn(storedTurn(owner, id)) !== key) return view;

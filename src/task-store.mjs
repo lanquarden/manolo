@@ -802,6 +802,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     );
     CREATE UNIQUE INDEX IF NOT EXISTS task_plans_idempotency ON task_plans(scope, idempotency_key);
     CREATE INDEX IF NOT EXISTS task_plans_scope ON task_plans(scope, created_at);
+    CREATE INDEX IF NOT EXISTS task_plans_origin ON task_plans(scope, origin_turn_id);
     CREATE TABLE IF NOT EXISTS task_plan_steps (
       plan_id TEXT NOT NULL,
       step_key TEXT NOT NULL,
@@ -816,6 +817,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       requires_json TEXT NOT NULL,
       gate_state TEXT NOT NULL CHECK(gate_state IN ('ready','waiting_dependencies','blocked_dependency','blocked_condition','released','terminal')),
       gate_reason TEXT,
+      report_revision TEXT,
       bound_handoff_json TEXT,
       PRIMARY KEY (plan_id, step_key)
     );
@@ -887,6 +889,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // announced only after it committed. A rollback, a refusal or a no-op replay announces nothing.
   const transaction = publisher.transaction;
   transaction(() => {
+    if (!columnsOf('task_plan_steps').has('report_revision')) {
+      db.exec('ALTER TABLE task_plan_steps ADD COLUMN report_revision TEXT');
+    }
     const taskColumns = columnsOf('task_ledger');
     const eventColumns = columnsOf('task_events');
     const claimColumns = columnsOf('task_notice_claims');
@@ -1072,7 +1077,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // the receipt to the parent that filed it and refuse another one.
   const planParentSessions = db.prepare(`SELECT DISTINCT t.parent_session_id AS session
     FROM task_plan_steps s JOIN task_ledger t ON t.id = s.task_id WHERE s.plan_id=?`);
-  const stepsByPlan = db.prepare(`SELECT s.*, t.status AS task_status, t.blueprint_snapshot AS task_blueprint_snapshot,
+  const stepsByPlan = db.prepare(`SELECT s.*, t.scope, t.owner, t.agent, t.origin_turn_id, t.parent_session_id,
+      l.instance AS linked_instance, b.approval_hash AS linked_approval,
+      t.execution_id, t.admitted_submission_id, t.status AS task_status, t.blueprint_snapshot AS task_blueprint_snapshot,
       t.handoff_evidence AS task_handoff_evidence, t.review_snapshot AS task_review_snapshot,
       t.review_verdict AS task_review_verdict, t.resume_item_id AS task_resume_item_id,
       t.hold_code AS task_hold_code,
@@ -1239,6 +1246,22 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     return readPlanView(scope, step.plan_id, taskId);
   }
 
+  // The gate itself is the durable report slot (one row per plan/step). Bind its revision to
+  // the actual terminal executions and review pins, not just the reusable exception descriptor.
+  function reportRevision(plan, step, byKey, reason) {
+    if (!step.parent_session_id || !Array.isArray(reason.blockingKeys)) return null;
+    const upstream = reason.blockingKeys.map(key => byKey.get(key));
+    if (!upstream.length || ![step, ...upstream].every(s => s && s.scope === plan.scope &&
+        s.owner === plan.owner && s.agent === plan.agent && s.origin_turn_id === plan.origin_turn_id &&
+        s.parent_session_id === step.parent_session_id)) return null;
+    return createHash('sha256').update(JSON.stringify([
+      plan.scope, plan.owner, plan.agent, plan.origin_turn_id, step.parent_session_id,
+      plan.plan_id, plan.declaration_hash, step.step_key, step.task_id, reason.code, reason.exceptionId, reason.failures,
+      upstream.map(s => [s.step_key, s.task_id, s.task_status, s.execution_id, s.admitted_submission_id,
+        s.task_review_snapshot, s.task_review_verdict]),
+    ])).digest('hex');
+  }
+
   function reconcilePlanStepsInTransaction(planId, now = Date.now()) {
     const plan = planById.get(planId);
     if (!plan) return { updated: 0, released: [], blocked: [] };
@@ -1247,8 +1270,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
 
     const stepByKey = new Map(steps.map(s => [s.step_key, s]));
     const taskStateByKey = new Map(steps.map(s => [s.step_key, s.task_status]));
-    const updateGate = db.prepare('UPDATE task_plan_steps SET gate_state=?, gate_reason=? WHERE plan_id=? AND step_key=?');
-    const releaseStep = db.prepare(`UPDATE task_plan_steps SET gate_state='released', gate_reason=NULL, bound_handoff_json=?
+    const updateGate = db.prepare('UPDATE task_plan_steps SET gate_state=?, gate_reason=?, report_revision=NULL WHERE plan_id=? AND step_key=?');
+    const updateBlock = db.prepare('UPDATE task_plan_steps SET gate_state=?, gate_reason=?, report_revision=? WHERE plan_id=? AND step_key=?');
+    const releaseStep = db.prepare(`UPDATE task_plan_steps SET gate_state='released', gate_reason=NULL, report_revision=NULL, bound_handoff_json=?
       WHERE plan_id=? AND step_key=?`);
     const queueTask = db.prepare(`UPDATE task_ledger SET status='queued', not_before=0, next_at=0, blocked_reason=NULL,
         review_snapshot=COALESCE(?, review_snapshot),
@@ -1326,8 +1350,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           ...(depInfo.pendingNeeds?.length > 0 && { pending: depInfo.pendingNeeds }),
         };
         const encodedReason = JSON.stringify(reasonObj);
-        if (step.gate_state !== nextState || step.gate_reason !== encodedReason) {
-          updateGate.run(nextState, encodedReason, planId, step.step_key);
+        const revision = ['prerequisite_failed', 'prerequisite_cancelled'].includes(depInfo.reason)
+          ? reportRevision(plan, step, stepByKey, reasonObj) : null;
+        if (step.gate_state !== nextState || step.gate_reason !== encodedReason || step.report_revision !== revision) {
+          updateBlock.run(nextState, encodedReason, revision, planId, step.step_key);
           updated += 1;
         }
         if (nextState === 'blocked_dependency') blocked.push({ stepKey: step.step_key, taskId: step.task_id, reason: reasonObj });
@@ -1460,8 +1486,9 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
             authority: gate.authority,
           };
           const encodedReason = JSON.stringify(reasonObj);
-          if (step.gate_state !== 'blocked_condition' || step.gate_reason !== encodedReason) {
-            updateGate.run('blocked_condition', encodedReason, planId, step.step_key);
+          const revision = reportRevision(plan, step, stepByKey, reasonObj);
+          if (step.gate_state !== 'blocked_condition' || step.gate_reason !== encodedReason || step.report_revision !== revision) {
+            updateBlock.run('blocked_condition', encodedReason, revision, planId, step.step_key);
             updated += 1;
           }
           blocked.push({ stepKey: step.step_key, taskId: step.task_id, reason: reasonObj });
@@ -5036,6 +5063,63 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       return transaction(() => filePlanInTransaction({
         scope, options, prepared, declarationHash, owner, agent, originTurnId, parentSession, now,
       }));
+    },
+
+    // Rebuild pending or already delivered reports without consuming Task notices.
+    hasPlanReports(scope, originTurnId) {
+      return Boolean(db.prepare(`SELECT 1 FROM task_plans p JOIN task_plan_steps s ON s.plan_id=p.plan_id
+        WHERE p.scope=? AND p.origin_turn_id=? AND s.report_revision IS NOT NULL LIMIT 1`).get(scope, originTurnId));
+    },
+
+    // Bound a page by steps, not offers. Invalid or revoked candidates still advance
+    // the cursor so that an older, unreadable page cannot starve the next one.
+    reportPage(scope, originTurnId, after) {
+      const rows = db.prepare(`SELECT d.offer_id, p.board, p.created_at, p.plan_id, s.step_order, s.report_revision
+        FROM task_plans p JOIN task_plan_decisions d ON d.plan_id=p.plan_id
+        JOIN task_plan_steps s ON s.plan_id=p.plan_id
+        WHERE p.scope=? AND p.origin_turn_id=? AND d.decision='approve' AND s.report_revision IS NOT NULL
+          AND (p.created_at,p.plan_id,s.step_order) > (?,?,?)
+        ORDER BY p.created_at,p.plan_id,s.step_order LIMIT 101`)
+        .all(scope, originTurnId, after?.created ?? '', after?.plan ?? '', after?.step ?? -1);
+      const last = rows[99];
+      const next = rows.length > 100 ? { created: last.created_at, plan: last.plan_id, step: last.step_order } : null;
+      const offers = new Map();
+      for (const row of rows.slice(0, 100)) {
+        const { offer_id: offerId, board } = row;
+        if (!offers.has(offerId)) offers.set(offerId, { offerId, board, revisions: new Set() });
+        offers.get(offerId).revisions.add(row.report_revision);
+      }
+      return { next, offers: [...offers.values()] };
+    },
+
+    planReports({ scope, offerId, options }) {
+      const authority = requirePlanAuthority(options);
+      const offer = scopedOffer(authority, scope, offerId, options);
+      const decision = planDecisionByOffer.get(offerId);
+      if (decision?.decision !== 'approve' || decision.scope !== scope || decision.digest !== offer.digest ||
+          decision.signer_owner !== authority.owner || decision.signer_agent !== authority.agent) return [];
+      const plan = planByScope.get(decision.plan_id, scope);
+      if (!plan || plan.owner !== authority.owner || plan.agent !== authority.agent ||
+          plan.origin_turn_id !== offer.origin_turn_id || plan.board !== options.access.board) return [];
+      const evaluation = revalidateOffer(offer, options);
+      if (evaluation.declarationDigest !== plan.declaration_hash) return [];
+      const steps = stepsByPlan.all(plan.plan_id);
+      if (evaluation.shared) {
+        const filing = sharedFiling.get(offerId);
+        if (filing?.digest !== offer.digest || filing.scope !== scope || filing.request !== evaluation.shared.batch.request ||
+            filing.instance !== evaluation.shared.target.instance || steps.length !== evaluation.shared.batch.tasks.length ||
+            steps.some(s => s.linked_instance !== filing.instance || s.linked_approval !== filing.token_hash)) return [];
+      }
+      const byKey = new Map(steps.map(s => [s.step_key, s]));
+      return steps.flatMap(step => {
+        if (!step.report_revision || step.task_status !== 'waiting' || step.parent_session_id !== offer.parent_session_id) return [];
+        const reason = parseJsonObj(step.gate_reason);
+        if (!reason || reportRevision(plan, step, byKey, reason) !== step.report_revision) return [];
+        const reasons = step.gate_state === 'blocked_dependency' && ['prerequisite_failed', 'prerequisite_cancelled'].includes(reason.code)
+          ? [reason.code] : step.gate_state === 'blocked_condition' && reason.exceptionId
+            ? [...new Set(reason.failures.map(f => f.observed))] : [];
+        return reasons.length ? [{ revision: step.report_revision, taskId: step.task_id, step: step.step_key, reasons }] : [];
+      });
     },
 
     // A settled Conversation needs only a scoped presence check to link its deterministic offer.

@@ -284,9 +284,17 @@ for (const { name, reassign, cancel } of [
   if (cancel) {
     assert.equal((await post('/api/tasks/' + rows()[0].id + '/cancel')).status, 200);
     assert.equal(rows()[0].status, 'cancelled');
+    const read = async () => (await call(web, '/api/turns/' + clientId)).body.planReports;
+    const reports = await read();
+    assert.equal(reports?.length, 1);
+    assert.deepEqual(reports[0], { taskId: rows()[2].id, step: 'secret-third',
+      revision: reports[0].revision, reasons: ['prerequisite_cancelled'] });
+    assert.match(reports[0].revision, /^[a-f0-9]{64}$/);
+    assert.deepEqual(await read(), reports);
+    assert.equal(f.count('entries', " WHERE json_extract(record,'$.kind')='manolo.plan-exception'"), 1);
   }
   offline = false;
-  await f.restart();
+  web = (await f.restart()).web;
   if (cancel) {
     const released = () => f.count('board_dispatch', ' WHERE state=? AND task_id=?', 'released', rows()[0].id);
     await until(() => releases.length && withheld, 'lost release');
@@ -294,6 +302,11 @@ for (const { name, reassign, cancel } of [
     confirm = true;
     await until(released, 'attributed release event');
     assert.deepEqual(releases, [claims[0]]);
+    const read = async () => (await call(web, '/api/turns/' + clientId)).body.planReports;
+    assert.equal((await read())?.length, 1);
+    assert.equal(f.count('entries', " WHERE json_extract(record,'$.kind')='manolo.plan-exception'"), 1);
+    web = (await f.restart({ target: null })).web;
+    assert.equal(await read(), undefined);
     assert.equal(claims.filter(c => c.id === rows()[0].board_id).length, 1);
     assert.ok(!rows()[0].execution_id && !rows()[2].execution_id);
     return;
