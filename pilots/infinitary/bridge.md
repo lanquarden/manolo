@@ -130,8 +130,9 @@ as the captain; this pilot does not establish a narrower authority.
   captain choice on both sides of the detail read. `matched` means the observed
   choice matches the tuple; `mismatch` means a coherent choice differs in
   version or action; `unverified` means the evidence is absent, inconsistent or
-  ambiguous (including taskless cards, a conflicting offer reply link, a
-  retained exit for the same card, or multiple retained choices or lifecycles).
+  ambiguous (including taskless cards, conflicting task-event aliases or offer
+  reply links, a retained exit for the same card, or multiple retained choices
+  or lifecycles).
   The bounded task detail read stays local; neither comparison prints timeline
   text, answers, or interaction IDs.
 - `answer-offer` journals the pre-click task/version/action and a random

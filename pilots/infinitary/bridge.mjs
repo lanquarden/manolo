@@ -79,10 +79,14 @@ function taskChoice(detail, taskId, id) {
   if (resolutions.length !== 1) return;
   const [resolution] = resolutions;
   const { data } = resolution;
-  if (!Number.isSafeInteger(resolution.id) || !Number.isFinite(resolution.at) ||
-    !choice.aliases.includes(`task-event:${resolution.id}`) || resolution.actor !== 'captain' ||
+  if (!Number.isSafeInteger(resolution.id) || !Number.isFinite(resolution.at) || resolution.actor !== 'captain' ||
     resolution.ref !== id || data?.cardId !== id ||
     data.observation !== observationId || data.how !== 'chose' || !isId(data.action)) return;
+  // Pinned timelineEventIdentity URL-encodes the task ID; the fold also emits the numeric alias.
+  const numeric = `task-event:${resolution.id}`;
+  const qualified = `task-event:${encodeURIComponent(taskId)}:${resolution.id}`;
+  if (!choice.aliases.includes(numeric) || choice.aliases.some((alias) =>
+    (alias === 'task-event' || alias.startsWith('task-event:')) && alias !== numeric && alias !== qualified)) return;
   return { version: `${offerId}/${lifecycleId}`, action: data.action, at: choice.at, interactionId };
 }
 

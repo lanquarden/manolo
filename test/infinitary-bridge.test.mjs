@@ -325,6 +325,24 @@ test('missing, malformed or conflicting choice evidence fails closed', async (t)
   assert.equal(home.acts, 0);
 });
 
+test('all retained task-event aliases must agree with the joined task and resolution', async (t) => {
+  const home = await fixture(t);
+  const bridge = await home.connect();
+  home.past = pastCard('blue', 1000);
+  home.detail = detail(recordedChoice());
+  const entry = home.detail.timeline[0].entry;
+  const aliases = entry.aliases;
+  const compare = () => bridge.cardChoice(taskId, 'card-1', version, 'blue');
+  assert.deepEqual(await compare(), { choice: 'matched' });
+  for (const alias of ['task-event:2222', 'task-event:other:1', `task-event:${taskId}:2`,
+    'task-event:01', `task-event:${taskId}:`, 'task-event:', 'task-event']) {
+    entry.aliases = [...aliases, alias];
+    assert.deepEqual(await compare(), { choice: 'unverified' }, alias);
+  }
+  entry.aliases = ['task-event:1'];
+  assert.deepEqual(await compare(), { choice: 'matched' });
+});
+
 test('concurrent choices are not attributed, and reconciliation fails closed on a reopen during the read', async (t) => {
   const home = await fixture(t);
   const bridge = await home.connect();
