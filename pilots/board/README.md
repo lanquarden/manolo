@@ -130,11 +130,12 @@ From the repository root, `npm --prefix pilots/board run dispatch:joined` runs t
 tokens and instances but the same numeric root ID, channel, assignee and input. Ada reviews and
 approves each on one placed turn at `/api/turns/:clientId/board-dispatch/:board/:id`. Grace cannot
 approve either, and swapping the review digests must fail without a claim or a local Task.
-Each fresh approval returns `queued` and a distinct Task ID. The fixture model holds the first
-submission so the pilot can check that an interactive turn finishes while the only background slot
-is occupied and the second root remains ready.
-After both verified completions, it restarts the worker, retries both approvals and checks that
-only Ada's detail views link to the exact private Tasks. No browser or live Board is needed.
+Each fresh approval returns `queued` and a distinct Task ID. Approve six east roots before
+six west roots. The fixture model holds the first submission while an interactive turn finishes,
+the only background slot stays occupied and eleven roots stay ready. Durable finish order must
+alternate east/west for all twelve, FIFO within each Board. After verifying every completion,
+restart the worker, retry every approval and check that only Ada's detail views link to the
+exact private Tasks. No browser or live Board is needed.
 
 ## What the pilot proves
 

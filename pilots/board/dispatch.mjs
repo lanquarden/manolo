@@ -32,7 +32,7 @@ cleanup.defer(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }))
 const gate = join(dir, 'release')
 const input = joined ? `fixture:gate:${gate}\nfixture:finish` : 'fixture:finish'
 
-async function fileRoot(board, tokens) {
+async function fileRoots(board, tokens) {
   async function post(path, body) {
     const response = await fetch(board.url + path, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
@@ -47,13 +47,17 @@ async function fileRoot(board, tokens) {
   await grant({ kind: 'user', userId: 'grace' }, ['read'])
   await grant({ kind: 'everyone' }, [])
   await post('/channels', { path: channel })
-  const { task: root } = await post('/tasks', { channel, text: input, for: assigned })
-  assert.equal(root.task.owner, principal)
-  assert.equal(root.task.for, assigned)
-  assert.equal(root.task.state, 'ready')
-  assert.equal(root.task.epoch, 0)
-  assert.match(root.id, /^[1-9]\d*$/)
-  return root.id
+  const ids = []
+  for (let i = 0; i < (joined ? 6 : 1); i++) {
+    const { task: root } = await post('/tasks', { channel, text: input, for: assigned })
+    assert.equal(root.task.owner, principal)
+    assert.equal(root.task.for, assigned)
+    assert.equal(root.task.state, 'ready')
+    assert.equal(root.task.epoch, 0)
+    assert.match(root.id, /^[1-9]\d*$/)
+    ids.push(root.id)
+  }
+  return ids
 }
 
 // Keep the channel, principal, pin and input identical. Only the Board binding distinguishes the roots.
@@ -70,9 +74,9 @@ for (const alias of joined ? ['east', 'west'] : ['team']) {
   await mkdir(boardDir)
   const board = await startBoard({ dir: boardDir, tokens })
   cleanup.defer(() => board.close())
-  const id = await fileRoot(board, tokens)
-  const grant = {
-    owner: 'ada', agent, instance, board: alias, url: board.url, channel, id, principal,
+  const ids = await fileRoots(board, tokens)
+  const common = {
+    owner: 'ada', agent, instance, board: alias, url: board.url, channel, principal,
     profile: 'impl', actor, blueprint: pin.blueprint, model: pin.model, input,
   }
   writerTokens[alias] = tokens.ada
@@ -91,11 +95,16 @@ for (const alias of joined ? ['east', 'west'] : ['team']) {
     }] },
   }
   secrets.push(board.url, instance, ...Object.values(tokens))
-  const path = joined ? `${dispatch}/${alias}/${id}` : dispatch
-  const shared = `/api/shared/${alias}/tasks`
-  targets.push({ grant, path, shared, inspect: () => request('grace', shared + '/' + id) })
+  // Deliberately queue all of east before any of west. FIFO across
+  // Boards would produce six consecutive east admissions, not rotation.
+  for (const id of ids) {
+    const path = joined ? `${dispatch}/${alias}/${id}` : dispatch
+    const shared = `/api/shared/${alias}/tasks`
+    targets.push({ grant: { ...common, id }, path, shared, inspect: () => request('grace', shared + '/' + id) })
+  }
 }
-const [first, second] = targets
+const first = targets[0]
+const second = targets.find(t => t.grant.board === 'west')
 const { id } = first.grant
 if (joined) {
   assert.equal(second.grant.id, id)
@@ -174,7 +183,7 @@ async function noWork() {
   assert.equal(tasks().length, 0, 'no local Task before approval')
   assert.equal(db.prepare('SELECT count(*) AS n FROM board_dispatch').get().n, 0, 'no dispatch receipt before approval')
   for (const { grant, inspect } of targets) {
-    assert.deepEqual(await inspect(), { board: grant.board, task: ready }, 'no Board claim before approval')
+    assert.deepEqual(await inspect(), { board: grant.board, task: { ...ready, id: grant.id } }, 'no Board claim before approval')
   }
 }
 
@@ -193,7 +202,7 @@ for (const target of targets) {
   assert.equal(review.taskId, null)
   assert.equal(review.board, grant.board)
   assert.equal(review.instance, grant.instance)
-  assert.equal(review.id, id)
+  assert.equal(review.id, grant.id)
   assert.equal(review.input, input)
   assert.match(review.digest, /^[a-f0-9]{64}$/)
   secrets.push(review.digest)
@@ -216,7 +225,7 @@ for (const target of targets) {
   const approved = await approve(review.digest)
   assert.equal(approved.digest, review.digest)
   assert.equal(approved.board, review.board)
-  assert.equal(approved.id, id)
+  assert.equal(approved.id, review.id)
   assert.equal(approved.state, joined ? 'queued' : 'running')
   assert.match(approved.taskId, /^[a-f0-9]{32}$/)
   secrets.push(approved.taskId)
@@ -237,12 +246,14 @@ for (const target of targets) {
 if (joined) {
   assert.notEqual(first.approved.taskId, second.approved.taskId)
   const rows = tasks()
-  assert.equal(rows.length, 2)
+  assert.equal(rows.length, 12)
   assert.equal(rows.find(row => row.id === first.approved.taskId).slot_held, 1)
-  const waiting = rows.find(row => row.id === second.approved.taskId)
-  assert.deepEqual([waiting.status, waiting.slot_held, waiting.execution_id], ['queued', 0, null])
   assert.equal((await first.inspect()).task.state, 'claimed')
-  assert.deepEqual((await second.inspect()).task, ready, 'queued work must not hold an idle claim')
+  for (const target of targets.slice(1)) {
+    const waiting = rows.find(row => row.id === target.approved.taskId)
+    assert.deepEqual([waiting.status, waiting.slot_held, waiting.execution_id], ['queued', 0, null])
+    assert.deepEqual((await target.inspect()).task, { ...ready, id: target.grant.id }, 'queued work must not hold an idle claim')
+  }
   // A full background slot must not gate a new interactive turn on the
   // same personal agent. Keep the provider blocked until the reply lands.
   const followup = clientId + '-interactive'
@@ -262,6 +273,14 @@ const locals = await until(() => {
   return rows
 }, 'scheduler executes every approved Task')
 assert.equal(new Set(locals.map(row => row.execution_id)).size, targets.length)
+if (joined) {
+  // At one slot no two executions overlap. Compare durable finish order
+  // with the expected interleaving, including FIFO within each Board.
+  const order = db.prepare('SELECT id FROM task_ledger ORDER BY finish_accepted_at').all().map(row => row.id)
+  const east = targets.filter(t => t.grant.board === 'east')
+  const west = targets.filter(t => t.grant.board === 'west')
+  assert.deepEqual(order, east.flatMap((t, i) => [t.approved.taskId, west[i].approved.taskId]))
+}
 for (const target of targets) {
   const { approved, grant, review, inspect } = target
   const local = locals.find(row => row.id === approved.taskId)
@@ -280,7 +299,7 @@ for (const target of targets) {
     return result.task.state === 'completed' && result
   }, `worker publishes a signed completion on ${grant.board}`)
   assert.deepEqual(card, { board: grant.board, task: {
-    ...ready, state: 'completed', epoch: 1,
+    ...ready, id: grant.id, state: 'completed', epoch: 1,
     verified: { agent, actor, ...pin, outcome: 'passed', revision: review.revision, catalogRevision: review.catalogRevision },
   } })
   target.card = card
@@ -299,11 +318,11 @@ for (const { path, shared, inspect, review, approve, approved, card } of targets
   assert.equal(retry.taskId, approved.taskId)
   assert.equal(retry.state, 'published')
   assert.deepEqual(await inspect(), card)
-  const detail = await request('ada', shared + '/' + id)
+  const detail = await request('ada', shared + '/' + review.id)
   assert.deepEqual(detail, { ...card, ownerTaskId: approved.taskId })
   const { task } = await request('ada', '/api/tasks/' + detail.ownerTaskId)
   assert.equal(task.id, approved.taskId)
-  assert.equal(task.title, `Board ${card.board} #${id}`)
+  assert.equal(task.title, `Board ${card.board} #${review.id}`)
   assert.equal(task.status, 'done')
   const list = JSON.stringify(await request('ada', shared))
   for (const target of targets) assert.ok(!list.includes(target.approved.taskId))
@@ -348,5 +367,5 @@ if (builtDir && !joined) {
   console.log('PASS browser: owner execution and Blueprint links; contributor metadata only')
 }
 console.log(joined
-  ? 'PASS joined dispatch: two Boards, equal root IDs, crossed approvals refused, two queued Tasks, one worker slot, verified outcomes, private links and restart retry'
+  ? 'PASS joined dispatch: two Boards, equal root IDs, crossed approvals refused, 12 alternating Tasks, interactive reply under load, one worker slot, verified outcomes, private links and restart retry'
   : 'PASS dispatch: two workers, owner approval, one scheduled Task, verified contributor outcome, crash and idempotent retry')
