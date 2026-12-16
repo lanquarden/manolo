@@ -50,6 +50,25 @@ test("rejects a different offer, incomplete review, or unknown field instead of 
   ]) assert.equal(parsePlanOffer({ ...offer, ...patch }, offerId), undefined);
 });
 
+test("shared destination boundaries and filing states match the relay", () => {
+  const shared = { ...offer, board: "shared/team-1", channel: "team/work_queue" };
+  const max = "a".repeat(63);
+  for (const patch of [
+    {}, { decision: "decline" }, { board: "shared/" + max, channel: max + "/" + max.slice(1) + "/a" },
+    { decision: "approve", filing: "pending" }, { decision: "approve", filing: "linked" },
+  ]) {
+    const view = { ...shared, ...patch };
+    assert.deepEqual(parsePlanOffer(view, offerId), view);
+  }
+  for (const patch of [
+    ...["shared/", "shared/A", "shared/1a", "shared/team/more", "shared/" + max + "x"].map(board => ({ board })),
+    ...[1, "", "a/", "a//b", "team/Work", "team/1", max + "x", max + "/" + max + "/a"].map(channel => ({ channel })),
+    { filing: "pending" }, { decision: "decline", filing: "linked" }, { decision: "approve" },
+    { decision: "approve", filing: "done" }, { decision: "approve", filing: "pending", token: "secret" },
+  ]) assert.equal(parsePlanOffer({ ...shared, ...patch }, offerId), undefined);
+  assert.equal(parsePlanOffer({ ...offer, decision: "approve", filing: "pending" }, offerId), undefined);
+});
+
 test("one malformed step invalidates the entire review", () => {
   for (const patch of [
     { key: "" }, { assignment: " " }, { blueprint: 1 }, { needs: [null] }, { needs: ["review"] },

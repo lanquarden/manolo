@@ -67,7 +67,7 @@ export function createPrivatePlanAuthority({ owner, agent, planAgent, admission 
   return Object.freeze({ owner, agent, planOwner: owner, planAgent, admission });
 }
 
-export function createPrivatePlanPolicy({ owner, agent, planAgent, admission, turnStore, current } = {}) {
+export function createPrivatePlanPolicy({ owner, agent, planAgent, admission, turnStore, current, sharedTarget } = {}) {
   const planAuthority = createPrivatePlanAuthority({ owner, agent, planAgent, admission });
   if (!turnStore || ['scopeOf', 'sessionKey', 'row', 'piTurn'].some(key => typeof turnStore[key] !== 'function')) {
     fail('turnStore is required');
@@ -103,6 +103,7 @@ export function createPrivatePlanPolicy({ owner, agent, planAgent, admission, tu
     }
     const { blueprints } = catalog;
     const allowedBlueprints = grant.allowedBlueprints.filter(id => {
+      if (sharedTarget && !sharedTarget.allowedBlueprints.includes(id)) return false;
       const recipe = blueprints instanceof Map ? blueprints.get(id)
         : (Object.hasOwn(blueprints, id) ? blueprints[id] : undefined);
       return recipe?.role === 'task' && !recipe.orchestrator && !recipe.legacy;
@@ -113,22 +114,27 @@ export function createPrivatePlanPolicy({ owner, agent, planAgent, admission, tu
   }
 
   // `consent` here is a policy ceiling for the validator. Only the ledger verifies the signed decision.
+  const board = sharedTarget?.board ?? BOARD;
+  const channel = sharedTarget?.channel ?? BOARD;
+  const actor = sharedTarget ? `${planAgent}+${sharedTarget.profile}` : planAgent;
   function optionsFor(state) {
+    const maxTasks = Math.min(state.grant.maxTasks, sharedTarget?.maxTasks ?? MAX_PLAN_TASKS);
     return {
-      catalog: state.catalog, owner, agent: planAgent, actor: planAgent,
-      identities: { agents: [planAgent], actors: [planAgent] },
-      access: { authorized: true, principal: planAgent, board: BOARD, canPost: true, canLabel: true },
-      consent: { granted: true, grantedBy: owner, board: BOARD, maxTasks: state.grant.maxTasks },
-      policy: { requiredChannel: BOARD, maxTasks: state.grant.maxTasks, allowedBlueprints: state.allowedBlueprints },
-      channel: BOARD, globalContextRevision: state.globalContextRevision, finishRequired: true,
+      catalog: state.catalog, owner, agent: planAgent, actor,
+      ...(sharedTarget && { sharedTarget }),
+      identities: { agents: [planAgent], actors: [actor] },
+      access: { authorized: true, principal: planAgent, board, canPost: true, canLabel: true },
+      consent: { granted: true, grantedBy: owner, board, maxTasks },
+      policy: { requiredChannel: channel, maxTasks, allowedBlueprints: state.allowedBlueprints },
+      channel, globalContextRevision: state.globalContextRevision, finishRequired: true,
       parentSessionId: state.parentSessionId, originTurnId: state.originTurnId,
     };
   }
 
   function checkDeclaration(declaration) {
     if (!isPlain(declaration)) fail('declaration must be a plan object');
-    if (declaration.board !== BOARD) fail('plan board must be private/plan');
-    if (Object.hasOwn(declaration, 'channel') && declaration.channel !== BOARD) fail('plan channel must be private/plan');
+    if (declaration.board !== board) fail('plan board must be ' + board);
+    if (Object.hasOwn(declaration, 'channel') && declaration.channel !== channel) fail('plan channel must be ' + channel);
     if (Object.hasOwn(declaration, 'agent') || Object.hasOwn(declaration, 'actor')) fail('declaration agent/actor are not allowed');
     if (Array.isArray(declaration.tasks)) {
       for (const step of declaration.tasks) {

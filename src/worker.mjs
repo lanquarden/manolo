@@ -57,6 +57,7 @@ import { createPrivatePlanAuthority, createPrivatePlanPolicy, readPrivatePlanGra
 import { PLAN_EXTENSION, conversationPlanExtension, conversationOfferId } from './conversation-plan.mjs';
 import { planFilingDigest } from './plan-declaration.mjs';
 import { parsePlanDecision } from './plan-offer-view.mjs';
+import { readSharedPlanGrant, fileSharedBatch } from './shared-plan.mjs';
 import { readDispatchGrant, openBoardDispatch } from './board-dispatch.mjs';
 import { createTaskLoop } from './task-loop.mjs';
 import { clearBoardProjection, openBoardProjection, readBoardConfig } from './board-projection.mjs';
@@ -338,6 +339,12 @@ function loadConfig(env) {
       throw new Error();
     }
   } catch { throw new ConfigurationError('Invalid MANOLO_BOARD_DISPATCH: require bounded slots, no same-owner mirror and a 1–5000 ms tick for joined mode.'); }
+  let sharedPlan;
+  try {
+    sharedPlan = readSharedPlanGrant(env, planGrant, dispatchGrant, board);
+    if (sharedPlan && (!taskTickMs || taskTickMs > 5000)) throw new Error();
+  }
+  catch { throw new ConfigurationError('Invalid shared plan configuration.'); }
   let planAuthority;
   try {
     planAuthority = planGrant && createPrivatePlanAuthority({
@@ -375,7 +382,7 @@ function loadConfig(env) {
     agentId, token, dataDir, mode, relay, fixtureDelay, instructions, codingTools: codingTools === '1', host: env.HOST ?? '127.0.0.1', port,
     workspaceDir: join(dataDir, 'workspace'), bashEnv: loadBashEnv(env.MANOLO_BASH_ENV), timeoutSeconds, browserCdp, publicUrl,
     codemode: codemode === '1', remoteTargets, owners, admission, device, runtimeAgent, inboxDrainMs, taskTickMs,
-    runtimeExec: rawExec === 'on', contextPrune, board, boardTickMs, planGrant, planAuthority, dispatchGrant,
+    runtimeExec: rawExec === 'on', contextPrune, board, boardTickMs, planGrant, planAuthority, dispatchGrant, sharedPlan,
     quickOwner, taskSlots: taskSlots(env), evalEvidencePath,
   };
 }
@@ -975,7 +982,7 @@ async function readJsonBody(req, maxBytes = 32 * 1024, parse = parseUtf8Json) {
 }
 
 function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
-  store, ledger, dashboard, globalContext, blueprintBundles, planGrant, policyFor, boardDispatch, admission, quick, quickOwner, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance, feed,
+  store, ledger, dashboard, globalContext, blueprintBundles, planGrant, sharedPlan, policyFor, boardDispatch, admission, quick, quickOwner, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance, feed,
 }) {
   const expected = digest(token);
   // Inbox questions are pod state, opened on the turn store's own connection: a question is scoped to a turn this pod
@@ -1030,7 +1037,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
   // Ledger refusals for private plan offers are fixed, status-only answers: no store message, token or offer detail
   // crosses the route. A malformed policy input is the same 400; anything unexpected stays the worker's generic 500.
   function planOfferFailure(error) {
-    const status = [400, 403, 404, 409].includes(error?.statusCode) ? error.statusCode
+    const status = [400, 403, 404, 409, 503].includes(error?.statusCode) ? error.statusCode
       : error instanceof TypeError ? 400 : undefined;
     if (status === undefined) throw error;
     throw new RequestError(status, 'plan offer refused');
@@ -1274,8 +1281,8 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const live = TURN_LIVE_PATH.exec(req.url);
       const turnUsage = TURN_USAGE_PATH.exec(req.url);
       const quickRoute = quickOwner && /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/quick-branch$/.exec(req.url);
-      const boardLink = boardDispatch && /^\/v1\/board-dispatch\/receipts\/([a-f0-9]{64})$/.exec(req.url);
-      const boardRoute = boardDispatch && /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/board-dispatch(?:\/([a-z][a-z0-9_-]{0,62})\/([1-9]\d{0,15}))?$/.exec(req.url);
+      const boardLink = boardDispatch?.owner && /^\/v1\/board-dispatch\/receipts\/([a-f0-9]{64})$/.exec(req.url);
+      const boardRoute = boardDispatch?.owner && /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/board-dispatch(?:\/([a-z][a-z0-9_-]{0,62})\/([1-9]\d{0,15}))?$/.exec(req.url);
       const planPreview = planGrant && PLAN_PREVIEW_PATH.exec(req.url);
       const planOffers = planGrant && PLAN_OFFERS_PATH.exec(req.url);
       const planOffer = planGrant && PLAN_OFFER_PATH.exec(req.url);
@@ -1407,7 +1414,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           throw new RequestError([403, 409].includes(error.statusCode) ? error.statusCode : 503, 'Board dispatch refused');
         }
       }
-      // Private plan routes share one opt-in grant, owner assertion and exact Pi turn placement.
+      // A shared destination requires a second, explicit worker grant on the same placed turn.
       // Only a separately signed decision can file work.
       if (planRoute) {
         const owner = ownerOf(req);
@@ -1429,7 +1436,11 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
           if (planPreview) throw new RequestError(403, 'plan preview unavailable');
           throw new RequestError(404, 'turn not found');
         }
-        const policy = policyFor(turn);
+        const destination = planOffer ? ledger.planOfferBoard({
+          scope: store.sessionKey({ owner, agent: agentId }), originTurnId: origin, offerId: planOffer[2],
+        }) : body?.declaration?.board;
+        const target = sharedPlan && destination === sharedPlan.target.board ? sharedPlan.target : undefined;
+        const policy = policyFor(turn, target);
         if (planPreview) {
           let result;
           try {
@@ -1449,7 +1460,14 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             const token = req.headers[APPROVAL_HEADER];
             if (!token) throw new RequestError(403, 'plan offer refused');
             const input = policy.decisionInput(origin, { ...body, offerId: planOffer[2], token });
-            return reply(res, 200, ledger.decidePlan(input));
+            const result = ledger.decidePlan(input);
+            if (!result.shared) return reply(res, 200, result);
+            // The first transaction reserved this approval and key. Never hold SQLite over HTTP.
+            const receipt = await fileSharedBatch(sharedPlan, result.shared);
+            const current = await turns.planPlacement(origin);
+            if (!current) throw new RequestError(409, 'plan placement changed');
+            const fresh = policyFor(current, target).decisionInput(origin, { ...body, offerId: planOffer[2], token });
+            return reply(res, 200, ledger.decidePlan(fresh, receipt));
           }
           const input = policy.reviewInput(origin, planOffer[2]);
           return reply(res, 200, ledger.reviewPlanOffer(input));
@@ -2118,8 +2136,9 @@ async function main() {
   // The Board token is write-only and read exactly once, here. It is removed from this process's own environment before any
   // subprocess integration exists (MCP servers, coding tools, git, a Task child), so no child can inherit it; the shell's
   // allowlist refuses to name it below, and that check reads config, not the environment it was just removed from.
-  const dispatchSecrets = [cfg.dispatchGrant?.token, process.env.MANOLO_BOARD_DISPATCH_KEY,
+  const dispatchSecrets = [cfg.sharedPlan?.token, cfg.dispatchGrant?.token, process.env.MANOLO_BOARD_DISPATCH_KEY,
     ...new Set(cfg.dispatchGrant?.assignments?.map(g => g.token))];
+  delete process.env.MANOLO_SHARED_PLAN_TOKEN;
   delete process.env.MANOLO_BOARD_TASK_TOKEN;
   delete process.env.MANOLO_BOARD_DISPATCH_TOKEN;
   delete process.env.MANOLO_BOARD_DISPATCH_KEY;
@@ -2308,7 +2327,8 @@ async function main() {
     },
     scopeOfOwner: owner => ({ owner, scope: turnStore.sessionKey({ owner, agent: cfg.agentId }) }),
   });
-  const policyFor = turn => createPrivatePlanPolicy({
+  const policyFor = (turn, sharedTarget) => createPrivatePlanPolicy({
+    sharedTarget,
     owner: cfg.planGrant.owner, agent: cfg.agentId, planAgent: cfg.planGrant.planAgent,
     admission: cfg.admission, turnStore,
     current: () => ({ turn, grant: cfg.planGrant, catalog: blueprintBundles.current(),
@@ -2481,6 +2501,8 @@ async function main() {
     // The Conversation context cut: the admission marks the conversations it owns and reports its marks.
     contextPrune, memini, evaluationFor, proposals);
   boardDispatch = openBoardDispatch({
+    sharedPlan: cfg.sharedPlan,
+    planScope: cfg.sharedPlan && turnStore.sessionKey({ owner: cfg.sharedPlan.target.owner, agent: cfg.agentId }),
     grant: cfg.dispatchGrant, ledger, evidence: tasks.boardEvidence, catalog: () => blueprintBundles.current(), admission: cfg.admission,
     scope: cfg.dispatchGrant && turnStore.sessionKey({ owner: cfg.dispatchGrant.owner, agent: cfg.agentId }),
     paused: () => maintenance?.paused,
@@ -2506,7 +2528,7 @@ async function main() {
         workSessionRules: WORK_PARENT_RULES, redact: capabilityRedact });
     },
     {
-      store: turnStore, ledger, dashboard, globalContext, blueprintBundles, quick, quickOwner: cfg.quickOwner, planGrant: cfg.planGrant, policyFor, boardDispatch, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
+      store: turnStore, ledger, dashboard, globalContext, blueprintBundles, quick, quickOwner: cfg.quickOwner, planGrant: cfg.planGrant, sharedPlan: cfg.sharedPlan, policyFor, boardDispatch, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
       device: cfg.device, runtimeAgent: cfg.runtimeAgent, signal: runtimeStop.signal, runtimeHost,
       inboxDrainMs: cfg.inboxDrainMs, execEnabled: cfg.runtimeExec, maintenance, feed,
     },

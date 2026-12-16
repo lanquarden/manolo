@@ -39,9 +39,18 @@ export function planDecisionReceipt(raw, offerId, { digest, decision }) {
     : decision === 'decline' && raw.planId === null) return raw;
 }
 
+function planDestination({ board, channel }) {
+  if (board === 'private/plan') return channel === board;
+  return typeof board === 'string' && /^shared\/[a-z][a-z0-9_-]{0,62}$/.test(board)
+    && typeof channel === 'string' && channel.length <= 128
+    && channel.split('/').every(segment => /^[a-z][a-z0-9_-]{0,62}$/.test(segment));
+}
+
 export function planOfferReview(raw, offerId) {
-  if (!exact(raw, reviewFields) || !matchesOffer(raw, offerId)
-      || raw.board !== 'private/plan' || raw.channel !== raw.board || raw.finishRequired !== true
+  const sharedApproval = raw?.board !== 'private/plan' && raw?.decision === 'approve';
+  if (!exact(raw, sharedApproval ? [...reviewFields, 'filing'] : reviewFields)
+      || (sharedApproval && !['pending', 'linked'].includes(raw.filing)) || !matchesOffer(raw, offerId)
+      || !planDestination(raw) || raw.finishRequired !== true
       || ![null, 'approve', 'decline'].includes(raw.decision) || !isNormalizedPlanGraph(raw.steps)) return;
   for (const step of raw.steps) {
     if (!exact(step, stepFields) || !sha256(step.catalogRevision) || !sha256(step.snapshotRevision)) return;

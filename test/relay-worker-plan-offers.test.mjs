@@ -85,7 +85,7 @@ async function call(base, path, { method = 'GET', body, auth = true, csrf = fals
   return { status: response.status, body: parsed, headers: response.headers };
 }
 
-async function fixture(context) {
+async function fixture(context, shared) {
   const t = new AsyncDisposableStack();
   context.after(() => t.disposeAsync());
   const storage = await mkdtemp(join(tmpdir(), 'manolo-relay-plan-offers-'));
@@ -106,19 +106,21 @@ async function fixture(context) {
     blueprints: {
       impl: {
         description: 'Implementation Task', role: 'task', profile: 'standard', files: ['IDENTITY.md'],
-        tools: ['report_progress', 'post_inbox', 'finish'], repository: 'offered',
+        tools: ['report_progress', 'post_inbox', 'finish'], ...(!shared && { repository: 'offered' }),
       },
     },
   }));
 
   let web, processes;
   t.defer(() => processes.disposeAsync());
-  async function restart({ enabled = true, workSessions = true } = {}) {
+  async function restart({ enabled = true, workSessions = true, target = shared?.target } = {}) {
     await processes?.disposeAsync();
     processes = new AsyncDisposableStack();
     const worker = launch(processes, 'worker', {
       PATH: process.env.PATH, PORT: '0', MANOLO_MODE: 'fixture', MANOLO_AGENT_ID: agentId, MANOLO_AGENT_TOKEN: token,
-      MANOLO_DATA_DIR: workerData, MANOLO_CODING_TOOLS: '0', MANOLO_TASK_TICK_MS: '0',
+      MANOLO_DATA_DIR: workerData, MANOLO_CODING_TOOLS: '0', MANOLO_TASK_TICK_MS: shared ? '100' : '0',
+      ...(target && { MANOLO_TASK_SLOTS: '1', MANOLO_SHARED_PLAN_GRANT: JSON.stringify(target),
+        MANOLO_SHARED_PLAN_TOKEN: shared.token }),
       MANOLO_RELAY_URL: 'http://127.0.0.1:1', MANOLO_FIXTURE_TOOLS: '1',
       MANOLO_BLUEPRINTS_DIR: bundles, ...(enabled && { MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(grant) }), ...workerEnv(),
     });
@@ -164,6 +166,176 @@ async function fixture(context) {
   };
   return { ...urls, restart, browserTurn, db, count, noWork, bundles, privateInstructions, localRepo, workerData };
 }
+
+for (const { name, reassign, cancel } of [
+  { name: 'lost batch, claim and completion replies, cold retry and confirmed dependencies' },
+  { name: 'reassignment after receipt read and Board outage fence execution', reassign: true },
+  { name: 'cancel during lost claim reply and recover lost release reply', cancel: true },
+]) test('shared filing: ' + name, {
+  skip: !process.env.MANOLO_TEST_SHARED_BATCH, timeout: 90_000,
+}, async t => {
+  const { startBoard, newTokens } = await import('../pilots/board/server.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'shared-plan-'));
+  const tokens = newTokens();
+  const batches = [];
+  const claims = [];
+  const completions = [];
+  const releases = [];
+  let offline = false;
+  let refused = 0;
+  let withheld = 0;
+  let confirm = false;
+  const board = await startBoard({ dir, tokens, wrapFetch: handle => async req => {
+    if (offline) {
+      refused++;
+      return new Response(null, { status: 503 });
+    }
+    if (reassign && req.url.includes('/tasks/batch/')) {
+      const res = await handle(req);
+      const { tasks } = await res.clone().json();
+      // The worker gets the genuine pristine receipt, after the actor changed.
+      const assigned = await fetch(board.url + '/tasks/' + tasks[0].id + '/assign', {
+        method: 'POST', headers, body: JSON.stringify({ for: null }),
+      });
+      assert.equal(assigned.status, 200);
+      offline = true;
+      return res;
+    }
+    const action = /\/tasks\/(\d+)\/(claim|complete|release)$/.exec(req.url);
+    if (action) {
+      const body = await req.clone().json();
+      const res = await handle(req);
+      assert.equal(res.status, 200);
+      if (action[2] === 'claim') {
+        claims.push({ id: action[1], token: body.token });
+        if (!reassign && claims.length === 1) {
+          offline = true;
+          return new Response(null, { status: 503 });
+        }
+      } else if (action[2] === 'release') {
+        releases.push({ id: action[1], token: body.token });
+        return new Response(null, { status: 503 });
+      } else {
+        completions.push({ id: action[1], result: body.result });
+        return new Response(null, { status: 503 });
+      }
+      return res;
+    }
+    if (!confirm && req.url.includes('/events?')) {
+      withheld++;
+      return Response.json({ events: [] });
+    }
+    if (!req.url.endsWith('/tasks/batch')) return handle(req);
+    batches.push(await req.clone().json());
+    const res = await handle(req);
+    assert.ok([200, 201].includes(res.status), String(res.status));
+    return batches.length === 1 ? new Response(null, { status: 503 }) : res;
+  } });
+  t.after(async () => { await board.close(); await rm(dir, { recursive: true, force: true }); });
+  const channel = 'team/work';
+  const target = { owner, agent: agentId, exclusiveWriter: true, principal: planAgent, profile: 'plans', board: 'shared/team',
+    instance: 'a'.repeat(64), channel, url: board.url, maxTasks: 3, allowedBlueprints: ['impl'] };
+  const headers = { authorization: 'Bearer ' + tokens.ada, 'content-type': 'application/json' };
+  const created = await fetch(board.url + '/channels', { method: 'POST', headers, body: JSON.stringify({ path: channel }) });
+  assert.equal(created.status, 201);
+  const f = await fixture(t, { target, token: tokens.ada });
+  let web = f.web;
+  const post = (path, body) => call(web, path, { method: 'POST', csrf: true, body });
+  const step = key => ({ key, blueprint: 'impl', assignment: 'fixture:finish' });
+  const work = { offerId, declaration: { board: target.board, channel, idempotencyKey: 'secret-key',
+    tasks: [step('secret-first'), step('secret-second'), { ...step('secret-third'), needs: ['secret-second', 'secret-first'] }] } };
+  for (const override of [{ channel: 'another' }, { tasks: [{ ...step('a'), for: planAgent }] },
+    { tasks: [{ ...step('a'), catalogRevision: '0'.repeat(64) }] }]) {
+    assert.equal((await post(offersPath, { offerId, declaration: { ...work.declaration, ...override } })).status, 400);
+  }
+  const offered = await post(offersPath, work);
+  assert.equal(offered.status, 200, JSON.stringify(offered.body));
+  const review = await call(web, reviewPath);
+  assert.equal(review.body.board, target.board);
+  assert.equal(review.body.channel, channel);
+  const approval = { digest: offered.body.digest, decision: 'approve' };
+  assert.equal((await post(decisionPath, { ...approval, digest: '0'.repeat(64) })).status, 409);
+  assert.equal(batches.length, 0);
+  assert.equal((await post(decisionPath, approval)).status, 503);
+  assert.equal(batches.length, 1);
+  assert.equal(f.count('shared_plan_filings'), 1);
+  assert.equal((await call(web, reviewPath)).body.filing, 'pending');
+  f.noWork();
+  web = (await f.restart({ target: { ...target, instance: 'b'.repeat(64) } })).web;
+  assert.equal((await post(decisionPath, approval)).status, 409);
+  web = (await f.restart()).web;
+  assert.equal((await post(decisionPath, { ...approval, decision: 'decline' })).status, 409);
+  assert.equal(batches.length, 1);
+  const result = await post(decisionPath, approval);
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual((await post(decisionPath, approval)).body, result.body);
+  assert.deepEqual(batches, [batches[0], batches[0]]);
+  assert.doesNotMatch(JSON.stringify(batches), /secret|fixture|IDENTITY|offered/);
+  assert.deepEqual(batches[0].tasks[2].needs, [{ key: 'step-2' }, { key: 'step-1' }]);
+  assert.equal((await call(web, reviewPath)).body.filing, 'linked');
+  assert.equal(f.count('shared_plan_links'), 3);
+  assert.equal(f.count('task_plans'), 1);
+  const rows = () => f.db.prepare(`SELECT t.id,t.status,t.execution_id,t.admitted_submission_id,t.outcome,t.slot_held,
+    t.blueprint_revision,t.finish_accepted_at,l.board_id FROM task_ledger t JOIN shared_plan_links l ON l.task_id=t.id
+    JOIN task_plan_steps s ON s.task_id=t.id ORDER BY s.step_order`).all();
+  await until(() => reassign ? refused : claims.length, 'Board admission attempted');
+  assert.ok(rows().every(r => !r.execution_id && !r.slot_held));
+  assert.equal(claims.length, reassign ? 0 : 1);
+  if (cancel) {
+    assert.equal((await post('/api/tasks/' + rows()[0].id + '/cancel')).status, 200);
+    assert.equal(rows()[0].status, 'cancelled');
+  }
+  offline = false;
+  await f.restart();
+  if (cancel) {
+    const released = () => f.count('board_dispatch', ' WHERE state=? AND task_id=?', 'released', rows()[0].id);
+    await until(() => releases.length && withheld, 'lost release');
+    assert.equal(released(), 0);
+    confirm = true;
+    await until(released, 'attributed release event');
+    assert.deepEqual(releases, [claims[0]]);
+    assert.equal(claims.filter(c => c.id === rows()[0].board_id).length, 1);
+    assert.ok(!rows()[0].execution_id && !rows()[2].execution_id);
+    return;
+  }
+  if (reassign) {
+    await until(() => rows()[0].status === 'cancelled', () => JSON.stringify(rows()));
+    assert.ok(!rows()[0].execution_id && !rows()[2].execution_id);
+    assert.ok(claims.every(c => c.id === rows()[1].board_id));
+    return;
+  }
+  await until(() => {
+    const tasks = rows();
+    assert.ok(tasks.filter(r => r.slot_held).length <= 1);
+    return withheld && completions.length === 2;
+  }, () => JSON.stringify({ rows: rows(), withheld, completions }));
+  assert.equal(rows()[2].status, 'waiting');
+  assert.equal(rows()[2].execution_id, null);
+  assert.deepEqual(claims.map(c => c.id), [rows()[0].board_id, rows()[0].board_id, rows()[1].board_id]);
+  assert.equal(claims[0].token, claims[1].token);
+  assert.equal(f.count('board_dispatch', ' WHERE state=?', 'published'), 0);
+  confirm = true;
+  await until(() => f.count('board_dispatch', ' WHERE state=?', 'published') === 3,
+    () => JSON.stringify({ rows: rows(), completions }));
+  assert.deepEqual(completions.map(c => c.id).sort(), rows().map(r => r.board_id).sort());
+  assert.equal(claims.length, 4);
+  for (const { result } of completions) assert.match(result, /^manolo\.shared\.finish\.v1:[a-f0-9]{64}$/);
+  const receipts = JSON.stringify(f.db.prepare('SELECT * FROM board_dispatch').all());
+  for (const secret of [tokens.ada, ...claims.map(c => c.token)]) assert.equal(receipts.includes(secret), false);
+  for (const [i, row] of rows().entries()) {
+    assert.ok(row.execution_id && row.admitted_submission_id && row.finish_accepted_at);
+    assert.equal(row.blueprint_revision, review.body.steps[i].snapshotRevision);
+    assert.equal(row.outcome, 'selected:fixture-deep:medium');
+  }
+  const batch = batches[0];
+  const receipt = '/tasks/batch/' + encodeURIComponent(batch.id) + '?request=' + batch.request;
+  const tasks = (await (await fetch(board.url + receipt, {
+    headers: { ...headers, 'x-board-profile': target.profile, 'x-board-can': channel + '=read,post,label' },
+  })).json()).tasks;
+  assert.equal(tasks.length, 3);
+  assert.ok(tasks.every(m => m.task.state === 'completed' && m.task.epoch === 1 && m.task.claim === null));
+  assert.deepEqual(tasks.find(m => m.id === rows()[2].board_id).task.needs.sort(), rows().slice(0, 2).map(r => r.board_id).sort());
+});
 
 test('a placed Conversation proposes one immutable plan without deciding or creating Tasks', async t => {
   const { web, browserTurn, restart, count, noWork, db, workerData } = await fixture(t);

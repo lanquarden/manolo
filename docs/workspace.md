@@ -53,19 +53,35 @@ With [private proposals](plans.md#propose-from-a-conversation) enabled, ask in *
 review before starting work. When the agent saves a proposal, select **Review private plan** under
 the completed reply. This opens the proposal in **Tasks**. A Chat reply cannot approve it.
 
+## Review a shared plan
+
+Chat proposals are private. For [shared batch filing](plans.md#shared-batch-filing), create the offer
+through the owner API. Check the **Shared Board** alias and **Channel** in Tasks before approving.
+Channel readers see numbered Tasks, dependencies, opaque commitments, assignment to the operator's
+Board profile, claims and opaque finish receipts. They do not see assignment text, private step keys,
+repositories, instructions, traces or outputs. Approval lets this worker claim the Tasks for local
+execution and report completion. The Board profile acts on the Board; model profiles select how Tasks
+run. Neither can approve for the owner. Discussion is not approval. Approval grants no merge or deploy rights.
+
+## Open and decide a saved plan
+
 If you have the original turn ID and offer ID from the [owner API](plans.md#owner-api-for-private-offers),
 open `/?section=tasks&planOffer=<turnId>:<offerId>` on your signed-in workspace. For example,
 `/?section=tasks&planOffer=turn-42:review-1` opens one saved offer over **Tasks**. There is no offer
 list. The link does not grant access or record a decision.
 
 Check every assignment, dependency, required verdict, handoff, repository, tool and model against the
-revision shown. **Approve plan** files all the Tasks locally; **Decline** creates no work. Either answer
+revision shown. **Approve plan** files private Tasks locally or publishes the shared graph and links
+its Tasks for local execution. **Decline** creates no work. Either answer
 is final. **Close** or Escape leaves a pending offer undecided. Closing after sending cannot cancel a decision.
 
 If the reply is lost or another tab answered first, **Check decision** reads the offer again without
-resending your answer. A recorded decision has no action buttons. If the execution settings changed,
-ask for a new offer. An unavailable offer may belong to another turn or account, or private plans may
-be disabled. Hiding the page clears the review; returning reads it again.
+resending your answer. **Filing pending** means approval was recorded but local linkage is not
+confirmed. Board Tasks may already exist. Use **Retry filing** on that same offer to repeat only
+the original approval for the same revision. Do not create another offer to recover a lost reply.
+If the settings changed during filing, ask the operator to check the original binding. Linked, privately
+filed and declined offers have no decision buttons. An unavailable offer may belong to another turn
+or account, or plans may be disabled. Hiding the page clears the review; returning reads it again.
 
 ## Inspect quick branches
 

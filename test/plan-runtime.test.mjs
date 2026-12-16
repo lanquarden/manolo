@@ -854,7 +854,8 @@ test('loadWorkBlueprints bundles preserve policy fields, verify snapshots, suppo
 
   const bpDir = join(dir, 'blueprints');
   await mkdir(bpDir, { recursive: true });
-  const localHandoffPath = join(dir, 'handoff', 'app.git');
+  // Synthetic remote, never opened. TMPDIR may be under /home/, which the validator deliberately refuses.
+  const localHandoffPath = '/var/lib/manolo-test/handoff/app.git';
 
   await writeFile(join(bpDir, 'coord.md'), 'Coordinate work cleanly.\n', 'utf8');
   await writeFile(join(bpDir, 'review.md'), 'Review handed-off commits.\n', 'utf8');

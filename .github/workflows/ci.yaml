@@ -72,6 +72,9 @@ jobs:
       - name: Verify a parked Pi question and joined Board reacquisition across worker restart
         if: matrix.suite == 'workspace'
         run: npm --prefix pilots/board run dispatch:hold
+      - name: Verify shared plan filing, claim recovery, reassignment and completion
+        if: matrix.suite == 'workspace'
+        run: MANOLO_TEST_SHARED_BATCH=1 node --test --test-name-pattern='shared filing' test/relay-worker-plan-offers.test.mjs
       - name: Verify read-only inspection against the pinned Board
         if: matrix.suite == 'workspace'
         run: MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" npm --prefix pilots/board run inspection

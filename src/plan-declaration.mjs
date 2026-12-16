@@ -1133,7 +1133,49 @@ export function preparePlanFilingForDecision({
   } catch {
     return refuse('inconsistent_validated_plan');
   }
+  let shared;
+  if (options.sharedTarget) {
+    const target = options.sharedTarget;
+    const compiled = compilePlanBatch(declaration, options);
+    if (!compiled.ok) return compiled;
+    if (compiled.board !== target.board || compiled.channel !== target.channel
+        || bindings.agent !== target.principal) return refuse('shared_target_mismatch');
+    const byKey = new Map(resolved.steps.map(s => [s.key, s]));
+    for (const { index, step, blueprintSnapshot } of resolved.steps) {
+      // The private validator historically takes the first revision alias.
+      // Shared proposals must not smuggle a contradictory second pin.
+      const raw = declaration.tasks[index];
+      for (const alias of ['catalogRevision', 'blueprintRevision']) {
+        if (Object.hasOwn(raw, alias) && raw[alias] !== step.catalogRevision) return refuse('blueprint_revision_mismatch');
+      }
+      if (step.for !== target.principal + '+' + target.profile) return refuse('shared_actor_mismatch');
+      // Bind only artifacts of this worker's own pinned repository. Board results
+      // (even a signed lifecycle finish) are not review or handoff evidence.
+      if (step.inputs.reviewOf) {
+        const source = byKey.get(step.inputs.reviewOf.slice(0, -'.handoff'.length));
+        const repo = blueprintSnapshot.repository;
+        const upstream = source?.blueprintSnapshot.repository;
+        if (!repo?.remote || repo.remote !== upstream?.remote || repo.base !== upstream.base
+            || repo.handoff !== upstream.handoff) return refuse('shared_repository_mismatch');
+      }
+      for (const [condition, allowed] of Object.entries(step.requires)) {
+        const review = byKey.get(condition.slice(0, -'.verdict'.length));
+        if (!review?.step.inputs.reviewOf || allowed.includes('no_go')) return refuse('shared_verdict_invalid');
+      }
+    }
+    // Board sees the graph, never a private assignment, user label, key or repository.
+    // Order is part of the approval and gives a stable bijection on replay.
+    const keys = new Map(compiled.batch.tasks.map(({ key }, i) => [key, 'step-' + (i + 1)]));
+    const tasks = compiled.batch.tasks.map(task => ({
+      key: keys.get(task.key), text: 'Worker-local plan: ' + keys.get(task.key),
+      for: task.for, ...(task.needs && { needs: task.needs.map(({ key }) => ({ key: keys.get(key) })) }),
+    }));
+    const request = digestOf(['manolo.shared.plan.dispatch.v1', target, compiled.payloadDigest, declarationHash,
+      bindings, tasks, resolved.steps.map(s => s.blueprintSnapshot.revision)]);
+    shared = freeze({ target, batch: { ...compiled.batch, tasks, request } });
+  }
   const payload = {
+    ...(shared && { shared }),
     domain: PLAN_FILING_DIGEST_DOMAIN,
     version: PLAN_FILING_DIGEST_VERSION,
     action: PLAN_FILING_ACTION,
@@ -1167,6 +1209,7 @@ export function preparePlanFilingForDecision({
   try {
     return Object.freeze({
       ok: true, digest: losslessDigestOf(payload), declarationDigest: declarationHash, prepared, resolved, bindings,
+      ...(shared && { shared }),
     });
   } catch (err) {
     return refuse('lossy_filing_value', { field: typeof err?.message === 'string' ? err.message : 'value' });

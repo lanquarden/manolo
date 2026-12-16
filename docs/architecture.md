@@ -19,6 +19,9 @@ Neither saving nor reviewing an offer authorizes execution. Only an explicit own
 revision lets the relay sign `plan.file` or `plan.decline`. The worker rechecks the offer and records
 the receipt in the same transaction as any local Tasks.
 
+[Shared plan filing](plans.md#shared-batch-filing) adds a separate worker opt-in for one redacted
+Board batch on the owner offer API. Its Tasks execute locally, not through the shared claim queue.
+
 ## Shared Board readers
 
 The relay can read Board-native tasks for a signed-in browser owner without asking a worker.

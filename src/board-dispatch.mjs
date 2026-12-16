@@ -1,13 +1,14 @@
 // An operator pins exact first-generation assignments. Only a separate, signed
 // owner decision for a placed Conversation turn can commit it to this worker.
 // No discovery, handover or authority from Board text.
-import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
+import { createHmac, createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot } from './work-blueprints.mjs';
 import { isBrowserOwner } from './principal.mjs';
 import { MAX_TASK_INPUT } from './view-limits.mjs';
 import { outcomeBytes, outcomeLocator, outcomeNote } from './board-outcome.mjs';
 import { boardHolds } from './board-hold.mjs';
+import { sharedGrantHash } from './shared-plan.mjs';
 import { boardTransport, matchesAssignment } from './board-transport.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -94,6 +95,11 @@ function resolvePin(g, catalog) {
 // is deterministic. A restart can reproduce the 32 random-looking bytes only
 // with this worker's original key. Never send the signature itself to Board.
 function claimToken(g, decision, approvalHash, epoch = 1) {
+  if (g.planNeeds) {
+    return createHmac('sha256', g.token).update(JSON.stringify([
+      'manolo.shared.claim.v1', g.grantHash, decision, approvalHash, epoch,
+    ])).digest('base64url');
+  }
   const challenge = Buffer.from(JSON.stringify(epoch === 1 ? ['manolo.board.claim.v1', decision, approvalHash]
     : ['manolo.board.claim.v2', decision, approvalHash, epoch]));
   return createHash('sha256').update(sign(null, challenge, g.privateKey)).digest('base64url');
@@ -105,17 +111,22 @@ function holds(g, message, lease, now) {
     && t.claim?.actor === g.assigned && Date.parse(t.claim.until) >= lease.until && lease.until > now + 2500;
 }
 
-function signedResult(g, record, task) {
+function completionResult(g, record, task) {
   const pin = verifyBlueprintSnapshot(JSON.parse(task.blueprint_snapshot));
   requireThat(task.id === record.task_id && task.owner === g.owner && task.agent === g.agent
-    && task.input === g.input && task.status === 'done' && task.finish_accepted_at && !task.review_snapshot
+    && (g.planNeeds ? digest(task.input) === g.inputHash : task.input === g.input && !task.review_snapshot)
+    && task.status === 'done' && task.finish_accepted_at
     && task.execution_id && task.admitted_submission_id && !task.admission_pending && !task.admission_withdrawn
-    && pin.id === g.blueprint && pin.id === task.blueprint_id && pin.revision === task.blueprint_revision
-    && pin.profile.model === g.model && isDeepStrictEqual(pin, JSON.parse(record.snapshot))
+    && (g.planNeeds || pin.id === g.blueprint && pin.profile.model === g.model)
+    && pin.id === task.blueprint_id && pin.revision === task.blueprint_revision
+    && isDeepStrictEqual(pin, g.planNeeds ? g.pin : JSON.parse(record.snapshot))
     && isDeepStrictEqual(pin.profile, JSON.parse(task.profile_snapshot)));
   // "passed" certifies only the pinned lifecycle finish gate, never review or human approval.
   const commitment = digest(['manolo.board.finish.v1', record.decision, record.approval_hash,
     task.id, task.execution_id, task.admitted_submission_id, task.finish_accepted_at]);
+  // No public review, verdict, artifact, or independently verifiable
+  // lifecycle attestation for plans. Just correlate our exact completion.
+  if (g.planNeeds) return 'manolo.shared.finish.v1:' + commitment;
   const epoch = JSON.parse(record.lease).epoch;
   const note = outcomeNote({ agent: g.agent, actor: g.actor, blueprint: pin.id, revision: pin.revision,
     catalogRevision: pin.catalogRevision, profile: pin.profile.id, model: g.model, outcome: 'passed' }, commitment,
@@ -124,43 +135,96 @@ function signedResult(g, record, task) {
 }
 
 export function openBoardDispatch(options) {
-  const { grant, ledger, now = Date.now, transportFor = boardTransport } = options;
+  const { grant, sharedPlan, ledger, now = Date.now, transportFor = boardTransport } = options;
   const assignments = grant?.assignments ?? (grant ? [grant] : []);
   const allowed = new Set(assignments.map(g => g.grantHash));
+  const target = sharedPlan?.target;
+  const planHash = target && sharedGrantHash(sharedPlan);
+  if (target) allowed.add(planHash);
   // Removing or replacing a grant fences any unfinished assignment before
   // scheduler recovery. A cancellation is not a claim that Pi has stopped.
   for (const row of ledger.db.prepare("SELECT t.scope,t.id,b.grant_hash FROM board_dispatch b JOIN task_ledger t ON t.id=b.task_id " +
     "WHERE t.status NOT IN ('done','cancelled','failed')").all()) {
     if (!allowed.has(row.grant_hash)) ledger.cancel(row.scope, row.id, now());
   }
-  if (!grant) return;
-  if (!grant.assignments) return openAssignment(options);
-  const entries = assignments.map(g => openAssignment({ ...options, grant: g, joined: true, transport: transportFor(g) }));
+  if (!target && !grant) return;
+  if (!target && !grant.assignments) return openAssignment(options);
+  const entries = assignments.map(g => openAssignment({ ...options, grant: g, joined: !!grant.assignments,
+    transport: transportFor(g) }));
   const roots = new Map(entries.map((entry, i) => [assignments[i].root, entry]));
+  // Only signed local receipts, never a Board listing. Load new filings on
+  // demand and retain live observations only while an obligation exists.
+  const plans = new Map();
+  const activePlans = target && ledger.db.prepare(`SELECT b.root,l.board_id FROM board_dispatch b
+    JOIN shared_plan_links l ON l.task_id=b.task_id JOIN task_ledger t ON t.id=b.task_id
+    WHERE b.grant_hash=? AND l.instance=? AND b.state IN ('linked','publishing')
+      AND (b.lease IS NOT NULL OR t.status IN ('queued','failed','cancelled'))`);
+  let timer;
+  let stopped = false;
+  function refreshPlans() {
+    if (!target || stopped) return;
+    const active = new Set();
+    for (const row of activePlans.all(planHash, target.instance)) {
+      const { root, board_id: id } = row;
+      requireThat(root === digest([target.instance, id]));
+      active.add(root);
+      if (plans.has(root)) continue;
+      const { snapshot } = ledger.db.prepare('SELECT snapshot FROM board_dispatch WHERE root=?').get(root);
+      const { input, inputHash, needs, pin } = JSON.parse(snapshot);
+      const g = { ...target, token: sharedPlan.token, id, root, grantHash: planHash, input, inputHash,
+        planNeeds: needs, pin, assigned: target.principal + '+' + target.profile };
+      const entry = openAssignment({ ...options, grant: g, scope: options.planScope,
+        joined: true, transport: transportFor(g) });
+      plans.set(root, entry);
+    }
+    for (const [root, entry] of plans) if (!active.has(root)) {
+      entry.stop();
+      plans.delete(root);
+    }
+  }
+  const lookup = root => plans.get(root) ?? roots.get(root);
+  async function reconcilePlans() {
+    refreshPlans();
+    return Promise.all([...plans.values()].map(entry => entry.reconcile()));
+  }
   function select(context) {
+    if (grant && !grant.assignments) return entries[0];
     const index = assignments.findIndex(g => context.board === g.board && context.id === g.id);
     requireThat(index !== -1, 403);
     return entries[index];
   }
-  // The scheduler starts at most one network acquisition at a time. Never
+  // The scheduler starts at most one queued acquisition at a time. Never
   // wait on that I/O in the Task loop: private work and recovery keep moving.
   let pending;
   return {
-    owner: grant.owner,
+    owner: grant?.owner,
     taskState(owner, taskId) {
-      if (owner !== grant.owner) return;
-      const link = ledger.db.prepare('SELECT root FROM board_dispatch WHERE task_id=?').get(taskId);
-      return roots.get(link?.root)?.taskState(owner, taskId);
+      if (owner !== grant?.owner && owner !== target?.owner) return;
+      const link = ledger.db.prepare('SELECT root,grant_hash,state FROM board_dispatch WHERE task_id=?').get(taskId);
+      if (!link) return;
+      if (target && link.grant_hash === planHash) {
+        if (owner !== target.owner) return;
+        // Final receipts outlive their in-memory reconciler. Require the exact private scope.
+        if (!ledger.db.prepare('SELECT 1 FROM task_ledger WHERE id=? AND scope=? AND owner=? AND agent=?')
+          .get(taskId, options.planScope, owner, target.agent)) return;
+        if (['published', 'released', 'conflict'].includes(link.state)) return link.state;
+        return plans.get(link.root)?.taskState(owner, taskId) ?? 'unknown';
+      }
+      return roots.get(link.root)?.taskState(owner, taskId);
     },
     preview: context => select(context).preview(context),
     approve: async (context, body, token) => select(context).approve(context, body, token),
-    canAdmit: (link, task) => roots.get(link.root)?.canAdmit(link, task) === true,
+    canAdmit: (link, task) => lookup(link.root)?.canAdmit(link, task) === true,
     queue: {
-      assignments: assignments.map(({ root, instance, grantHash }) => ({ root, instance, grantHash })),
-      eligible: (root, task) => !pending && roots.get(root)?.eligible(task),
+      get assignments() {
+        refreshPlans();
+        return [...assignments.map(({ root, instance, grantHash }) => ({ root, instance, grantHash, localStops: !grant.assignments })),
+          ...Array.from(plans.keys(), root => ({ root, instance: target.instance, grantHash: planHash }))];
+      },
+      eligible: (root, task) => !pending && lookup(root)?.eligible(task),
       prepare(root) {
         if (pending) return;
-        pending = roots.get(root).prepare().finally(() => { pending = undefined; });
+        pending = lookup(root).prepare().finally(() => { pending = undefined; });
         // A failed local read (e.g. shutdown) must not terminate the worker.
         void pending.catch(() => {});
       },
@@ -172,9 +236,20 @@ export function openBoardDispatch(options) {
         if (id) return id;
       }
     },
-    reconcile: () => Promise.all(entries.map(entry => entry.reconcile())),
-    start: () => entries.forEach(entry => entry.start()),
-    stop: () => entries.forEach(entry => entry.stop()),
+    reconcile: () => Promise.all([...entries.map(entry => entry.reconcile()), reconcilePlans()]),
+    start() {
+      entries.forEach(entry => entry.start());
+      if (!target || timer || stopped) return;
+      const tick = () => void reconcilePlans().catch(() => {});
+      timer = setInterval(tick, 3000);
+      timer.unref();
+      tick();
+    },
+    stop() {
+      stopped = true;
+      clearInterval(timer);
+      for (const entry of [...entries, ...plans.values()]) entry.stop();
+    },
   };
 }
 
@@ -193,7 +268,11 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
   let stopped = false;
   let timer;
   const active = () => !stopped && !paused();
-  const stops = joined && boardHolds({ ledger, transport, evidence, active, now, local, grant: g, scope });
+  const stops = joined && boardHolds({
+    ledger, transport, evidence, active, now, local, grant: g, scope,
+    // Plan roots contain an opaque commitment, never the private assignment.
+    matchesInput: task => g.planNeeds ? pinMatches(g.pin, task) : task.input === g.input,
+  });
   let observedEpoch;
   function observe(lease) {
     observedEpoch = lease.epoch;
@@ -313,6 +392,15 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
     }
   }
 
+  // A plan already carries its own sealed execution snapshot. Never
+  // reinterpret its private Blueprint through the operator canary policy.
+  function pinMatches(pin, task) {
+    if (!g.planNeeds) return resolvePin(g, catalog()).revision === pin.revision;
+    return digest(task.input) === g.inputHash && g.allowedBlueprints.includes(pin.id) && pin.id === task.blueprint_id
+      && pin.revision === task.blueprint_revision && isDeepStrictEqual(pin, JSON.parse(task.blueprint_snapshot))
+      && isDeepStrictEqual(pin.profile, JSON.parse(task.profile_snapshot));
+  }
+
   function eligible(task) {
     const record = receipt();
     const stop = joined && record && stops.read(record);
@@ -332,8 +420,8 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
     if (!record || !eligible(local(record))) return;
     busy = true;
     try {
-      const pin = verifyBlueprintSnapshot(JSON.parse(record.snapshot));
-      if (resolvePin(g, catalog()).revision !== pin.revision) return conflict(local(record));
+      const pin = verifyBlueprintSnapshot(g.planNeeds ? g.pin : JSON.parse(record.snapshot));
+      if (!pinMatches(pin, local(record))) return conflict(local(record));
       const stop = stops.read(record);
       const epoch = (stop?.epoch ?? 0) + 1;
       const token = claimToken(g, record.decision, record.approval_hash, epoch);
@@ -343,9 +431,18 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
         retryAt = now() + 5000;
         return;
       }
-      db.prepare('UPDATE board_dispatch SET lease=? WHERE root=?').run(JSON.stringify({ pending: true }), g.root);
-      const lease = await transport.claim(token, () => current()
-        && ledger.boardRoom(pin.profile.id, now()) && resolvePin(g, catalog()).revision === pin.revision, stop);
+      const pending = () => db.prepare('UPDATE board_dispatch SET lease=? WHERE root=?')
+        .run(JSON.stringify({ pending: true }), g.root);
+      if (!g.planNeeds) pending();
+      const lease = await transport.claim(token, () => {
+        const task = local(record);
+        if (!current() || task.hold_code || task.not_before > now() || task.next_at > now()
+            || !ledger.boardRoom(pin.profile.id, now()) || !pinMatches(pin, task)) return false;
+        // For plans, a failed read must not create an uncertain POST debt.
+        // Persist it in the final synchronous preflight, before sending.
+        if (g.planNeeds) pending();
+        return true;
+      }, stop);
       if (lease === undefined) {
         // A preflight veto says nothing about an earlier, uncertain POST.
         if (!record.lease) db.prepare('UPDATE board_dispatch SET lease=NULL WHERE root=?').run(g.root);
@@ -396,7 +493,11 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
       try {
         const message = await transport.read();
         if (!matchesAssignment(g, message)) return conflict();
-        if (message.task.epoch === generation - 1 && message.task.state === 'ready') return setState('released');
+        if (message.task.epoch === generation - 1 && message.task.state === 'ready') {
+          // A delayed POST could still arrive. No release proof yet.
+          if (g.planNeeds) { unavailable = true; return; }
+          return setState('released');
+        }
         const lease = { epoch: generation, until: Date.parse(message.task.claim?.until) };
         if (!holds(g, message, lease, now())) return conflict();
         saveLease(lease);
@@ -431,16 +532,16 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
             || message.task.blocked?.kind !== stop.kind || message.task.blocked.reason !== stop.reason))
             || (message.task.state === 'claimed' && !holds(g, message, lease, now()))
             || (message.task.state === 'ready' && !stop.unblock_at)) return conflict(task);
-        const pin = verifyBlueprintSnapshot(JSON.parse(record.snapshot));
+        const pin = verifyBlueprintSnapshot(g.planNeeds ? g.pin : JSON.parse(record.snapshot));
         if (task.blueprint_revision !== pin.revision || !isDeepStrictEqual(pin, JSON.parse(task.blueprint_snapshot))
             || !isDeepStrictEqual(pin.profile, JSON.parse(task.profile_snapshot))
-            || resolvePin(g, catalog()).revision !== pin.revision) return conflict(task);
+            || !pinMatches(pin, task)) return conflict(task);
         unavailable = !await stops.reconcile(record, stop, lease, message.task.state);
         return;
       }
       if (message.task.state === 'completed') {
         if (!record.result || record.result !== message.task.result || message.task.claim !== null
-            || signedResult(g, record, task) !== record.result) return conflict(task);
+            || completionResult(g, record, task) !== record.result) return conflict(task);
         if (await transport.confirmed(lease, record.result)) setState('published');
         else unavailable = true;
         return;
@@ -477,7 +578,7 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
       }
       observe(lease);
       if (task.status !== 'done') return;
-      const result = signedResult(g, record, task);
+      const result = completionResult(g, record, task);
       if (record.result && record.result !== result) return conflict(task);
       if (!record.result) db.prepare("UPDATE board_dispatch SET state='publishing',result=? WHERE root=?")
         .run(result, g.root);
@@ -502,7 +603,7 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
       if (record?.state !== 'published' || record.grant_hash !== g.grantHash || !record.result
           || locator !== outcomeLocator(g.url, record.result)) return;
       const task = local(record);
-      if (task?.scope === scope && signedResult(g, record, task) === record.result) return task.id;
+      if (task?.scope === scope && completionResult(g, record, task) === record.result) return task.id;
     },
     // Private detail is a snapshot, not review or reconciliation. Never resolve
     // a pin, probe capacity, refresh a lease or ask the transport for evidence.
@@ -541,6 +642,8 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
         && (!stop || (!!stop.unblock_cursor && observedEpoch === stop.epoch + 1
           && stop.execution_id === task.execution_id && (task.status !== 'queued' || stops.matches(task, stop))))
         && !(joined && !stop && task.status === 'queued' && task.execution_id)
+        && record.grant_hash === g.grantHash && record.task_id === task.id && record.state === 'linked'
+        && (!g.planNeeds || pinMatches(g.pin, task))
         && task.scope === scope && task.owner === g.owner && task.agent === g.agent;
     },
     start() {
