@@ -31,6 +31,7 @@ assert_absent container "$home_name"
 assert_absent container "$desk_name"
 
 read -r owner </proc/sys/kernel/random/uuid
+printf 'Invocation: %s (%s)\n' "$owner" "$prefix"
 net= home= desk=
 owned_id() {
   pod "$1" inspect "$2" 2>/dev/null | jq -r --arg owner "$owner" '
@@ -59,8 +60,13 @@ trap 'exit 143' TERM
 pod network create --driver bridge --internal --disable-dns --label "pilot207.invocation=$owner" "$net_name" >/dev/null
 net_info=$(pod network inspect "$net_name")
 net=$(jq -er --arg owner "$owner" '.[0] | select(.labels["pilot207.invocation"] == $owner) | .id' <<<"$net_info")
-jq -e '.[0] | .driver == "bridge" and .internal == true and .dns_enabled == false' <<<"$net_info" >/dev/null ||
-  fail 'expected a DNS-disabled internal bridge'
+check_bridge() {
+  pod network inspect "$net" | jq -e --arg owner "$owner" --arg home "$home" --arg desk "$desk" '.[0] |
+    .labels["pilot207.invocation"] == $owner and .driver == "bridge" and .internal == true and .dns_enabled == false and
+    ((.containers // {} | keys) == ([$home, $desk] | map(select(length > 0)) | sort))
+  ' >/dev/null || fail 'expected our DNS-disabled internal bridge with only our running peers'
+}
+check_bridge
 # Allocate from Podman's conflict-checked subnet, pin the pilot IPs for same-peer restart.
 subnet=$(jq -er '.[0].subnets | select(length == 1) | .[0].subnet' <<<"$net_info")
 [[ $subnet =~ ^(10\.[0-9]+\.[0-9]+|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]+|192\.168\.[0-9]+)\.0/24$ ]] ||
@@ -76,9 +82,13 @@ create_peer() {
     -e XDG_CACHE_HOME=/state/cache -e XDG_DATA_HOME=/state/data -e XDG_RUNTIME_DIR=/state/runtime \
     -e INFINITARY_DATA=/state/profile --entrypoint /bin/sh "$image" -ec '
       umask 077
-      # Do not start the app until both live namespaces pass the checks below.
+      # A fresh FIFO holds no release across boots, even if the profile persists.
       trap "exit 0" TERM
-      until test -f /state/start; do sleep 0.2; done
+      rm -f /state/home.log /state/model.log /state/desktop.log /dev/shm/pilot-gate
+      mkfifo /dev/shm/pilot-gate
+      ( IFS= read -r release </dev/shm/pilot-gate && test "$release" = start ) &
+      wait "$!"
+      rm /dev/shm/pilot-gate
       mkdir -p /state/runtime /state/profile/auth
       case "$1" in
         home)
@@ -104,15 +114,18 @@ create_peer() {
 home=$(create_peer "$home_name" home 2)
 desk=$(create_peer "$desk_name" desk 3)
 
-for id in "$home" "$desk"; do
-  pod container inspect "$id" | jq -e --arg net "$net_name" --arg netID "$net" '.[0] |
+check_peer() {
+  local id=$1 ip=$ip_prefix.$2
+  pod container inspect "$id" | jq -e --arg net "$net_name" --arg netID "$net" --arg ip "$ip" --arg owner "$owner" '.[0] |
+    .State.Running and .Config.Labels["pilot207.invocation"] == $owner and
     (.Mounts | length == 0) and (.HostConfig.PortBindings | length == 0) and
-    (.NetworkSettings.Networks | keys == [$net] and .[$net].NetworkID == $netID) and
+    (.NetworkSettings.Networks | keys == [$net] and .[$net].NetworkID == $netID and .[$net].IPAddress == $ip) and
     (.HostConfig.Privileged | not) and .Config.User == "1000:1000"' >/dev/null ||
-    fail 'unexpected container isolation settings'
-  pod start "$id" >/dev/null
+    fail 'unexpected container identity or isolation settings'
   pod exec -i "$id" sh -es >/dev/null <<'VERIFY' || fail 'live container isolation check failed'
     test "$(id -u)" = 1000
+    grep -Eq '^CapEff:[[:space:]]+0+$' /proc/1/status
+    grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/1/status
     ! env | grep -Ei '^[^=]*proxy=' || exit 1
     # --dns=none can retain resolv.conf from the build. Use only a dead loopback resolver.
     test "$(awk '$1 == "nameserver" {print $2}' /etc/resolv.conf)" = 127.0.0.1
@@ -122,20 +135,62 @@ for id in "$home" "$desk"; do
     # Reject unexpected runtime mounts too (e.g. mounts.conf secret injection).
     awk '$5 !~ /^(\/|\/(dev|proc|sys)(\/.*)?|\/etc\/(hostname|resolv\.conf)|\/run\/\.containerenv)$/ { exit 1 }' /proc/1/mountinfo
 VERIFY
-done
+}
 
-for id in "$home" "$desk"; do pod exec "$id" touch /state/start; done
-for ((i = 0; i < 60; i++)); do
-  if pod exec "$home" grep -Fq 'Infinitary is running here with no window, started by a command.' /state/home.log 2>/dev/null &&
-     pod exec "$home" grep -Fq 'listening on 127.0.0.1:18707' /state/model.log 2>/dev/null &&
-     pod exec "$desk" grep -Fq '[launch] app ready' /state/desktop.log 2>/dev/null &&
-     pod exec -e DISPLAY=:77 "$desk" xdotool search --onlyvisible --name . >/dev/null 2>&1; then
-    printf 'Ready: windowless home + desktop Xvfb; isolated bridge, no mounts, ports, DNS, proxy or default routes.\n'
-    printf 'home=%s\ndesk=%s\n' "$home" "$desk"
-    printf 'Use those IDs in a second terminal. Press Enter here (or Ctrl-C) to remove both peers and the bridge.\n'
-    read -r _ || true
-    exit 0
-  fi
-  sleep 1
+release_peer() {
+  timeout 5 podman --remote=false exec "$1" sh -ec '
+    until test -p /dev/shm/pilot-gate; do sleep 0.1; done
+    printf "start\n" >/dev/shm/pilot-gate
+  ' || fail 'could not release this boot'
+}
+wait_until() {
+  local i
+  for ((i = 0; i < 60; i++)); do
+    if "$@" >/dev/null 2>&1; then return; fi
+    sleep 1
+  done
+  fail "timed out waiting for $*"
+}
+home_ready() {
+  pod exec "$home" grep -Fq 'Infinitary is running here with no window, started by a command.' /state/home.log &&
+    pod exec "$home" curl -fsS --max-time 2 http://127.0.0.1:18707/v1/models |
+      jq -e 'any(.data[]; .id == "pilot207-deterministic")'
+}
+desktop_ready() {
+  pod exec "$desk" grep -Fq '[launch] app ready' /state/desktop.log &&
+    pod exec -e DISPLAY=:77 "$desk" xdotool search --onlyvisible --class '^infinitary$'
+}
+check_pair() {
+  check_bridge
+  check_peer "$home" 2
+  check_peer "$desk" 3
+}
+
+pod start "$home" "$desk" >/dev/null
+check_pair
+release_peer "$home"
+release_peer "$desk"
+wait_until home_ready
+wait_until desktop_ready
+printf 'Ready: windowless home + desktop Xvfb; isolated bridge, no mounts, ports, DNS, proxy or default routes.\n'
+printf 'home=%s\ndesk=%s\n' "$home" "$desk"
+printf 'Commands: stop (home only), start (checked home boot), Enter (cleanup).\n'
+while IFS= read -r command; do
+  case "$command" in
+    stop)
+      pod stop --time 12 "$home" >/dev/null
+      [[ $(pod inspect --format '{{.State.ExitCode}}' "$home") == 0 ]] || fail 'home did not stop gracefully'
+      printf 'Home stopped.\n'
+      ;;
+    start)
+      [[ $(pod inspect --format '{{.State.Status}}' "$home") == exited ]] || fail 'stop the home before starting it'
+      pod start "$home" >/dev/null
+      check_pair
+      release_peer "$home"
+      wait_until home_ready
+      printf 'Home ready (fresh checked boot).\n'
+      ;;
+    '') break ;;
+    *) printf 'Use stop, start, or Enter.\n' ;;
+  esac
 done
-fail 'timed out waiting for a fresh home startup, fixture and visible desktop window'
