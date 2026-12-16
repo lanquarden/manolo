@@ -1,4 +1,4 @@
-// #102's durable association and trace reader. Only the pilot produces these records. A Task execution,
+// #102's durable association and trace reader. Shared by the pilot and the authorized Web producer. A Task execution,
 // a slot reservation, a delegated work session or a Chat turn alone is never evidence of a published fork.
 import { createHash } from 'node:crypto';
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
@@ -22,7 +22,7 @@ export function tracePage(conversation) {
 // behind when a pointer names a missing association or grant.
 class MissingTraceDocument extends Error {}
 
-async function resolveEntry(harness, origin, entryId, reader) {
+export async function resolveEntry(harness, origin, entryId, reader) {
   try {
     return await harness.commit(async tx =>
       resolveTrace(tx, origin, await tx.entry(BranchTrace, entryId), reader), context);
@@ -33,7 +33,7 @@ async function resolveEntry(harness, origin, entryId, reader) {
 }
 
 const refused = reason => ({ opened: false, reason });
-const digest = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+export const digest = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 
 // A pointer grants nothing. Both the list and the detail check the same association, exact committed publication,
 // Pi fork point and grant inside one transaction. Neither the origin nor the reader comes from a link.
@@ -69,6 +69,9 @@ async function resolveTrace(tx, origin, entry, reader) {
   if (typeof reader !== 'string' || !reader.trim() || access.reader !== reader || access.branchId !== record.branchId ||
       access.revokedAt !== undefined || access.originConversationId !== origin.id ||
       !Number.isSafeInteger(access.revision) || access.revision < 1) return refused('access_denied');
+
+  if (record.label === 'second-opinion' && (origin.quickScope !== reader || record.reader !== reader ||
+      !record.approval || record.approval !== access.approval)) return refused('access_denied');
 
   const submission = Number.isSafeInteger(record.submissionId) && await tx.submission(record.submissionId);
   if (submission?.type !== 'input' || submission.conversationId !== fork.id ||

@@ -11,7 +11,7 @@ is admitted through the real [#99](https://github.com/lanquarden/manolo/issues/9
 worker's slots before the submit and returning it only on Pi's confirmed terminal evidence; and the trace a finished
 branch publishes is opened from the Conversation through the real transcript reader with the process's redactor,
 resolved from the durable association and Pi's own fork record rather than from the pointer. It is **not** the running
-system. Production still has no branch execution to charge. The [Activity reader](../../docs/workspace.md#inspect-quick-branches)
+system. The separate [Web second opinion](../../docs/workspace.md#inspect-quick-branches)
 shares the [trace resolver](../../src/branch-trace.mjs) with the pilot, not its producers.
 
 The pilot reuses existing mechanisms instead of proposing a new execution table:
@@ -245,9 +245,8 @@ worker runtime:
   count is a finding rather than a value the monitor wrote for itself. Only a verified post-notice parent Conversation
   submission receipt stamps delivery, the receipt is idempotent and cannot be overwritten, and it survives a restart.
 
-**Scope, stated plainly.** Nothing in this bullet list exists in the running system. There is no production hang monitor,
-no production escalation ladder, no production hold or Inbox offer for a hung branch, and no production branch dispatch -
-so these checks are evidence about this prototype's own behaviour and about the real `#99` ledger tables it drives, not
+**Scope, stated plainly.** The Web producer has its own tool-free timeout and abort, not this monitor,
+escalation ladder, hold or Inbox offer. These checks are evidence about the prototype and its real ledger, not
 evidence that a shipped ladder was observed refraining from something. The `escalation` block the report entry carries is
 the pilot serializing its own refusal, and the zero rows in `openTaskStore` are what this path wrote, measured in SQLite.
 The point of the slice is that the shape it would need - cancel one, keep the others, report once, count nothing that has
@@ -283,8 +282,8 @@ nothing checks its length beyond the entry itself.
 These are deliberate. The pilot is evidence for the measured halves of the four acceptance criteria it names, and a
 proposal for nothing.
 
-- **Grant creation and revocation are pilot-only.** The workspace reader requires `manolo.branch-trace-access`
-  to name the owner's exact web session scope, not the pilot's placeholder reader. Only tests arrange this binding.
+- **The pilot reader is a placeholder.** The Web producer requires a signed owner decision and binds
+  `manolo.branch-trace-access` to that owner's exact private web scope.
 - **A quick branch is not a Task.** No Task, plan (#95), Inbox decision (#92), Steer, Board projection or shared
   schedule is filed. Cancelling an already-filed obligation is therefore not implemented and remains a separate
   contract from aborting a fork.
@@ -301,27 +300,17 @@ proposal for nothing.
   reads from the exact persisted settled answer entry and validates against the allowlist; there is no review tool,
   plan runner, Board filing or scheduler here. "Qualified work" (board, plan instance, step, originating place) and the
   zero replan budget are pilot definitions, not a production schema.
-- **Acceptance 3's first half is measured, not shipped.** The handoff receipt is the two durable reads a caller can
-  already make (the execution document and the submission); there is no production handoff route, acknowledgement
-  message or freshness event, and the ~2 ms figure is a local SQLite commit, not a relay, transport or workspace round
-  trip.
-- **The reservation ships in the store; no worker calls it yet.** `src/task-store.mjs` now owns branch reservations
-  beside `task_ledger` (unit-tested in `test/branch-reservations.test.mjs`): one durable row per branch execution and
-  exact Pi request identity, counted in the same total and per-profile reads as a Task's slot, bound to the admitted
-  submission, and released only by Pi's confirmed terminal evidence or a definite non-admission. This pilot is its only
-  caller. Production has no branch execution, no fork creation route and no worker dispatch that reserves one, so a production
-  branch is not charged because it does not exist - not because the store cannot. Interactive capacity is still merely
-  ungoverned rather than reserved, and nothing here turns a branch into a Task or adds a second scheduler.
+- **Handoff latency is pilot-only evidence.** The separate Web producer also reserves, binds and settles through
+  `src/task-store.mjs`, but the pilot's ~2 ms measurement is not a relay, transport or workspace round trip.
 - **Interactive capacity is not reserved either.** The main-line turn completing beside a full ledger shows that the
   ledger's bound does not govern interactive work, not that a reservation exists for it.
 - **Acceptance 4 is the trace open.** The separate [workspace test](../../test/execution-detail-unified-browser.test.mjs)
-  exercises #104 navigation from Activity on a seeded private session. There is no production dispatch, Chat
-  publication UI, Board link or branch freshness event.
+  exercises #104 navigation with both seeded sessions and real Web authorization. Neither adds a Board link or
+  branch freshness event.
 - **Timings are process-local.** They are wall-clock observations of faux-model work, not provider or workspace latency,
   and a restart is a close/reopen of SQLite, not a pod restart under a scheduler.
-- **The document key is borrowed.** Production `manolo.task-execution` records are keyed by Task ID. This pilot keys a
-  prototype branch record in the same family by branch ID. That is evidence that the family can carry the association,
-  not a shipped schema decision.
+- **The document family is shared.** Branch records use a branch ID, not a Task ID. The Web producer
+  also uses that distinction and checks the exact fork on every trace read.
 
 ## Files
 

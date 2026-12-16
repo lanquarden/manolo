@@ -84,6 +84,20 @@ const historyRow = (live) => ({
   ...(live !== undefined && { live }),
 });
 
+test('only literal true on a completed reply or history row offers a quick branch; refresh drops it', () => {
+  for (const status of ['done', 'pending', 'failed']) {
+    for (const quickBranch of [true, false, 'true', 1, null, undefined]) {
+      const result = { status, quickBranch };
+      const expected = status === 'done' && quickBranch === true ? true : undefined;
+      const turns = applyReply([pending()], 'turn-one', result);
+      assert.equal(turns[0].quickBranch, expected);
+      assert.equal(mergeHistory([], [{ ...historyRow(), ...result }])[0].quickBranch, expected);
+      assert.equal(mergeHistory(turns, [{ ...historyRow(), status: 'done' }])[0].quickBranch, undefined);
+      assert.equal(applyReply(turns, 'turn-one', { status: 'done' })[0].quickBranch, undefined);
+    }
+  }
+});
+
 test('the gap between a finished round and the next source reads the same from a poll and from history', () => {
   // The round is still projected: its own word, from its own calls.
   const running = pending({ live: { turns: 1, attempt: 0, tools: round } });

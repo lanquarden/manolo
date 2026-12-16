@@ -60,6 +60,7 @@ import { parsePlanDecision } from './plan-offer-view.mjs';
 import { readDispatchGrant, openBoardDispatch } from './board-dispatch.mjs';
 import { createTaskLoop } from './task-loop.mjs';
 import { clearBoardProjection, openBoardProjection, readBoardConfig } from './board-projection.mjs';
+import { quickBranches } from './quick-branch.mjs';
 import { branchActivity } from './branch-trace.mjs';
 import { createOwnerWorkspace, parseTaskListQuery } from './owner-workspace.mjs';
 import { ownerWorkspaceRoute } from './owner-workspace-contract.mjs';
@@ -308,6 +309,10 @@ function loadConfig(env) {
   const codemode = env.MANOLO_CODEMODE ?? '0';
   if (codemode !== '0' && codemode !== '1') throw new ConfigurationError('MANOLO_CODEMODE must be 0 or 1.');
   const owners = loadOwners(env.MANOLO_OWNERS);
+  const quickOwner = env.MANOLO_QUICK_BRANCH_OWNER;
+  if (quickOwner !== undefined && (!owners.has(quickOwner) || !isBrowserOwner(quickOwner) || !env.MANOLO_TASK_SLOTS)) {
+    throw new ConfigurationError('MANOLO_QUICK_BRANCH_OWNER requires a configured browser owner and MANOLO_TASK_SLOTS.');
+  }
   let planGrant;
   try { planGrant = readPrivatePlanGrant(env.MANOLO_PRIVATE_PLAN_GRANT, { owners, agent: agentId }); }
   catch { throw new ConfigurationError('MANOLO_PRIVATE_PLAN_GRANT is invalid.'); }
@@ -371,7 +376,7 @@ function loadConfig(env) {
     workspaceDir: join(dataDir, 'workspace'), bashEnv: loadBashEnv(env.MANOLO_BASH_ENV), timeoutSeconds, browserCdp, publicUrl,
     codemode: codemode === '1', remoteTargets, owners, admission, device, runtimeAgent, inboxDrainMs, taskTickMs,
     runtimeExec: rawExec === 'on', contextPrune, board, boardTickMs, planGrant, planAuthority, dispatchGrant,
-    taskSlots: taskSlots(env), evalEvidencePath,
+    quickOwner, taskSlots: taskSlots(env), evalEvidencePath,
   };
 }
 
@@ -496,11 +501,17 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
   }
 
   return {
+    async branchTurn(scope, key) {
+      const session = await harness.snapshot(Sessions, scope, context);
+      if (session?.isRoom !== false || session.workSessions !== true) return;
+      const turn = await harness.snapshot(Turns, key, context);
+      if (turn?.submissionId && turn.sessionId === scope && turn.conversationId === session.conversationId) return turn;
+    },
     async branches(scope, options) {
       const session = await harness.snapshot(Sessions, scope, context);
       // A grant must name this exact owner+agent web scope, never a browser-supplied identity or the pilot's reader.
       const origin = session?.isRoom === false && session.workSessions === true && session.conversationId
-        ? { id: session.conversationId } : undefined;
+        ? { id: session.conversationId, quickScope: options.quickScope } : undefined;
       return branchActivity(harness, origin, scope, redact, options);
     },
     async settings(sessionId) {
@@ -964,7 +975,7 @@ async function readJsonBody(req, maxBytes = 32 * 1024, parse = parseUtf8Json) {
 }
 
 function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
-  store, ledger, dashboard, globalContext, blueprintBundles, planGrant, policyFor, boardDispatch, admission, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance, feed,
+  store, ledger, dashboard, globalContext, blueprintBundles, planGrant, policyFor, boardDispatch, admission, quick, quickOwner, owners, agentId, device, runtimeAgent, signal, runtimeHost, inboxDrainMs = 1000, execEnabled = false, maintenance, feed,
 }) {
   const expected = digest(token);
   // Inbox questions are pod state, opened on the turn store's own connection: a question is scoped to a turn this pod
@@ -1004,6 +1015,18 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
     return ledger.hasPlanOffer({ scope, originTurnId, offerId }) ? { ...row, planOfferId: offerId } : row;
   }
 
+  // Recompute availability only for the configured owner. A hint is not a placement
+  // check or a grant: the quick-branch route still verifies both on demand.
+  async function turnView(owner, id, row) {
+    const view = withProposal(owner, id, row);
+    if (!quickOwner || owner !== quickOwner || row.status !== 'done') return view;
+    const key = store.key({ owner, agent: agentId, id });
+    if (store.piTurn(storedTurn(owner, id)) !== key) return view;
+    const scope = store.sessionKey({ owner, agent: agentId });
+    const turn = await turns.branchTurn(scope, key).catch(() => undefined);
+    return turn?.workSessions === true && turn.isRoom === false ? { ...view, quickBranch: true } : view;
+  }
+
   // Ledger refusals for private plan offers are fixed, status-only answers: no store message, token or offer detail
   // crosses the route. A malformed policy input is the same 400; anything unexpected stays the worker's generic 500.
   function planOfferFailure(error) {
@@ -1024,7 +1047,9 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
   // authentication and the browser-owner check - and makes one call for the rest: route, method, parsed query, asserted
   // owner. The session key is the store's own derivation, so the scope here is the scope every other owner route uses.
   const ownerWorkspaceApi = createOwnerWorkspace({
-    branches: turns.branches,
+    branches: (scope, options) => turns.branches(scope, {
+      ...options, quickScope: quickOwner && store.sessionKey({ owner: quickOwner, agent: agentId }),
+    }),
     ledger, inbox, agentId, sessionKey: ({ owner, agent }) => store.sessionKey({ owner, agent }), activeOwners: owners,
   });
   // The delegated API refuses a bad filter the way the stores do (`statusCode` + message). That is the caller's answer, not
@@ -1248,6 +1273,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const match = TURN_PATH.exec(path);
       const live = TURN_LIVE_PATH.exec(req.url);
       const turnUsage = TURN_USAGE_PATH.exec(req.url);
+      const quickRoute = quickOwner && /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/quick-branch$/.exec(req.url);
       const boardLink = boardDispatch && /^\/v1\/board-dispatch\/receipts\/([a-f0-9]{64})$/.exec(req.url);
       const boardRoute = boardDispatch && /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/board-dispatch(?:\/([a-z][a-z0-9_-]{0,62})\/([1-9]\d{0,15}))?$/.exec(req.url);
       const planPreview = planGrant && PLAN_PREVIEW_PATH.exec(req.url);
@@ -1289,7 +1315,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const executePath = runtimeSurface && path === '/v1/runtime/execute';
       const ownerRuntimes = runtimeSurface && (path === '/api/runtimes' || path === '/api/runtimes/enroll' ||
         /^\/api\/runtimes\/[0-9a-f-]{36}\/revoke$/.test(path) || /^\/api\/runtimes\/pending\/[0-9a-f-]{36}\/deny$/.test(path));
-      if (!match && !live && !turnUsage && !planRoute && !boardRoute && !boardLink && !chatSettings && !image && !scope && !conversationsPath && !turnEntriesPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
+      if (!match && !live && !turnUsage && !quickRoute && !planRoute && !boardRoute && !boardLink && !chatSettings && !image && !scope && !conversationsPath && !turnEntriesPath && !sessionsPath && !sessionPath && !work && !anyTaskPath &&
           !mcpMatch && !capabilitiesPath && !workspacePath && !dashboardPath && !globalPath && !blueprintPath && !executePath && !ownerRuntimes &&
           !inboxPath && !inboxAsk && !inboxRespond && !countsPath && !ownerWorkspace && !eventsPath) {
         throw new RequestError(404, 'not found');
@@ -1332,6 +1358,29 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         // no legacy shell bytes are reachable from this route.
         const preview = workspacePreview ? workspacePreview.serve() : undefined;
         return reply(res, 200, preview ?? { format: 'bundled' });
+      }
+      if (quickRoute) {
+        const owner = ownerOf(req);
+        if (owner !== quickOwner) throw new RequestError(404, 'not found');
+        if (!['GET', 'POST'].includes(req.method)) throw new RequestError(405, 'method not allowed');
+        const id = quickRoute[1];
+        const key = store.key({ owner, agent: agentId, id });
+        if (store.piTurn(storedTurn(owner, id)) !== key) throw new RequestError(404, 'turn not found');
+        const turn = await turns.branchTurn(store.sessionKey({ owner, agent: agentId }), key);
+        if (!turn) throw new RequestError(404, 'turn not found');
+        let decision;
+        if (req.method === 'POST') {
+          decision = await readJsonBody(req, 512);
+          if (!['authorize', 'revoke'].includes(decision?.action) || Object.keys(decision).length !== 2 ||
+              typeof decision.digest !== 'string') throw new RequestError(400, 'invalid decision');
+          try {
+            admission.verifyApproval({ token: req.headers[APPROVAL_HEADER], owner, agent: agentId,
+              action: 'branch.' + decision.action, digest: decision.digest, skewMs: 0 });
+          } catch { throw new RequestError(403, 'approval refused'); }
+        }
+        const result = await quick.serve(key, turn, decision);
+        if (!result) throw new RequestError(404, 'not found');
+        return reply(res, 200, result);
       }
       if (boardLink) {
         if (req.method !== 'GET') throw new RequestError(405, 'method not allowed');
@@ -1884,7 +1933,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             listed.push(outcome === 'recorded'
               ? store.entry({ owner, agent: agentId, id: row.id }) ?? row : row);
           }
-          reply(res, 200, { turns: listed.map(row => withProposal(owner, row.id, row)) });
+          reply(res, 200, { turns: await Promise.all(listed.map(row => turnView(owner, row.id, row))) });
           return;
         }
         if (sessionsPath || sessionPath) {
@@ -2034,7 +2083,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         const evidence = wantsEvidence
           ? await turns.promptEvidence(store.piTurn(row), { terminal: result.status !== 'pending' }) : undefined;
         return reply(res, 200, {
-          ...withProposal(owner, match[1], view),
+          ...await turnView(owner, match[1], view),
           ...(result.status === 'pending' && result.live !== undefined && { live: result.live }),
           ...(evidence !== undefined && { evidence }),
         });
@@ -2432,6 +2481,10 @@ async function main() {
     scope: cfg.dispatchGrant && turnStore.sessionKey({ owner: cfg.dispatchGrant.owner, agent: cfg.agentId }),
     paused: () => maintenance?.paused,
   });
+  const quick = quickBranches({
+    harness, ledger, model, thinkingLevel, redact,
+    scope: cfg.quickOwner && turnStore.sessionKey({ owner: cfg.quickOwner, agent: cfg.agentId }),
+  });
   const server = httpWorker(
     turns,
     workSessions, tasks, cfg.token, mcp,
@@ -2449,7 +2502,7 @@ async function main() {
         workSessionRules: WORK_PARENT_RULES, redact: capabilityRedact });
     },
     {
-      store: turnStore, ledger, dashboard, globalContext, blueprintBundles, planGrant: cfg.planGrant, policyFor, boardDispatch, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
+      store: turnStore, ledger, dashboard, globalContext, blueprintBundles, quick, quickOwner: cfg.quickOwner, planGrant: cfg.planGrant, policyFor, boardDispatch, admission: cfg.admission, owners: cfg.owners, agentId: cfg.agentId,
       device: cfg.device, runtimeAgent: cfg.runtimeAgent, signal: runtimeStop.signal, runtimeHost,
       inboxDrainMs: cfg.inboxDrainMs, execEnabled: cfg.runtimeExec, maintenance, feed,
     },
@@ -2516,6 +2569,17 @@ async function main() {
   let startup;
   const startWork = () => {
     harness.resume();
+    // Recover outstanding reservations even if the owner opt-in has since been removed.
+    const checkBranches = async () => {
+      if (runtimeStop.signal.aborted) return;
+      if (!maintenance?.paused) {
+        if (maintenance) maintenance.writes++;
+        try { await quick.sweep(); } catch { console.error('Branch check deferred.'); }
+        finally { if (maintenance) maintenance.writes--; }
+      }
+      if (!runtimeStop.signal.aborted) setTimeout(checkBranches, 2000).unref();
+    };
+    void checkBranches();
     // An answer whose continuation was committed but not admitted is owed a turn before this worker serves anything new:
     // the drain runs once here and then on its own tick.
     server.startInbox();

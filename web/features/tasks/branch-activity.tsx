@@ -100,14 +100,21 @@ export function BranchActivity({ onBack }: { onBack: () => void }) {
   );
 }
 
-function BranchPage({ before, target, status, since, open, page }: {
+export function BranchDetail({ target }: { target: Target }) {
+  return <BranchPage target={target} />;
+}
+
+type ListControls = {
   before?: number;
-  target?: Target;
   status: string;
   since: string;
   open: (target: Target) => void;
   page: (before?: number) => void;
-}) {
+};
+
+function BranchPage(props: { target?: Target } & (ListControls | { target: Target })) {
+  const { target } = props;
+  const before = "before" in props ? props.before : undefined;
   const [result, setResult] = useState<Result>();
   useEffect(() => {
     const controller = new AbortController();
@@ -139,6 +146,8 @@ function BranchPage({ before, target, status, since, open, page }: {
       </article>
     );
   }
+  if (!("open" in props)) return null;
+  const { status, since, open, page } = props;
   const matches = result.branches.filter((branch) => (!status || branch.status === status) &&
     (!since || (branch.publishedAt && Date.parse(branch.publishedAt) >= Date.parse(`${since}T00:00`))));
   return (

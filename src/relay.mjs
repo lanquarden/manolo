@@ -557,11 +557,12 @@ function relayLive(value) {
 }
 
 
-// A failed (unanswered) submission cannot pass the review route's placement check.
-function planLink(turn, agent) {
-  return turn.status === 'done' && workSessionsEnabled(agent)
-    && typeof turn.planOfferId === 'string' && /^[a-f0-9]{64}$/.test(turn.planOfferId)
-    ? { planOfferId: turn.planOfferId } : {};
+function turnActions(turn, agent) {
+  if (turn.status !== 'done' || !workSessionsEnabled(agent)) return {};
+  return {
+    ...(typeof turn.planOfferId === 'string' && /^[a-f0-9]{64}$/.test(turn.planOfferId) && { planOfferId: turn.planOfferId }),
+    ...(turn.quickBranch === true && { quickBranch: true }),
+  };
 }
 
 // The browser's history, from the worker's own projection of the owner's turns. Same rows, same field names, same order;
@@ -579,7 +580,7 @@ function relayHistory(payload, agent) {
     // shows the totals without a per-turn ledger read; a row that reports none carries no `usage` at all.
     const usage = relayTurnTokens(row.usage);
     return [{
-      ...planLink(row, agent),
+      ...turnActions(row, agent),
       id: row.id, text: row.text.slice(0, MAX_TURN_INPUT), createdAt: row.createdAt.slice(0, 40), status: row.status,
       ...(images.length > 0 && { images }),
       ...(row.status === 'pending' && { activity: row.activity === 'running' ? 'running' : 'queued' }),
@@ -1220,11 +1221,11 @@ async function worker(agent, id, input, owner, clientId = id, inspect = false) {
   // build cannot validate is dropped rather than failing the whole turn: the execution is the answer, the evidence is
   // additive detail about it.
   const evidence = inspect ? boundedPromptEvidence(turn.evidence) : undefined;
-  const detail = { ...planLink(turn, agent), ...(evidence !== undefined && { evidence }) };
+  const detail = { ...(evidence !== undefined && { evidence }) };
   if (turn.status === 'done' && typeof turn.text === 'string') {
     const tools = relayTools(turn.tools, 'result');
     const usage = relayTurnTokens(turn.usage);
-    return { status: 'done', text: turn.text.slice(0, 16000), ...(tools.length > 0 && { tools }), ...(usage && { usage }), ...detail };
+    return { ...turnActions(turn, agent), status: 'done', text: turn.text.slice(0, 16000), ...(tools.length > 0 && { tools }), ...(usage && { usage }), ...detail };
   }
   if (turn.status === 'pending') {
     const live = relayLive(turn.live);
@@ -2066,6 +2067,29 @@ async function web(req, res, path, search = '') {
     const offerPath = `/v1/turns/${clientId}/plan-offers/${offerId}`;
     return respond(res, 200, decision ? await decidePlanOffer(req, owner, offerPath, offerId)
       : await reviewPlanOffer(owner, offerPath, offerId));
+  }
+  const quick = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})\/quick-branch$/.exec(path);
+  if (quick) {
+    if (!workSessionsEnabled(owner.agent)) throw fail(404);
+    if (!['GET', 'POST'].includes(req.method)) throw fail(405);
+    if (req.url !== path || (req.method === 'GET' && hasBody(req))) throw fail(400);
+    const target = '/v1/turns/' + quick[1] + '/quick-branch';
+    const read = async options => {
+      const result = await workerApi(owner.agent, target, { owner: owner.name, maxBytes: 4096, timeout: 8000, ...options });
+      const current = ownerAuth(req);
+      if (current?.name !== owner.name || current.via !== owner.via) throw fail(401);
+      return result;
+    };
+    if (req.method === 'GET') return respond(res, 200, await read());
+    if (req.headers['x-manolo-request'] !== '1') throw fail(403);
+    const body = await readJson(req, 512);
+    if (!ownFields(body, 'action', 'digest') || !['authorize', 'revoke'].includes(body.action) ||
+        typeof body.digest !== 'string' || !/^[a-f0-9]{64}$/.test(body.digest)) throw fail(400);
+    const view = await read();
+    const digest = body.action === 'revoke' ? view.executionId : view.digest;
+    if (digest !== body.digest) throw fail(409);
+    const approval = admission.mintApproval({ owner: owner.name, agent: owner.agent, action: 'branch.' + body.action, digest });
+    return respond(res, 200, await read({ method: 'POST', body, approval }));
   }
   const turnUsage = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})\/usage$/.exec(path);
   if (req.method === 'GET' && turnUsage) return respond(res, 200, await workerApi(owner.agent, `/v1/turns/${turnUsage[1]}/usage`, {

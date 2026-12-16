@@ -108,6 +108,7 @@ export type TurnReply = {
   status?: "pending" | "done" | "failed";
   text?: string;
   planOfferId?: string;
+  quickBranch?: true;
   usage?: TurnTokens;
   activity?: "queued" | "running";
   live?: Live;
@@ -129,6 +130,7 @@ export type HistoryTurn = {
   activity?: "queued" | "running";
   reply?: string;
   planOfferId?: string;
+  quickBranch?: true;
   tools?: Tool[];
   live?: Live;
   images?: PromptImageRef[];

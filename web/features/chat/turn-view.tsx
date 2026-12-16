@@ -22,6 +22,7 @@ import { foldActivity, type ActivityRow } from "@/features/activity/model";
 import type { PromptImage } from "@/features/chat/attachments";
 import { MarkdownText } from "@/features/chat/markdown-text";
 import { evidenceOffered, planReviewHref, type Turn } from "@/features/chat/turn";
+import { QuickBranch } from "@/features/chat/quick-branch";
 import { TurnEvidence } from "@/features/chat/turn-evidence";
 
 export type TurnViewProps = {
@@ -58,6 +59,7 @@ export function TurnView({ turn, visible, busy, onCheck }: TurnViewProps) {
             </a>
           ) : null}
           {evidenceOffered(turn) ? <TurnEvidence turnId={turn.id} visible={visible} /> : null}
+          {visible && turn.quickBranch === true && turn.status === "done" && evidenceOffered(turn) ? <QuickBranch key={turn.id} turnId={turn.id} /> : null}
           {turn.status === "pending" && !busy ? (
             <Button onClick={() => onCheck(turn.id)} size="sm" type="button" variant="outline">
               Check status

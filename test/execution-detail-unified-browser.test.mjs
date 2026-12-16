@@ -127,7 +127,7 @@ function startWorker(t, dir, { blueprintsDir, owners = [OWNER, OTHER], port = 0,
   };
 }
 
-async function startRelay(t, { dataDir, workerUrl, owners = [OWNER] }) {
+async function startRelay(t, { dataDir, workerUrl, owners = [OWNER], workSessions = true }) {
   const config = join(dataDir, 'relay.json');
   const passwordEnvFor = (name) => `${name.toUpperCase()}_PASSWORD`;
   const ownersConfig = Object.fromEntries(owners.map((name) => [name, { agent: AGENT, passwordEnv: passwordEnvFor(name) }]));
@@ -149,7 +149,7 @@ async function startRelay(t, { dataDir, workerUrl, owners = [OWNER] }) {
       MANOLO_DEMO: '1',
       MANOLO_COOKIE_SECURE: '0',
       MANOLO_NEXT_WORKSPACE_DIR: builtDir,
-      MANOLO_WORK_SESSION_AGENT: AGENT,
+      MANOLO_WORK_SESSION_AGENT: workSessions ? AGENT : '',
       PRIMARY_TOKEN: TOKEN,
       ...passwordEnvs,
       PORT: '0',
@@ -343,6 +343,119 @@ test('Activity opens a granted #102 fork without a Task and drops it on revocati
   await click('Refresh');
   await wait(`${content}.includes('access was withdrawn')`, 'revoked trace was not cleared');
   assert.doesNotMatch(await run(content), /Private fork answer|First result/);
+  assert.deepEqual(security, []);
+});
+
+test('owner authorizes one real quick branch in Chat and revokes its Activity execution', { skip, timeout: 90_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'quick-web-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const extraEnv = { MANOLO_QUICK_BRANCH_OWNER: OWNER, MANOLO_TASK_SLOTS: '1' };
+  let worker = startWorker(t, root, { extraEnv });
+  const { url, port } = await worker.waitListening();
+  const dataDir = join(root, 'relay');
+  await mkdir(dataDir);
+  const relay = await startRelay(t, { dataDir, workerUrl: url });
+  const otherDir = join(root, 'other');
+  await mkdir(otherDir);
+  const other = await startRelay(t, { dataDir: otherDir, workerUrl: url, owners: [OTHER] });
+  const headers = { ...basicFor(OWNER), 'x-manolo-request': '1', 'content-type': 'application/json' };
+  const path = relay.base + '/api/turns/quick/quick-branch';
+  const fetchView = async () => (await fetch(path, { headers })).json();
+  const submit = await fetch(relay.base + '/api/turns', {
+    headers, method: 'POST', body: JSON.stringify({ id: 'quick', text: 'Consider my request' }),
+  });
+  assert.equal(submit.status, 200);
+  const preview = await until(async () => {
+    const view = await fetchView();
+    return view.state === 'ready' && view;
+  }, 'branch preview');
+  const checkHint = async (enabled, base = relay.base, owner = OWNER) => {
+    const read = async suffix => (await fetch(base + '/api/turns' + suffix, { headers: basicFor(owner) })).json();
+    for (const turn of [await read('/quick'), (await read('')).turns.find(row => row.id === 'quick')]) {
+      assert.equal(turn.status, 'done');
+      assert.equal(Object.hasOwn(turn, 'quickBranch'), enabled);
+      if (enabled) assert.equal(turn.quickBranch, true);
+    }
+  };
+  await checkHint(true);
+  const noWorkDir = join(root, 'no-work');
+  await mkdir(noWorkDir);
+  const noWork = await startRelay(t, { dataDir: noWorkDir, workerUrl: url, workSessions: false });
+  await checkHint(false, noWork.base);
+  const otherHeaders = { ...headers, ...basicFor(OTHER) };
+  assert.equal((await fetch(other.base + '/api/turns', {
+    headers: otherHeaders, method: 'POST', body: JSON.stringify({ id: 'quick', text: 'Another owner' }),
+  })).status, 200);
+  await until(async () => (await (await fetch(other.base + '/api/turns/quick', { headers: otherHeaders })).json()).status === 'done',
+    'other owner completed turn');
+  await checkHint(false, other.base, OTHER);
+  const body = JSON.stringify({ action: 'authorize', digest: preview.digest });
+  assert.equal((await fetch(path.replace(relay.base, other.base), { headers: basicFor(OTHER) })).status, 404);
+  assert.equal((await fetch(path, { headers: basicFor(OWNER), method: 'POST', body })).status, 403);
+  assert.equal((await fetch(path, { headers, method: 'POST', body: body.replace(preview.digest, 'a'.repeat(64)) })).status, 409);
+  const activity = relay.base + '/api/agent-workspace/v2/branches';
+  const list = async () => (await (await fetch(activity, { headers })).json()).branches;
+  assert.deepEqual(await list(), []);
+  const { command, run, security } = await workspaceChromium(t);
+  const wait = await createPageWait(run);
+  await command('Network.setExtraHTTPHeaders', { headers: basicFor(OWNER) });
+  const click = async label => {
+    const element = `[...document.querySelectorAll('summary,button')].find(e => e.innerText.trim().startsWith('${label}'))`;
+    await wait(`Boolean(${element})`, 'missing ' + label);
+    await run(`${element}.click()`);
+  };
+  await command('Emulation.setDeviceMetricsOverride', DESKTOP);
+  await command('Page.navigate', { url: relay.base + '/' });
+  await click('Quick branch');
+  await click('Authorize and run');
+  const published = await until(async () => {
+    const result = await fetchView();
+    assert.ok(['ready', 'running', 'published'].includes(result.state), JSON.stringify(result) + worker.logs());
+    return result.state === 'published' && result;
+  }, 'branch publication');
+  const [row] = await list();
+  assert.equal(published.executionId, row.executionId);
+  assert.equal(published.entryId, row.entryId);
+  assert.equal(published.summary, row.summary);
+  await click('Refresh branch');
+  await click('Open branch execution');
+  const execution = `document.body.innerText.includes('${row.executionId}')`;
+  await wait(execution, 'Chat trace');
+  await worker.stop();
+  worker = startWorker(t, root, { port });
+  await worker.waitListening();
+  assert.equal((await fetch(path, { headers })).status, 404, 'off by default');
+  await checkHint(false);
+  const disclosure = `[...document.querySelectorAll('summary')].some(e => e.textContent.trim() === 'Quick branch')`;
+  await click('Refresh history');
+  await wait(`!(${disclosure}) && !!document.querySelector('[data-turn-evidence="quick"]')`, 'history removes branch action');
+  await run('window.beforeReload = true');
+  await command('Page.reload');
+  await wait(`!window.beforeReload && document.body?.innerText.includes('Consider my request') &&
+    !!document.querySelector('[data-turn-evidence="quick"]')`, 'reloaded completed Chat turn');
+  assert.equal(await run(disclosure), false);
+  assert.deepEqual(await run(`performance.getEntriesByType('resource').filter(e => e.name.endsWith('/quick-branch'))`), []);
+  assert.equal((await fetch(activity + '/' + row.entryId, { headers })).status, 404);
+  assert.deepEqual(await list(), []);
+  await worker.stop();
+  worker = startWorker(t, root, { port, extraEnv });
+  await worker.waitListening();
+  await command('Emulation.setDeviceMetricsOverride', MOBILE);
+  await command('Page.navigate', { url: relay.base + '/?section=activity' });
+  await click('Quick branches');
+  await wait("!!document.querySelector('#activity-panel li button')", 'published Activity');
+  await run("document.querySelector('#activity-panel li button').click()");
+  await wait(execution, 'same Activity trace after restart');
+  await command('Page.navigate', { url: relay.base + '/' });
+  await click('Quick branch');
+  await click('Open branch execution');
+  await wait(execution, 'mobile Chat trace');
+  await click('Revoke trace');
+  await wait(`!${execution} && document.body.innerText.includes('access withdrawn')`, 'revocation');
+  assert.deepEqual(await list(), []);
+  assert.equal((await fetch(activity + '/' + row.entryId, { headers })).status, 404);
+  assert.equal((await fetch(path, { headers, method: 'POST', body })).status, 409);
+  assert.deepEqual(await fetchView(), { state: 'unavailable' });
   assert.deepEqual(security, []);
 });
 

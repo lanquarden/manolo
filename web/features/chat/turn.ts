@@ -22,6 +22,7 @@ export type Turn = {
   // ask the relay for the turn's evidence.
   relayConfirmed?: true;
   planOfferId?: string;
+  quickBranch?: true;
   activity?: "queued" | "running";
   reply?: string;
   tools?: Tool[];
@@ -54,6 +55,7 @@ export function fromHistory(row: HistoryTurn): Turn {
     createdAt: row.createdAt,
     status: row.status,
     ...(row.status === "done" && row.planOfferId !== undefined && { planOfferId: row.planOfferId }),
+    ...(row.status === "done" && row.quickBranch === true && { quickBranch: true as const }),
     relayConfirmed: true,
     ...(row.activity !== undefined && { activity: row.activity }),
     ...(typeof row.reply === "string" && { reply: row.reply }),
@@ -108,6 +110,7 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
       relayConfirmed: true,
       reply: result.text ?? "",
       planOfferId: result.planOfferId,
+      quickBranch: result.quickBranch === true ? true : undefined,
       tools: result.tools,
       // The worker's own settled aggregate for this turn. An answer that carries none leaves whatever the screen already
       // holds rather than replacing a reported total with a guess.
