@@ -103,14 +103,14 @@ function handler({ fetch, port }) {
  * Starts the pilot board on an ephemeral loopback port over `dir`, which must be an isolated
  * temporary directory: `local()` keeps one SQLite file (`local.db`) and its attachments there.
  */
-export async function startBoard({ dir, tokens }) {
+export async function startBoard({ dir, tokens, wrapFetch = fetch => fetch }) {
   if (!dir) throw new Error('startBoard needs an isolated temporary directory')
   if (!tokens || Object.keys(tokens).length === 0) throw new Error('startBoard needs at least one principal token')
   const port = await reservePort()
   const url = `http://127.0.0.1:${port}${BASE_PATH}`
   const backend = local({ dir })
   const team = board({ backend, url, basePath: BASE_PATH, authenticate: verifier(tokens) })
-  const server = createServer(handler({ fetch: team.fetch, port }))
+  const server = createServer(handler({ fetch: wrapFetch(team.fetch), port }))
   let closed = false
   await new Promise((resolve, reject) => {
     server.once('error', reject)
