@@ -63,13 +63,16 @@ as the captain; this pilot does not establish a narrower authority.
    ```
 
    Use the `version` and action ID from `card`, not its title or button label.
-   If the card has questions, `answer` accepts trailing `name=value` arguments,
-   including repeated names for checkboxes, as AXI does. Try a bogus version
-   first: it must refuse without pressing. For a fresh pilot card you can also
-   add `--drop-ack` after the arguments. Inspect `card-status` and the native
-   client; a past-card ending is native outcome evidence, not proof this attempt
-   caused it. An open or unknown card has no past-card ending. Do not retry an
-   ambiguous answer; the adapter fences further attempts on this card ID.
+   Omit `name=value` on a questionless card. For a form, use the displayed
+   question names (repeat names for checkboxes); AXI also accepts
+   `anything_else=<words>`. Try an unknown question or bogus version first:
+   neither should press the button or spend the card's one attempt.
+   On a fresh pilot card you can add `--drop-ack`. In `card-status`, `attempt`
+   reports the journaled version and ACK. Separately, `cardIdObservation`
+   reports the ending currently visible under that reusable ID, or `null` for
+   no past-card result. AXI publishes no version on the past-card read, so
+   `lifecycleCorrelation` is always `unverified`, even if the ending chose the
+   attempted button. Do not use it to settle the attempt or retry the press.
 
 ## What the boundary proves and does not prove
 
@@ -80,8 +83,10 @@ as the captain; this pilot does not establish a narrower authority.
 - `inf:converse` has no caller idempotency key and its ACK is just `{ok:true}`.
   The journal records send intent before calling AXI and never drains or retries.
   A fresh status call searches the newest 30 native rounds for the exact tagged
-  text and the `command` origin. Multiple matches are ambiguous; no match is
-  **not** evidence of non-delivery. Reconnect is a new local AXI process and
+  text and the `command` origin. Malformed round IDs, timestamps or reply
+  evidence make the read fail closed, including for native continuation.
+  Multiple matches are ambiguous; no match is **not** evidence of non-delivery.
+  Reconnect is a new local AXI process and
   bounded refetch, not an event cursor or event-to-turn deduplication. Retain the
   journal on restart; resetting it or issuing a new ID defeats the fence.
 - Card preflight rejects closed, revised or unknown offers/buttons. The same

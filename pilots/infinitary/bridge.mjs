@@ -18,6 +18,20 @@ function check(ok, message) {
   if (!ok) throw new Error(message);
 }
 
+// Validate the projection used as evidence, not unused fields on card rounds.
+function validRound(round) {
+  if (typeof round?.id !== 'string' || !round.id || !Number.isFinite(round.at)) return false;
+  if (round.kind !== 'message') return ['choice', 'reply'].includes(round.kind);
+  const { you, reply, through, spoken, takenBack } = round;
+  return typeof you === 'string' && (through === undefined || through === 'command') &&
+    (spoken === undefined || spoken === true) && (takenBack === undefined || takenBack === true) &&
+    (reply === null || (typeof reply?.text === 'string' &&
+      (reply.words === undefined || typeof reply.words === 'string') &&
+      (reply.problem === undefined || typeof reply.problem === 'boolean') &&
+      (reply.eligibility === undefined || ['queued', 'completed'].includes(reply.eligibility)) &&
+      (reply.withdrawn === undefined || reply.withdrawn === true)));
+}
+
 // A write-once send fence, not a workflow ledger or retry queue. Never replace a
 // file, even one left incomplete by a crash. Persist the name before effects.
 async function record(path, value) {
@@ -142,8 +156,9 @@ export async function connectBridge({ data, state, binary, call = axicall }) {
       const page = await api('inf:conversation:thread', { limit: LIMIT });
       check(Array.isArray(page?.rounds) && page.rounds.length <= LIMIT && typeof page.more === 'boolean',
         'Unexpected conversation page.');
+      check(page.rounds.every(validRound), 'Malformed conversation evidence; cannot correlate this page.');
       const nativeMarker = `[native207:${token}]`;
-      const messages = page.rounds.filter((r) => r.kind === 'message' && typeof r.you === 'string');
+      const messages = page.rounds.filter((r) => r.kind === 'message');
       const sent = messages.filter((r) => r.you.endsWith(`[bridge207:${token}]`));
       const result = {
         id, ackRecorded: (await stored(ackFile('message', id)))?.acknowledged === true,
@@ -178,6 +193,15 @@ export async function connectBridge({ data, state, binary, call = axicall }) {
       const shown = await card(id);
       check(!shown.closed && shown.version === version, 'Card closed or changed; no button sent. Re-read the card.');
       check(shown.actions.some((choice) => choice.id === action), 'Button is not on the displayed card.');
+      if (answers.length) {
+        check(Array.isArray(shown.questions), 'Unexpected card questions.');
+        for (const pair of answers) {
+          const name = pair.slice(0, pair.indexOf('='));
+          // AXI accepts this reserved free-text field even without a displayed question.
+          check(name === 'anything_else' || shown.questions.some((question) => question?.name === name),
+            `Card ${id} asks no question ${name}.`);
+        }
+      }
       return once('card', id, { version, action }, async () => {
         const ack = await invoke('card', 'act', id, action, '--version', version,
           ...answers.flatMap((answer) => ['--answer', answer]));
@@ -190,10 +214,15 @@ export async function connectBridge({ data, state, binary, call = axicall }) {
       const saved = await intent('card', id);
       check(saved, 'No card answer intent.');
       const past = await api('inf:cards:past', id);
-      return { id, version: saved.version, action: saved.action,
-        ackRecorded: (await stored(ackFile('card', id)))?.acknowledged === true,
-        // A closing choice is evidence of the outcome, not proof this attempt made it.
-        ending: past?.ending ?? null };
+      check(past === null || (past?.id === id && typeof past.ending?.how === 'string' &&
+        Number.isFinite(past.ending.at)), 'Unexpected past card response.');
+      return {
+        id,
+        attempt: { version: saved.version, action: saved.action,
+          ackRecorded: (await stored(ackFile('card', id)))?.acknowledged === true },
+        // This read is by reusable card ID and publishes no offer/lifecycle version.
+        cardIdObservation: { lifecycleCorrelation: 'unverified', ending: past?.ending ?? null },
+      };
     },
   };
 }

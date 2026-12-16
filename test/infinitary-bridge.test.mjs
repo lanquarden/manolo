@@ -8,6 +8,13 @@ import { connectBridge } from '../pilots/infinitary/bridge.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const version = 'offer-a/lifecycle-a';
 
+function pastCard(actionId, at) {
+  const label = actionId === 'blue' ? 'Blue' : 'Green';
+  return { id: 'card-1', title: 'Choose a toy color', body: 'Choose a color', author: 'firstmate',
+    meta: '', actions: [{ id: actionId, label }], answers: [], messages: [],
+    ending: { how: 'chose', by: 'captain', actionId, label, at } };
+}
+
 // Model the published AXI JSON boundary, not the Infinitary runtime. Tests use
 // the real adapter and disk journal, and deliberately discard/reopen adapters.
 async function fixture(t) {
@@ -25,7 +32,8 @@ async function fixture(t) {
     shown: { id: 'card-1', title: 'Choose a toy color', body: 'Choose a color',
       actions: [{ id: 'blue', label: 'Blue' }], questions: [], version },
     message(you, extra = {}) {
-      rounds.unshift({ id: `ask-${++sequence}`, kind: 'message', you, reply: null, ...extra });
+      sequence++;
+      rounds.unshift({ id: `ask-${sequence}`, at: 1000 + sequence, kind: 'message', you, reply: null, ...extra });
       return rounds[0];
     },
     async connect() {
@@ -64,9 +72,9 @@ async function fixture(t) {
       return home.shown;
     }
     if (verb === 'card' && noun === 'act') {
-      assert.deepEqual(args.slice(0, 4), ['card-1', 'blue', '--version', version]);
+      assert.deepEqual(args, ['card-1', 'blue', '--version', version]);
       home.acts++;
-      home.past = { ending: { how: 'chose', by: 'captain', actionId: 'blue', at: 1000 } };
+      home.past = pastCard('blue', 1000);
       home.shown = { ...home.shown, version: undefined, closed: 'chose' };
       return { card: 'card-1', pressed: 'Blue' };
     }
@@ -135,7 +143,29 @@ test('records transport ACK separately from a queued receipt, a problem, or a wi
   assert.equal((await bridge.status('trial-3')).status, 'withdrawn');
 });
 
-test('only the displayed card version and offered button may be sent; an uncertain answer is not replayed', async (t) => {
+test('malformed AXI evidence cannot correlate either the command reply or native continuation', async (t) => {
+  const home = await fixture(t);
+  const bridge = await home.connect();
+  await bridge.send('trial-malformed', 'Hello');
+  const command = home.rounds[0];
+  command.reply = { text: 'Command reply' };
+  const { nativeMarker } = await bridge.status('trial-malformed');
+  const native = home.message(`Continue ${nativeMarker}`, { reply: { text: 'Native reply' } });
+  assert.equal((await bridge.status('trial-malformed')).continuation.status, 'observed');
+  for (const round of [command, native]) {
+    for (const [field, invalid] of [['id', undefined], ['at', undefined], ['at', '1000'],
+      ['reply', undefined], ['reply', {}], ['reply', { text: 10 }]]) {
+      const valid = round[field];
+      round[field] = invalid;
+      await assert.rejects(bridge.status('trial-malformed'), /Malformed conversation evidence/, `${round.id}: ${field}`);
+      round[field] = valid;
+    }
+  }
+  assert.equal((await bridge.status('trial-malformed')).round.reply.text, 'Command reply');
+  assert.equal(home.sends, 1);
+});
+
+test('only the displayed card version, offered button and known questions may be sent', async (t) => {
   const home = await fixture(t);
   const bridge = await home.connect();
   const card = await bridge.card('card-1');
@@ -143,15 +173,32 @@ test('only the displayed card version and offered button may be sent; an uncerta
   await assert.rejects(bridge.answer(card.id, card.version, 'blue'), /closed or changed/);
   home.shown = card;
   await assert.rejects(bridge.answer(card.id, card.version, 'green'), /not on the displayed card/);
+  await assert.rejects(bridge.answer(card.id, card.version, 'blue', ['toy=sample']), /asks no question toy/);
+  assert.equal(home.calls.some(([verb, noun]) => verb === 'card' && noun === 'act'), false);
   assert.equal(home.acts, 0);
-  const pressed = await bridge.answer(card.id, card.version, 'blue', ['toy=sample'], { dropAck: true });
+  // An invalid answer creates no intent. The actual questionless card can still be pressed.
+  const pressed = await bridge.answer(card.id, card.version, 'blue', [], { dropAck: true });
   assert.equal(pressed.status, 'uncertain');
-  assert.deepEqual(home.calls.at(-1).slice(-3), ['--answer', 'toy=sample', '--json']);
+  assert.equal(home.acts, 1);
+});
+
+test('a reused card ID cannot reconcile a lost ACK, even when the new lifecycle chose the same action', async (t) => {
+  const home = await fixture(t);
+  const bridge = await home.connect();
+  assert.equal((await bridge.answer('card-1', version, 'blue', [], { dropAck: true })).status, 'uncertain');
   const reconnected = await home.connect();
-  const status = await reconnected.cardStatus(card.id);
-  assert.equal(status.ending.actionId, 'blue');
-  assert.equal(status.ackRecorded, false);
-  assert.equal((await reconnected.answer(card.id, card.version, 'blue')).status, 'already-attempted');
+  for (const nextAction of ['green', 'blue']) {
+    // The card reopened and closed again. AXI's past-card response supplies no version.
+    home.past = pastCard(nextAction, 2000);
+    assert.deepEqual(await reconnected.cardStatus('card-1'), {
+      id: 'card-1', attempt: { version, action: 'blue', ackRecorded: false },
+      cardIdObservation: { lifecycleCorrelation: 'unverified', ending: home.past.ending },
+    });
+  }
+  home.past = null;
+  assert.deepEqual((await reconnected.cardStatus('card-1')).cardIdObservation,
+    { lifecycleCorrelation: 'unverified', ending: null });
+  assert.equal((await reconnected.answer('card-1', version, 'blue')).status, 'already-attempted');
   assert.equal(home.acts, 1);
 });
 
