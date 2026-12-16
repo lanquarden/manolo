@@ -345,14 +345,16 @@ inventory for the corresponding checklist rows above. It is not a worker startup
    stdout. Keep even counts private; record build, coverage and snapshot time separately. Do not attach the
    database or private paths to an issue.
 3. Exit **2** (`unavailable`, including an empty ledger), missing output or any unexpected failure means no usable
-   evidence. Obtain a fresh supported export; never repair or upgrade rows to get a reading. Exit **1** (`blocked`)
+   evidence. This includes a resume missing its Inbox anchor or an unresolved receipt reference.
+   Obtain a fresh supported export; never repair or upgrade rows to get a reading. Exit **1** (`blocked`)
    means obligations or uncertainty remain. Exit **0** (`none-observed`) means only that the measured conditions
    were absent in that file. **No result authorizes deletion.**
 
 Counts overlap; do not sum them. Active means queued, running or waiting, regardless of lease or retry time.
 
 - `activeOrchestrators` reads the pinned flag, not a catalog name. `activeUnpinned` includes bare Tasks
-  (`legacyNameHints` is the subset named `orchestrator`); `activeLegacyPins` counts legacy default-tool pins.
+  (`legacyNameHints` is the subset named `orchestrator`); `activeLegacyPins` counts legacy pins and any pin with the
+  runtime default tool set (`tools: null`), even without a legacy marker.
   These conservatively block retirement; they do not prove delegation rights. `unknownPins` includes unreadable,
   inconsistent or unverifiable snapshots even on historical rows. Active children use the bound parent session
   and matching scope, owner and agent.

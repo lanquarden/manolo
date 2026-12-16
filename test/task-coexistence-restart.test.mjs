@@ -238,12 +238,17 @@ test('legacy names, legacy pins and unverifiable pins cannot establish absence',
   const legacy = sealBlueprintSnapshot({
     id: 'legacy', role: 'task', description: '', instructions: 'Build.', tools: null, legacy: true,
   });
+  const implicit = sealBlueprintSnapshot({
+    id: 'implicit', role: 'task', description: '', instructions: 'Build.', tools: null,
+  });
+  h.createTask({ key: 'implicit', blueprint: implicit, blueprintSnapshot: implicit });
+  assert.equal(snapshot(h).activeLegacyPins, 1);
   h.createTask({ key: 'name', blueprint: { id: 'orchestrator', revision: 'old' } });
   h.createTask({ key: 'legacy', blueprint: legacy, blueprintSnapshot: legacy });
   h.createTask({ key: 'bad', blueprint: ORCHESTRATOR, blueprintSnapshot: { ...ORCHESTRATOR, instructions: 'changed' } });
   const result = snapshot(h);
   assert.equal(result.legacyNameHints, 1);
-  assert.equal(result.activeLegacyPins, 1);
+  assert.equal(result.activeLegacyPins, 2);
   assert.equal(result.activeOrchestrators, 1);
   assert.equal(result.unknownPins, 1);
 });
@@ -280,6 +285,10 @@ test('abort debt survives retry and restart independently of exact Conversation 
     "UPDATE task_ledger SET stop_confirmed_at=NULL",
     'DELETE FROM task_events',
     'DROP TABLE task_notice_claims',
+    'DROP TABLE task_inbox_receipts',
+    'ALTER TABLE task_events DROP COLUMN turn_id',
+    'ALTER TABLE task_ledger DROP COLUMN execution_kind',
+    "UPDATE task_ledger SET execution_kind='resume',resume_item_id=NULL",
     'ALTER TABLE task_child_waits DROP COLUMN wake_seq',
   ]) {
     const file = join(h.dir, 'private broken ' + readdirSync(h.dir).length);

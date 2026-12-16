@@ -40,7 +40,7 @@ function inspect(db) {
   const tables = db.prepare('PRAGMA main.table_list').all();
   const keys = {
     task_ledger: 'id', task_events: 'seq', task_child_waits: 'task_id', task_parent_receipts: 'seq',
-    task_conversation_receipts: 'seq', task_notice_claims: 'seq', task_inbox_items: 'id',
+    task_conversation_receipts: 'seq', task_notice_claims: 'seq', task_inbox_items: 'id', task_inbox_receipts: 'receipt_id',
   };
   for (const [table, key] of Object.entries(keys)) {
     requireEvidence(tables.some(t => t.name === table && t.type === 'table'));
@@ -59,11 +59,14 @@ function inspect(db) {
   };
   const tasks = new Map();
   const sessions = new Map();
-  for (const task of rows(`SELECT id, scope, owner, agent, status, execution_id, task_session_id,
+  for (const task of rows(`SELECT id, scope, owner, agent, status, execution_id, execution_kind, task_session_id,
     parent_session_id, blueprint_id, blueprint_revision, blueprint_snapshot, workflow_wake_seq,
     abort_pending, stop_confirmed_at, abort_reason, resume_item_id FROM task_ledger`)) {
     requireEvidence([task.id, task.scope, task.owner, task.agent].every(named) && !tasks.has(task.id));
     requireEvidence(TASK_STATUSES.includes(task.status) && [0, 1].includes(task.abort_pending));
+    // A withdrawn offer can also leave a resume without an anchor. Do not infer drainage from that gap.
+    requireEvidence(task.execution_kind === 'resume' ? named(task.resume_item_id)
+      : task.execution_kind === 'start' && task.resume_item_id === null);
     tasks.set(task.id, task);
     if (task.task_session_id !== null) {
       requireEvidence(named(task.task_session_id) && !sessions.has(task.task_session_id));
@@ -90,7 +93,7 @@ function inspect(db) {
         if (!terminal(task) && snapshot?.orchestrator === true) blockers.activeOrchestrators++;
         const pin = verifyBlueprintSnapshot(snapshot);
         requireEvidence(pin.id === task.blueprint_id && pin.revision === task.blueprint_revision);
-        if (!terminal(task) && pin.legacy === true) blockers.activeLegacyPins++;
+        if (!terminal(task) && (pin.legacy === true || pin.tools === null)) blockers.activeLegacyPins++;
       } catch {
         blockers.unknownPins++;
       }
@@ -119,7 +122,7 @@ function inspect(db) {
     blockers.noticeClaims++;
   }
   const itemEvents = new Map();
-  for (const event of rows('SELECT seq, scope, task_id, kind, item_id, delivered_at, submission_id FROM task_events')) {
+  for (const event of rows('SELECT seq, scope, task_id, kind, item_id, delivered_at, turn_id, submission_id FROM task_events')) {
     const task = tasks.get(event.task_id);
     requireEvidence(task && task.scope === event.scope && named(event.kind) && event.seq > 0);
     // A turn frozen before the partition can still own a claim on a now-excluded event.
@@ -143,7 +146,7 @@ function inspect(db) {
     if (event.delivered_at === null) {
       blockers.notices++;
     } else {
-      requireEvidence(timestamp(event.delivered_at) && named(event.submission_id));
+      requireEvidence(timestamp(event.delivered_at) && named(event.turn_id) && named(event.submission_id));
     }
   }
   requireEvidence(!claims.size);
@@ -182,7 +185,20 @@ function inspect(db) {
       }
     }
   }
-  for (const item of rows('SELECT id, task_id, status, delivered_at FROM task_inbox_items')) {
+  const receipts = new Map();
+  for (const receipt of rows('SELECT receipt_id, item_id, task_id, offer_revision, status FROM task_inbox_receipts')) {
+    requireEvidence(named(receipt.receipt_id));
+    receipts.set(receipt.receipt_id, receipt);
+  }
+  for (const item of rows('SELECT id, task_id, status, delivered_at, receipt_id, offer_revision FROM task_inbox_items')) {
+    if (item.receipt_id !== null) {
+      const receipt = receipts.get(item.receipt_id);
+      requireEvidence(receipt?.item_id === item.id && receipt.task_id === item.task_id &&
+        receipt.status === item.status && receipt.offer_revision === item.offer_revision);
+      receipts.delete(item.receipt_id);
+    } else {
+      requireEvidence(['open', 'cancelled'].includes(item.status));
+    }
     const task = tasks.get(item.task_id);
     requireEvidence(task && named(item.id) && ['open', 'answered', 'declined', 'cancelled', 'fenced'].includes(item.status));
     requireEvidence(itemEvents.get(item.id) === task);
@@ -201,7 +217,7 @@ function inspect(db) {
     }
   }
 
-  requireEvidence(!itemEvents.size);
+  requireEvidence(!itemEvents.size && !receipts.size);
   let unreceivedAfterParentClosed = 0;
   for (const task of tasks.values()) {
     requireEvidence(!terminal(task) || task.outcome);
