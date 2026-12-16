@@ -35,7 +35,7 @@ test('plan cutover checks only absence of plan history, not general legacy drain
   probe(h, '', 0);
   for (const sql of [
     "INSERT INTO task_plans VALUES('p','s','o','a','t','b','c','i','h','n','n')",
-    "INSERT INTO task_plan_offers VALUES('o','s','o','a','o','a','c','t','{}','d','n')",
+    "INSERT INTO task_plan_offers(offer_id,scope,owner,agent,authority_owner,authority_agent,parent_session_id,origin_turn_id,declaration_json,digest,created_at) VALUES('o','s','o','a','o','a','c','t','{}','d','n')",
     "INSERT INTO shared_plan_links VALUES('i','42','orphan')",
     "INSERT INTO task_plan_steps(plan_id,step_key,step_order,task_id,blueprint,needs_json,inputs_json,requires_json,gate_state) VALUES('p','step',1,'task','b','[]','{}','{}','terminal')",
     "UPDATE task_ledger SET abort_pending=1",

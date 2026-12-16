@@ -157,6 +157,20 @@ function inspect(db, cutover) {
       requireEvidence(named(event.item_id) && !itemEvents.has(event.item_id));
       itemEvents.set(event.item_id, task);
     }
+    if (event.kind === 'plan_handoff') {
+      // Only a proven private source can substitute a terminal notice for a root
+      // outcome. Do not add it to the set eligible for a Pi steer receipt.
+      requireEvidence(!task.parent && task.status === 'done' && !task.outcome &&
+        db.prepare(`SELECT 1 FROM task_plan_steps s
+          JOIN task_plans p ON p.plan_id=s.plan_id
+          JOIN task_plan_decisions d ON d.plan_id=p.plan_id AND d.decision='approve'
+          JOIN task_plan_offers o ON o.offer_id=d.offer_id AND o.digest=d.digest AND o.handoff_notice=1
+          JOIN task_plan_steps r ON r.plan_id=p.plan_id
+          JOIN task_ledger t ON t.id=r.task_id AND t.review_source_id=s.task_id
+          WHERE s.task_id=? AND p.board='private/plan' AND p.scope=? AND o.parent_session_id=?`)
+          .get(task.id, task.scope, task.parent_session_id));
+      task.outcome = event.seq;
+    }
     if (event.kind === 'outcome') {
       requireEvidence(terminal(task) && !task.outcome && !outcomes.has(event.seq));
       task.outcome = event.seq;

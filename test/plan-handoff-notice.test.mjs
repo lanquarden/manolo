@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,7 +29,7 @@ function plan(t) {
   const store = reopen();
   const offer = store.offerPlan(input);
   const approval = answer(offer);
-  return { store, reopen, input, approval, scope: input.scope };
+  return { store, reopen, input, approval, scope: input.scope, dir };
 }
 
 function finish(store, fields = {}, beforeSettle) {
@@ -85,6 +87,26 @@ test('one committed handoff has one private notice, no steer receipt and an ordi
   assert.deepEqual(next.dueConversationOutcomes().map(e => e.outcome.taskId), [leaf]);
   assert.deepEqual(next.claimNotices(scope, { turn: 'one', beforeAdmission: true }), notes);
   assert.deepEqual(next.claimNotices(scope, { turn: 'two', beforeAdmission: true }), []);
+});
+
+test('offline inventory counts a private handoff as terminal notice debt, never a missing outcome or steer', t => {
+  const { dir, store, approval, scope } = plan(t);
+  store.decidePlan(approval);
+  finish(store, handoff);
+  const check = (label, notices) => {
+    const path = join(dir, label);
+    store.db.prepare('VACUUM INTO ?').run(path);
+    const script = fileURLToPath(new URL('../scripts/legacy-drain.mjs', import.meta.url));
+    const { stdout } = spawnSync(process.execPath, [script, path], { encoding: 'utf8' });
+    const report = JSON.parse(stdout);
+    assert.equal(report.blockers?.notices, notices, stdout);
+    assert.equal(report.blockers.conversationOutcomes, 0);
+    assert.equal(report.authorizesDeletion, false);
+  };
+  check('unpaid', 1);
+  const [note] = store.claimNotices(scope, { turn: 'one', beforeAdmission: true });
+  store.stampNotices({ seqs: [note.seq], turn: 'one', turnId: 'one', submissionId: 'owner-input', now: Date.now() });
+  check('paid', 0);
 });
 
 for (const stage of ['offered', 'approved', 'pending', 'deferred', 'accepted']) {
