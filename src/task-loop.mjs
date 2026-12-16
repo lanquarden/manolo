@@ -14,6 +14,7 @@
 // that reports `already_placed`, `aborted` or `settled` - is what authorises a renewal, a re-submission or an outcome
 // (design §11 D5). Every write goes through the ledger, which is the only owner of Task state.
 
+import { setImmediate } from 'node:timers/promises';
 import { repairNotices as repairNoticeProjection } from './task-notices.mjs';
 
 export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500, limit = 8, onError = () => {}, paused = () => false,
@@ -139,6 +140,9 @@ export function createTaskLoop({ store, tasks, now = Date.now, intervalMs = 500,
       } catch (error) {
         onError(error);
       }
+      // Pi can already hold the next write transaction when admission resolves. Let its
+      // SQLite microtasks commit before the ledger's synchronous BEGIN blocks this thread.
+      await setImmediate();
       settle(event, submissionId);
     }
     return recorded;

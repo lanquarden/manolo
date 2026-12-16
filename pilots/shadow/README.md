@@ -9,7 +9,7 @@ From the repository root with dependencies installed (Node 24):
 
 ```sh
 node pilots/shadow/evaluate.mjs
-node --test test/shadow-evaluation.test.mjs
+node --test test/shadow-evaluation.test.mjs test/shadow-worker-parity.test.mjs
 ```
 
 The first command prints a local JSON report to stdout. No configuration, network, credentials,
@@ -23,6 +23,20 @@ not a simulated network delivery. The host claims the Task without awaiting the 
 checks the acknowledged Task ID and presence of an execution ID, then compares every other claim
 field against the first pass. Only the evaluator awaits the verdict. This proves parity through claim,
 not worker execution or user-visible acknowledgement timing.
+
+The separate [paired worker test](../../test/shadow-worker-parity.test.mjs) starts fresh loopback
+relay and fixture worker processes for each pass. It sends the same authenticated unpinned
+`create_task` turn with observation off and on. Only after the HTTP turn acknowledgement,
+successful tool call and committed queued Task does the test call `observe` as the synthetic
+reader. A gated Task holds the only slot until the test releases it without awaiting a verdict.
+For the timeout case the test advances the observer timer only **after** Pi finishes the Task.
+This checks ordering, not elapsed time.
+
+Provider failure, malformed and out-of-set replies, timeout and a valid `document` suggestion
+must all leave the default route unchanged. The test checks the worker ledger against Pi's
+recorded start submission and compares terminal rows apart from generated identities and
+timestamps. The fixture reports the model and reasoning selection through `finish`. Neither
+process runs the observer; this is test-side evidence, not a production integration.
 
 [The observer](observer.mjs) follows the [decision question contract](https://github.com/infinitary-labs/infinitary-apps/blob/5569c40/primitives/decision-questions.md#L35-L39).
 The fixture grants author implement/document and reader document only. Unknown callers and explicit
