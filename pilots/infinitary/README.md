@@ -4,6 +4,8 @@
 
 ## Release and checks
 
+The current migration gate covers the computer app only. Linux is the test target; Windows compatibility is assumed, not verified. There is no Apple desktop target. Phone testing is deferred until requested.
+
 Use [Infinitary v0.8.20-alpha.208](https://github.com/infinitary-labs/infinitary-apps/releases/tag/v0.8.20-alpha.208), commit `5f54890380fffedef297b62dfbb40e4afe1584d1`, not the moving downloads page or the nearby source revision linked in the issue. `git rev-parse HEAD` in the upstream checkout matched the GitHub tag ref. `gh release view v0.8.20-alpha.208 -R infinitary-labs/infinitary-apps --json assets` advertised the Linux amd64 `.deb` digest below; `sha256sum` on the downloaded bytes matched it. Reproduce in a disposable download directory using public release assets:
 
 ```bash
@@ -19,9 +21,9 @@ printf '%s  %s\n' 7a3f3082dbc96fdfaad25173a700bef338536b0908671ea649de966592e62f
 | --- | --- | --- |
 | 1. Unattended Kubernetes home | **Pass for graceful replacement with the synthetic fixture:** idle boot, unchanged pending decision, and automatic redelivery of interrupted work without a steer. | Forced replacement with active work or a pending decision; recovery with real inference and externally effective work. |
 | 2. Existing inference proxy | **Blocked:** stock home answered a quick question and delegated scratch work via a loopback model fixture, not the existing proxy. | Approved private reach and test-only proxy access. Verify real proxy compatibility, served models and configuration after restart. |
-| 3. Native desktop and phone | **Partial:** [stock Linux controller](devices.md#check-3-pair-restart-revoke) paired, reconnected after a same-address container restart and was revoked. | Windows, Android and iPhone client flows; Kubernetes route and reconnect after address change. |
+| 3. Native computer app | **Local pass:** the [stock Linux controller](devices.md#check-3-pair-restart-revoke) paired, reconnected and was revoked. A separate local trial recovered manually at a changed address without re-pairing, then reconnected automatically after a restart at that new address. | Kubernetes route and controller reconnect across pod replacement. |
 | 4. Paired workstation executes | **Local pass:** a [manually started Linux helper](devices.md#check-4-place-work-disconnect-rejoin) read the scratch repo on the paired workstation. The home answered during a brief route cut and a separate helper stop. Restarting the helper restored work reach with the same pending decision. | Kubernetes and actual proxy; mid-turn loss and recovery at the application level (the short cut never cleared `inReach`), and helper crash recovery. |
-| 5. Manolo conversation and card bridge | **Partial:** stock home with synthetic inference exercised a message, discarded adapter results, local restart/read-back, same-home desktop continuation and a harmless decision. | Actual wire-level acknowledgement loss, remote-client continuation and reconnect, and Manolo integration. |
+| 5. Manolo conversation and card bridge | **Partial:** stock home with synthetic inference exercised a message, discarded adapter results, local restart/read-back, same-home desktop continuation and a harmless decision. | Actual wire-level acknowledgement loss, continuation of an existing conversation from a paired computer across reconnect, and Manolo integration. |
 
 ## Start and restart
 
@@ -115,7 +117,7 @@ The [bridge runbook](bridge.md) exercises the stock captain command alongside on
 
 The adapter checks the displayed offer and lifecycle before pressing, then sends both with the action. Only certain upstream decision kinds enforce that binding atomically. The pinned `inf:cards:past` read-back has no lifecycle ID or offer ID: it can show an ending but cannot attribute it to the offered version or prove this attempt caused it. A button acknowledgement is not an effect receipt.
 
-The offline stock run found one marked native round after discarding the send result; status failed while the home was down and found the same round after restart. A repeat with the same ID was fenced. The same-home Linux desktop continued the exchange once the synthetic fixture was adjusted to emit a reply card; the first attempt produced a generic round and a “may have missed” notice. No paired desktop continued that conversation.
+The offline stock run found one marked native round after discarding the send result; status failed while the home was down and found the same round after restart. A repeat with the same ID was fenced. The same-home Linux desktop continued the exchange once the synthetic fixture was adjusted to emit a reply card; the first attempt produced a generic round and a “may have missed” notice. No paired desktop continued that conversation. The [Linux controller reconnect trial](devices.md#check-3-pair-restart-revoke) showed an unchanged prior card and a fresh reply, not continuation of model conversation history.
 
 The stock run also rejected a bogus version before pressing, then sent the shown version and discarded the result. Read-back showed the expected choice under that card ID, and the task finished. The adapter fenced another press. As the updated runbook makes explicit, the card-ID observation is separate from the journaled attempt; lifecycle correlation is unverified. Discarding a local result is not a wire failure or proof of exactly-once behavior. Separate `node --test test/infinitary-bridge.test.mjs` fixture coverage checks ambiguity, validation and retry fencing against AXI JSON and a disk journal, not the stock app.
 
