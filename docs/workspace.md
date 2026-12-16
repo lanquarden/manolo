@@ -70,9 +70,26 @@ be disabled. Hiding the page clears the review; returning reads it again.
 ## Inspect quick branches
 
 In **Activity**, choose **Quick branches** for traces published to your private Web Chat without a Task.
-**Task activity** returns to the Task feed. The reader ships, but production does not yet create branches or
-issue grants. An ordinary Chat turn, delegated work session or capacity reservation will never fill this list.
-The [fork pilot](../pilots/fork/README.md) is the producer used by the browser test.
+**Task activity** returns to the Task feed. An ordinary Chat turn, delegated session or slot reservation
+never grants access or creates a branch.
+
+For a second opinion, expand **Quick branch** under a completed private Chat request. Check the model,
+then choose **Authorize and run**. This explicitly permits one fork and its private trace, not future runs.
+The worker sends the selected request and its inherited Chat prefix to its default model, **not** the later
+answer or subsequent turns. This is a fixed text-only instruction with no tools, extensions, workspace
+access, memory lookup or permission to act. It does not use a Task Blueprint. The main Chat stays available.
+
+**Refresh branch** checks an admitted run or recovers a lost acknowledgement. **Open branch execution**
+reads the same entry and execution as Activity, even after restart. **Revoke trace** withdraws both reads;
+it does not delete Pi history or undo work. Refresh or reopen other snapshots to see the change.
+
+This is off by default. It requires the relay's work-session agent, a positive worker `MANOLO_TASK_SLOTS`
+limit and `MANOLO_QUICK_BRANCH_OWNER` naming one configured browser owner. The setting allows that owner
+to opt in; it grants no trace. Removing it also blocks access to these publications without deleting grants.
+`GET /api/turns/:id/quick-branch` is a scoped preview or receipt. Only a CSRF-checked POST with the
+current digest and an explicit authorize or revoke action receives a matching relay signature. The worker
+verifies the action, principal, agent and digest against the exact placed input or execution. No arbitrary
+prompt, reader or fork selector is accepted. See [capacity and recovery](tasks/README.md#what-ships).
 
 - Each page checks up to 50 Chat entries, newest first. Even an empty page can have **Older entries**.
   Filter that page by recorded branch state and publication date (since local midnight). A cancellation

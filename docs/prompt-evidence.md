@@ -254,5 +254,5 @@ When an operator has recorded reviewed evaluation summaries (`eval-evidence.json
   `model`. Raw prompts, assistant answers, and recordings never enter the store or the wire view.
 
 The [quick branch reader](workspace.md#inspect-quick-branches) shows published fork transcripts, not prompt
-evidence. Production branch dispatch is not shipped. The originating turn's evidence belongs to that turn,
+evidence. The originating turn's evidence belongs to that turn,
 not to the fork.

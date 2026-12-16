@@ -2067,6 +2067,29 @@ async function web(req, res, path, search = '') {
     return respond(res, 200, decision ? await decidePlanOffer(req, owner, offerPath, offerId)
       : await reviewPlanOffer(owner, offerPath, offerId));
   }
+  const quick = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})\/quick-branch$/.exec(path);
+  if (quick) {
+    if (!workSessionsEnabled(owner.agent)) throw fail(404);
+    if (!['GET', 'POST'].includes(req.method)) throw fail(405);
+    if (req.url !== path || (req.method === 'GET' && hasBody(req))) throw fail(400);
+    const target = '/v1/turns/' + quick[1] + '/quick-branch';
+    const read = async options => {
+      const result = await workerApi(owner.agent, target, { owner: owner.name, maxBytes: 4096, timeout: 8000, ...options });
+      const current = ownerAuth(req);
+      if (current?.name !== owner.name || current.via !== owner.via) throw fail(401);
+      return result;
+    };
+    if (req.method === 'GET') return respond(res, 200, await read());
+    if (req.headers['x-manolo-request'] !== '1') throw fail(403);
+    const body = await readJson(req, 512);
+    if (!ownFields(body, 'action', 'digest') || !['authorize', 'revoke'].includes(body.action) ||
+        typeof body.digest !== 'string' || !/^[a-f0-9]{64}$/.test(body.digest)) throw fail(400);
+    const view = await read();
+    const digest = body.action === 'revoke' ? view.executionId : view.digest;
+    if (digest !== body.digest) throw fail(409);
+    const approval = admission.mintApproval({ owner: owner.name, agent: owner.agent, action: 'branch.' + body.action, digest });
+    return respond(res, 200, await read({ method: 'POST', body, approval }));
+  }
   const turnUsage = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})\/usage$/.exec(path);
   if (req.method === 'GET' && turnUsage) return respond(res, 200, await workerApi(owner.agent, `/v1/turns/${turnUsage[1]}/usage`, {
     owner: owner.name, maxBytes: 98_304, timeout: 8000,

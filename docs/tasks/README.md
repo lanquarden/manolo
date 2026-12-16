@@ -39,7 +39,7 @@ conversation and is recorded in the worker's SQLite ledger.
   and `GET /api/agent-workspace/v2/branches/<traceEntryId>`) derives the private Conversation and grant
   reader from the owner's web session key, not the URL. The worker checks the host entry, association,
   placed origin, Pi fork and submission, publication and unrevoked grant before listing a summary or
-  opening the fork. The grant is checked again after rendering. No production dispatch or grant writer ships.
+  opening the fork. The grant is checked again after rendering. Only explicit Web authorization can start a second opinion.
 - Open a Task to see progress, a blocked reason if any, the Inbox item, and
   the outcome. The facts at the top name the Blueprint and its resolved
   revision, the catalog revision a create requested when it recorded one,
@@ -174,6 +174,7 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
 | Piece | Implementation | Test |
 | --- | --- | --- |
 | Task ledger, claim, Inbox items, progress, operation receipts, notice claims | [`src/task-store.mjs`](../../src/task-store.mjs) (the pod's own SQLite database) | [`test/task-flow.test.mjs`](../../test/task-flow.test.mjs), [`test/task-boundaries.test.mjs`](../../test/task-boundaries.test.mjs), [`test/task-capacity.test.mjs`](../../test/task-capacity.test.mjs), [`test/task-capacity-integration.test.mjs`](../../test/task-capacity-integration.test.mjs) |
+| Opt-in Chat second opinion: signed owner decision, exact fork, receipt, terminal publication and revocation without a Task | [`src/quick-branch.mjs`](../../src/quick-branch.mjs), [`web/features/chat/quick-branch.tsx`](../../web/features/chat/quick-branch.tsx) | [`test/quick-branch.test.mjs`](../../test/quick-branch.test.mjs), [`test/execution-detail-unified-browser.test.mjs`](../../test/execution-detail-unified-browser.test.mjs) |
 | Private Activity: authorized, bounded #102 publication pages and exact fork transcript, read only | [`src/branch-trace.mjs`](../../src/branch-trace.mjs), [`src/owner-workspace.mjs`](../../src/owner-workspace.mjs), [`web/features/tasks/branch-activity.tsx`](../../web/features/tasks/branch-activity.tsx) | [`test/branch-activity.test.mjs`](../../test/branch-activity.test.mjs), [`test/execution-detail-unified-browser.test.mjs`](../../test/execution-detail-unified-browser.test.mjs) |
 | Branch reservations beside the Task ledger: one durable row per branch execution and exact Pi request identity, counted in the same worker and profile bounds, bound to the admitted submission and released only on Pi's confirmed terminal evidence or a definite non-admission | [`src/task-store.mjs`](../../src/task-store.mjs) | [`test/branch-reservations.test.mjs`](../../test/branch-reservations.test.mjs) |
 | Orchestrator tools `create_task`, `list_tasks`, `get_task`, `cancel_task`, `steer_task` | [`src/task-tools.mjs`](../../src/task-tools.mjs#L66) | [`test/task-cancel-tool.test.mjs`](../../test/task-cancel-tool.test.mjs), [`test/steer-authority.test.mjs`](../../test/steer-authority.test.mjs), [`test/task-steer-pod.test.mjs`](../../test/task-steer-pod.test.mjs) |
@@ -346,9 +347,16 @@ evidence that its execution stopped. `pendingBranchReservations()` is the restar
 pending and bound alike, so a caller can ask Pi about that exact request or submission, and it schedules nothing. A store
 opened without capacity options leaves branch reservations unbounded, exactly as the legacy claim is.
 
-Scope, again: what ships is this store API and its test. No worker, route or tool calls it, because production has no
-branch execution - the [fork pilot](../../pilots/fork/README.md) is the only caller, and it is where a real Pi submission
-is reserved, bound, restarted and settled.
+The [private Chat producer](../workspace.md#inspect-quick-branches) creates an idle fork at the settled input,
+then reserves the worker and default profile slot before submitting anything. A full bucket leaves an idle
+association, not a queued run. Pi commits the explicitly approved grant and submission together. The single
+volume writer serializes admission and repair; a pending row after restart is checked against that exact fork
+and request, never resubmitted. A rejected admission with confirmed absence spends its identity without a grant.
+Unknown evidence keeps the slot. The worker checks outstanding reservations on startup and every two seconds.
+A ten-minute budget on this tool-free generation requests abort only on that fork. Cancellation, unanswered
+input, missing consent and invalid answers publish nothing. Only a normal settled answer yields a bounded
+redacted summary and one host-only pointer, committed together before slot release. Retrying repair cannot
+publish twice or restore a revoked grant.
 
 Older Tasks need no migration of their own: `slot_held` is an additive column and the first open that adds it also
 reserves exactly the rows that may still be live - a `running` row whose stop was not confirmed, and a `cancelled` row
@@ -647,9 +655,8 @@ Not implemented in this slice, and not implied by the UI:
 - Dependencies between Tasks, fork/auto follow-up creation, and the proposed `propose_follow_up` tool. A failed or
   cancelled parent records a roll-up of the children it left (counts and ids) and nothing acts on it: no re-drive, no
   cancellation, and no watchdog.
-- Fork/quick branch execution in production. The store's branch reservation exists and is tested, but no worker dispatch,
-  route or tool admits a branch, so a production branch is not charged because it does not exist; the fork pilot is the
-  only caller.
+- Automatic branch routing, tool-bearing branches, plan exceptions and notice escalation from the
+  [fork pilot](../../pilots/fork/README.md). Only explicit private Chat second opinions ship.
 - Multiple concurrent executions of one Task, and graph-wide cycle handling. A lease is not evidence of death: an expired
   lease only asks Pi about the submission the ledger recorded, and Pi's own answer decides between reattaching, a restart
   submission after `aborted`, and settling. There is deliberately no replacement child for Inbox input: a definitively
