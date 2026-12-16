@@ -256,3 +256,25 @@ When an operator has recorded reviewed evaluation summaries (`eval-evidence.json
 The [quick branch reader](workspace.md#inspect-quick-branches) shows published fork transcripts, not prompt
 evidence. The originating turn's evidence belongs to that turn,
 not to the fork.
+
+### Inspect a shadow pilot snapshot (#105)
+
+The [pilot writer](../pilots/shadow/evidence.mjs) is separate from the #104 execution view. Given a `live-synthetic`
+report, `renderEvidence(report)` returns Markdown and `await writeEvidence(path, report)` creates a new owner-readable
+file (`0400`). Choose a fresh path in a private directory. Neither function calls a model, posts an Inbox item or links
+observations to a production Task, turn or evaluation. The decision remains **no-go**.
+
+The report describes synthetic inputs to live DeepSeek (`deepseek-v4.1-flash` via `opencode-go`). Read the served
+fingerprint as the observer's composition digest, not a receipt from the provider. Each numbered scenario shows the
+caller's allowed options, label, observed outcome, value, reason, latency, tokens and catalog USD estimate, not an
+invoice. Missing usage or cost reads `unknown`. The per-caller counts come from the rows, not supplied totals. A
+`default` label scores keeping the default as correct; the comparison uses the suggestion only for an answered row.
+
+The writer admits at most 24 distinct scenarios within the Inbox's 16 KiB limit. It rejects malformed observations
+before opening the file and never copies prompts, provider text, error messages or arbitrary metadata.
+
+To check inspection offline, run `MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test test/shadow-evidence.test.mjs`
+with a [built workspace and Chromium](local-development.md). The [test](../test/shadow-evidence.test.mjs) fabricates
+observations, writes a temporary snapshot and seeds those exact bytes as an answered report on a fixture worker.
+It checks that the owner can read the rendered report without decision controls and another principal cannot read it.
+This tests inspection, not live quality or billing.
