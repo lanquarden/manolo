@@ -162,6 +162,36 @@ test('private blocked outcomes are one durable report per step on the placed tur
   assert.equal(entries().length, 2);
 });
 
+test('cold recovery remains responsive and receipts both batches of outstanding root outcomes', { timeout: 60000 }, async t => {
+  const { dir, api, save, restart } = await fixture(t);
+  // No periodic tick. Produce two full batches before recovery: one startup pass, then its first tick.
+  for (let i = 0; i < 16; ++i) {
+    const id = 'root-' + i;
+    const { digest } = await save(id);
+    await api(offers + '/' + id + '/decision', { digest, decision: 'approve' });
+    finishReview(dir, 'failed');
+  }
+  const db = new DatabaseSync(join(dir, 'harness.sqlite'), { readOnly: true });
+  t.after(() => db.close());
+  const receipts = () => db.prepare('SELECT seq,submission_id FROM task_conversation_receipts ORDER BY seq').all();
+  assert.equal(receipts().length, 0);
+  await restart(true);
+  const history = await api('/api/turns');
+  assert.equal(history.turns.find(row => row.id === turn).planReports?.length, 16);
+  await until(() => receipts().length === 16, 'both batches delivered');
+  const accepted = receipts();
+  assert.equal(new Set(accepted.map(row => row.submission_id)).size, 16);
+  for (const { seq, submission_id } of accepted) {
+    assert.ok(submission_id);
+    const admissions = db.prepare("SELECT id FROM submissions WHERE json_extract(record,'$.requestId')=?")
+      .all('manolo.task-update:outcome:' + seq);
+    assert.deepEqual(admissions.map(row => String(row.id)), [String(submission_id)]);
+  }
+  await restart(true);
+  await api('/api/turns');
+  assert.deepEqual(receipts(), accepted);
+});
+
 test('more than one page of blocked outcomes reaches the original turn across restart', { timeout: 90000 }, async t => {
   const { dir, api, restart } = await fixture(t, undefined, { ...grant, maxTasks: 100 });
   // The page boundary splits a single offer. Each root failure blocks all of its dependents.

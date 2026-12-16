@@ -244,7 +244,10 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
 7. Conversation delivery is partitioned by lineage. A Task's Inbox question or report is a durable notice scoped to the
    originating conversation: the chat shows it, and the next orchestrator turn receives the undelivered ones once. A
    root Task's terminal outcome is delivered as one native `manolo.task-update` steer into that conversation, with its
-   receipt naming the Pi submission, not as a second notice line. A descendant Task's outcome, blocked notice and
+   receipt naming the Pi submission, not as a second notice line. The outbox yields the event loop between Pi admission
+   and the synchronous receipt write so Pi can finish pending SQLite work. A crash in this gap still replays the
+   same event ID. The [cold recovery test](../../test/plan-offer-browser.test.mjs) checks both startup batches
+   against Pi's exact submissions and reopens the worker. A descendant Task's outcome, blocked notice and
    response are worker-only housekeeping: they stay visible in the Tasks view and never enter the Conversation.
    `list_tasks` and `get_task` remain the authoritative read path; the model never polls to learn that input is needed.
 
