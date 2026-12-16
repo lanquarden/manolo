@@ -52,33 +52,43 @@ as the captain; this pilot does not establish a narrower authority.
    trial-1` again. Record both native round IDs, one occurrence of each, and
    whether the native reply actually used `BLUE17`. The marker correlation alone
    does not verify use of the context or identify a particular device.
-4. Have the scratch Firstmate show a harmless native decision card (for
-   example, pick Blue or Green, with no external action). Find its ID using
-   `"$INFINITARY_AXI" card list --json`. Read and answer it explicitly:
+4. Have the scratch Firstmate show a harmless **task-linked** decision card
+   (for example, pick Blue or Green, with no external action). Find its ID and
+   action ID with `card list` and `bridge card CARD_ID` on the disposable home.
+   Before anyone clicks, capture the tuple with `bridge card-offer CARD_ID
+   BUTTON_ID`. It prints only `taskId`, `id`, `version`, and `action` from the
+   open card, not titles or labels. Use a fresh card for each trial.
 
-   ```sh
-   bridge card CARD_ID
-   bridge answer CARD_ID OFFER_ID/LIFECYCLE_ID BUTTON_ID
-   bridge card-status CARD_ID
-   ```
+   - **Remote native choice:** Given a paired disposable desktop already
+     showing the same offer, click there; do not call `bridge answer`. Use the
+     pre-click tuple on the home machine:
 
-   Use the `version` and action ID from `card`, not its title or button label.
-   Omit `name=value` on a questionless card. For a form, use the displayed
-   question names (repeat names for checkboxes); AXI also accepts
-   `anything_else=<words>`. Try an unknown question or bogus version first:
-   neither should press the button or spend the card's one attempt.
-   On a fresh pilot card you can add `--drop-ack`. In `card-status`, `attempt`
-   reports the journaled version and ACK. Separately, `cardIdObservation`
-   reports the ending currently visible under that reusable ID, or `null` for
-   no past-card result. AXI publishes no version on the past-card read, so
-   `lifecycleCorrelation` is always `unverified`, even if the ending chose the
-   attempted button. Do not use it to settle the attempt or retry the press.
+     ```sh
+     bridge card-choice TASK_ID CARD_ID OFFER_ID/LIFECYCLE_ID BUTTON_ID
+     ```
+
+   - **Bridge ACK loss:** Use the same pre-click version and action for the
+     journaled press, and supply the pre-click task ID for the subsequent read:
+
+     ```sh
+     bridge answer CARD_ID OFFER_ID/LIFECYCLE_ID BUTTON_ID --drop-ack
+     bridge card-status CARD_ID TASK_ID
+     ```
+
+     Omit `name=value` on a questionless card. For a form, use the displayed
+     question names (repeat names for checkboxes); AXI also accepts
+     `anything_else=<words>`. Try an unknown question or bogus version first:
+     neither should press the button or spend the card's one attempt.
+     `card-status` reports the journaled intent and ACK separately from the
+     choice comparison. Omitting `TASK_ID` leaves the choice unverified;
+     do not infer the pre-click task from the current card ID.
 
 ## What the boundary proves and does not prove
 
 - Supported, pinned interfaces: `infinitary-axi api inf:app:healthcheck`,
-  `inf:converse`, `inf:conversation:thread`, `inf:cards:past`, and `card show` /
-  `card act --version`. No private DB or alternate client API. See upstream
+  `inf:converse`, `inf:conversation:thread`, `inf:cards:list`, `inf:cards:past`,
+  `inf:tasks:detail`, and `card show` / `card act --version`. No private DB or
+  alternate client API. See upstream
   [`docs/axi-commands.md`](https://github.com/infinitary-labs/infinitary-apps/blob/5f54890380fffedef297b62dfbb40e4afe1584d1/docs/axi-commands.md#infinitary-from-your-terminal).
 - `inf:converse` has no caller idempotency key and its ACK is just `{ok:true}`.
   The journal records send intent before calling AXI and never drains or retries.
@@ -96,6 +106,19 @@ as the captain; this pilot does not establish a narrower authority.
   names. Ordinary cards can still race with a redraw between read and press; use
   one operator and no consequential or externally effective actions. A button
   ACK is not an effect receipt.
+- Choice correlation uses the task detail's `timeline[].entry` card-choice
+  observation and its `events[]` resolution joined by observation ID. It
+  compares the observed offer/lifecycle and the resolution's action ID, not
+  wording. The versionless past-card ending must agree with the joined
+  captain choice on both sides of the detail read. `matched` means the observed
+  choice matches the tuple; `mismatch` means a coherent choice differs in
+  version or action; `unverified` means the evidence is absent, inconsistent or
+  ambiguous (including taskless cards, reopened cards without a compatible
+  ending, or multiple retained choices or lifecycles). The bounded task detail
+  read stays local; the comparison emits no timeline, answers or actor IDs.
+  These are separate reads, not an atomic snapshot. Even `matched` cannot
+  identify which device or attempt caused the choice, grant authority, prove
+  approval or verify an external effect. No result authorizes a retry.
 - `node --test test/infinitary-bridge.test.mjs` verifies the adapter at the AXI
   JSON boundary with fixtures and an actual disk journal. It does not stand in
   for the stock-home/native-client run above. If no disposable app, native

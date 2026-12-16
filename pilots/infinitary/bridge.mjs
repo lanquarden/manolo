@@ -13,6 +13,9 @@ const LIMIT = 30;
 const safeId = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
 const versionId = /^[a-zA-Z0-9_.:-]{1,128}\/[a-zA-Z0-9_.:-]{1,128}$/;
 const sha = (text) => createHash('sha256').update(text).digest('hex');
+const isId = (id) => typeof id === 'string' && safeId.test(id);
+const isTaskId = (id) => isId(id) && id.length <= 64;
+const isVersion = (version) => typeof version === 'string' && versionId.test(version);
 
 function check(ok, message) {
   if (!ok) throw new Error(message);
@@ -30,6 +33,51 @@ function validRound(round) {
       (reply.problem === undefined || typeof reply.problem === 'boolean') &&
       (reply.eligibility === undefined || ['queued', 'completed'].includes(reply.eligibility)) &&
       (reply.withdrawn === undefined || reply.withdrawn === true)));
+}
+
+// Join only the evidence fields we use. Never return AXI words, answers,
+// interaction IDs or the rest of the task timeline.
+function taskChoice(detail, taskId, id) {
+  if (detail?.id !== taskId || !Array.isArray(detail.timeline) || !Array.isArray(detail.events)) return;
+  const observations = [];
+  for (const reading of detail.timeline) {
+    const entry = reading?.entry;
+    const { kind, ref } = entry?.content ?? {};
+    if (typeof kind !== 'string' || typeof ref?.source !== 'string') return;
+    if (ref.source !== 'card-observation') {
+      if (kind === 'card-choice' && ref.source !== 'task-event') return;
+      continue;
+    }
+    if (typeof ref.cardId !== 'string' || !ref.cardId) return;
+    if (ref.cardId === id) observations.push(entry);
+  }
+  const choices = observations.filter((entry) => entry.content.kind === 'card-choice');
+  if (choices.length !== 1) return;
+  const [choice] = choices;
+  const { lifecycleId, offerId, observationId, interactionId, messageId } = choice.content.ref;
+  if (![lifecycleId, offerId, observationId].every(isId) || typeof interactionId !== 'string' || !interactionId ||
+    (messageId !== null && !Number.isSafeInteger(messageId)) || choice.taskId !== taskId ||
+    choice.schemaVersion !== 1 || choice.content.version !== 1 || choice.id !== `card-observation:${observationId}` ||
+    choice.actor?.kind !== 'captain' || !Number.isFinite(choice.at) || !Array.isArray(choice.aliases) ||
+    !choice.aliases.every((alias) => typeof alias === 'string') ||
+    observations.some((entry) => entry.content.ref.lifecycleId !== lifecycleId)) return;
+
+  const resolutions = [];
+  for (const event of detail.events) {
+    if (typeof event?.kind !== 'string') return;
+    if (event.kind === 'card_resolved' && (event.data?.cardId === id || event.ref === id ||
+      event.data?.observation === observationId || choice.aliases.includes(`task-event:${event.id}`))) {
+      resolutions.push(event);
+    }
+  }
+  if (resolutions.length !== 1) return;
+  const [resolution] = resolutions;
+  const { data } = resolution;
+  if (!Number.isSafeInteger(resolution.id) || !Number.isFinite(resolution.at) ||
+    !choice.aliases.includes(`task-event:${resolution.id}`) || resolution.actor !== 'captain' ||
+    resolution.ref !== id || data?.cardId !== id ||
+    data.observation !== observationId || data.how !== 'chose' || !isId(data.action)) return;
+  return { version: `${offerId}/${lifecycleId}`, action: data.action, at: choice.at };
 }
 
 // A write-once send fence, not a workflow ledger or retry queue. Never replace a
@@ -133,6 +181,21 @@ export async function connectBridge({ data, state, binary, call = axicall }) {
     return value;
   };
 
+  async function correlate(taskId, id, version, action) {
+    const past = () => api('inf:cards:past', id);
+    const compatible = (p) => p?.id === id && p.taskId === taskId && p.ending?.how === 'chose' &&
+      p.ending.by === 'captain' && isId(p.ending.actionId) && Number.isFinite(p.ending.at);
+    const before = await past();
+    if (!compatible(before)) return 'unverified';
+    const choice = taskChoice(await api('inf:tasks:detail', taskId), taskId, id);
+    if (!choice) return 'unverified';
+    // The ID-only ending is a consistency check, not the version evidence.
+    // Require agreement on both sides of the task read; a reopen can erase it.
+    const agrees = (p) => compatible(p) && p.ending.actionId === choice.action && p.ending.at === choice.at;
+    if (!agrees(before) || !agrees(await past())) return 'unverified';
+    return choice.version === version && choice.action === action ? 'matched' : 'mismatch';
+  }
+
   return {
     async send(id, text, { dropAck = false } = {}) {
       check(safeId.test(id ?? ''), 'Invalid operation ID.');
@@ -209,19 +272,36 @@ export async function connectBridge({ data, state, binary, call = axicall }) {
       }, dropAck);
     },
 
-    async cardStatus(id) {
-      check(safeId.test(id ?? ''), 'Invalid card ID.');
+    async cardOffer(id, action) {
+      check(isId(id) && isId(action), 'Supply card ID and action ID.');
+      const cards = await api('inf:cards:list');
+      check(Array.isArray(cards) && cards.every((row) => typeof row?.id === 'string'), 'Unexpected open cards response.');
+      const matches = cards.filter((row) => row.id === id);
+      const [shown] = matches;
+      check(matches.length === 1 && shown.ended === undefined && isTaskId(shown.taskId) &&
+        isId(shown.offerId) && isId(shown.lifecycleId) && Array.isArray(shown.actions) &&
+        shown.actions.every((item) => typeof item?.id === 'string') &&
+        shown.actions.filter((item) => item.id === action).length === 1,
+      'Expected one open task-linked card with a complete version and the offered action.');
+      return { taskId: shown.taskId, id, version: `${shown.offerId}/${shown.lifecycleId}`, action };
+    },
+
+    async cardChoice(taskId, id, version, action) {
+      check(isTaskId(taskId) && isId(id) && isVersion(version) && isId(action),
+        'Supply pre-click task ID, card ID, offer/lifecycle version, and action ID.');
+      return { choice: await correlate(taskId, id, version, action) };
+    },
+
+    async cardStatus(id, taskId) {
+      check(isId(id) && (taskId === undefined || isTaskId(taskId)), 'Invalid card or task ID.');
       const saved = await intent('card', id);
       check(saved, 'No card answer intent.');
-      const past = await api('inf:cards:past', id);
-      check(past === null || (past?.id === id && typeof past.ending?.how === 'string' &&
-        Number.isFinite(past.ending.at)), 'Unexpected past card response.');
+      const { version, action } = saved;
+      check(isVersion(version) && isId(action), 'Malformed card intent. Do not resend.');
       return {
         id,
-        attempt: { version: saved.version, action: saved.action,
-          ackRecorded: (await stored(ackFile('card', id)))?.acknowledged === true },
-        // This read is by reusable card ID and publishes no offer/lifecycle version.
-        cardIdObservation: { lifecycleCorrelation: 'unverified', ending: past?.ending ?? null },
+        attempt: { version, action, ackRecorded: (await stored(ackFile('card', id)))?.acknowledged === true },
+        choice: taskId === undefined ? 'unverified' : await correlate(taskId, id, version, action),
       };
     },
   };
@@ -232,19 +312,21 @@ async function main() {
   const dropAck = args.at(-1) === '--drop-ack';
   if (dropAck) args.pop();
   const usage = 'bridge.mjs send ID TEXT [--drop-ack] | status ID | card ID | '
-    + 'answer CARD VERSION ACTION [name=value ...] [--drop-ack] | card-status CARD | probe';
-  const lengths = { send: 2, status: 1, card: 1, answer: 3, 'card-status': 1, probe: 0 };
+    + 'answer CARD VERSION ACTION [name=value ...] [--drop-ack] | card-status CARD [TASK] | '
+    + 'card-offer CARD ACTION | card-choice TASK CARD VERSION ACTION | probe';
+  const handlers = { 'card-status': 'cardStatus', 'card-offer': 'cardOffer', 'card-choice': 'cardChoice' };
+  const lengths = { send: 2, status: 1, card: 1, 'card-offer': 2, 'card-choice': 4, probe: 0 };
   if (!command || command === '--help') return console.log(usage);
-  check(Object.hasOwn(lengths, command) && (command === 'answer' ? args.length >= 3 : args.length === lengths[command]) &&
+  check((command === 'answer' ? args.length >= 3 : command === 'card-status' ? [1, 2].includes(args.length)
+    : Object.hasOwn(lengths, command) && args.length === lengths[command]) &&
     (!dropAck || ['send', 'answer'].includes(command)), usage);
   const bridge = await connectBridge({ data: process.env.INFINITARY_DATA,
     state: process.env.MANOLO_BRIDGE_STATE, binary: process.env.INFINITARY_AXI });
   let result;
   if (command === 'send') result = await bridge.send(...args, { dropAck });
   else if (command === 'answer') result = await bridge.answer(...args.slice(0, 3), args.slice(3), { dropAck });
-  else if (command === 'card-status') result = await bridge.cardStatus(...args);
   else if (command === 'probe') result = { release: RELEASE, protocol: PROTOCOL };
-  else result = await bridge[command](...args);
+  else result = await bridge[handlers[command] ?? command](...args);
   console.log(JSON.stringify(result, null, 2));
 }
 

@@ -7,10 +7,31 @@ import { connectBridge } from '../pilots/infinitary/bridge.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const version = 'offer-a/lifecycle-a';
+const taskId = 'task-1';
+
+function recordedChoice({ version: shown = version, action = 'blue', at = 1000, seq = 1 } = {}) {
+  const [offerId, lifecycleId] = shown.split('/');
+  const observationId = `observation-${seq}`;
+  return {
+    reading: { actorLabel: 'Captain', text: 'Private timeline words', entry: {
+      schemaVersion: 1, id: `card-observation:${observationId}`, taskId, at, actor: { kind: 'captain' },
+      summary: 'Private summary', quiet: false, links: [], aliases: [`task-event:${seq}`],
+      content: { kind: 'card-choice', version: 1, ref: { source: 'card-observation', cardId: 'card-1',
+        offerId, lifecycleId, observationId, interactionId: `private-interaction-${seq}`, messageId: null } },
+    } },
+    event: { id: seq, at: at + 1, actor: 'captain', kind: 'card_resolved', ref: 'card-1',
+      text: 'Private resolution', feed: false,
+      data: { cardId: 'card-1', action, how: 'chose', observation: observationId, answers: ['private'] } },
+  };
+}
+
+function detail(...choices) {
+  return { id: taskId, events: choices.map(({ event }) => event), timeline: choices.map(({ reading }) => reading) };
+}
 
 function pastCard(actionId, at) {
   const label = actionId === 'blue' ? 'Blue' : 'Green';
-  return { id: 'card-1', title: 'Choose a toy color', body: 'Choose a color', author: 'firstmate',
+  return { id: 'card-1', taskId, title: 'Choose a toy color', body: 'Choose a color', author: 'firstmate',
     meta: '', actions: [{ id: actionId, label }], answers: [], messages: [],
     ending: { how: 'chose', by: 'captain', actionId, label, at } };
 }
@@ -28,7 +49,8 @@ async function fixture(t) {
   let sequence = 0;
   const home = {
     available: true, release: '0.8.20-alpha.208', calls: [],
-    rounds, roundsOlder: false, sends: 0, acts: 0, past: null, brokenAck: false,
+    rounds, roundsOlder: false, sends: 0, acts: 0, past: null, detail: null, brokenAck: false,
+    opened: [{ id: 'card-1', taskId, offerId: 'offer-a', lifecycleId: 'lifecycle-a', actions: [{ id: 'blue' }] }],
     shown: { id: 'card-1', title: 'Choose a toy color', body: 'Choose a color',
       actions: [{ id: 'blue', label: 'Blue' }], questions: [], version },
     message(you, extra = {}) {
@@ -67,6 +89,17 @@ async function fixture(t) {
       assert.deepEqual(args, ['"card-1"']);
       return envelope(home.past);
     }
+    if (verb === 'api' && noun === 'inf:tasks:detail') {
+      assert.deepEqual(args, ['"task-1"']);
+      // The response can arrive as another client changes the card.
+      const snapshot = structuredClone(home.detail);
+      home.afterDetail?.();
+      return envelope(snapshot);
+    }
+    if (verb === 'api' && noun === 'inf:cards:list') {
+      assert.deepEqual(args, []);
+      return envelope(home.opened);
+    }
     if (verb === 'card' && noun === 'show') {
       assert.deepEqual(args, ['card-1', '--full']);
       return home.shown;
@@ -75,6 +108,7 @@ async function fixture(t) {
       assert.deepEqual(args, ['card-1', 'blue', '--version', version]);
       home.acts++;
       home.past = pastCard('blue', 1000);
+      home.detail = detail(recordedChoice());
       home.shown = { ...home.shown, version: undefined, closed: 'chose' };
       return { card: 'card-1', pressed: 'Blue' };
     }
@@ -182,24 +216,103 @@ test('only the displayed card version, offered button and known questions may be
   assert.equal(home.acts, 1);
 });
 
-test('a reused card ID cannot reconcile a lost ACK, even when the new lifecycle chose the same action', async (t) => {
+test('a lost ACK stays separate from a matching choice, and a reused card ID cannot settle the attempt', async (t) => {
   const home = await fixture(t);
   const bridge = await home.connect();
   assert.equal((await bridge.answer('card-1', version, 'blue', [], { dropAck: true })).status, 'uncertain');
   const reconnected = await home.connect();
+  assert.deepEqual(await reconnected.cardStatus('card-1', taskId), {
+    id: 'card-1', attempt: { version, action: 'blue', ackRecorded: false }, choice: 'matched',
+  });
+  assert.equal((await reconnected.cardStatus('card-1')).choice, 'unverified', 'requires a pre-click task ID');
   for (const nextAction of ['green', 'blue']) {
-    // The card reopened and closed again. AXI's past-card response supplies no version.
+    const later = recordedChoice({ version: 'offer-b/lifecycle-b', action: nextAction, at: 2000, seq: 2 });
     home.past = pastCard(nextAction, 2000);
-    assert.deepEqual(await reconnected.cardStatus('card-1'), {
-      id: 'card-1', attempt: { version, action: 'blue', ackRecorded: false },
-      cardIdObservation: { lifecycleCorrelation: 'unverified', ending: home.past.ending },
-    });
+    home.detail = detail(recordedChoice(), later);
+    assert.equal((await reconnected.cardStatus('card-1', taskId)).choice, 'unverified');
+    home.detail = detail(later);
+    assert.equal((await reconnected.cardStatus('card-1', taskId)).choice, 'mismatch');
   }
   home.past = null;
-  assert.deepEqual((await reconnected.cardStatus('card-1')).cardIdObservation,
-    { lifecycleCorrelation: 'unverified', ending: null });
+  assert.equal((await reconnected.cardStatus('card-1', taskId)).choice, 'unverified');
   assert.equal((await reconnected.answer('card-1', version, 'blue')).status, 'already-attempted');
   assert.equal(home.acts, 1);
+});
+
+test('native reconciliation uses the pre-click tuple and performs only reads, without a journaled action', async (t) => {
+  const home = await fixture(t);
+  const bridge = await home.connect();
+  const preClick = await bridge.cardOffer('card-1', 'blue');
+  assert.deepEqual(preClick, { taskId, id: 'card-1', version, action: 'blue' });
+  await assert.rejects(bridge.cardStatus('card-1', taskId), /No card answer intent/);
+  home.past = pastCard('blue', 1000);
+  const unrelated = recordedChoice({ seq: 2 });
+  unrelated.reading.entry.content.ref.cardId = unrelated.event.data.cardId = unrelated.event.ref = 'other-card';
+  home.detail = detail(recordedChoice(), unrelated);
+  const compare = (task = preClick.taskId, shown = preClick.version, action = preClick.action) =>
+    bridge.cardChoice(task, preClick.id, shown, action);
+  assert.deepEqual(await compare(), { choice: 'matched' });
+  assert.deepEqual(await compare(taskId, 'older-offer/lifecycle-a'), { choice: 'mismatch' });
+  assert.deepEqual(await compare(taskId, version, 'green'), { choice: 'mismatch' });
+  assert.deepEqual(await compare('other-task'), { choice: 'unverified' });
+  assert.deepEqual(new Set(home.calls.map(([verb, channel]) => `${verb} ${channel}`)), new Set([
+    'api inf:app:healthcheck', 'api inf:cards:list', 'api inf:cards:past', 'api inf:tasks:detail',
+  ]));
+});
+
+test('missing, malformed or conflicting choice evidence fails closed', async (t) => {
+  const home = await fixture(t);
+  const bridge = await home.connect();
+  const compare = () => bridge.cardChoice(taskId, 'card-1', version, 'blue');
+  const missingOrBad = [
+    (d, p) => { delete p.taskId; },
+    (d, p) => { p.ending.by = 'host'; },
+    (d, p) => { p.ending.at++; },
+    (d, p) => { p.ending.actionId = 'green'; },
+    (d, p) => { p.ending.how = 'dismissed'; },
+    (d) => { delete d.timeline; },
+    (d) => { d.timeline = [d.timeline[0].entry]; }, // not the published TimelineReading wrapper
+    (d) => { d.id = 'other-task'; },
+    (d) => { d.timeline[0].entry.taskId = 'other-task'; },
+    (d) => { d.timeline[0].entry.content.ref.offerId = null; },
+    (d) => { d.timeline[0].entry.content.ref.lifecycleId = ''; },
+    (d) => { d.timeline[0].entry.actor = { kind: 'frame' }; },
+    (d) => { d.timeline[0].entry.aliases = []; },
+    (d) => { d.events = []; },
+    (d) => { d.events[0].data.observation = 'other-observation'; },
+    (d) => { delete d.events[0].data.action; },
+    (d) => { delete d.events[0].data.how; },
+    (d) => { d.events.push({ ...d.events[0], id: 2 }); },
+  ];
+  for (const damage of missingOrBad) {
+    home.past = pastCard('blue', 1000);
+    home.detail = detail(recordedChoice());
+    damage(home.detail, home.past);
+    assert.deepEqual(await compare(), { choice: 'unverified' }, String(damage));
+  }
+  delete home.opened[0].taskId;
+  await assert.rejects(bridge.cardOffer('card-1', 'blue'), /one open task-linked card/);
+  assert.equal(home.acts, 0);
+});
+
+test('concurrent choices are not attributed, and reconciliation fails closed on a reopen during the read', async (t) => {
+  const home = await fixture(t);
+  const bridge = await home.connect();
+  home.past = pastCard('blue', 1000);
+  const compare = () => bridge.cardChoice(taskId, 'card-1', version, 'blue');
+  // Same version, action and time from distinct interactions: no latest-wins shortcut.
+  home.detail = detail(recordedChoice(), recordedChoice({ seq: 2 }));
+  assert.deepEqual(await compare(), { choice: 'unverified' });
+  const reopened = recordedChoice({ version: 'offer-b/lifecycle-b', seq: 2 }).reading;
+  reopened.entry.content.kind = 'card-offer';
+  reopened.entry.content.ref.interactionId = null;
+  home.detail = detail(recordedChoice());
+  home.detail.timeline.push(reopened);
+  assert.deepEqual(await compare(), { choice: 'unverified' });
+  home.detail = detail(recordedChoice());
+  home.afterDetail = () => { home.past = null; };
+  assert.deepEqual(await compare(), { choice: 'unverified' });
+  assert.equal(home.acts, 0);
 });
 
 test('refuses another app version and invalid or excessive input without a write', async (t) => {
