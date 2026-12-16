@@ -21,6 +21,7 @@
     "hold": "timeout -k 5s 60s node hold-recovery.mjs",
     "cancel": "timeout -k 5s 60s node cancel-finish-recovery.mjs",
     "dispatch": "timeout -k 5s 45s node transport.mjs && timeout -k 5s 60s node dispatch.mjs",
+    "dispatch:hold": "timeout -k 5s 60s node dispatch.mjs --hold",
     "dispatch:joined": "timeout -k 5s 60s node dispatch.mjs --joined",
     "inspection": "timeout -k 5s 60s node inspection.mjs",
     "e2e": "timeout -k 5s 90s node e2e-pilot.mjs",

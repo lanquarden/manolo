@@ -143,6 +143,15 @@ alternate east/west for all twelve, FIFO within each Board. After verifying ever
 restart the worker, retry every approval and check that only Ada's detail views link to the
 exact private Tasks. No browser or live Board is needed.
 
+`npm --prefix pilots/board run dispatch:hold` exercises a [joined stop](../../docs/architecture.md#joined-stops-and-decisions)
+in the same PR job, separately from the pilot-only `hold` recovery checks. One loopback root
+is filed as the assigned profile. A fixture model calls `post_inbox` in the real Pi worker.
+Check the attributed epoch-one block and its commitment against the parked offer before Ada
+answers through the relay. Cut worker access after unblock, kill and reopen the worker, then
+replay the answer. The approval and human receipt must not change. No slot or answer delivery
+is allowed before reacquisition. The same Pi submission must finish with the private answer;
+Grace must see one verified epoch-two outcome, not the answer. No browser or live grants required.
+
 ## What the pilot proves
 
 The runner starts the pinned board over a temporary SQLite directory and talks to it with real
