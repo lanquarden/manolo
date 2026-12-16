@@ -15,6 +15,7 @@ import { bindRevisionPublisher, openRevisions } from './workspace-revisions.mjs'
 import { createChildWaits } from './task-wait.mjs';
 import { MAX_PENDING_STEERS, MAX_STEER_TEXT, MAX_STEERS_PER_MINUTE, steerSource } from './task-steer.mjs';
 import { withSavepoint } from './sqlite.mjs';
+import { bindSharedDispatch, verifiedPlanLinks } from './shared-plan.mjs';
 import { createProfileHealth } from './profile-health.mjs';
 import {
   TASK_STATUSES, REVIEW_VERDICTS, REVIEW_VERDICT_UNSTATED, MAX_TASK_TITLE as MAX_TITLE, MAX_TASK_INPUT as MAX_INPUT,
@@ -508,6 +509,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       result TEXT,
       state TEXT NOT NULL CHECK(state IN ('claiming','linked','publishing','published','conflict','released'))
     );
+    CREATE INDEX IF NOT EXISTS board_dispatch_active ON board_dispatch(grant_hash)
+      WHERE state IN ('linked','publishing');
     -- One operation per surrendered claim generation, never a copy of the
     -- remote root. The stop and owner release are journalled in the very
     -- transactions that change the Task; Inbox answers have their own receipts.
@@ -834,6 +837,18 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       digest TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+    -- Signed reservation precedes the external batch. No Task exists until all links commit.
+    CREATE TABLE IF NOT EXISTS shared_plan_filings (
+      offer_id TEXT PRIMARY KEY NOT NULL REFERENCES task_plan_offers(offer_id),
+      scope TEXT NOT NULL, idempotency_key TEXT NOT NULL, digest TEXT NOT NULL,
+      instance TEXT NOT NULL, batch_id TEXT NOT NULL, request TEXT NOT NULL,
+      kid TEXT NOT NULL, approval_exp INTEGER NOT NULL, token_hash TEXT NOT NULL,
+      UNIQUE(scope,idempotency_key), UNIQUE(instance,batch_id)
+    );
+    CREATE TABLE IF NOT EXISTS shared_plan_links (
+      instance TEXT NOT NULL, board_id TEXT NOT NULL, task_id TEXT NOT NULL UNIQUE,
+      PRIMARY KEY(instance,board_id)
+    );
     CREATE TABLE IF NOT EXISTS task_plan_decisions (
       offer_id TEXT PRIMARY KEY NOT NULL,
       scope TEXT NOT NULL,
@@ -1047,6 +1062,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   const planById = db.prepare('SELECT * FROM task_plans WHERE plan_id=?');
   const planByScope = db.prepare('SELECT * FROM task_plans WHERE plan_id=? AND scope=?');
   const planByIdempotency = db.prepare('SELECT * FROM task_plans WHERE scope=? AND idempotency_key=?');
+  const sharedFiling = db.prepare('SELECT * FROM shared_plan_filings WHERE offer_id=?');
+  const reservedPlan = db.prepare('SELECT offer_id FROM shared_plan_filings WHERE scope=? AND idempotency_key=?');
   const planOfferById = db.prepare('SELECT * FROM task_plan_offers WHERE offer_id=?');
   const planLink = db.prepare(`SELECT 1 FROM task_plan_offers WHERE offer_id=? AND scope=? AND origin_turn_id=?
     AND authority_owner=? AND authority_agent=? AND owner=? AND agent=?`);
@@ -1058,9 +1075,12 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   const stepsByPlan = db.prepare(`SELECT s.*, t.status AS task_status, t.blueprint_snapshot AS task_blueprint_snapshot,
       t.handoff_evidence AS task_handoff_evidence, t.review_snapshot AS task_review_snapshot,
       t.review_verdict AS task_review_verdict, t.resume_item_id AS task_resume_item_id,
-      t.hold_code AS task_hold_code
+      t.hold_code AS task_hold_code,
+      CASE WHEN l.task_id IS NOT NULL AND b.state IS NOT 'published' THEN 1 ELSE 0 END AS awaiting_board
     FROM task_plan_steps s
     JOIN task_ledger t ON t.id = s.task_id
+    LEFT JOIN shared_plan_links l ON l.task_id=t.id
+    LEFT JOIN board_dispatch b ON b.task_id=l.task_id
     WHERE s.plan_id=?
     ORDER BY s.step_order`);
   const stepByTaskId = db.prepare('SELECT * FROM task_plan_steps WHERE task_id=?');
@@ -1245,7 +1265,11 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       board: plan.board,
       tasks: steps.map(s => ({ key: s.step_key, needs: parseJsonArray(s.needs_json) ?? [] })),
     };
-    const taskStates = Object.fromEntries([...taskStateByKey.entries()].map(([k, st]) => [k, { status: st, board: plan.board }]));
+    // A private finish remains terminal, but cannot satisfy an edge until
+    // the exact Board completion has been independently confirmed.
+    const taskStates = Object.fromEntries(steps.map(s => [s.step_key, {
+      status: s.awaiting_board && s.task_status === 'done' ? 'waiting' : s.task_status, board: plan.board,
+    }]));
     const depResult = evaluateDependencies(depInput, taskStates);
     if (!depResult.ok) return { updated: 0, released: [], blocked: [] };
 
@@ -1484,7 +1508,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // path keeps its lazy resolution after the idempotency replay.
   function filePlanInTransaction({
     scope, options, prepared, resolved, declarationHash,
-    owner, agent, originTurnId, parentSession, now, rejectExisting = false,
+    owner, agent, originTurnId, parentSession, now, rejectExisting = false, reservedOffer,
   }) {
     const validated = prepared.validated;
     if (options.parentExecution !== undefined && options.parentExecution !== null) {
@@ -1535,6 +1559,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       return { ...replayed.view, idempotentReplay: true };
     }
 
+    const reservation = reservedPlan.get(scope, validated.idempotencyKey);
+    if (reservation && reservation.offer_id !== reservedOffer) throw bad(409, 'Plan key is reserved');
     const execution = resolved ?? resolvePlanFilingExecution(prepared, options);
     if (!execution.ok) {
       throw Object.assign(
@@ -1869,7 +1895,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // deferred, it simply admits nothing new until the reservations fall back inside the new bound.
   function boardAllows(task) {
     const link = boardLink.get(task.id);
-    return !link || boardAdmission?.(link, task) === true;
+    return !link || (link.root !== null && boardAdmission?.(link, task) === true);
   }
   function nextClaim(now, privateOnly = false) {
     const allowed = task => privateOnly ? !boardLink.get(task.id) : boardAllows(task);
@@ -1906,8 +1932,8 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     }
   }
 
-  // Only for explicitly joined Boards. Read the bounded set of pinned
-  // roots, not all historical receipts or the whole private backlog.
+  // Only for explicitly joined Boards and signed plan steps. Read active
+  // pins, not historical receipts or the whole private backlog.
   const dueRoot = db.prepare(`SELECT t.rowid AS row_id, t.* FROM board_dispatch b
     JOIN task_ledger t ON t.id=b.task_id WHERE b.root=? AND b.grant_hash=? AND b.state='linked'
       AND t.status='queued' AND t.hold_code IS NULL AND t.not_before<=? AND t.next_at<=?`);
@@ -2610,10 +2636,15 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // with a different receiver). The tombstone is the ledger's own fact, so a dispatch that races a cancellation is refused
   // here - before anything is asked of Pi, and never by consulting Pi's document, which the abort debt updates later
   // (design §4 T6).
-  const boardLink = db.prepare('SELECT root, decision FROM board_dispatch WHERE task_id=?');
+  // Pre-dispatch shared receipts have no execution authorization. Never
+  // fall through to the private queue, including after a downgrade/upgrade.
+  const boardLink = db.prepare(`SELECT b.root, b.decision FROM (SELECT ? AS id) t
+    LEFT JOIN board_dispatch b ON b.task_id=t.id
+    LEFT JOIN shared_plan_links l ON l.task_id=t.id
+    WHERE b.task_id IS NOT NULL OR l.task_id IS NOT NULL`);
   function journalBoardStop(task, code, itemId = null, revision = null) {
     const link = boardLink.get(task.id);
-    if (!link || !boardQueue?.()?.assignments.some(g => g.root === link.root)) return;
+    if (!link || !boardQueue?.()?.assignments.some(g => !g.localStops && g.root === link.root)) return;
     const { lease } = db.prepare('SELECT lease FROM board_dispatch WHERE task_id=?').get(task.id);
     db.prepare(`INSERT INTO board_hold(task_id,epoch,execution_id,submission_id,hold_epoch,code,item_id,revision)
       VALUES(?,?,?,?,?,?,?,?)`).run(task.id, JSON.parse(lease).epoch, task.execution_id, task.admitted_submission_id,
@@ -4973,6 +5004,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // `waiting` with structured `gate_state: 'waiting_dependencies'`. A plan is root-only: it is filed by a Conversation,
     // and a supplied parent execution or a session bound to a Task is refused before any write.
     filePlan(scope, declaration, options = {}) {
+      if (options.sharedTarget) throw bad(403, 'Shared filing requires a signed decision');
       if (typeof scope !== 'string' || scope.length === 0) {
         throw bad(400, 'A scope is required to file a plan');
       }
@@ -5008,6 +5040,11 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
 
     // A settled Conversation needs only a scoped presence check to link its deterministic offer.
     // The full review and decision paths additionally check the Pi session and current execution pins.
+    planOfferBoard({ scope, originTurnId, offerId }) {
+      if (!this.hasPlanOffer({ scope, originTurnId, offerId })) return;
+      return JSON.parse(planOfferById.get(offerId).declaration_json).board;
+    },
+
     hasPlanOffer({ scope, originTurnId, offerId }) {
       const authority = configuredPlanAuthority;
       if (!authority) return false;
@@ -5030,9 +5067,16 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         const offer = scopedOffer(authority, scope, offerId, options);
         const { digest, prepared, resolved } = revalidateOffer(offer, options);
         const { board, channel } = prepared.validated;
+        const recorded = planDecisionByOffer.get(offerId);
+        const reservation = sharedFiling.get(offerId);
+        if ((recorded && recorded.digest !== digest) || (reservation && reservation.digest !== digest)) {
+          throw bad(409, 'Plan offer revision mismatch');
+        }
+        const decision = recorded?.decision ?? (reservation ? 'approve' : null);
         return {
-          offerId, digest, board, channel, finishRequired: Boolean(prepared.finishRequired),
-          decision: planDecisionByOffer.get(offerId)?.decision ?? null,
+          offerId, digest, board, channel, finishRequired: Boolean(prepared.finishRequired), decision,
+          // The reservation survives linkage. Only the atomic plan + decision commit confirms it.
+          ...(board !== 'private/plan' && decision === 'approve' && { filing: recorded ? 'linked' : 'pending' }),
           steps: resolved.steps.map(({ step, blueprintSnapshot: snapshot }) => ({
             key: step.key, assignment: step.assignment, blueprint: step.blueprint,
             needs: step.needs, inputs: step.inputs, requires: step.requires,
@@ -5044,7 +5088,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     },
 
     // Revalidate even on replay. A receipt is not a grant. A decline cannot spend the plan idempotency key.
-    decidePlan({ offerId, digest, decision, token, scope, options } = {}) {
+    decidePlan({ offerId, digest, decision, token, scope, options } = {}, linkage) {
       const authority = requirePlanAuthority(options);
       if (typeof offerId !== 'string' || !offerId || typeof digest !== 'string' || !SHA256.test(digest)) {
         throw bad(400, 'A plan offer id and revision are required');
@@ -5068,6 +5112,24 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
           return { offerId, digest, decision, planId: prior.plan_id };
         }
         const now = options.now ?? Date.now();
+        const pending = sharedFiling.get(offerId);
+        if (pending && (pending.digest !== digest || decision !== 'approve')) throw bad(409, 'Plan decision conflict');
+        let boardIds;
+        if (evaluation.shared && decision === 'approve') {
+          const { target, batch } = evaluation.shared;
+          const key = evaluation.prepared.validated.idempotencyKey;
+          if (!pending) {
+            if (linkage || reservedPlan.get(scope, key) || planByIdempotency.get(scope, key)) {
+              throw bad(409, 'Plan already reserved');
+            }
+            db.prepare(`INSERT INTO shared_plan_filings(offer_id,scope,idempotency_key,digest,instance,batch_id,
+              request,kid,approval_exp,token_hash) VALUES(?,?,?,?,?,?,?,?,?,?)`).run(
+              offerId, scope, key, digest, target.instance, batch.id, batch.request,
+              evidence.kid, evidence.exp, createHash('sha256').update(token).digest('hex'));
+          }
+          if (!linkage) return { shared: evaluation.shared };
+          boardIds = verifiedPlanLinks(linkage, pending.request);
+        }
         let planId = null;
         if (decision === 'approve') {
           const filed = filePlanInTransaction({
@@ -5076,8 +5138,16 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
             // These are the same identities the worker uses to derive the private Conversation scope.
             declarationHash: evaluation.declarationDigest, owner: authority.owner, agent: authority.agent,
             originTurnId: offer.origin_turn_id, parentSession: offer.parent_session_id, now, rejectExisting: true,
+            reservedOffer: pending?.offer_id,
           });
           planId = filed.planId;
+          if (evaluation.shared) {
+            const insert = db.prepare('INSERT INTO shared_plan_links(instance,board_id,task_id) VALUES(?,?,?)');
+            const steps = db.prepare(`SELECT s.task_id,t.input AS task_input,t.blueprint_snapshot AS task_blueprint_snapshot
+              FROM task_plan_steps s JOIN task_ledger t ON t.id=s.task_id WHERE s.plan_id=? ORDER BY s.step_order`).all(planId);
+            bindSharedDispatch(db, evaluation.shared, linkage, steps, pending);
+            for (const [i, step] of steps.entries()) insert.run(pending.instance, boardIds[i], step.task_id);
+          }
         }
         db.prepare(`INSERT INTO task_plan_decisions(offer_id,scope,digest,decision,plan_id,
           signer_owner,signer_agent,kid,approval_action,approval_exp,token_hash,created_at)

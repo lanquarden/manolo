@@ -2,7 +2,7 @@
 
 This page documents the shipped pure validator/compiler contract in [`src/plan-declaration.mjs`](../src/plan-declaration.mjs), the isolated `#97` 5-implementation benchmark and `#99` capacity-admission run in [`pilots/board/plan-pilot.mjs`](../pilots/board/plan-pilot.mjs), and its opt-in read-only evidence snapshot in [`pilots/board/plan-evidence.mjs`](../pilots/board/plan-evidence.mjs).
 
-> **Scope and non-claims:** Shared Board dispatch, Helm chart changes, and a conversational `file_plan` agent tool remain **not** shipped in this slice. Local worker plan filing (`filePlan` in `src/task-store.mjs`), deterministic edge/binding/condition progression (`reconcilePlanSteps` in `src/task-store.mjs` and `src/task-loop.mjs`), authorized worker/relay read projections (`GET /v1/tasks/:id`, `/v2/owner-workspace/tasks/:id`, `GET /api/tasks/:id`), and `#104` live Plan & `#98` Blueprint inspection in the web workspace are shipped and verified by tests; nothing grants merge or deploy authority.
+> **Scope:** [Shared batch filing](#shared-batch-filing) is opt-in. It uses [joined dispatch](architecture.md#joined-board-queues) to claim and complete only the signed graph. No Helm chart changes or conversational `file_plan` tool. Local worker plan filing (`filePlan` in `src/task-store.mjs`), deterministic edge/binding/condition progression (`reconcilePlanSteps` in `src/task-store.mjs` and `src/task-loop.mjs`), authorized worker/relay read projections (`GET /v1/tasks/:id`, `/v2/owner-workspace/tasks/:id`, `GET /api/tasks/:id`), and `#104` live Plan & `#98` Blueprint inspection in the web workspace are shipped and verified by tests; nothing grants merge or deploy authority.
 
 ## What ships in this slice
 
@@ -288,7 +288,7 @@ a restart. A retry still requires the original turn, an active grant and unchang
 The first accepted decision wins. A conflicting answer or changed revision returns 409.
 Do not automatically retry with a different digest. No route returns a standalone signature.
 
-For a saved offer, open the [workspace review](workspace.md#review-a-private-plan) with the original
+For a saved offer, open the [workspace review](workspace.md#open-and-decide-a-saved-plan) with the original
 `clientId` and `offerId`. The link selects a read only. The dialog submits the digest from the displayed
 review, never from the address, and checks that the receipt matches. An uncertain outcome or conflict
 requires another read before the owner can answer again. See the [browser proof](../test/plan-offer-browser.test.mjs).
@@ -296,6 +296,92 @@ requires another read before the owner can answer again. See the [browser proof]
 [Relay boundary tests](../test/relay-plan-offers.test.mjs) cover the signature and response checks.
 [End-to-end tests](../test/relay-worker-plan-offers.test.mjs) drive both services through races, restart,
 grant removal and changed Blueprint pins.
+
+## Shared batch filing
+
+The [owner API](#owner-api-for-private-offers) can also file one same-Board graph for **local execution**.
+Create the offer by API and [review it in Tasks](workspace.md#review-a-shared-plan). The Conversation tool stays private. In addition to
+the [private grant](#worker-preview-read-only), bounded `MANOLO_TASK_SLOTS` and a 1–5000 ms Task tick, the worker needs two
+opt-ins, both absent by default:
+
+- `MANOLO_SHARED_PLAN_GRANT`, an exact JSON object like the example below. Use the private grant's owner,
+  agent and planAgent (as principal), a subset of its Blueprints and no higher Task limit. Use a unique
+  32-byte hex instance per dataset and a dedicated Board profile. When sharing an alias with
+  [joined dispatch](architecture.md#joined-board-queues), keep its endpoint, instance, principal and
+  channel identical. Do not configure a same-owner mirror.
+  Require an isolated channel with this worker as the **only writer for its plan roots**.
+  Set `exclusiveWriter: true` only after verifying that operational condition; it is a declaration,
+  not a lock or an automatic check of other actors. Without it startup refuses the grant.
+  Board 0.75.0 has no atomic generation precondition on claim or unblock. Another writer between
+  preflight and POST can leave a later generation claimed even if the response is lost. No
+  mismatched generation may execute. On conflict, inspect both records and let an uncertain claim
+  expire; do not renew or release someone else's claim. Do not enable this on a multi-writer channel.
+- `MANOLO_SHARED_PLAN_TOKEN`, a separate personal credential (at least 32 characters) for this Board.
+  Use an existing authorized channel. The worker checks the exact agent, principal, profile and
+  channel-scoped read/post/label permissions at `/me`; it creates no channels, memberships or grants.
+
+```json
+{
+  "owner": "ada", "agent": "primary", "principal": "local:user:ada", "profile": "plans",
+  "exclusiveWriter": true, "board": "shared/team", "channel": "team/work", "url": "https://board.example/api/board",
+  "instance": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "maxTasks": 3, "allowedBlueprints": ["implementation", "review"]
+}
+```
+
+Set the declaration's `board` to the exact `shared/<alias>` and omit `channel` or name that exact channel.
+Review the returned destination, graph, assignments and pins before answering. The approval digest also
+binds the complete non-secret target and exact compiled request. The Board sees the actor, ordinal step
+names, graph and opaque commitments, not assignments, private step keys, labels, repositories or outputs.
+Shared reviews require source and review pins for the same remote, base and handoff. Verdict conditions
+must name a bound review and may allow only positive verdicts.
+
+1. Approval reserves the original offer and scoped idempotency key with signed evidence in
+   `shared_plan_filings`. A decline creates no reservation. No execution exists at this point.
+2. [The worker](../src/shared-plan.mjs) posts one deterministic batch and compares the ordered IDs,
+   channel, actor, pristine roots and resolved dependencies with a request-bound batch read.
+   It rechecks the original placement, signature and current pins, then commits the receipt, plan,
+   Tasks, unique instance/Board-ID links and first-generation dispatch obligations together.
+   No SQLite lock spans HTTP. The approval covers claims and opaque completions on this worker only.
+   Filing-only approvals from older builds cannot authorize dispatch. Drain before upgrading; old
+   links without dispatch receipts cannot enter the private queue.
+3. On timeout, lost response or restart, **repeat the same approval** on the same offer. An approved
+   shared review reports `filing: "pending"` for a reservation and `filing: "linked"` after the atomic
+   local commit. Only a successful decision receipt names the filed plan.
+   The same batch replays, never a search by labels. An incompatible grant, changed proposal or
+   conflicting Board receipt stops recovery. Restore the original binding and inspect the Board before
+   retrying. There is no distributed rollback or automatic background retry.
+
+The existing scheduler rotates the Board instance alongside the private queue. Only a locally eligible
+step with worker and profile capacity may attempt a claim. The worker checks the actor, owner, channel,
+root text, resolved dependencies and generation, then requires a live epoch-one claim before first
+admission. [Joined stop reconciliation](architecture.md#joined-stops-and-decisions) applies to these
+profile-created roots too. Only the original execution may resume under the next generation; the
+assigned profile must be the sole writer.
+After a lost acknowledgement it derives the same capability from the dedicated token and journaled
+decision; neither bearer is persisted. An outage fences new admission. It does not prove death or permit
+replacement of a live execution. A conflicting assignment stops the step.
+
+Only the accepted local finish and exact Pi submission can produce an opaque completion commitment.
+A dependent waits for the matching completed root **and** a unique attributed completion in the latest
+100 thread events for every prerequisite. A successful POST alone is insufficient. The same check
+recovers a lost reply. The ordinary local handoff and verdict checks still apply: Board readiness,
+text and results supply no private inputs or authority. There is no cross-worker execution.
+
+Cancel locally to stop progression. The worker never claims to clean up. It waits for any abort debt
+and slot to clear before releasing a held claim. A lost release reply needs the exact attributed event;
+an ambiguous claim with no proof can remain unresolved. Drain before changing the grant or rotating
+the token: removing or changing either and restarting cancels unfinished work and can strand pending
+publications or releases. Restore the original binding to reconcile outstanding obligations; never
+infer success from expiry or repeat a completed effect.
+
+[Boundary and binding tests](../test/shared-plan.test.mjs) run without Board. With the isolated Board
+dependencies installed, run the [loopback proof](../test/relay-worker-plan-offers.test.mjs):
+`MANOLO_TEST_SHARED_BATCH=1 node --test --test-name-pattern='shared filing' test/relay-worker-plan-offers.test.mjs`.
+It drops batch, claim and completion replies, restarts both services, withholds event proof, then
+confirms three completions with one worker slot. A second run reassigns a root after the receipt
+read and takes Board offline: the displaced step and its dependent never execute. A third cancels
+during a lost claim response and verifies the release after its reply is also lost.
 
 ## Deterministic runtime gates (zero model turns)
 
@@ -322,7 +408,7 @@ The [benchmark method and results](../pilots/board/README.md#coordination-benchm
 
 A negative review leaves the original integration blocked. A separate three-step remediation plan runs a correction, review and integration. Settlement releases the next eligible step; an explicit `reconcilePlanSteps` immediately afterwards releases nothing further.
 
-This remains an **isolated pilot proof only**: shared Board dispatch remains disabled in production, and candidate legacy paths listed in [Board migration: candidates for deletion](board-migration.md#candidates-for-deletion-and-their-gates) are not deleted by this slice.
+This remains an **isolated pilot proof only**: cross-worker plan dispatch is not implemented, and candidate legacy paths listed in [Board migration: candidates for deletion](board-migration.md#candidates-for-deletion-and-their-gates) are not deleted by this slice.
 
 ## Read-only evidence snapshot (#95/#104 pilot slice)
 
@@ -385,6 +471,29 @@ page through the shipped Inbox Markdown profile, so the proof also covers bracke
 
 ## Not yet shipped
 
-- Shared Board dispatch (`@vercel/board` multi-worker routing), Helm chart configuration for shared Boards, and a conversational `file_plan` agent tool remain unshipped.
+- Cross-worker plan dispatch (`@vercel/board` multi-worker routing), Helm chart configuration for shared Boards, and a conversational `file_plan` agent tool remain unshipped.
 - The evidence snapshot is produced on request only: nothing schedules it, posts it as an Inbox item, or commits it.
-- Creating a private offer still requires the owner API. No model tool creates or answers an offer.
+- A Conversation can propose a private offer only. No model tool answers an offer.
+
+## Isolated #95 foreign review artifact proof (not shipped)
+
+[The fixture](../test/board-review-artifact.test.mjs) uses two independent [Task Git stores](../src/task-git.mjs),
+a synthetic upstream and a bare handoff. The producer pushes only its fixture Task branch and runs `checkFinish`.
+[The consumer](../pilots/board/review-artifact.mjs) requires an independent operator pin: a publisher's Ed25519
+public key scoped to the named publisher, consumer, Board/task/claim epoch, source step and Task, repository,
+base and commit. It accepts only the exact signed record. No path, URL, branch or other extra field travels with it.
+The fixture supplies both approved local remotes separately; the Board supplies neither trust nor approval.
+
+The consumer checks the base object upstream and observes the scoped handoff branch with Git. A moved tip
+blocks binding; it never selects the checkout. After `materializeReviewBinding`, `prepareReview` fetches by
+object ID and `checkFinish` verifies the unchanged checkout. A colliding local source Task is refused. A local
+SQLite receipt records only verified bindings: a changed publication at one epoch or another review of the
+same Board Task and commit is refused across reopens. A correction needs a new epoch, pin and commit; it
+gets a separate workspace without changing the old review.
+
+```sh
+TMPDIR="$(mktemp -d /var/tmp/manolo-artifact.XXXXXX)" GIT_ALLOW_PROTOCOL=file node --test test/board-review-artifact.test.mjs
+```
+
+This sequential, synthetic SHA-1 proof does not establish a live grant, authenticate a Board claim, manage keys,
+or make observation and checkout atomic. It has no production caller, dispatch, verdict, merge or deploy effect.

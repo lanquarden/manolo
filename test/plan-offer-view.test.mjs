@@ -53,6 +53,20 @@ function signedLedger(t, { decision } = {}) {
   return { offer, review, store, work };
 }
 
+test('shared approval requires an exact filing state and exposes no reservation details', t => {
+  const { review } = signedLedger(t);
+  const shared = { ...review, board: 'shared/team', channel: 'team/work', decision: 'approve' };
+  for (const filing of ['pending', 'linked']) {
+    const view = { ...shared, filing };
+    assert.deepEqual(planOfferReview(view, review.offerId), view);
+    for (const patch of [{ decision: null }, { decision: 'decline' }, { request: 'private' }]) {
+      assert.equal(planOfferReview({ ...view, ...patch }, review.offerId), undefined);
+    }
+  }
+  assert.equal(planOfferReview(shared, review.offerId), undefined);
+  assert.equal(planOfferReview({ ...shared, filing: 'done' }, review.offerId), undefined);
+});
+
 test('planOfferReceipt projects only the exact signed/preview receipt for the requested safe offer id', t => {
   const { offer, review } = signedLedger(t);
   assert.deepEqual(planOfferReceipt(offer, offer.offerId), { offerId: offer.offerId, digest: offer.digest });

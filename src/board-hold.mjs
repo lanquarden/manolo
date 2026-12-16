@@ -2,7 +2,7 @@
 // resumes. Only the stop commitment (never a reason, answer or ID) leaves here.
 import { createHash } from 'node:crypto';
 
-export function boardHolds({ ledger, transport, evidence, active, now, local, grant, scope }) {
+export function boardHolds({ ledger, transport, evidence, active, now, local, grant, scope, matchesInput }) {
   const { db } = ledger;
   const latest = db.prepare('SELECT * FROM board_hold WHERE task_id=? ORDER BY epoch DESC LIMIT 1');
   const offer = db.prepare(`SELECT i.status, r.receipt_id FROM task_inbox_items i
@@ -28,7 +28,7 @@ export function boardHolds({ ledger, transport, evidence, active, now, local, gr
   function matches(task, stop) {
     if (!task || !stop || task.id !== stop.task_id || task.execution_id !== stop.execution_id
         || task.scope !== scope || task.owner !== grant.owner || task.agent !== grant.agent
-        || task.input !== grant.input || task.slot_held || task.abort_pending || task.admission_pending
+        || !matchesInput(task) || task.slot_held || task.abort_pending || task.admission_pending
         || !['queued', 'waiting'].includes(task.status)) return false;
     const queued = task.status === 'queued';
     if (stop.code) return task.admission_withdrawn === 1 && task.admitted_submission_id === null

@@ -25,7 +25,7 @@ const scope = 'private-session';
 const context = { origin: 'origin', turn: { sessionId: scope, workSessions: true, isRoom: false,
   conversationId: '44', submissionId: '50' } };
 
-function setup(t, joined) {
+function setup(t, joined, sharedPlan) {
   const dir = mkdtempSync(join(tmpdir(), 'board-dispatch-'));
   const clock = { value: Date.now() };
   const now = () => clock.value;
@@ -72,7 +72,8 @@ function setup(t, joined) {
       boardAdmission: (link, task) => f.dispatch?.canAdmit(link, task),
       boardQueue: () => f.dispatch?.queue });
     f.dispatch = openBoardDispatch({ grant: enabled ? (joined?.grant ?? grant) : undefined, ledger: f.ledger, catalog,
-      admission: authority, transport: joined ? undefined : transport, transportFor: joined?.transportFor, scope, now, evidence: async () => typeof evidence.current === 'function' ? evidence.current() : evidence.current });
+      admission: authority, transport: joined ? undefined : transport, transportFor: sharedPlan ? () => transport : joined?.transportFor,
+      sharedPlan, planScope: scope, scope, now, evidence: async () => typeof evidence.current === 'function' ? evidence.current() : evidence.current });
   };
   t.after(() => { f.dispatch?.stop(); f.db.close(); rmSync(dir, { recursive: true, force: true }); });
   f.reopen();
@@ -101,6 +102,20 @@ function setup(t, joined) {
   };
   return f;
 }
+
+test('a shared plan queue does not turn single-assignment private stops into joined stops', async t => {
+  const f = setup(t, undefined, { target: { instance: 'c'.repeat(64) }, token: 'z'.repeat(40) });
+  await f.approve();
+  const first = f.admit();
+  for (const epoch of [0, 1]) {
+    const held = f.ledger.hold({ ...first, code: 'unexpected_stop_hold' });
+    assert.equal(held.hold.epoch, epoch);
+    f.ledger.releaseHold({ scope, taskId: first.taskId, holdEpoch: epoch });
+    assert.equal(f.admit().executionId, first.executionId);
+  }
+  assert.equal(f.db.prepare('SELECT count(*) n FROM board_hold').get().n, 0);
+  assert.equal(f.calls.claim, 1);
+});
 
 const east = { ...assignment, board: 'east', instance: 'e'.repeat(64), url: 'https://east.invalid' };
 const west = { ...assignment, board: 'west', instance: 'f'.repeat(64), url: 'https://west.invalid' };

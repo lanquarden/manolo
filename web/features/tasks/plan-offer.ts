@@ -17,8 +17,9 @@ type PlanStep = {
 export type PlanOffer = {
   offerId: string;
   digest: string;
-  board: "private/plan";
-  channel: "private/plan";
+  board: "private/plan" | `shared/${string}`;
+  channel: string;
+  filing?: "pending" | "linked";
   finishRequired: true;
   decision: PlanDecision | null;
   steps: PlanStep[];
@@ -58,17 +59,30 @@ function isStep(step: unknown): step is PlanStep {
     && nonemptyList(step.tools) && (step.repository === null || text(step.repository));
 }
 
+function destination(board: unknown, channel: unknown): board is PlanOffer["board"] {
+  if (board === "private/plan") return channel === board;
+  return typeof board === "string" && /^shared\/[a-z][a-z0-9_-]{0,62}$/.test(board)
+    && typeof channel === "string" && channel.length <= 128
+    && channel.split("/").every(segment => /^[a-z][a-z0-9_-]{0,62}$/.test(segment));
+}
+
 export function parsePlanOffer(value: unknown, offerId: string): PlanOffer | undefined {
-  if (!exact(value, ["offerId", "digest", "board", "channel", "finishRequired", "decision", "steps"])) return;
+  if (!record(value)) return;
+  const fields = ["offerId", "digest", "board", "channel", "finishRequired", "decision", "steps"];
+  const sharedApproval = value.board !== "private/plan" && value.decision === "approve";
+  if (!exact(value, sharedApproval ? [...fields, "filing"] : fields)) return;
   const { digest, board, channel, finishRequired, decision, steps } = value;
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(offerId) || value.offerId !== offerId || !revision(digest)
-    || board !== "private/plan" || channel !== board || finishRequired !== true
+    || !destination(board, channel) || typeof channel !== "string" || finishRequired !== true
     || (decision !== null && decision !== "approve" && decision !== "decline")
     || !Array.isArray(steps) || !steps.length || !steps.every(isStep)) return;
 
   const keys = new Set(steps.map(step => step.key));
   if (keys.size !== steps.length || steps.some(step => step.needs.some(key => key === step.key || !keys.has(key)))) return;
-  return { offerId, digest, board, channel, finishRequired, decision, steps };
+  const offer = { offerId, digest, board, channel, finishRequired, decision, steps } satisfies PlanOffer;
+  if (!sharedApproval) return offer;
+  const { filing } = value;
+  if (filing === "pending" || filing === "linked") return { ...offer, filing };
 }
 
 export function parsePlanReceipt(

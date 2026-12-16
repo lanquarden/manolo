@@ -63,7 +63,8 @@ export function matchesAssignment(g, message) {
   const task = message?.task;
   return message?.id === g.id && message.channel === g.channel && message.deleted === false && message.re === null
     && message.text === g.input && task?.owner === g.principal && task.for === g.principal + '+' + g.profile
-    && Array.isArray(task.needs) && task.needs.length === 0;
+    && Array.isArray(task.needs) && (g.planNeeds === undefined ? task.needs.length === 0
+      : task.by === g.assigned && isDeepStrictEqual(task.needs.slice().sort(), g.planNeeds.slice().sort()));
 }
 
 // One operator-bound root. Never accept a path, channel or identity from a task or lease.

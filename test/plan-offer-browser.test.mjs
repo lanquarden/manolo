@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -20,7 +21,7 @@ const tasks = [
   { key: 'last', blueprint: 'implementation', assignment: 'Summarize the result', needs: ['second'], requires: { 'second.verdict': ['go', 'go_with_nits'] } },
 ];
 
-async function fixture(t) {
+async function fixture(t, target) {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-offer-browser-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const bundle = join(dir, 'bundle');
@@ -46,6 +47,8 @@ async function fixture(t) {
     worker = launchWorker(t, dir, { env: {
       PATH: process.env.PATH, MANOLO_BLUEPRINTS_DIR: bundle,
       MANOLO_RELAY_URL: 'http://127.0.0.1:1', MANOLO_FIXTURE_TOOLS: '1',
+      ...(target && { MANOLO_TASK_TICK_MS: '5000', MANOLO_TASK_SLOTS: '1',
+        MANOLO_SHARED_PLAN_GRANT: JSON.stringify(target), MANOLO_SHARED_PLAN_TOKEN: 'x'.repeat(40) }),
       ...(enabled && { MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(grant) }),
     } });
     return (await startRelay(t, { workerUrl: await worker.url() })).base;
@@ -91,10 +94,103 @@ async function browser(t) {
   const open = async (base, offerId) => {
     const url = `${base}/?section=tasks&planOffer=${turn}:${offerId}`;
     await command('Page.navigate', { url });
-    await until(() => run(`location.href === ${JSON.stringify(url)} && !!${panel}`), 'private plan review opens', 6_000);
+    await until(() => run(`location.href === ${JSON.stringify(url)} && !!${panel}`), 'plan review opens', 6_000);
   };
   return { open, ...page, panel, visible, click, writes, locked };
 }
+
+test('shared review link: a lost Board acknowledgement allows only the same approval until linked', optIn, async t => {
+  const principal = grant.planAgent;
+  const profile = 'plans';
+  const actor = principal + '+' + profile;
+  const channel = 'team/work';
+  const batches = [];
+  const server = createServer(async (req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/me') return res.end(JSON.stringify({
+      principal, profile, actor, kind: 'agent', can: { [channel]: ['read', 'post', 'label'] },
+    }));
+    if (req.url === '/tasks/batch') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      batches.push(JSON.parse(body));
+      if (batches.length === 1) return res.destroy();
+    } else if (!req.url.startsWith('/tasks/batch/')) {
+      res.writeHead(503);
+      return res.end();
+    }
+    res.end(JSON.stringify({ tasks: [{
+      channel, id: '1', deleted: false, re: null, text: batches[0].tasks[0].text,
+      task: { owner: principal, by: actor, for: actor, epoch: 0, claim: null, state: 'ready', needs: [] },
+    }] }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const board = 'shared/engineering';
+  const { base, api, counts } = await fixture(t, {
+    owner: grant.owner, agent: grant.agent, principal, profile, board, channel, exclusiveWriter: true, instance: 'a'.repeat(64),
+    maxTasks: 1, allowedBlueprints: ['implementation'], url: 'http://127.0.0.1:' + server.address().port,
+  });
+  const offerId = 'shared-offer';
+  const { digest } = await api(offers, { offerId, declaration: {
+    board, channel, idempotencyKey: 'secret-key', tasks: [tasks[0]],
+  } });
+  const page = await browser(t);
+  const { panel, run, visible, click, locked, writes, command, sessionId, intercept } = page;
+  await page.open(base, offerId);
+  await visible('Approve plan');
+  const body = await run(`${panel}.innerText`);
+  for (const value of [board, channel, digest, tasks[0].assignment, 'operator-configured Board profile',
+    'claim', 'opaque finish', 'stay private', 'Only the owner', 'Discussion is not approval.', 'merge or deploy']) {
+    assert.ok(body.includes(value), value);
+  }
+  assert.doesNotMatch(body, /Review private|127\.0\.0\.1|secret-key|fixture-project/);
+  assert.equal(writes().length, 0);
+  assert.equal(batches.length, 0);
+
+  await click('Approve plan');
+  await visible('Check decision');
+  assert.equal(batches.length, 1);
+  assert.deepEqual(counts(), [0, 0, 0]);
+  const pending = await api(offers + '/' + offerId);
+  assert.equal(pending.decision, 'approve');
+  assert.equal(pending.filing, 'pending');
+
+  const held = await intercept(sessionId, command, { urlPattern: '*/plan-offers/shared-offer', method: 'GET', stage: 'Response' });
+  await click('Check decision');
+  const read = await held.next();
+  await command('Fetch.fulfillRequest', { requestId: read.requestId, responseCode: 200,
+    body: Buffer.from(JSON.stringify({ ...pending, digest: '0'.repeat(64) })).toString('base64') });
+  await held.stop();
+  await visible('Cannot retry filing');
+  await locked();
+  await click('Read again');
+  await visible('Retry filing');
+  await locked();
+  assert.doesNotMatch(await run(`${panel}.innerText`), /Tasks filed|Tasks linked/);
+  assert.equal(writes().length, 1);
+  async function reloadReview(status) {
+    const reads = () => page.requests.filter(r => r.method === 'GET' && r.url.endsWith(offers + '/' + offerId)).length;
+    const before = reads();
+    await command('Page.reload');
+    await until(() => reads() > before, 'new review read');
+    await visible(status);
+  }
+  await reloadReview('Filing pending');
+  assert.equal(writes().length, 1);
+  await click('Retry filing');
+  await visible('Board Tasks linked');
+  await locked();
+  assert.deepEqual(counts(), [1, 1, 1]);
+  assert.equal(batches.length, 2);
+  assert.deepEqual(batches[1], batches[0]);
+  assert.equal(writes().length, 2);
+  assert.equal((await api(offers + '/' + offerId)).filing, 'linked');
+  await reloadReview('Board Tasks linked');
+  await locked();
+  assert.doesNotMatch(await run(`${panel}.innerText`), /Retry filing/);
+});
 
 test('Chat links a real Conversation proposal to the exact owner review after reload', optIn, async t => {
   const { base, api, counts } = await fixture(t);
