@@ -66,6 +66,9 @@ jobs:
       - name: Run an explicitly approved assignment through the relay, worker and isolated Board
         if: matrix.suite == 'workspace'
         run: MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" npm --prefix pilots/board run dispatch
+      - name: Verify joined dispatch across two Boards with one worker slot
+        if: matrix.suite == 'workspace'
+        run: npm --prefix pilots/board run dispatch:joined
       - name: Verify read-only inspection against the pinned Board
         if: matrix.suite == 'workspace'
         run: MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" npm --prefix pilots/board run inspection

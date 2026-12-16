@@ -7,7 +7,7 @@ const assignment = [
   'profile', 'model', 'input', 'digest',
 ];
 const states = new Set([
-  'ready', 'claiming', 'running', 'waiting', 'held', 'failed', 'cancelled', 'publishing', 'published',
+  'ready', 'queued', 'claiming', 'running', 'waiting', 'held', 'failed', 'cancelled', 'publishing', 'published',
   'conflict', 'unavailable', 'capacity', 'releasing',
 ]);
 const alias = value => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,62}$/.test(value);
@@ -25,8 +25,9 @@ export function ownsPublisher(grant, publisher, agent) {
 }
 
 // Don't even probe a worker for a contributor with no matching publisher.
-export function canDispatch(grants, agent) {
-  for (const grant of grants?.values() ?? []) {
+export function canDispatch(grants, agent, selector) {
+  for (const [board, grant] of grants ?? []) {
+    if (selector && board !== selector.board) continue;
     for (const publisher of grant.verification?.publishers.values() ?? []) {
       if (ownsPublisher(grant, publisher, agent)) return true;
     }
@@ -34,7 +35,7 @@ export function canDispatch(grants, agent) {
   return false;
 }
 
-export function boardDispatchView(raw, grants, ownerAgent, preview) {
+export function boardDispatchView(raw, grants, ownerAgent, preview, selector) {
   if (!ownFields(raw, ...assignment, 'state', 'taskId', 'assigned', 'keyHash', 'url')) reject(503);
   const { instance, board, channel, id, agent, actor, blueprint, catalogRevision, revision,
     profile, model, input, digest, state, taskId, assigned, keyHash, url } = raw;
@@ -46,6 +47,8 @@ export function boardDispatchView(raw, grants, ownerAgent, preview) {
       || typeof assigned !== 'string' || typeof channel !== 'string' || typeof url !== 'string'
       || !states.has(state) || (taskId !== null && (typeof taskId !== 'string' || !/^[a-f0-9]{32}$/.test(taskId)))) reject(503);
 
+  // Check the exact pair we project, even if a different assignment would also be authorized.
+  if (selector && (board !== selector.board || id !== selector.id)) reject(503);
   const grant = grants.get(board);
   const publisher = grant?.verification?.publishers.get(actor);
   if (!publisher || agent !== ownerAgent || !ownsPublisher(grant, publisher, agent)

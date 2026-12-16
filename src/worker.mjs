@@ -328,10 +328,11 @@ function loadConfig(env) {
   let dispatchGrant;
   try {
     dispatchGrant = readDispatchGrant(env, { owners, agent: agentId });
-    if (dispatchGrant && (!env.MANOLO_TASK_SLOTS || board?.owner === dispatchGrant.owner)) {
+    if (dispatchGrant && (!env.MANOLO_TASK_SLOTS || board?.owner === dispatchGrant.owner
+      || (dispatchGrant.assignments && (!taskTickMs || taskTickMs > 5000)))) {
       throw new Error();
     }
-  } catch { throw new ConfigurationError('Invalid MANOLO_BOARD_DISPATCH: require bounded slots and no same-owner mirror.'); }
+  } catch { throw new ConfigurationError('Invalid MANOLO_BOARD_DISPATCH: require bounded slots, no same-owner mirror and a 1–5000 ms tick for joined mode.'); }
   let planAuthority;
   try {
     planAuthority = planGrant && createPrivatePlanAuthority({
@@ -1248,7 +1249,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
       const live = TURN_LIVE_PATH.exec(req.url);
       const turnUsage = TURN_USAGE_PATH.exec(req.url);
       const boardLink = boardDispatch && /^\/v1\/board-dispatch\/receipts\/([a-f0-9]{64})$/.exec(req.url);
-      const boardRoute = boardDispatch && /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/board-dispatch$/.exec(req.url);
+      const boardRoute = boardDispatch && /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})\/board-dispatch(?:\/([a-z][a-z0-9_-]{0,62})\/([1-9]\d{0,15}))?$/.exec(req.url);
       const planPreview = planGrant && PLAN_PREVIEW_PATH.exec(req.url);
       const planOffers = planGrant && PLAN_OFFERS_PATH.exec(req.url);
       const planOffer = planGrant && PLAN_OFFER_PATH.exec(req.url);
@@ -1350,7 +1351,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
         const turn = await turns.planPlacement(origin);
         if (!turn) throw new RequestError(404, 'turn not found');
         try {
-          const context = { origin, turn };
+          const context = { origin, turn, board: boardRoute[2], id: boardRoute[3] };
           return reply(res, 200, req.method === 'GET' ? boardDispatch.preview(context)
             : await boardDispatch.approve(context, body, req.headers[APPROVAL_HEADER]));
         } catch (error) {
@@ -2064,7 +2065,8 @@ async function main() {
   // The Board token is write-only and read exactly once, here. It is removed from this process's own environment before any
   // subprocess integration exists (MCP servers, coding tools, git, a Task child), so no child can inherit it; the shell's
   // allowlist refuses to name it below, and that check reads config, not the environment it was just removed from.
-  const dispatchSecrets = [cfg.dispatchGrant?.token, process.env.MANOLO_BOARD_DISPATCH_KEY];
+  const dispatchSecrets = [cfg.dispatchGrant?.token, process.env.MANOLO_BOARD_DISPATCH_KEY,
+    ...new Set(cfg.dispatchGrant?.assignments?.map(g => g.token))];
   delete process.env.MANOLO_BOARD_TASK_TOKEN;
   delete process.env.MANOLO_BOARD_DISPATCH_TOKEN;
   delete process.env.MANOLO_BOARD_DISPATCH_KEY;
@@ -2215,6 +2217,7 @@ async function main() {
     feed = createRevisionFeed({ epoch: mintEpoch(), topics: WORKER_WORKSPACE_TOPICS });
     ledger = openTaskStore(new DatabaseSync(join(cfg.dataDir, 'harness.sqlite')), {
       boardAdmission: (link, task) => boardDispatch?.canAdmit(link, task),
+      boardQueue: () => boardDispatch?.queue,
       feed, ...cfg.taskSlots, ...(cfg.planAuthority && { planAuthority: cfg.planAuthority }),
     });
     // Retention, once per start: a capture nothing attached is dropped after a day, an attached one after the review

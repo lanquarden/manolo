@@ -169,6 +169,34 @@ before removing the three dispatch variables and restarting. Grant removal cance
 linked work; it does not retract a result or erase a receipt. Do not downgrade to a build without
 these fences with a live obligation. Remove relay trust separately to stop displaying verification.
 
+### Joined Board queues
+
+An alternative, also disabled by default, is an array of 1–16 exact assignments in
+`MANOLO_BOARD_DISPATCH`. Each element has the fields above. All belong to one personal
+owner and agent. Each Board alias pins one distinct instance, endpoint, channel and principal;
+several roots on it share a credential. Give `MANOLO_BOARD_DISPATCH_TOKEN` as a JSON object
+mapping each alias to its own token. Use a single dedicated signing key on this worker.
+Keep the Task tick enabled at 1–5000 ms (default 500). Keep the same bounded background slots,
+lifecycle-only pins, publisher verification, no mirror and no handover. This is not a wildcard
+subscription. No approvals or configuration in the read-only cluster canary enable this path.
+
+Review and approve **each** root at `/api/turns/:clientId/board-dispatch/:board/:id`, using the
+same GET, POST and headers as above. No implicit default, even with one array element. A signed
+decision creates a `queued` local Task and its receipt atomically, even when the preview says
+`capacity`. This authorizes later claim attempts without a new approval, not an execution.
+Check the returned Task in Work for worker and profile waits. Cancel that Task to withdraw
+queued work. Retrying approval on the same turn returns its current state, not another Task.
+
+The [worker ledger](tasks/README.md#execution-capacity-and-the-worker-slots-that-bound-it)
+selects the least recently served eligible Board or private queue. Only the winner can start
+a claim. One acquisition runs at a time outside the scheduler; other Tasks can still run.
+A later tick rechecks capacity and fresh lease evidence before it mints an execution.
+A slot lost during I/O can therefore delay a claimed Task. A pending claim with a lost reply
+uses the same derived capability after restart; cancellation never takes a claim to clean up.
+`unavailable` means verification failed or a request is uncertain. Check connectivity and
+grants, not a second assignment. The normal publication and cancellation fences still apply.
+Drain before switching grant formats: approval digests differ and receipts cannot be recycled.
+
 ### Personal links on a shared outcome
 
 A verified **detail**, never a list, can include `ownerTaskId`. Only when the signed-in reader's
