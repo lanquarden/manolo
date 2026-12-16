@@ -41,8 +41,42 @@ The [pinned `run` guide](https://github.com/infinitary-labs/infinitary-apps/blob
 
 Use the reviewed manual procedure in `pilots/infinitary-207/README.md` in the operator's home-ops checkout, plus the [checked-in offline provider and scratch project](offline/README.md). These are disposable experiments, not a deployment or a permanent recovery script.
 
-1. Start a fresh isolated pilot with the pinned release. Stage the offline `models.json`, provider, and seeded local-only scratch repo in its disposable storage. If the home has already started without the model file, use the reviewed `restart` procedure before attaching the fixture. After **each** restart, use the new Ready pod, verify a new pod UID, the same PVC UID and sentinel, and a clean exit for the exact prior run. Start the loopback fixture in the replacement before polling AXI; do not broaden network access or kill PID 1 by hand.
-2. Open the private desktop beside the windowless home once. In the first attempt, the trial stopped at “A provider needs sign in,” without enabling AXI or submitting work. On the fresh retry, the same notice appeared alongside an available composer and normal Settings. Enable **Infinitary command** via that UI only; require stock `infinitary-axi api inf:app:first-run --json` to show `gateOpen:false`, and confirm a fresh native “Four.” note and its loopback fixture request. No sign-in was needed on the retry; the notice's origin is unknown. If the composer or Settings is blocked, stop rather than bypassing the gate.
+**Prepare and stage the temporary tools.** The Kubernetes base image has Xvfb and session D-Bus but lacks `xdotool` and `curl`. Build the amd64 Debian donor using the [offline build recipe](offline/README.md#build-and-isolate), then use the reviewed local image as `DONOR` (no pull, network, or host mounts). From the Manolo checkout, prepare a private snapshot:
+
+```bash
+umask 077
+scratch=$(mktemp -d)
+podman run --rm --pull=never --network none --http-proxy=false --read-only \
+  --cap-drop=ALL --security-opt no-new-privileges --user 1000:1000 \
+  --workdir / "$DONOR" bash -ec '
+    set -o pipefail
+    { for app in xdotool curl; do
+        printf "usr/bin/%s\n" "$app"
+        ldd "/usr/bin/$app" | while read -r name arrow path rest; do
+          [[ "$arrow" == "=>" ]] || continue
+          [[ "$path" == /lib/x86_64-linux-gnu/* ]] || exit 1
+          case "$name" in libc.so.*|libm.so.*|libresolv.so.*|libpthread.so.*|libdl.so.*|librt.so.*) continue;; esac
+          printf "%s\n" "${path#/}"
+        done
+      done; } | sort -u | tar -chf - -T -
+  ' > "$scratch/tools.tar"
+tar -tvf "$scratch/tools.tar"
+sha256sum "$scratch/tools.tar"
+```
+
+Review donor provenance and the archive before approving a digest: only the two stock binaries and their resolved library files, no loader/glibc replacement, links escaping the tree, special files, host data, or other payloads. The archive used in the trial hashed to `e0118dc8d6769839576837044d525074d6635fa12407ed4b378fe1d5bfd3c8f2`; that is an observed hash, not a prescribed hash for a rebuild. If the tools or digest are not separately approved, stop.
+
+On the explicitly authorized context, start the fresh pilot. Verify namespace ownership/restrictions and the exact Ready `home` container via read-only checks before staging or exec; repeat on each replacement. Let `px` stand for `kubectl --context "$CTX" -n "$NS" exec -i "$POD" -c home --` with those verified values. Check the **same private snapshot** immediately before streaming it; run under the disposable non-root user and fail if the scratch directory already exists:
+
+```bash
+printf '%s  %s\n' "$REVIEWED_SHA256" "$scratch/tools.tar" | sha256sum --check --strict &&
+  px sh -ec 'umask 077; mkdir /pilot-home/experiment; tar --no-same-owner -xf - -C /pilot-home/experiment' < "$scratch/tools.tar"
+```
+
+Under that scratch directory, create executable `bin/curl` (a `/bin/sh` wrapper exporting `LD_LIBRARY_PATH=/pilot-home/experiment/lib/x86_64-linux-gnu` and `exec`ing `/pilot-home/experiment/usr/bin/curl "$@"`); verify it with `--version`. Keep library overrides scoped to these tools. Stage the checked-in offline `models.json` at `$HOME/data/auth/models.json` without overwriting existing state, and seed `/pilot-home/experiment/project` from `PILOT207.txt` as in the offline recipe (no remote). Stage `provider.mjs` as `/pilot-home/experiment/provider.mjs` with just one reviewed change: prefix the generated fallback `infinitary-card-axi ${verb}` command with `PATH=/pilot-home/experiment/bin:$PATH`. Verify the original fallback occurs once and review the diff before upload; it still calls the stock card command. For operator AXI, set `PATH=/pilot-home/experiment/bin:$PATH` and `INFINITARY_DATA=$HOME/data`, then invoke `/install/payload/opt/infinitary/resources/axi-bin/infinitary-axi`. No install into `/usr`, global `PATH` edit, or local-door file access.
+
+1. If the home has already started without the model file, use the reviewed `restart` procedure before attaching the fixture. After **each** restart, rebind to the new Ready pod and verify a new pod UID, the same PVC UID and sentinel, and a clean exit for the exact prior run. Start the staged provider with `node` on loopback and confirm its fresh listening log before polling AXI; do not broaden network access or kill PID 1 by hand.
+2. Open the private desktop beside the windowless home once. Use `Xvfb :77 -screen 0 1280x900x24 -nolisten tcp -fbdir <private-tmp-dir>`; wait for its Unix socket. With `DISPLAY=:77`, run `dbus-run-session -- /install/payload/opt/infinitary/infinitary --no-sandbox --user-data-dir="$HOME/data"` (no `run` verb). Inspect the Xvfb framebuffer locally (`magick xwd:- png:-` on the streamed `Xvfb_screen0`); click each verified control using `/pilot-home/experiment/usr/bin/xdotool mousemove X Y click 1` with that `DISPLAY` and `LD_LIBRARY_PATH=/pilot-home/experiment/lib/x86_64-linux-gnu`. No X forwarding or exposed port. Close only the desktop window when done. In the first attempt, the trial stopped at “A provider needs sign in,” without enabling AXI or submitting work. On the fresh retry, the same notice appeared alongside an available composer and normal Settings. Enable **Infinitary command** via that UI only; require stock `infinitary-axi api inf:app:first-run --json` to show `gateOpen:false`, and confirm a fresh native “Four.” note and its loopback fixture request. No sign-in was needed on the retry; the notice's origin is unknown. If the composer or Settings is blocked, stop rather than bypassing the gate.
 3. Adopt the scratch repo and submit the offline project ask once. Save `infinitary-axi task list --project P207 --json`, `card list --json` and `card show <id> --json` when the task is waiting with one decision. Gracefully replace the pod, reattach the fixture, and compare the same task/card reads and fixture log. Leave the decision unanswered.
 4. Run the fixture with `PILOT207_DECISION_PAUSE_MS=120000` and submit a **separate** scratch task once. When the fixture logs `before-decision` after receiving the real repo read result, confirm the task is running with no new decision and immediately use the reviewed `restart`. The hold is 120 seconds from the fixture receiving that result, not from operator observation. Verify the old log has no `decision` stage (the trial also logged `cancelled-before-decision`). Restore the fixture with the pause set to `0`. Poll task/card state and fixture logs for at least 150 seconds after starting observation; do not continue, steer, resubmit or answer a card. Finish with the reviewed teardown and reclamation checks.
 
