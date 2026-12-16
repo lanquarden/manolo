@@ -243,7 +243,9 @@ shipped tool in the Orchestrator row below has its own named behavior test in th
    execution's own durable receipt answers a replay instead of it being judged missing.
 7. Conversation delivery is partitioned by lineage. A Task's Inbox question or report is a durable notice scoped to the
    originating conversation: the chat shows it, and the next orchestrator turn receives the undelivered ones once. A
-   root Task's terminal outcome is delivered as one native `manolo.task-update` steer into that conversation, with its
+   [private review handoff](../plans.md#private-review-handoff-delivery) that queues its bound review uses this same
+   notice and receipt path instead of starting another turn. Otherwise a root Task's terminal outcome is delivered
+   as one native `manolo.task-update` steer into that conversation, with its
    receipt naming the Pi submission, not as a second notice line. The outbox yields the event loop between Pi admission
    and the synchronous receipt write so Pi can finish pending SQLite work. A crash in this gap still replays the
    same event ID. The [cold recovery test](../../test/plan-offer-browser.test.mjs) checks both startup batches

@@ -22,7 +22,7 @@ const tasks = [
   { key: 'last', blueprint: 'implementation', assignment: 'Summarize the result', needs: ['second'], requires: { 'second.verdict': ['go', 'go_with_nits'] } },
 ];
 
-async function fixture(t, target, privateGrant = grant) {
+async function fixture(t, target, privateGrant = grant, inspectSetup = false) {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-offer-browser-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const bundle = join(dir, 'bundle');
@@ -48,6 +48,7 @@ async function fixture(t, target, privateGrant = grant) {
     worker = launchWorker(t, dir, { env: {
       PATH: process.env.PATH, MANOLO_BLUEPRINTS_DIR: bundle,
       MANOLO_RELAY_URL: 'http://127.0.0.1:1', MANOLO_FIXTURE_TOOLS: '1',
+      ...(inspectSetup && { MANOLO_FIXTURE_INSPECT_SETUP: '1' }),
       ...(target && { MANOLO_TASK_TICK_MS: '5000', MANOLO_TASK_SLOTS: '1',
         MANOLO_SHARED_PLAN_GRANT: JSON.stringify(target), MANOLO_SHARED_PLAN_TOKEN: 'x'.repeat(40) }),
       ...(enabled && { MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(privateGrant) }),
@@ -99,6 +100,42 @@ function finishReview(dir, verdict, commit = 'a'.repeat(40)) {
     finish({ verdict });
   } finally { db.close(); }
 }
+
+test('a private bound handoff releases review without a Pi steer; only a carrying turn pays the notice', async t => {
+  const { dir, api, save, restart } = await fixture(t, undefined, grant, true);
+  const { digest } = await save('handoff');
+  await api(offers + '/handoff/decision', { digest, decision: 'approve' });
+  finishReview(dir, 'no_go');
+  const db = new DatabaseSync(join(dir, 'harness.sqlite'), { readOnly: true });
+  t.after(() => db.close());
+  const events = () => db.prepare('SELECT * FROM task_events ORDER BY seq').all();
+  const [handoff, review] = events();
+  assert.deepEqual(events().map(e => e.kind), ['plan_handoff', 'outcome']);
+  assert.ok(!handoff.text.includes('private finish'));
+  assert.equal(db.prepare('SELECT review_source_id FROM task_ledger WHERE id=?').get(review.task_id).review_source_id,
+    handoff.task_id);
+  const updates = () => db.prepare("SELECT id, json_extract(record,'$.requestId') AS request FROM submissions WHERE request LIKE 'manolo.task-update:%'").all();
+  await restart(true);
+  await until(() => db.prepare('SELECT submission_id FROM task_conversation_receipts WHERE seq=?').get(review.seq)?.submission_id,
+    'review steer accepted');
+  assert.deepEqual(updates().map(row => row.request), ['manolo.task-update:outcome:' + review.seq]);
+  assert.equal(events()[0].submission_id, null);
+  const visible = (await api('/api/tasks/events')).events.find(e => e.taskId === handoff.task_id);
+  assert.equal(visible?.text, handoff.text);
+  assert.equal(events()[0].submission_id, null, 'inspection is not consumption');
+  await api('/api/turns', { id: 'carry-handoff', text: 'fixture:instructions' });
+  await until(async () => (await api('/api/turns/carry-handoff')).status === 'done', 'next owner turn settles');
+  const carrying = await api('/api/turns/carry-handoff');
+  assert.ok(carrying.text.includes(handoff.text));
+  const paid = events()[0];
+  assert.equal(paid.turn_id, 'carry-handoff');
+  assert.ok(db.prepare('SELECT id FROM submissions WHERE id=?').get(paid.submission_id));
+  await restart(true);
+  await api('/api/turns', { id: 'later', text: 'fixture:hello' });
+  assert.deepEqual(events()[0], paid);
+  assert.equal(db.prepare('SELECT count(*) n FROM turn_notices WHERE seq=?').get(handoff.seq).n, 1);
+  assert.equal(updates().length, 1);
+});
 
 test('private blocked outcomes are one durable report per step on the placed turn only', async t => {
   const { dir, api, save, restart, counts } = await fixture(t);

@@ -319,6 +319,31 @@ Retained deliberately, with the reason and the proof that still runs:
 - **Private workspace and traces**, because shared task visibility must not open another owner's execution detail.
   `test/activity-surfaces.test.mjs`, `test/web-workspace-records.test.mjs`.
 
+### Private review handoff cutover
+
+One exception to the historical root steer row above (#106): for [new private review handoffs](plans.md#private-review-handoff-delivery),
+the ledger owns release and delivery selection together. The redundant caller removed is the root outbox's
+extra Conversation submission for that success. No consumer is removed. In the settlement transaction,
+`src/task-store.mjs` writes **one** `plan_handoff` event instead of `outcome` only for an approved new
+private offer with the exact source bound to the newly queued review. The event is the durable owner
+notice. `src/worker.mjs` admits it with the next eligible turn; `turn_notices` and the submission stamp,
+not a graph edge or Board cursor, prove delivery. The review keeps its own execution and outcome.
+
+- **Gate:** stop intake and the old writer under change control. Verify scoped offline evidence and review
+  remaining callers before switching. Require the #97 comparison, restart coexistence and the local
+  [upgrade](../test/plan-handoff-notice.test.mjs) and [worker](../test/plan-offer-browser.test.mjs)
+  proofs: no handoff steer, owner inspection, exactly one carrying submission and separate review delivery.
+  If scope or proof is uncertain, hold. This does not clear unrelated historical debt or authorize broad retirement.
+- **Rollout:** start one compatible worker. No grant changes. The additive `task_plan_offers.handoff_notice`
+  defaults to zero, including for previously pending offers. Only new private inserts set it. No backfill,
+  event reclassification, receipt edits or debt transfer. Shared plans, direct filing, independent Tasks,
+  existing approvals and exceptional outcomes retain the old path. Check notices through the carrying turn
+  and check the review's own delivery before expanding.
+- **Rollback:** stop intake and the new writer first. Restore the compatible prior worker on the current
+  ledger. Its producer uses steers for future settlements; its notice selector already includes
+  `plan_handoff` and its outbox only takes `outcome`. Keep the column, frozen claims, events and both
+  sets of receipts. Do not replay settled work, restore an older snapshot or run writers together.
+
 ### Local coexistence after a restart
 
 `test/task-coexistence-restart.test.mjs` reopens a ledger with a legacy Orchestrator waiting on children, an unanswered

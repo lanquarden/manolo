@@ -889,6 +889,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
   // announced only after it committed. A rollback, a refusal or a no-op replay announces nothing.
   const transaction = publisher.transaction;
   transaction(() => {
+    // Only a new private offer can opt in. Never infer eligibility from a decision time or a replay.
+    if (!columnsOf('task_plan_offers').has('handoff_notice')) {
+      db.exec('ALTER TABLE task_plan_offers ADD COLUMN handoff_notice INTEGER NOT NULL DEFAULT 0');
+    }
     if (!columnsOf('task_plan_steps').has('report_revision')) {
       db.exec('ALTER TABLE task_plan_steps ADD COLUMN report_revision TEXT');
     }
@@ -1090,6 +1094,14 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     LEFT JOIN board_dispatch b ON b.task_id=l.task_id
     WHERE s.plan_id=?
     ORDER BY s.step_order`);
+  // Match a review actually queued by this settle, not merely an outgoing dependency.
+  const approvedHandoff = db.prepare(`SELECT 1 FROM task_plan_steps s
+    JOIN task_plan_decisions d ON d.plan_id=s.plan_id AND d.decision='approve'
+    JOIN task_plan_offers o ON o.offer_id=d.offer_id AND o.digest=d.digest AND o.handoff_notice=1
+    JOIN task_ledger r ON r.id=s.task_id
+    WHERE r.id=? AND r.review_source_id=? AND r.scope=? AND r.parent_session_id=?
+      AND o.scope=r.scope AND o.parent_session_id=r.parent_session_id
+      AND NOT EXISTS (SELECT 1 FROM shared_plan_filings f WHERE f.offer_id=o.offer_id)`);
   const stepByTaskId = db.prepare('SELECT * FROM task_plan_steps WHERE task_id=?');
   const pendingPlanIds = db.prepare(`SELECT DISTINCT p.plan_id FROM task_plans p
     JOIN task_plan_steps s ON s.plan_id = p.plan_id
@@ -1717,7 +1729,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     const { declaration, options, scope, parentSessionId, originTurnId, owner, agent, offerId } = input;
     const authority = requirePlanAuthority(options);
     return transaction(() => {
-      const { digest } = evaluateOffer({
+      const { digest, shared } = evaluateOffer({
         declaration, options, scope, parentSessionId, originTurnId, owner, agent, offerId,
       });
       authorize(authority, digest);
@@ -1732,10 +1744,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         return { offerId, digest };
       }
       db.prepare(`INSERT INTO task_plan_offers(offer_id,scope,owner,agent,authority_owner,authority_agent,
-        parent_session_id,origin_turn_id,declaration_json,digest,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+        parent_session_id,origin_turn_id,declaration_json,digest,created_at,handoff_notice)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(offerId, scope, owner, agent, authority.owner, authority.agent, parentSessionId, originTurnId,
-          JSON.stringify(declaration), digest, iso(options.now ?? Date.now()));
+          JSON.stringify(declaration), digest, iso(options.now ?? Date.now()), shared ? 0 : 1);
       return { offerId, digest };
     });
   }
@@ -2629,8 +2641,16 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       admission_pending=0, slot_held=0, claim_at=NULL, claim_expires=NULL, next_at=0, blocked_reason=NULL, updated_at=? WHERE id=?`)
       .run(outcome, outcome === 'done' ? plain(finalSummary, MAX_SUMMARY) : null,
         outcome === 'failed' ? plain(finalSummary, MAX_SUMMARY) : null, code, iso(now), taskId);
-    addEvent.run(taskId, fencedTask.scope, 'outcome',
-      outcome === 'done' ? `Task “${fencedTask.title}” finished.` : `Task “${fencedTask.title}” failed.`, iso(now));
+    // Freeze exactly one delivery path at production. Even an older worker treats plan_handoff
+    // as a normal notice: owner inspection now, submission-bound consumption on the next turn.
+    const advance = reconcilePlanForTaskInTransaction(taskId, now);
+    const handoff = outcome === 'done' && !unappliedSteers && !fencedTask.review_snapshot
+      && advance?.released.length === 1 && advance.blocked.length === 0
+      && piConversationId(fencedTask.parent_session_id) !== undefined && !taskBySession.get(fencedTask.parent_session_id)
+      && approvedHandoff.get(advance.released[0].taskId, taskId, fencedTask.scope, fencedTask.parent_session_id);
+    const message = outcome === 'done' ? `Task “${fencedTask.title}” finished.` : `Task “${fencedTask.title}” failed.`;
+    addEvent.run(taskId, fencedTask.scope, handoff ? 'plan_handoff' : 'outcome',
+      handoff ? `Task ${taskId} finished. Review queued for the recorded handoff.` : message, iso(now));
     // A parent that failed leaves the work it started behind, so it records what it left: in this same transaction, and only
     // when it has children. Nothing is cancelled and nothing is re-driven.
     if (outcome === 'failed') writeRollup(fencedTask, 'failed');
@@ -2649,8 +2669,6 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     if (probe) {
       withSavepoint(db, 'profile_probe', () => profiles.settleProbeWithinTransaction({ profileId: probe, taskId, outcome, now }));
     }
-    // Deterministic plan edge/binding/condition advancement (#95) runs inside the same transaction with 0 model turns.
-    reconcilePlanForTaskInTransaction(taskId, now);
     // The terminal outcome moves the Task from Active to History and the counts with it; an item this settle proved was
     // delivered moves the Inbox too. A replayed settle returned its receipt above, so it never reaches this line. The slot
     // this row held is free now, so every other owner's capacity note is re-read as well.
