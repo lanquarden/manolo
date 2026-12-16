@@ -654,10 +654,11 @@ scopes - the key is compared inside one scope, which is exactly one owner's ledg
 Not implemented in this slice, and not implied by the UI:
 
 - Messaging (Telegram/Discord) notification or delegation of Tasks; messaging replies are not Inbox responses.
-- Automatic Board discovery, shared plan filing, claim transfer and shared hold reconciliation.
-  [One explicitly approved assignment](../architecture.md#one-shared-assignment) does not enable these.
+- Automatic Board discovery, claim transfer, cross-worker execution and multi-writer reconciliation.
+  [Joined stop recovery](../architecture.md#joined-stops-and-decisions) and
+  [shared batches](../plans.md#shared-batch-filing) require explicit, separate operator configuration.
 - Recurring schedules and event Triggers, occurrence admission keys, and catch-up/DST policy.
-- Dependencies between Tasks, fork/auto follow-up creation, and the proposed `propose_follow_up` tool. A failed or
+- Dependencies outside an approved plan, automatic follow-up creation, and the proposed `propose_follow_up` tool. A failed or
   cancelled parent records a roll-up of the children it left (counts and ids) and nothing acts on it: no re-drive, no
   cancellation, and no watchdog.
 - Automatic branch routing, tool-bearing branches, plan exceptions and notice escalation from the
