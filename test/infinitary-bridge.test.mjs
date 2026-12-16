@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
@@ -15,7 +16,9 @@ function recordedChoice({ version: shown = version, action = 'blue', at = 1000, 
   return {
     reading: { actorLabel: 'Captain', text: 'Private timeline words', entry: {
       schemaVersion: 1, id: `card-observation:${observationId}`, taskId, at, actor: { kind: 'captain' },
-      summary: 'Private summary', quiet: false, links: [], aliases: [`task-event:${seq}`],
+      // Pinned taskTimeline.ts observationEntry links an action back to its exact offer.
+      summary: 'Private summary', quiet: false, links: [{ rel: 'reply', to: `card-observation:${offerId}` }],
+      aliases: [`task-event:${taskId}:${seq}`, `task-event:${seq}`],
       content: { kind: 'card-choice', version: 1, ref: { source: 'card-observation', cardId: 'card-1',
         offerId, lifecycleId, observationId, interactionId: `private-interaction-${seq}`, messageId: null } },
     } },
@@ -102,7 +105,25 @@ async function fixture(t) {
     }
     if (verb === 'card' && noun === 'show') {
       assert.deepEqual(args, ['card-1', '--full']);
-      return home.shown;
+      const shown = home.shown;
+      await home.showGate?.();
+      return shown;
+    }
+    if (verb === 'api' && noun === 'inf:cards:act') {
+      const [id, action, source, answers, submission] = args.map(JSON.parse);
+      assert.equal(args.length, 5);
+      assert.deepEqual([id, action, source, answers], ['card-1', 'blue', 'chrome', null]);
+      assert.match(submission.id, /^[0-9a-f-]{36}$/);
+      assert.deepEqual(submission, { id: submission.id, offerId: 'offer-a', lifecycleId: 'lifecycle-a' });
+      const hash = createHash('sha256').update(id).digest('hex');
+      const saved = JSON.parse(await readFile(join(journal, `card-${hash}.json`), 'utf8'));
+      assert.deepEqual(saved, { home: data, taskId, version, action, submissionId: submission.id });
+      home.acts++;
+      if (home.directResponse) return envelope(home.directResponse.value);
+      home.past = pastCard(action, 1000);
+      home.detail = detail(recordedChoice());
+      home.detail.timeline[0].entry.content.ref.interactionId = submission.id;
+      return envelope({});
     }
     if (verb === 'card' && noun === 'act') {
       assert.deepEqual(args, ['card-1', 'blue', '--version', version]);
@@ -278,6 +299,15 @@ test('missing, malformed or conflicting choice evidence fails closed', async (t)
     (d) => { d.timeline[0].entry.content.ref.lifecycleId = ''; },
     (d) => { d.timeline[0].entry.actor = { kind: 'frame' }; },
     (d) => { d.timeline[0].entry.aliases = []; },
+    (d) => { d.timeline[0].entry.links = []; },
+    (d) => { d.timeline[0].entry.links[0].to = 'card-observation:another-offer'; },
+    (d) => { d.timeline[0].entry.links.push({ rel: 'reply', to: 'card-observation:another-offer' }); },
+    (d) => {
+      const exit = recordedChoice({ seq: 2 }).reading;
+      exit.entry.content.kind = 'card-exit';
+      exit.entry.content.ref.interactionId = null;
+      d.timeline.push(exit);
+    },
     (d) => { d.events = []; },
     (d) => { d.events[0].data.observation = 'other-observation'; },
     (d) => { delete d.events[0].data.action; },
@@ -313,6 +343,113 @@ test('concurrent choices are not attributed, and reconciliation fails closed on 
   home.afterDetail = () => { home.past = null; };
   assert.deepEqual(await compare(), { choice: 'unverified' });
   assert.equal(home.acts, 0);
+});
+
+test('direct offer lost ACK binds only the logged interaction on the exact captain choice', async (t) => {
+  const home = await fixture(t);
+  const bridge = await home.connect();
+  assert.deepEqual(await bridge.answerOffer(taskId, 'card-1', version, 'blue', { dropAck: true }),
+    { status: 'uncertain', id: 'card-1' });
+  assert.equal(home.acts, 1);
+  const reconnected = await home.connect();
+  const status = (task) => reconnected.cardStatus('card-1', task);
+  assert.deepEqual(await status(), {
+    id: 'card-1', choice: 'matched', attempt: { version, action: 'blue', ackRecorded: false, interaction: 'matched' },
+  });
+  assert.equal((await status('other-task')).attempt.interaction, 'unverified');
+  const entry = home.detail.timeline[0].entry;
+  const ref = entry.content.ref;
+  const interactionId = ref.interactionId;
+  ref.interactionId = 'distinct-captain-interaction';
+  assert.deepEqual(await status(taskId), {
+    id: 'card-1', choice: 'matched', attempt: { version, action: 'blue', ackRecorded: false, interaction: 'unverified' },
+  });
+  ref.interactionId = null;
+  assert.equal((await status()).choice, 'unverified');
+  ref.interactionId = interactionId;
+  ref.offerId = 'offer-b';
+  entry.links[0].to = 'card-observation:offer-b';
+  const stale = await status();
+  assert.equal(stale.choice, 'mismatch');
+  assert.equal(stale.attempt.interaction, 'unverified');
+  ref.offerId = 'offer-a';
+  entry.links[0].to = 'card-observation:offer-a';
+  for (const [object, key] of [[entry.actor, 'kind'], [home.detail.events[0], 'actor'], [home.past.ending, 'by']]) {
+    object[key] = 'host';
+    const foreign = await status();
+    assert.equal(foreign.choice, 'unverified');
+    assert.equal(foreign.attempt.interaction, 'unverified');
+    object[key] = 'captain';
+  }
+  assert.equal((await reconnected.answer('card-1', version, 'blue')).status, 'already-attempted');
+  assert.equal((await reconnected.answerOffer(taskId, 'card-1', version, 'blue')).status, 'already-attempted');
+  assert.equal(home.acts, 1);
+});
+
+test('direct offer requires a unique open, matching questionless tuple before journaling', async (t) => {
+  const home = await fixture(t);
+  const bridge = await home.connect();
+  const answer = () => bridge.answerOffer(taskId, 'card-1', version, 'blue');
+  for (const questions of [undefined, [{ name: 'toy' }]]) {
+    home.shown.questions = questions;
+    await assert.rejects(answer(), /questionless/);
+  }
+  home.shown.questions = [];
+  home.opened[0].taskId = 'other-task';
+  await assert.rejects(answer(), /Task or card version changed/);
+  home.opened[0].taskId = taskId;
+  home.opened[0].offerId = 'offer-b';
+  await assert.rejects(answer(), /Task or card version changed/);
+  home.opened[0].offerId = 'offer-a';
+  home.opened[0].actions.push({ id: 'blue' });
+  await assert.rejects(answer(), /one open task-linked card/);
+  home.opened[0].actions.pop();
+  assert.equal(home.acts, 0);
+  await assert.rejects(bridge.cardStatus('card-1'), /No card answer intent/);
+  assert.equal((await answer()).status, 'acknowledged');
+  assert.equal((await bridge.cardStatus('card-1')).attempt.ackRecorded, true);
+  assert.equal(home.acts, 1);
+});
+
+test('refused or unknown direct responses never mark an ACK or permit replay', async (t) => {
+  for (const value of [{ refusal: 'private refusal' }, null, [], { unexpected: true }]) {
+    const home = await fixture(t);
+    const bridge = await home.connect();
+    home.directResponse = { value };
+    assert.deepEqual(await bridge.answerOffer(taskId, 'card-1', version, 'blue'),
+      { status: 'uncertain', id: 'card-1' });
+    assert.deepEqual(await bridge.cardStatus('card-1'), {
+      id: 'card-1', choice: 'unverified', attempt: { version, action: 'blue', ackRecorded: false, interaction: 'unverified' },
+    });
+    assert.equal((await bridge.answerOffer(taskId, 'card-1', version, 'blue')).status, 'already-attempted');
+    assert.equal(home.acts, 1);
+  }
+});
+
+test('an empty direct ACK without a retained choice is transport evidence only', async (t) => {
+  const home = await fixture(t);
+  const bridge = await home.connect();
+  home.directResponse = { value: {} };
+  assert.equal((await bridge.answerOffer(taskId, 'card-1', version, 'blue')).status, 'acknowledged');
+  assert.deepEqual(await bridge.cardStatus('card-1'), {
+    id: 'card-1', choice: 'unverified', attempt: { version, action: 'blue', ackRecorded: true, interaction: 'unverified' },
+  });
+});
+
+test('legacy and direct writes racing across adapter instances share one card fence', async (t) => {
+  const home = await fixture(t);
+  const [legacy, direct] = await Promise.all([home.connect(), home.connect()]);
+  let arrivals = 0;
+  const { promise, resolve } = Promise.withResolvers();
+  home.showGate = () => {
+    if (++arrivals === 2) resolve();
+    return promise;
+  };
+  const results = await Promise.all([
+    legacy.answer('card-1', version, 'blue'), direct.answerOffer(taskId, 'card-1', version, 'blue'),
+  ]);
+  assert.deepEqual(results.map(({ status }) => status).sort(), ['acknowledged', 'already-attempted']);
+  assert.equal(home.acts, 1);
 });
 
 test('refuses another app version and invalid or excessive input without a write', async (t) => {

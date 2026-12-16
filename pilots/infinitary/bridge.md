@@ -67,7 +67,24 @@ as the captain; this pilot does not establish a narrower authority.
      bridge card-choice TASK_ID CARD_ID OFFER_ID/LIFECYCLE_ID BUTTON_ID
      ```
 
-   - **Bridge ACK loss:** Use the same pre-click version and action for the
+   - **Opt-in interaction binding:** On a fresh questionless decision, use
+     the pre-click tuple from `card-offer` and the same journal for both calls:
+
+     ```sh
+     bridge answer-offer TASK_ID CARD_ID OFFER_ID/LIFECYCLE_ID BUTTON_ID --drop-ack
+     bridge card-status CARD_ID
+     ```
+
+     Expect `uncertain` from the press and, once the choice is visible,
+     `choice: "matched"`, `attempt.interaction: "matched"`, and
+     `attempt.ackRecorded: false` from the read. Restart the disposable app on
+     the same profile and run **only** `card-status` again. The command accepts
+     no form answers and shares the same one-attempt fence as `answer`.
+     A refusal or an unexpected response leaves the attempt fenced and
+     `uncertain`. A normal empty ACK is transport evidence only: the home
+     can also return it if the card vanished.
+
+   - **Legacy bridge ACK loss:** Use the same pre-click version and action for the
      journaled press, and supply the pre-click task ID for the subsequent read:
 
      ```sh
@@ -80,14 +97,14 @@ as the captain; this pilot does not establish a narrower authority.
      `anything_else=<words>`. Try an unknown question or bogus version first:
      neither should press the button or spend the card's one attempt.
      `card-status` reports the journaled intent and ACK separately from the
-     choice comparison. Omitting `TASK_ID` leaves the choice unverified;
-     do not infer the pre-click task from the current card ID.
+     choice comparison. For legacy `answer`, omitting `TASK_ID` leaves the
+     choice unverified; do not infer the pre-click task from the current card ID.
 
 ## What the boundary proves and does not prove
 
 - Supported, pinned interfaces: `infinitary-axi api inf:app:healthcheck`,
   `inf:converse`, `inf:conversation:thread`, `inf:cards:list`, `inf:cards:past`,
-  `inf:tasks:detail`, and `card show` / `card act --version`. No private DB or
+  `inf:tasks:detail`, `inf:cards:act`, and `card show` / `card act --version`. No private DB or
   alternate client API. See upstream
   [`docs/axi-commands.md`](https://github.com/infinitary-labs/infinitary-apps/blob/5f54890380fffedef297b62dfbb40e4afe1584d1/docs/axi-commands.md#infinitary-from-your-terminal).
 - `inf:converse` has no caller idempotency key and its ACK is just `{ok:true}`.
@@ -113,12 +130,18 @@ as the captain; this pilot does not establish a narrower authority.
   captain choice on both sides of the detail read. `matched` means the observed
   choice matches the tuple; `mismatch` means a coherent choice differs in
   version or action; `unverified` means the evidence is absent, inconsistent or
-  ambiguous (including taskless cards, reopened cards without a compatible
-  ending, or multiple retained choices or lifecycles). The bounded task detail
-  read stays local; the comparison emits no timeline, answers or actor IDs.
-  These are separate reads, not an atomic snapshot. Even `matched` cannot
-  identify which device or attempt caused the choice, grant authority, prove
-  approval or verify an external effect. No result authorizes a retry.
+  ambiguous (including taskless cards, a conflicting offer reply link, a
+  retained exit for the same card, or multiple retained choices or lifecycles).
+  The bounded task detail read stays local; neither comparison prints timeline
+  text, answers, or interaction IDs.
+- `answer-offer` journals the pre-click task/version/action and a random
+  submission ID before passing that ID to stock `inf:cards:act`. A generic
+  `choice: "matched"` does not identify a particular attempt. The additional
+  `attempt.interaction: "matched"` requires the same task, card, offer,
+  lifecycle, action, captain actor and journaled submission ID in the joined
+  evidence. The reads do not form an atomic snapshot. Neither result identifies
+  a device, grants authority, proves approval, or verifies an external effect.
+  No result authorizes a retry.
 - `node --test test/infinitary-bridge.test.mjs` verifies the adapter at the AXI
   JSON boundary with fixtures and an actual disk journal. It does not stand in
   for the stock-home/native-client run above. If no disposable app, native
