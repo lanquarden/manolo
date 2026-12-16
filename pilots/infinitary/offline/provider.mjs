@@ -1,4 +1,4 @@
-// Deterministic test endpoint for the app-scoped Pi models.json in this directory.
+// Deterministic test endpoint for the home Pi fixture and the paired worker's Custom API.
 // This does not start Infinitary, mint accounts, or call any other endpoint.
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
@@ -14,6 +14,7 @@ const QUICK = 'PILOT207 quick question';
 const TITLE = 'Pilot 207 project proof';
 const FILE = 'PILOT207.txt';
 const WITNESS = 'pilot207-project-witness-6f43';
+const CHECK_TOKEN = 'FIRSTMATE_CUSTOM_API_OK';
 const readText = (message) => typeof message?.content === 'string'
   ? message.content : (message?.content ?? []).map(({ text }) => text ?? '').join('\n');
 
@@ -33,6 +34,13 @@ function plan({ messages, tools = [] }) {
   const replyTo = (name) => after.flatMap((m) => m.tool_calls ?? []).find((c) => c.function?.name === name);
   const resultFor = (id) => after.find((m) => m.role === 'tool' && m.tool_call_id === id);
   const instructions = messages.filter((m) => ['system', 'developer'].includes(m.role)).map(readText).join('\n');
+  if (instructions.includes('This is a synthetic API connection check.') && names.has('firstmate_echo')) {
+    const echo = replyTo('firstmate_echo');
+    if (!echo) return call('firstmate_echo', { text: CHECK_TOKEN }, 'check-tool');
+    if (readText(resultFor(echo.id)).trim() !== CHECK_TOKEN)
+      throw new Error('expected matching synthetic echo result');
+    return { stage: 'check-reply', text: CHECK_TOKEN };
+  }
   if (instructions.includes('You sort one piece of software work') || user.startsWith('You sort one piece of software work'))
     return { stage: 'classifier', text: 'research' };
 
@@ -91,6 +99,12 @@ export function startProvider({ port = PORT, log = console.log, decisionPauseMs 
   let requests = 0;
   // The host is not configurable, even for an imported fixture.
   return createServer({ headersTimeout: 5_000, requestTimeout: 10_000 }, async (req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        data: [{ id: MODEL, context_length: 65536, max_output_tokens: 4096 }],
+      }));
+      return;
+    }
     if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
       res.writeHead(404).end();
       return;
@@ -114,7 +128,7 @@ export function startProvider({ port = PORT, log = console.log, decisionPauseMs 
         throw new Error('expected fixture model, streaming and messages');
       const { stage, name, args, text } = plan(request);
       if (stage === 'decision' && decisionPauseMs > 0) {
-        // Test a home shutdown with a model request still outstanding, before an effect.
+        // Give the pilot time to stop the app or cut the worker route before the decision.
         log(`${sequence} ${MODEL} before-decision`);
         await new Promise((resolve) => {
           const timer = setTimeout(resolve, decisionPauseMs);

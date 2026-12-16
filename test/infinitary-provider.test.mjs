@@ -40,8 +40,29 @@ test('loopback fixture: quick answer, real tool shapes, project witness guard, n
       arguments: calls.map((c) => c.function.arguments).join(''),
     } };
   }
-  assert.equal((await fetch(base + '/v1/models')).status, 404);
+  const catalog = await fetch(base + '/v1/models');
+  assert.equal(catalog.status, 200);
+  assert.match(catalog.headers.get('content-type'), /^application\/json\b/);
+  assert.deepEqual(await catalog.json(), { data: [{
+    id: MODEL, context_length: modelConfig.models[0].contextWindow, max_output_tokens: modelConfig.models[0].maxTokens,
+  }] });
+  assert.equal((await fetch(base + '/v1/models', { method: 'POST' })).status, 404);
   await send([], [], 400, 'wrong-model');
+
+  const token = 'FIRSTMATE_CUSTOM_API_OK';
+  const check = [
+    { role: 'system', content: `This is a synthetic API connection check. Call firstmate_echo once with text ${token}. After its result, reply with only ${token}. Do not call any other action.` },
+    { role: 'user', content: 'Run the connection check.' },
+  ];
+  assert.equal(await send(check.slice(1), ['firstmate_echo']), 'Pilot fixture: no further action.');
+  const echo = await send(check, ['firstmate_echo']);
+  assert.equal(echo.function.name, 'firstmate_echo');
+  assert.deepEqual(JSON.parse(echo.function.arguments), { text: token });
+  const echoed = [...check, { role: 'assistant', tool_calls: [echo] }];
+  const echoResult = { role: 'tool', tool_call_id: echo.id, content: [{ type: 'text', text: token }] };
+  await send([...echoed, { ...echoResult, tool_call_id: 'unrelated-call' }], ['firstmate_echo'], 400);
+  assert.equal(await send([...echoed, echoResult], ['firstmate_echo']), token);
+
   const firstmate = ['spawn_crewmate', 'emit_card'];
   const quick = await send([frame('user captain', '[user]\n\u2064PILOT207 quick question: what is 2 + 2?\u2064')], firstmate);
   assert.match(quick.function.arguments, /Four/);
