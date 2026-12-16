@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { authority, privateKeyJwk, workerEnv } from '../fixtures/admission.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
+import { createOwnerWorkspace } from '../src/owner-workspace.mjs';
 import { openBoardDispatch, readDispatchGrant } from '../src/board-dispatch.mjs';
 import { verifiedOutcome, outcomeLocator } from '../src/board-outcome.mjs';
 
@@ -77,6 +78,9 @@ function setup(t, joined) {
   f.reopen();
   f.view = () => f.dispatch.preview(context);
   f.count = () => f.db.prepare('SELECT count(*) n FROM task_ledger').get().n;
+  f.status = (taskId, viewer = owner) => createOwnerWorkspace({
+    ledger: f.ledger, boardDispatch: f.dispatch, agentId: agent, sessionKey: () => scope, activeOwners: new Set([owner, 'other']),
+  }).read({ route: 'task-detail', method: 'GET', owner: viewer, params: { taskId } }).body.task.boardDispatch;
   f.approve = (patch, ctx = context) => {
     const { digest } = f.view();
     const token = authority.mintApproval({ owner, agent, action: 'board.dispatch', digest, ...patch });
@@ -155,6 +159,30 @@ function joinedSetup(t, list = [east, west]) {
     claim: () => f.ledger.claim(f.now()), idle: () => f.dispatch.queue.idle() });
 }
 
+test('owner Task detail samples only current local dispatch receipts, never the transport', async t => {
+  const f = setup(t);
+  const { taskId } = await f.approve();
+  let reads = 0;
+  f.transport.read = async () => { reads++; throw new Error('private outage'); };
+  const changes = () => f.db.prepare('SELECT total_changes() n').get().n;
+  const before = changes();
+  assert.equal(f.status(taskId, 'other'), undefined);
+  assert.equal(f.status(taskId), 'queued');
+  assert.equal(changes(), before);
+  f.admit();
+  assert.equal(f.status(taskId), 'running');
+  f.clock.value += 11_000;
+  assert.equal(f.status(taskId), 'unknown');
+  assert.equal(reads, 0);
+  f.reopen();
+  assert.equal(f.status(taskId), 'unknown');
+  await f.dispatch.reconcile();
+  assert.equal(f.status(taskId), 'unavailable');
+  assert.equal(reads, 1);
+  f.db.prepare("UPDATE board_dispatch SET grant_hash='obsolete'").run();
+  assert.equal(f.status(taskId), undefined);
+});
+
 async function startJoined(t) {
   const f = joinedSetup(t);
   const { taskId } = await f.approve(east);
@@ -200,6 +228,7 @@ test('joined diagnostic hold fences the cached lease; only an owner release and 
   f.reopen();
   await f.dispatch.reconcile();
   assert.deepEqual(f.mutations, ['block']);
+  assert.equal(f.status(taskId), 'held');
   f.ledger.releaseHold({ scope, taskId, holdEpoch: f.ledger.get(scope, taskId).hold.epoch });
   assert.equal(f.claim(), undefined);
   await f.idle();
@@ -424,6 +453,7 @@ test('unblock alone or an uncertain sent unblock never advances a joined hold or
     await f.dispatch.reconcile();
     await f.dispatch.reconcile();
     assert.equal(f.view(east).state, foreign ? 'conflict' : 'unavailable');
+    assert.equal(f.status(taskId), foreign ? 'conflict' : 'unblock_unknown');
     assert.deepEqual(f.mutations, foreign ? ['block'] : ['block', 'uncertain']);
     assert.equal(f.claim(), undefined);
     assert.equal(f.claims.length, 1);
@@ -536,6 +566,8 @@ test('joined approvals persist without slots or claims; one fair ledger rotates 
   for (const g of list) {
     const view = await f.approve(g);
     assert.equal(view.state, 'queued');
+    assert.equal(f.status(view.taskId), 'queued');
+    assert.equal(f.status(first.id), undefined);
     ids.push(view.taskId);
   }
   assert.equal((await f.approve(east)).taskId, ids[0]);
@@ -645,7 +677,9 @@ test('a joined lost claim acknowledgement restarts with one token and no second 
   await f.idle();
   assert.equal(f.view(east).state, 'unavailable');
   f.noToken(f.claims[0][1]);
+  assert.equal(f.status(taskId), 'unavailable');
   f.reopen();
+  assert.equal(f.status(taskId), 'unknown');
   transport.claim = async token => {
     assert.equal(token, f.claims[0][1]);
     return { token, epoch: 1, until: Date.parse(transport.task.claim.until) };
@@ -885,15 +919,18 @@ test('accepted pinned finish is published once; restart requires both exact root
   assert.equal(verified.outcome, 'passed');
   for (const secret of [scope, input, taskId, 'Secret', 'private-claim']) assert.ok(!f.task.result.includes(secret));
   f.reopen();
+  assert.equal(f.status(taskId), 'unknown', 'local finish is not confirmed publication');
   f.transport.confirmed = async () => false;
   await f.dispatch.reconcile();
   assert.equal(f.view().state, 'unavailable');
+  assert.equal(f.status(taskId), 'unavailable');
   const locator = outcomeLocator(grant.url, f.task.result);
   assert.equal(f.dispatch.ownerTaskId(locator), undefined, 'no links on missing event proof');
   f.transport.confirmed = async () => true;
   await f.dispatch.reconcile();
   assert.equal((await f.approve()).state, 'published');
   assert.equal(f.dispatch.ownerTaskId(locator), taskId);
+  assert.equal(f.status(taskId), 'published');
   assert.equal(f.dispatch.ownerTaskId(outcomeLocator(grant.url + '/other', f.task.result)), undefined);
   f.db.prepare('UPDATE task_ledger SET admitted_submission_id=?').run('different');
   assert.equal(f.dispatch.ownerTaskId(locator), undefined);
@@ -926,6 +963,7 @@ test('lost release acknowledgment needs exact event proof after restart; never r
   assert.equal(f.view().state, 'unavailable');
   f.reopen();
   assert.equal(f.view().state, 'releasing');
+  assert.equal(f.status(taskId), 'releasing');
   f.clock.value += 90_000;
   f.transport.released = async () => false;
   await f.dispatch.reconcile();
@@ -934,6 +972,7 @@ test('lost release acknowledgment needs exact event proof after restart; never r
   await f.dispatch.reconcile();
   assert.equal(f.view().state, 'cancelled');
   assert.equal(f.db.prepare('SELECT state FROM board_dispatch').get().state, 'released');
+  assert.equal(f.status(taskId), 'released');
   assert.equal(f.calls.release, 1);
   assert.equal(f.calls.claim, 1);
 });

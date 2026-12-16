@@ -10,6 +10,12 @@ const states = new Set([
   'ready', 'queued', 'claiming', 'running', 'waiting', 'held', 'failed', 'cancelled', 'publishing', 'published',
   'conflict', 'unavailable', 'capacity', 'releasing',
 ]);
+const detailStates = new Set([
+  'queued', 'claiming', 'running', 'waiting', 'held', 'publishing', 'published', 'conflict', 'unavailable',
+  'unknown', 'unblock_unknown', 'release_pending', 'releasing', 'released',
+]);
+export const boundedDispatchState = value => detailStates.has(value) ? value : undefined;
+
 const alias = value => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,62}$/.test(value);
 const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 

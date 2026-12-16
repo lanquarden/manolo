@@ -1050,7 +1050,7 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
     branches: (scope, options) => turns.branches(scope, {
       ...options, quickScope: quickOwner && store.sessionKey({ owner: quickOwner, agent: agentId }),
     }),
-    ledger, inbox, agentId, sessionKey: ({ owner, agent }) => store.sessionKey({ owner, agent }), activeOwners: owners,
+    ledger, inbox, boardDispatch, agentId, sessionKey: ({ owner, agent }) => store.sessionKey({ owner, agent }), activeOwners: owners,
   });
   // The delegated API refuses a bad filter the way the stores do (`statusCode` + message). That is the caller's answer, not
   // this process's fault, so it becomes the worker's own error body without restating the API's rules here - and the legacy
@@ -1738,6 +1738,8 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
             });
             return res.end(blob.data);
           }
+          const state = boardDispatch?.taskState(owner, taskId);
+          if (state) detail.boardDispatch = state;
           const [transcript, evidence] = await Promise.all([
             tasks.transcript(taskId, { showLive: query.get('live') === '1' && detail.status === 'running' }).catch(() => undefined),
             tasks.promptEvidence(taskId),

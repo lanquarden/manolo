@@ -21,7 +21,7 @@ import { isBrowserOwner, isPrincipal, transportPrincipal } from './principal.mjs
 import { createSpeechFromEnv, readBounded, VOICE_TURN_SOURCE } from './speech.mjs';
 import { COMPONENT, healthz, protocolWatch } from './protocol.mjs';
 import { inspectBoard } from './shared-board.mjs';
-import { boardDispatchView, canDispatch } from './board-dispatch-view.mjs';
+import { boardDispatchView, boundedDispatchState, canDispatch } from './board-dispatch-view.mjs';
 import { hasBody, isObject, matchingContentType, ownFields, parseUtf8Json, readBoundedBody } from './http-body.mjs';
 import {
   MAX_TURN_INPUT, MAX_TURN_HISTORY, MAX_TURN_TOOLS, MAX_TOOL_DIAGNOSTICS, MAX_TOOL_IMAGES,
@@ -810,6 +810,7 @@ function taskRowView(row, detail = false) {
   const activeItem = taskItemView(row.activeItem);
   const permittedActions = relayPermittedActions(row.permittedActions, hold);
   const plan = row.plan !== undefined ? boundedTaskPlan(row.plan) : undefined;
+  const boardDispatch = boundedDispatchState(row.boardDispatch);
   return {
     ...summary,
     ...(permittedActions !== undefined && { permittedActions }),
@@ -822,6 +823,7 @@ function taskRowView(row, detail = false) {
         ? [{ note: note.note.slice(0, MAX_TASK_NOTE), at: note.at.slice(0, 40) }] : []))
       : [],
     ...(plan !== undefined && { plan }),
+    ...(boardDispatch && { boardDispatch }),
   };
 }
 // The Tasks half of the browser Inbox: the open items of this owner's own conversation, in the shape the panel already

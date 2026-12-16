@@ -147,6 +147,11 @@ export function openBoardDispatch(options) {
   let pending;
   return {
     owner: grant.owner,
+    taskState(owner, taskId) {
+      if (owner !== grant.owner) return;
+      const link = ledger.db.prepare('SELECT root FROM board_dispatch WHERE task_id=?').get(taskId);
+      return roots.get(link?.root)?.taskState(owner, taskId);
+    },
     preview: context => select(context).preview(context),
     approve: async (context, body, token) => select(context).approve(context, body, token),
     canAdmit: (link, task) => roots.get(link.root)?.canAdmit(link, task) === true,
@@ -213,7 +218,10 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
     if (task?.status === 'failed' || task?.status === 'cancelled') return task.status;
     if (record.state === 'claiming') return 'claiming';
     if (!task) return 'conflict';
-    if (task.hold_code || task.blocked_reason || (joined && stops.read(record)?.unblock_cursor === null)) return 'held';
+    return workState(task, joined && stops.read(record));
+  }
+  function workState(task, stop) {
+    if (task.hold_code || task.blocked_reason || stop?.unblock_cursor === null) return 'held';
     if (task.status === 'waiting') return 'waiting';
     if (joined && task.status === 'queued') return busy ? 'claiming' : 'queued';
     return task.status === 'done' ? 'publishing' : 'running';
@@ -495,6 +503,35 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
           || locator !== outcomeLocator(g.url, record.result)) return;
       const task = local(record);
       if (task?.scope === scope && signedResult(g, record, task) === record.result) return task.id;
+    },
+    // Private detail is a snapshot, not review or reconciliation. Never resolve
+    // a pin, probe capacity, refresh a lease or ask the transport for evidence.
+    taskState(owner, taskId) {
+      if (owner !== g.owner) return;
+      const task = db.prepare(`SELECT b.state, b.lease, t.status, t.hold_code, t.blocked_reason
+        FROM board_dispatch b JOIN task_ledger t ON t.id=b.task_id
+        WHERE b.task_id=? AND b.root=? AND b.grant_hash=? AND t.scope=? AND t.owner=? AND t.agent=?`)
+        .get(taskId, g.root, g.grantHash, scope, owner, g.agent);
+      if (!task) return;
+      if (['published', 'released', 'conflict'].includes(task.state)) return task.state;
+      const stop = joined && db.prepare(`SELECT epoch, unblock_at, unblock_cursor FROM board_hold
+        WHERE task_id=? ORDER BY epoch DESC LIMIT 1`).get(taskId);
+      if (stop && stop.unblock_at !== null && !stop.unblock_cursor) return 'unblock_unknown';
+      if (unavailable) return 'unavailable';
+      let lease;
+      try { lease = JSON.parse(task.lease); } catch { return 'unknown'; }
+      if (lease?.releasing) return 'releasing';
+      if (task.status === 'cancelled' || task.status === 'failed') return 'release_pending';
+      const state = workState(task, stop);
+      if (state === 'held' || state === 'waiting') return state;
+      // A joined queue can legitimately have no lease or only the surrendered
+      // generation. A persisted claim alone never proves it is still live.
+      if (joined && task.status === 'queued') {
+        if (lease?.pending) return busy ? 'claiming' : 'unknown';
+        if (!lease || lease.epoch === stop?.epoch) return state;
+      }
+      if (!lease?.epoch || !active() || now() >= liveUntil || observedEpoch !== lease.epoch) return 'unknown';
+      return task.status === 'queued' ? 'queued' : state;
     },
     owner: g.owner, approve, preview: context => review(context).view, reconcile, eligible, prepare,
     canAdmit(link, task) {

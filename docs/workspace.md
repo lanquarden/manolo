@@ -107,6 +107,21 @@ prompt, reader or fork selector is accepted. See [capacity and recovery](tasks/R
   an open detail; a refusal clears it. Leaving the view drops the snapshot. There is no live branch stream
   and no link from Shared.
 
+## Board dispatch on a private Task
+
+For a [single or joined assignment](architecture.md#one-shared-assignment) with a current grant,
+only its owner sees **Board dispatch** in Task detail. This is the worker's local receipt when
+you opened the Task, not a live check. Reopen to read it again. A queued or held Task has not
+necessarily acquired a claim. Use only the hold or Inbox actions already offered. **Done** is
+local; only **Published** records confirmed publication. **Released** means claim cleanup, not success.
+
+- **Unknown** includes stale evidence and restart. **Unavailable** can mean an outage or missing
+  proof. Check service availability, wait for reconciliation and reopen. If unresolved, have the
+  operator compare the Task and Board independently.
+- **Conflict** means evidence or access disagrees. **Unblock uncertain** means an unblock was
+  reserved but the worker cannot confirm it and will not resend it. Inspect both records separately;
+  never clear the receipt, manually unblock or start a replacement to force progress.
+
 ## Inspect shared work
 
 Chat and Tasks stay personal. If your operator has configured a [Board reader](architecture.md#shared-board-readers)

@@ -79,7 +79,7 @@ const malformed = {
   timing: { ...health.timing, pending: [{ tool: 'bash', waitingMs: 1, status: 'running', args: `${MARK} whoami` }] },
 };
 
-function fixture() {
+function fixture(dispatch = {}) {
   const row = (id, title) => ({
     id, title, status: 'done', scheduled: false, createdAt: '2026-01-01T08:00:00.000Z', outcome: `Done ${title}.`,
   });
@@ -147,6 +147,7 @@ function fixture() {
           payload = {
             task: {
               ...target, input: 'Run the fixture', items: [], progress: [],
+              boardDispatch: dispatch[id],
               ...(target.hold && { permittedActions: ['release_hold', 'cancel'] }),
             },
             transcript: [],
@@ -200,6 +201,49 @@ async function startRelay(t, { dir, workerRoute }) {
 }
 
 const skip = !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export';
+
+test('private Task detail shows only allowlisted local Board receipts and no dispatch actions', { timeout: 90_000, skip }, async t => {
+  const dispatch = { [MALFORMED]: { state: 'published', error: MARK }, [HELD]: 'held' };
+  const { base } = await startRelay(t, { dir: builtDir, workerRoute: fixture(dispatch).handler });
+  const detail = id => fetch(`${base}/api/tasks/${id}`, { headers: { authorization } }).then(r => r.json());
+  assert.equal((await fetch(`${base}/api/tasks/${HELD}`)).status, 401);
+  assert.equal((await detail(HELD)).task.boardDispatch, 'held');
+  assert.equal((await detail(MALFORMED)).task.boardDispatch, undefined);
+  dispatch[MALFORMED] = MARK;
+  assert.equal(JSON.stringify(await detail(MALFORMED)).includes(MARK), false);
+
+  const { command, run } = await workspaceChromium(t);
+  await command('Network.setExtraHTTPHeaders', { headers: { authorization } });
+  const panel = 'document.querySelector("#tasks-panel [data-board-dispatch]")';
+  async function open(id, expected) {
+    await command('Page.navigate', { url: `${base}/?task=${id}` });
+    for (let i = 0; i < 160; i++) {
+      if (await run(`document.querySelector('#tasks-panel [data-detail-state]') &&
+          (${panel}?.dataset.boardDispatch ?? null) === ${JSON.stringify(expected)}`)) return;
+      await sleep(50);
+    }
+    assert.fail(`Missing ${expected}: ${await run('document.body.innerText.slice(-1200)')}`);
+  }
+  await open(HELD, 'held');
+  assert.match(await run(`${panel}.innerText`), /Review the hold or Inbox item/);
+  for (const [state, guidance] of [
+    ['unavailable', /Check service availability/],
+    ['unblock_unknown', /will not resend it.*Do not unblock manually/],
+    ['conflict', /Do not clear the receipt/],
+    ['unknown', /stale or missing/],
+    ['published', /confirmed publication/],
+  ]) {
+    dispatch[UNAVAILABLE] = state;
+    await open(UNAVAILABLE, state);
+    const note = await run(`${panel}.innerText`);
+    assert.match(note, guidance);
+    assert.match(note, /not live/);
+    assert.equal(await run(`${panel}.querySelectorAll('button,a,input,select,textarea,form').length`), 0);
+  }
+  await open(HEALTHY, null);
+  assert.equal((await detail(HEALTHY)).task.boardDispatch, undefined);
+  assert.equal(await run('document.body.innerText.includes("Board dispatch")'), false);
+});
 
 test('execution health renders supported evidence only, and an unavailable or malformed projection is stated', { timeout: 90_000, skip }, async (t) => {
   assert.ok(existsSync(join(builtDir, 'index.html')), `MANOLO_NEXT_WORKSPACE_DIR (${builtDir}) has no index.html; build web/out first`);

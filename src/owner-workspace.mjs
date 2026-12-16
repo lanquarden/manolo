@@ -214,7 +214,7 @@ export function taskDetailRow(row) {
  * that make a scope: this worker's agent id and the store's own session-key derivation. It reads nothing else and holds
  * nothing: every call is scoped by the owner the caller asserted.
  */
-export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey, activeOwners, branches }) {
+export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey, activeOwners, branches, boardDispatch }) {
   const scopeOf = owner => sessionKey({ owner, agent: agentId });
 
   // The sidebar's counts: one aggregate over this owner's scope for each store this pod owns, so a count is a total for
@@ -254,6 +254,8 @@ export function createOwnerWorkspace({ ledger, inbox, agentId, sessionKey, activ
     if (!detail) throw statusError(404, 'task not found');
     const projected = taskDetailRow(detail);
     if (!projected) throw statusError(404, 'task not found');
+    const state = boardDispatch?.taskState(owner, params.taskId);
+    if (state) projected.boardDispatch = state;
     return { task: projected };
   }
 
