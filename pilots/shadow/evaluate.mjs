@@ -51,7 +51,6 @@ export async function replay(request, observer) {
 }
 
 export async function evaluate() {
-  const byCaller = {};
   const evidence = [];
   for (const [index, [caller, input, label, reply]] of cases.entries()) {
     const request = { caller, input };
@@ -59,6 +58,16 @@ export async function evaluate() {
     const { claim, evidence: row } = await replay(request, fixture(reply));
     assert.deepEqual(claim, baseline.claim);
     assert.ok(row && (label === null || row.options.includes(label)));
+    assert.equal(baseline.claim.blueprint_id, null);
+    evidence.push({ scenario: index + 1, label, ...row });
+  }
+  return { kind: 'offline-scripted', decision: 'no-go', liveQuality: 'unmeasured', byCaller: summarize(evidence), evidence };
+}
+
+export function summarize(evidence) {
+  const byCaller = {};
+  for (const row of evidence) {
+    const { label, caller } = row;
     const stats = byCaller[caller] ??= {
       total: 0, defaultCorrect: 0, suggestionOrDefaultCorrect: 0, answeredCorrect: 0,
       answered: 0, abstained: 0, failed: 0, failures: {},
@@ -68,15 +77,16 @@ export async function evaluate() {
     stats.total++;
     stats[row.outcome]++;
     if (row.outcome === 'failed') stats.failures[row.reason] = (stats.failures[row.reason] ?? 0) + 1;
-    stats.defaultCorrect += Number(baseline.claim.blueprint_id === label);
-    stats.suggestionOrDefaultCorrect += Number((answered ? row.value : baseline.claim.blueprint_id) === label);
+    stats.defaultCorrect += Number(label === null);
+    stats.suggestionOrDefaultCorrect += Number((answered ? row.value : null) === label);
     stats.answeredCorrect += Number(answered && row.value === label);
     stats.totalLatencyMs += row.latencyMs;
     stats.maxLatencyMs = Math.max(stats.maxLatencyMs, row.latencyMs);
-    stats.additionalUsd += row.additionalUsd;
-    evidence.push({ scenario: index + 1, label, ...row });
+    // Unknown spend (e.g. aborted before usage arrived) is never a free call.
+    if (row.additionalUsd === null) stats.additionalUsd = null;
+    else if (stats.additionalUsd !== null) stats.additionalUsd += row.additionalUsd;
   }
-  return { kind: 'offline-scripted', decision: 'no-go', liveQuality: 'unmeasured', byCaller, evidence };
+  return byCaller;
 }
 
 if (import.meta.main) console.log(JSON.stringify(await evaluate(), null, 2));
