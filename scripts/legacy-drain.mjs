@@ -34,7 +34,31 @@ function standalone(path) {
   return [file.dev, file.ino, file.size, file.mtimeMs, file.ctimeMs].join(':');
 }
 
-function inspect(db) {
+// A new-plan cutover has a much narrower question than legacy retirement. Never
+// report "drained" for an empty worker, or infer anything about old delivery.
+function planCutover(db, tables) {
+  const columns = {
+    task_plans: 'plan_id,origin_turn_id,declaration_hash',
+    task_plan_steps: 'plan_id,step_key,task_id,gate_state,needs_json',
+    task_plan_offers: 'offer_id,origin_turn_id,digest',
+    task_plan_decisions: 'offer_id,decision,plan_id',
+    shared_plan_filings: 'offer_id,instance,batch_id',
+    shared_plan_links: 'instance,board_id,task_id',
+  };
+  let blocked = false;
+  for (const [table, fields] of Object.entries(columns)) {
+    requireEvidence(tables.some(t => t.name === table && t.type === 'table'));
+    if (db.prepare(`SELECT ${fields} FROM ${table} LIMIT 1`).get()) blocked = true;
+  }
+  // Also defer a rollout during active work, pending aborts, open decisions or notice claims.
+  if (db.prepare(`SELECT 1 FROM task_ledger WHERE status IS NULL OR status NOT IN ('done','failed','cancelled')
+      OR abort_pending IS NOT 0 OR slot_held IS NOT 0
+    UNION ALL SELECT 1 FROM task_notice_claims
+    UNION ALL SELECT 1 FROM task_inbox_items WHERE status='open' LIMIT 1`).get()) blocked = true;
+  return { scope: 'plan-cutover', status: blocked ? 'blocked' : 'no-plan-history' };
+}
+
+function inspect(db, cutover) {
   db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; BEGIN');
   const rows = sql => db.prepare(sql).iterate();
   const tables = db.prepare('PRAGMA main.table_list').all();
@@ -50,6 +74,8 @@ function inspect(db) {
   }
   requireEvidence(db.prepare('PRAGMA integrity_check(1)').get().integrity_check === 'ok');
   requireEvidence(!db.prepare('PRAGMA foreign_key_check').get());
+
+  if (cutover) return planCutover(db, tables);
 
   const blockers = {
     activeOrchestrators: 0, activeUnpinned: 0, legacyNameHints: 0, activeLegacyPins: 0, unknownPins: 0,
@@ -236,11 +262,11 @@ function inspect(db) {
   return { status: blocked ? 'blocked' : 'none-observed', tasks: tasks.size, blockers, unreceivedAfterParentClosed };
 }
 
-function report(path) {
+function report(path, cutover) {
   const before = standalone(path);
   const db = new DatabaseSync(path, { readOnly: true, enableDoubleQuotedStringLiterals: false });
   try {
-    const result = inspect(db);
+    const result = inspect(db, cutover);
     requireEvidence(standalone(path) === before);
     return result;
   } finally {
@@ -248,13 +274,14 @@ function report(path) {
   }
 }
 
+const cutover = process.argv[2] === '--plan-cutover';
 try {
-  requireEvidence(process.argv.length === 3);
-  const result = report(process.argv[2]);
+  requireEvidence(process.argv.length === (cutover ? 4 : 3));
+  const result = report(process.argv.at(-1), cutover);
   console.log(JSON.stringify({ ...result, authorizesDeletion: false }));
   process.exitCode = result.status === 'blocked' ? 1 : 0;
 } catch {
   // Neither paths, SQLite diagnostics nor pin parser errors belong in operator evidence.
-  console.log(JSON.stringify({ status: 'unavailable', authorizesDeletion: false }));
+  console.log(JSON.stringify({ ...(cutover && { scope: 'plan-cutover' }), status: 'unavailable', authorizesDeletion: false }));
   process.exitCode = 2;
 }

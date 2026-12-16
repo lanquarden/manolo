@@ -352,7 +352,16 @@ inventory for the corresponding checklist rows above. It is not a worker startup
    means obligations or uncertainty remain. Exit **0** (`none-observed`) means only that the measured conditions
    were absent in that file. **No result authorizes deletion.**
 
-Counts overlap; do not sum them. Active means queued, running or waiting, regardless of lease or retry time.
+For an **initial plan cutover only**, run `node scripts/legacy-drain.mjs --plan-cutover /absolute/private/path/to/export.sqlite`
+on the same protected export. This checks for **no plan history**, including offers, decisions and pending shared
+filings; any row in those tables, active Task, slot, abort debt, open Inbox item or notice claim blocks the cutover
+(exit 1). Missing required tables/columns or a damaged export are unavailable (exit 2). A worker with the required
+schema but no Tasks can meet this narrow check (exit 0), even when full historical drainage is unavailable. So can
+a worker with unrelated closed Tasks. [Scope tests](../test/legacy-plan-scope.test.mjs) cover the distinction.
+Do not infer delivery of any historical notice or permission to delete from this result. Keep new admissions
+disabled during the cutover; recheck every worker and preserve the original receipts and recovery path.
+
+Counts in the full report overlap; do not sum them. Active means queued, running or waiting, regardless of lease or retry time.
 
 - `activeOrchestrators` reads the pinned flag, not a catalog name. `activeUnpinned` includes bare Tasks
   (`legacyNameHints` is the subset named `orchestrator`); `activeLegacyPins` counts legacy pins and any pin with the
