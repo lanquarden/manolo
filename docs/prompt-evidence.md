@@ -270,7 +270,9 @@ caller's allowed options, label, observed outcome, value, reason, latency, token
 invoice. Missing usage or cost reads `unknown`. The per-caller counts come from the rows, not supplied totals. A
 `default` label scores keeping the default as correct; the comparison uses the suggestion only for an answered row.
 
-The writer admits at most 24 distinct scenarios within the Inbox's 16 KiB limit. It rejects malformed observations
+The writer requires all 24 distinct scenarios within the Inbox's 16 KiB limit. It cross-checks locked labels,
+caller options, composition digests, token counts and the pinned tariff. This checks consistency, not authenticity:
+a local file cannot prove that inference happened. It rejects malformed observations
 before opening the file and never copies prompts, provider text, error messages or arbitrary metadata.
 
 To check inspection offline, run `MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test test/shadow-evidence.test.mjs`

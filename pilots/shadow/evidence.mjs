@@ -1,4 +1,10 @@
 import { open } from 'node:fs/promises';
+import { calculateCost } from '@earendil-works/pi-ai';
+import { labels } from './labels.mjs';
+import { composition } from './observer.mjs';
+
+// Pin the evaluation tariff so later catalog changes cannot silently reprice an archived run.
+export const rates = { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0 };
 import { MAX_INBOX_BODY_BYTES } from '../../src/inbox-body.mjs';
 
 const failureReasons = ['schema', 'out-of-set', 'cancelled', 'no-model', 'timeout', 'provider', 'incomplete'];
@@ -7,11 +13,17 @@ function check(valid) {
   if (!valid) throw new TypeError('Invalid shadow evidence');
 }
 
-function tokens(usage) {
-  if (usage === null) return 'unknown';
+function tokens(usage, additionalUsd) {
+  if (usage === null) {
+    check(additionalUsd === null);
+    return 'unknown';
+  }
   check(usage && typeof usage === 'object' && !Array.isArray(usage));
   const { input, output, cacheRead, cacheWrite, totalTokens } = usage;
   check([input, output, cacheRead, cacheWrite, totalTokens].every(n => Number.isSafeInteger(n) && n >= 0));
+  check(totalTokens > 0 && totalTokens === input + output + cacheRead + cacheWrite);
+  const estimate = calculateCost({ cost: rates }, { input, output, cacheRead, cacheWrite, cost: {} }).total;
+  check(additionalUsd === (estimate > 0 ? estimate : null));
   return `${totalTokens} total (${input} input, ${output} output, ${cacheRead} cache read, ${cacheWrite} cache write)`;
 }
 
@@ -23,8 +35,11 @@ function observation(row, seen, summaries) {
   check(row.contract === 'suggest-blueprint' && row.version === 1 && row.timeoutMs === 30000);
   check(row.source === 'opencode-go' && row.model === 'deepseek-v4.1-flash');
   check(typeof servedFingerprint === 'string' && /^[a-f0-9]{64}$/.test(servedFingerprint));
-  check(caller === 'author' || caller === 'reader');
-  const allowed = caller === 'author' ? ['implement', 'document'] : ['document'];
+  check(caller === (scenario % 2 ? 'author' : 'reader'));
+  const expected = labels[Math.floor((scenario - 1) / 2)];
+  const { fingerprint, question } = composition(caller, expected.input);
+  check(label === expected[caller] && servedFingerprint === fingerprint.id);
+  const allowed = question.options;
   check(Array.isArray(options) && options.length === allowed.length && allowed.every((id, i) => options[i] === id));
   check(label === null || allowed.includes(label));
   const answered = outcome === 'answered';
@@ -49,7 +64,7 @@ function observation(row, seen, summaries) {
     `- Served fingerprint: \`${servedFingerprint}\``,
     `- Observation: ${outcome}; value: ${value}; reason: ${reason}`,
     `- Latency: ${latencyMs} ms`,
-    `- Tokens: ${tokens(usage)}`,
+    `- Tokens: ${tokens(usage, additionalUsd)}`,
     `- Catalog USD: ${additionalUsd ?? 'unknown'}`,
   ].join('\n');
 }
@@ -58,7 +73,7 @@ function observation(row, seen, summaries) {
 export function renderEvidence(report) {
   check(report?.kind === 'live-synthetic' && report.decision === 'no-go');
   const { evidence } = report;
-  check(Array.isArray(evidence) && evidence.length > 0 && evidence.length <= 24);
+  check(Array.isArray(evidence) && evidence.length === labels.length * 2);
   const summaries = {};
   const seen = new Set();
   const rows = [];

@@ -3,6 +3,7 @@ import { calculateCost, createModels } from '@earendil-works/pi-ai';
 import { opencodeGoProvider } from '@earendil-works/pi-ai/providers/opencode-go';
 import { replay, summarize } from './evaluate.mjs';
 import { labels } from './labels.mjs';
+import { rates, renderEvidence } from './evidence.mjs';
 
 const provider = 'opencode-go';
 const model = 'deepseek-v4.1-flash';
@@ -21,6 +22,7 @@ function metering(catalog, usage) {
 export async function trials(models, signal) {
   const catalog = models.getModel(provider, model);
   assert.ok(catalog?.id === model && catalog.provider === provider);
+  assert.deepEqual(catalog.cost, rates);
   const evidence = [];
   for (const { input, ...expected } of labels) {
     for (const caller of ['author', 'reader']) {
@@ -71,6 +73,7 @@ export async function main({ args = process.argv.slice(2), env = process.env, cr
   process.once('SIGINT', cancel);
   try {
     const report = await trials(models, controller.signal);
+    renderEvidence(report); // Cross-check locked labels, composition and metering before export.
     process.stdout.write(JSON.stringify(report, null, 2) + '\n');
     return report.evidence.some(row => row.outcome === 'failed' || row.additionalUsd === null) ? 2 : 0;
   } finally {

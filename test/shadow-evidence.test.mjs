@@ -7,6 +7,8 @@ import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { workspaceChromium } from '../fixtures/workspace-chromium.mjs';
 import { AGENT, PASSWORD, PRIMARY_TOKEN, basic, builtDir, launchWorker, scopeOf, startRelay } from '../fixtures/workspace-freshness.mjs';
+import { composition } from '../pilots/shadow/observer.mjs';
+import { labels } from '../pilots/shadow/labels.mjs';
 import { renderEvidence, writeEvidence } from '../pilots/shadow/evidence.mjs';
 import { MAX_INBOX_BODY_BYTES } from '../src/inbox-body.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
@@ -15,19 +17,22 @@ import { openTaskStore } from '../src/task-store.mjs';
 const hidden = 'PRIVATE-[input](https://example.invalid)';
 const row = {
   scenario: 1, caller: 'author', options: ['implement', 'document'], label: 'implement',
-  contract: 'suggest-blueprint', version: 1, servedFingerprint: 'ab'.repeat(32),
+  contract: 'suggest-blueprint', version: 1, servedFingerprint: composition('author', '').fingerprint.id,
   source: 'opencode-go', model: 'deepseek-v4.1-flash', timeoutMs: 30000,
   outcome: 'answered', value: 'implement', reason: 'choice', latencyMs: 12.5,
   usage: { input: 20, output: 3, cacheRead: 4, cacheWrite: 0, totalTokens: 27, private: hidden },
-  additionalUsd: 0.000012, input: hidden, reply: hidden, error: hidden,
+  additionalUsd: 0.000004812, input: hidden, reply: hidden, error: hidden,
 };
 const reader = {
-  ...row, scenario: 2, caller: 'reader', options: ['document'], label: null, servedFingerprint: 'cd'.repeat(32),
+  ...row, scenario: 2, caller: 'reader', options: ['document'], label: null, servedFingerprint: composition('reader', '').fingerprint.id,
   outcome: 'abstained', value: 'abstain', reason: 'explicit', usage: null, additionalUsd: null,
 };
 const report = {
   kind: 'live-synthetic', decision: 'no-go', byCaller: { author: { total: 999, text: hidden } },
-  evidence: [row, reader, { ...reader, scenario: 3, label: 'document', outcome: 'failed', reason: 'incomplete' }],
+  evidence: labels.flatMap(({ author, reader: expected }, i) => [
+    { ...row, scenario: 2 * i + 1, label: author },
+    { ...reader, scenario: 2 * i + 2, label: expected, ...(i === 1 && { outcome: 'failed', reason: 'incomplete' }) },
+  ]),
 };
 
 async function temporary(t) {
@@ -40,16 +45,14 @@ test('shadow snapshot uses only typed observations and counts default fallback s
   const body = renderEvidence(report);
   assert.doesNotMatch(body, /PRIVATE|999|example.invalid/);
   for (const fact of ['no-go', 'Synthetic inputs', 'live DeepSeek', row.source, row.model, 'not an invoice',
-    'author: 1 answered', 'reader: 0 answered, 1 abstained, 1 failed', 'default correct 1/2',
-    'suggestion or default correct 1/1', 'Scenario 2', 'Options: document', 'Label: default',
+    'author: 12 answered', 'reader: 0 answered, 11 abstained, 1 failed', 'default correct 8/12',
+    'suggestion or default correct 4/12', 'Scenario 2', 'Options: document', 'Label: default',
     reader.servedFingerprint, 'abstained', 'explicit', 'failed', 'incomplete', '12.5 ms',
-    '27 total', 'Catalog USD: 0.000012', 'Tokens: unknown', 'Catalog USD: unknown']) {
+    '27 total', 'Catalog USD: 0.000004812', 'Tokens: unknown', 'Catalog USD: unknown']) {
     assert.ok(body.includes(fact), fact);
   }
-  const evidence = Array.from({ length: 24 }, (_, i) => ({ ...row, scenario: i + 1 }));
-  const full = renderEvidence({ ...report, evidence });
-  assert.ok(Buffer.byteLength(full) <= MAX_INBOX_BODY_BYTES);
-  assert.equal(full.match(/## Scenario /g).length, 24);
+  assert.ok(Buffer.byteLength(body) <= MAX_INBOX_BODY_BYTES);
+  assert.equal(body.match(/## Scenario /g).length, 24);
 });
 
 test('invalid claims fail closed before creating a snapshot, without quoting rejected data', async t => {
@@ -61,12 +64,14 @@ test('invalid claims fail closed before creating a snapshot, without quoting rej
     { reason: hidden }, { value: hidden }, { outcome: hidden }, { outcome: 'failed' },
     { ...reader, label: 'implement' }, { ...reader, outcome: 'answered', reason: 'choice', value: 'implement' },
     { latencyMs: -1 }, { usage: { ...row.usage, input: hidden } }, { usage: { ...row.usage, output: 1.5 } },
+    { label: 'document' }, { usage: null, additionalUsd: 0 }, { additionalUsd: 0.001 },
+    { usage: { ...row.usage, totalTokens: 26 } }, { servedFingerprint: 'ab'.repeat(32) },
     { additionalUsd: Infinity }, { additionalUsd: hidden },
   ]) {
-    await assert.rejects(writeEvidence(path, { ...report, evidence: [{ ...row, ...patch }] }), /^(TypeError: )?Invalid shadow evidence$/);
+    await assert.rejects(writeEvidence(path, { ...report, evidence: [{ ...row, ...patch }, ...report.evidence.slice(1)] }), /^(TypeError: )?Invalid shadow evidence$/);
   }
   for (const patch of [{ decision: 'go' }, { kind: 'offline-scripted' }, { evidence: [] },
-    { evidence: [row, row] }, { evidence: Array(25).fill(row) }]) {
+    { evidence: report.evidence.slice(1) }, { evidence: [row, row, ...report.evidence.slice(2)] }, { evidence: Array(25).fill(row) }]) {
     assert.throws(() => renderEvidence({ ...report, ...patch }), /Invalid shadow evidence/);
   }
   await assert.rejects(stat(path), { code: 'ENOENT' });
@@ -78,13 +83,13 @@ test('snapshot creation is exclusive, private and read-only', async t => {
   assert.equal((await stat(path)).mode & 0o777, 0o400);
   await symlink(path, `${path}.link`);
   for (const target of [path, `${path}.link`]) {
-    await assert.rejects(writeEvidence(target, { ...report, evidence: [reader] }), { code: 'EEXIST' });
+    await assert.rejects(writeEvidence(target, report), { code: 'EEXIST' });
   }
   assert.equal(await readFile(path, 'utf8'), renderEvidence(report));
 });
 
 test('only the owner can inspect the resolved shadow report in the built Inbox', {
-  skip: !builtDir && 'set MANOLO_NEXT_WORKSPACE_DIR to web/out', timeout: 120_000,
+  skip: !builtDir && 'opt-in: set MANOLO_NEXT_WORKSPACE_DIR to a built web/out export', timeout: 120_000,
 }, async t => {
   const dir = await temporary(t);
   const path = join(dir, 'snapshot.md');
