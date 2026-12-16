@@ -7,7 +7,7 @@ import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { createProvider, newParent, openHarness } from '../pilots/fork/pilot.mjs';
-import { branchActivity, BranchTraceAccess, TaskExecution } from '../src/branch-trace.mjs';
+import { branchActivity, BranchTraceAccess, digest, TaskExecution } from '../src/branch-trace.mjs';
 import { quickBranches } from '../src/quick-branch.mjs';
 import { SLOW_INFERENCE_MS } from '../src/execution-health.mjs';
 import { openTaskStore } from '../src/task-store.mjs';
@@ -51,6 +51,33 @@ async function setup(t) {
   }
   return { harness, provider, ledger, ask, gate, read, service, build, advance: () => { time += SLOW_INFERENCE_MS; } };
 }
+
+test('the signed preview binds all fork restrictions, not just model and text', async t => {
+  const { ask, harness, service, provider, ledger } = await setup(t);
+  const turn = await ask('PIN');
+  const { entry } = await harness.commit(tx => tx.submission(turn.submissionId), context);
+  const id = digest(['second-opinion', turn.sessionId, 'PIN']);
+  const origin = [digest(['manolo.branch.execution', id]), turn.conversationId, entry];
+  const model = { provider: 'manolo-pilot', modelId: 'pilot-branch' };
+  const instructions = 'Private second opinion. Answer in text only. You have no tools, workspace, memory or authority to act.';
+  const prompt = 'Give a concise independent second opinion on the preceding user request. State any limitations.';
+  const configuration = {
+    model, thinkingLevel: 'off', tools: [], modelTools: [], extensions: [],
+    cwd: null, instructions, compaction: { enabled: false }, maxTurns: 1,
+  };
+  const policy = { version: 1, configuration, prompt, watchdogMs: SLOW_INFERENCE_MS };
+  const stale = [
+    digest([...origin, model, 'off', instructions, prompt]),
+    digest([...origin, { ...policy, configuration: { ...configuration, maxTurns: 2 } }]),
+    digest([...origin, { ...policy, watchdogMs: 1 }]),
+  ];
+  for (const prior of stale) {
+    assert.equal(await service.serve('PIN', turn, { action: 'authorize', digest: prior }), undefined);
+  }
+  assert.equal((await service.serve('PIN', turn)).digest, digest([...origin, policy]));
+  assert.equal(provider.calls.length, 1);
+  assert.deepEqual(ledger.pendingBranchReservations(), []);
+});
 
 test('one authorized fork: exact receipt before completion, profile limit, restart repair, publication and withdrawal', async t => {
   const { harness, provider, ledger, ask, gate, read, service, build } = await setup(t);

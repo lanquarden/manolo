@@ -40,6 +40,9 @@ conversation and is recorded in the worker's SQLite ledger.
   reader from the owner's web session key, not the URL. The worker checks the host entry, association,
   placed origin, Pi fork and submission, publication and unrevoked grant before listing a summary or
   opening the fork. The grant is checked again after rendering. Only explicit Web authorization can start a second opinion.
+  The signed preview binds the origin, exact Pi configuration, prompt and watchdog duration. The watchdog
+  requests cancellation for a still-live submission at the next sweep, not at a hard deadline. A completed
+  result can win that race. A restart can retry inference within the same Pi submission; publication is deduplicated.
 - Open a Task to see progress, a blocked reason if any, the Inbox item, and
   the outcome. The facts at the top name the Blueprint and its resolved
   revision, the catalog revision a create requested when it recorded one,

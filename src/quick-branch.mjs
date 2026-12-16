@@ -40,7 +40,14 @@ export function quickBranches({ harness, ledger, scope, model, thinkingLevel, re
     const requestId = request(id);
     const conversationId = turn.conversationId;
     const current = await harness.snapshot(TaskExecution, id, context);
-    const approval = digest([executionId, conversationId, entryId, model, thinkingLevel, instructions, prompt]);
+    // Hash the same configuration Pi will receive. An old preview must not authorize
+    // new capabilities or a different execution budget after a rollout.
+    const configuration = {
+      model, thinkingLevel: thinkingLevel ?? null, tools: [], modelTools: [], extensions: [],
+      cwd: null, instructions, compaction: { enabled: false }, maxTurns: 1,
+    };
+    const policy = { version: 1, configuration, prompt, watchdogMs: SLOW_INFERENCE_MS };
+    const approval = digest([executionId, conversationId, entryId, policy]);
     const preview = { state: 'ready', digest: approval, model: model.modelId };
     if (decision && decision.digest !== (decision.action === 'revoke' ? executionId : approval)) return;
     if (decision?.action === 'revoke') {
@@ -83,12 +90,10 @@ export function quickBranches({ harness, ledger, scope, model, thinkingLevel, re
         if (doc.status !== 'forked' || doc.executionId !== executionId || doc.submissionId !== undefined ||
             edge?.conversationId !== conversationId || edge.at !== entryId || Object.keys(grant).length ||
             await tx.submissionByRequest(forkId, requestId)) throw new Error('Branch conflict');
-        await configure(tx, forkId, {
-          model, thinkingLevel: thinkingLevel ?? null, tools: [], modelTools: [], extensions: [],
-          cwd: null, instructions, compaction: { enabled: false }, maxTurns: 1,
-        });
-        const submissionId = await fork.admit(tx, { type: 'input', content: prompt, requestId, whenBusy: 'reject' });
-        Object.assign(doc, { submissionId, status: 'running', startedAt: now(), reader: scope, approval });
+        await configure(tx, forkId, policy.configuration);
+        const submissionId = await fork.admit(tx, { type: 'input', content: policy.prompt, requestId, whenBusy: 'reject' });
+        Object.assign(doc, { submissionId, status: 'running', startedAt: now(), reader: scope, approval,
+          watchdogMs: policy.watchdogMs });
         // Only this explicit signed decision writes a grant. No completion or replay can grant.
         Object.assign(grant, { branchId: id, reader: scope, originConversationId: conversationId,
           revision: 1, grantedAt: now(), approval });
@@ -153,7 +158,7 @@ export function quickBranches({ harness, ledger, scope, model, thinkingLevel, re
       if (!['done', 'unanswered'].includes(result.status)) {
         // This is a one-generation, tool-free budget. Abort only this dedicated fork;
         // the next pass still needs terminal Pi evidence before returning its slot.
-        if (record.status === 'cancelled' || now() - record.startedAt >= SLOW_INFERENCE_MS) {
+        if (record.status === 'cancelled' || now() - record.startedAt >= (record.watchdogMs ?? SLOW_INFERENCE_MS)) {
           await harness.commit(async tx => {
             (await tx.doc(TaskExecution, id, null)).status = 'cancelled';
           }, context);
