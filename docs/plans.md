@@ -241,7 +241,7 @@ See the [real tool and restart tests](../test/relay-worker-plan-offers.test.mjs)
 
 ### Blocked-step reports
 
-For an approved private offer, the ledger records a report revision with a failed prerequisite or
+For an approved private or shared offer, the ledger records a report revision with a failed or cancelled prerequisite or
 rejected verdict gate (including `no_go` and `unstated`). It binds the worker owner and agent, scope,
 Conversation and origin turn, plan and declaration, blocked step and Task, and the blocking executions,
 review snapshots and outcomes. A fresh approved plan with a corrected commit gets its own review;
@@ -255,8 +255,11 @@ original turn, with a link to the existing owner-authorized Task view. It never 
 fallback. No report is sent to another channel or added to a model prompt. There is no polling, wake,
 fork, tool call, approval, gate override or automatic replan.
 
-This path excludes shared plans, direct ledger filings without a matching approval and blocks without
-a recorded revision. See the [worker, restart and Chat browser tests](../test/plan-offer-browser.test.mjs).
+For [shared plans](#shared-batch-filing), the report is still private. Delivery checks the current
+shared grant, filing and all local links. No Board read, post or other participant is involved.
+Direct ledger filings without a matching approval and blocks without a recorded revision are
+excluded. See the [worker and browser tests](../test/plan-offer-browser.test.mjs) and
+[shared cancellation and restart test](../test/relay-worker-plan-offers.test.mjs).
 
 ### Worker offers and owner review
 

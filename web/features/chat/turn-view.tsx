@@ -55,7 +55,7 @@ export function TurnView({ turn, visible, busy, onCheck }: TurnViewProps) {
           {turn.note ? <p className="text-xs text-muted-foreground">{turn.note}</p> : null}
           {visible && turn.relayConfirmed && turn.status === "done" && turn.planReports?.map(report => (
             <p key={report.revision} className="text-sm break-words">
-              Plan step <strong>{report.step}</strong> blocked: {report.reasons.join(", ").replace("prerequisite_failed", "prerequisite failed")}.{" "}
+              Plan step <strong>{report.step}</strong> blocked: {report.reasons.join(", ").replace("prerequisite_", "prerequisite ")}.{" "}
               <a className="underline underline-offset-4" href={`/?task=${report.taskId}`}>Inspect task and decide what to do next</a>
             </p>
           ))}

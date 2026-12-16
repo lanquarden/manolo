@@ -53,7 +53,7 @@ With [private proposals](plans.md#propose-from-a-conversation) enabled, ask in *
 review before starting work. When the agent saves a proposal, select **Review private plan** under
 the completed reply. This opens the proposal in **Tasks**. A Chat reply cannot approve it.
 
-If a review verdict blocks a step or a prerequisite fails, reload **Chat**. Under the original reply,
+If a review blocks a step or a prerequisite fails or is cancelled, reload **Chat**. Under the original reply,
 [the report](plans.md#blocked-step-reports) names the step and reason. Select **Inspect task and decide
 what to do next** to see its plan in **Tasks**. Reading the report starts no work and approves nothing.
 

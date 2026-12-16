@@ -1064,13 +1064,14 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
     if (owner === planGrant?.owner && row.status === 'done') {
       const origin = store.key({ owner, agent: agentId, id });
       const scope = store.sessionKey({ owner, agent: agentId });
-      const offers = ledger.reportOffers(scope, origin);
+      const offers = store.piTurn(storedTurn(owner, id)) === origin ? ledger.reportOffers(scope, origin) : [];
       if (offers.length) {
         const delivered = await turns.deliverPlanReports(origin, placement => {
-          const policy = policyFor(placement);
           const reports = [];
-          for (const offerId of offers) {
+          for (const { offer_id: offerId, board } of offers) {
             try {
+              if (board !== 'private/plan' && board !== sharedPlan?.target.board) continue;
+              const policy = policyFor(placement, board === 'private/plan' ? undefined : sharedPlan.target);
               reports.push(...ledger.planReports(policy.reviewInput(origin, offerId)));
               if (reports.length >= 100) break;
             } catch {

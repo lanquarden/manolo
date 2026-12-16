@@ -566,7 +566,7 @@ function turnActions(turn, agent) {
           typeof item.taskId !== 'string' || !/^[a-f0-9]{32}$/.test(item.taskId) ||
           typeof item.step !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(item.step) ||
           !Array.isArray(item.reasons) || !item.reasons.length || item.reasons.length > 7 ||
-          !item.reasons.every(r => ['prerequisite_failed', 'no_go', 'unstated', 'go', 'go_with_nits', 'missing', 'unknown'].includes(r))) continue;
+          !item.reasons.every(r => ['prerequisite_failed', 'prerequisite_cancelled', 'no_go', 'unstated', 'go', 'go_with_nits', 'missing', 'unknown'].includes(r))) continue;
       const { revision, taskId, step, reasons } = item;
       reports.set(revision, { revision, taskId, step, reasons });
     }
