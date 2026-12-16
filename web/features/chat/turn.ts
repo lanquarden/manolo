@@ -111,7 +111,7 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
       status: "done",
       relayConfirmed: true,
       reply: result.text ?? "",
-      ...(result.planReports && { planReports: result.planReports }),
+      planReports: result.planReports,
       planOfferId: result.planOfferId,
       quickBranch: result.quickBranch === true ? true : undefined,
       tools: result.tools,

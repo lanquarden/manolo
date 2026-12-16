@@ -5066,11 +5066,30 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     },
 
     // Rebuild pending or already delivered reports without consuming Task notices.
-    reportOffers(scope, originTurnId) {
-      return db.prepare(`SELECT d.offer_id, p.board FROM task_plans p JOIN task_plan_decisions d ON d.plan_id=p.plan_id
-        WHERE p.scope=? AND p.origin_turn_id=? AND d.decision='approve'
-        AND EXISTS (SELECT 1 FROM task_plan_steps s WHERE s.plan_id=p.plan_id AND s.report_revision IS NOT NULL)
-        ORDER BY p.created_at,p.plan_id LIMIT 100`).all(scope, originTurnId);
+    hasPlanReports(scope, originTurnId) {
+      return Boolean(db.prepare(`SELECT 1 FROM task_plans p JOIN task_plan_steps s ON s.plan_id=p.plan_id
+        WHERE p.scope=? AND p.origin_turn_id=? AND s.report_revision IS NOT NULL LIMIT 1`).get(scope, originTurnId));
+    },
+
+    // Bound a page by steps, not offers. Invalid or revoked candidates still advance
+    // the cursor so that an older, unreadable page cannot starve the next one.
+    reportPage(scope, originTurnId, after) {
+      const rows = db.prepare(`SELECT d.offer_id, p.board, p.created_at, p.plan_id, s.step_order, s.report_revision
+        FROM task_plans p JOIN task_plan_decisions d ON d.plan_id=p.plan_id
+        JOIN task_plan_steps s ON s.plan_id=p.plan_id
+        WHERE p.scope=? AND p.origin_turn_id=? AND d.decision='approve' AND s.report_revision IS NOT NULL
+          AND (p.created_at,p.plan_id,s.step_order) > (?,?,?)
+        ORDER BY p.created_at,p.plan_id,s.step_order LIMIT 101`)
+        .all(scope, originTurnId, after?.created ?? '', after?.plan ?? '', after?.step ?? -1);
+      const last = rows[99];
+      const next = rows.length > 100 ? { created: last.created_at, plan: last.plan_id, step: last.step_order } : null;
+      const offers = new Map();
+      for (const row of rows.slice(0, 100)) {
+        const { offer_id: offerId, board } = row;
+        if (!offers.has(offerId)) offers.set(offerId, { offerId, board, revisions: new Set() });
+        offers.get(offerId).revisions.add(row.report_revision);
+      }
+      return { next, offers: [...offers.values()] };
     },
 
     planReports({ scope, offerId, options }) {

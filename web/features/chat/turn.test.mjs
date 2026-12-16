@@ -40,6 +40,13 @@ test('private review requires a confirmed settlement and two valid IDs, never pr
   }
 });
 
+test('a new done reply withdraws reports no longer confirmed by the worker', () => {
+  const planReports = [{ step: 'third', reasons: ['no_go'], taskId: 'b'.repeat(32), revision: 'c'.repeat(64) }];
+  const first = applyReply([pending()], 'turn-one', { status: 'done', planReports });
+  assert.deepEqual(first[0].planReports, planReports);
+  assert.equal(applyReply(first, 'turn-one', { status: 'done' })[0].planReports, undefined);
+});
+
 const read = {
   name: 'read',
   status: 'ok',

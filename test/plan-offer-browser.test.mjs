@@ -22,7 +22,7 @@ const tasks = [
   { key: 'last', blueprint: 'implementation', assignment: 'Summarize the result', needs: ['second'], requires: { 'second.verdict': ['go', 'go_with_nits'] } },
 ];
 
-async function fixture(t, target) {
+async function fixture(t, target, privateGrant = grant) {
   const dir = await mkdtemp(join(tmpdir(), 'manolo-offer-browser-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const bundle = join(dir, 'bundle');
@@ -50,7 +50,7 @@ async function fixture(t, target) {
       MANOLO_RELAY_URL: 'http://127.0.0.1:1', MANOLO_FIXTURE_TOOLS: '1',
       ...(target && { MANOLO_TASK_TICK_MS: '5000', MANOLO_TASK_SLOTS: '1',
         MANOLO_SHARED_PLAN_GRANT: JSON.stringify(target), MANOLO_SHARED_PLAN_TOKEN: 'x'.repeat(40) }),
-      ...(enabled && { MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(grant) }),
+      ...(enabled && { MANOLO_PRIVATE_PLAN_GRANT: JSON.stringify(privateGrant) }),
     } });
     return (await startRelay(t, { workerUrl: await worker.url() })).base;
   }
@@ -160,6 +160,33 @@ test('private blocked outcomes are one durable report per step on the placed tur
   db.prepare("UPDATE task_ledger SET agent='wrong' WHERE id=?").run(blocked[1].taskId);
   assert.equal(await reports(), undefined);
   assert.equal(entries().length, 2);
+});
+
+test('more than one page of blocked outcomes reaches the original turn across restart', { timeout: 90000 }, async t => {
+  const { dir, api, restart } = await fixture(t, undefined, { ...grant, maxTasks: 100 });
+  // The page boundary splits a single offer. Each root failure blocks all of its dependents.
+  for (const [id, count] of [['one', 51], ['two', 50]]) {
+    const steps = [tasks[0], ...Array.from({ length: count }, (_, i) =>
+      ({ ...tasks[0], key: 'dependent-' + i, needs: ['first'] }))];
+    const { digest } = await api(offers, { offerId: id, declaration: {
+      board: grant.board, idempotencyKey: 'key-' + id, tasks: steps,
+    } });
+    await api(offers + '/' + id + '/decision', { digest, decision: 'approve' });
+    finishReview(dir, 'failed');
+  }
+  const db = new DatabaseSync(join(dir, 'harness.sqlite'), { readOnly: true });
+  t.after(() => db.close());
+  const count = () => db.prepare("SELECT count(*) n FROM entries WHERE json_extract(record,'$.kind')='manolo.plan-exception'").get().n;
+  const read = async () => (await api('/api/turns')).turns.find(row => row.id === turn).planReports;
+  const first = await read();
+  assert.equal(first.length, 100);
+  assert.equal(count(), 100);
+  await restart(true);
+  const next = await read();
+  assert.equal(count(), 101);
+  assert.equal(new Set([...first, ...next].map(r => r.revision)).size, 101);
+  assert.deepEqual(await read(), first);
+  assert.equal(count(), 101);
 });
 
 test('a failed prerequisite reports the blocked step without the private failure text', async t => {

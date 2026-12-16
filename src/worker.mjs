@@ -162,6 +162,7 @@ function index(kind) {
 // admitted turn was filed under, and nothing outside this module can admit through it.
 export const Sessions = index('manolo.sessions');
 const Turns = index('manolo.turns');
+const PlanReportPage = index('manolo.plan-report-page');
 const PlanExceptionDelivery = index('manolo.plan-exception-delivery');
 const PlanException = defineEntry('manolo.plan-exception');
 
@@ -588,10 +589,11 @@ export function turnService(harness, model, thinkingLevel, instructions, redact,
       return harness.commit(async tx => {
         const input = await placedInput(tx, id, turn);
         if (input?.status !== 'done') return [];
-        const reports = readReports(turn);
-        if (!reports.length) return [];
         const session = await tx.doc(Sessions, turn.sessionId, null);
         if (session.conversationId !== turn.conversationId || session.isRoom !== false || session.workSessions !== true) return [];
+        const cursor = await tx.doc(PlanReportPage, id, null);
+        const { reports, next } = readReports(turn, cursor.after);
+        if (next || cursor.after) cursor.after = next;
         const delivered = [];
         for (const report of reports) {
           const receipt = await tx.doc(PlanExceptionDelivery, report.revision, null);
@@ -1064,21 +1066,21 @@ function httpWorker(turns, workSessions, tasks, token, mcp, capabilities, {
     if (owner === planGrant?.owner && row.status === 'done') {
       const origin = store.key({ owner, agent: agentId, id });
       const scope = store.sessionKey({ owner, agent: agentId });
-      const offers = store.piTurn(storedTurn(owner, id)) === origin ? ledger.reportOffers(scope, origin) : [];
-      if (offers.length) {
-        const delivered = await turns.deliverPlanReports(origin, placement => {
+      if (store.piTurn(storedTurn(owner, id)) === origin && ledger.hasPlanReports(scope, origin)) {
+        const delivered = await turns.deliverPlanReports(origin, (placement, after) => {
+          const { next, offers } = ledger.reportPage(scope, origin, after);
           const reports = [];
-          for (const { offer_id: offerId, board } of offers) {
+          for (const { offerId, board, revisions } of offers) {
             try {
               if (board !== 'private/plan' && board !== sharedPlan?.target.board) continue;
               const policy = policyFor(placement, board === 'private/plan' ? undefined : sharedPlan.target);
-              reports.push(...ledger.planReports(policy.reviewInput(origin, offerId)));
-              if (reports.length >= 100) break;
+              const current = ledger.planReports(policy.reviewInput(origin, offerId));
+              reports.push(...current.filter(report => revisions.has(report.revision)));
             } catch {
               // Missing or changed placement, grant or pins never widen the history read.
             }
           }
-          return reports.slice(0, 100);
+          return { reports, next };
         }).catch(() => []);
         if (delivered.length) view.planReports = delivered;
       }

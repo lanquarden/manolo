@@ -251,8 +251,9 @@ Delivery is **on read**, not a push. When the owner reads the completed turn or 
 the worker rechecks the offer, approval, current pins and grant, ledger revision and private Pi placement.
 In one Pi commit it records a host-only `manolo.plan-exception` entry and its delivery receipt. A retry or
 restart checks the same entry rather than appending another. Chat shows up to 100 current reports on the
-original turn, with a link to the existing owner-authorized Task view. It never uses the latest turn as a
-fallback. No report is sent to another channel or added to a model prompt. There is no polling, wake,
+original turn, with a link to the existing owner-authorized Task view. For larger sets, each read checks
+the next page of blocked steps. The cursor advances in the same commit, survives restart and wraps at
+the end. No read uses the latest turn as a fallback. No report is sent to another channel or added to a model prompt. There is no polling, wake,
 fork, tool call, approval, gate override or automatic replan.
 
 For [shared plans](#shared-batch-filing), the report is still private. Delivery checks the current
