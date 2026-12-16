@@ -88,7 +88,10 @@ test('only the owner can inspect the resolved shadow report in the built Inbox',
 }, async t => {
   const dir = await temporary(t);
   const path = join(dir, 'snapshot.md');
-  await writeEvidence(path, report);
+  // Never import a raw Markdown file. Rebuild only the narrow, closed evidence fields.
+  const source = process.env.MANOLO_SHADOW_REPORT_FILE;
+  const runReport = source ? JSON.parse(await readFile(source, 'utf8')) : report;
+  await writeEvidence(path, runReport);
   const markdown = await readFile(path, 'utf8');
   const scope = scopeOf('owner');
   const store = openTaskStore(new DatabaseSync(join(dir, 'harness.sqlite')));
@@ -130,7 +133,8 @@ test('only the owner can inspect the resolved shadow report in the built Inbox',
   }
   await visit(basic, '[data-reader-item][data-kind="report"] [data-inbox-body]');
   const body = await run(`document.querySelector('#inbox-panel [data-inbox-body]').textContent`);
-  for (const fact of ['no-go', row.servedFingerprint, reader.servedFingerprint, 'incomplete', 'Catalog USD: unknown']) {
+  for (const fact of ['no-go', ...runReport.evidence.map(r => r.servedFingerprint),
+    ...(source ? ['Scenario 24', 'Catalog USD:'] : ['incomplete', 'Catalog USD: unknown'])]) {
     assert.ok(body.includes(fact), fact);
   }
   assert.doesNotMatch(body, /PRIVATE/);
@@ -138,5 +142,5 @@ test('only the owner can inspect the resolved shadow report in the built Inbox',
   assert.equal(await run(`document.querySelectorAll('#inbox-panel :is(form, textarea, [data-choice-group="true"], [data-decision-bar="true"])').length`), 0);
   await visit(other, '[data-inbox-missing]');
   assert.equal(await run(`document.querySelectorAll('#inbox-panel [data-reader-item]').length`), 0);
-  assert.ok(!(await run(`document.querySelector('#inbox-panel').textContent`)).includes(row.servedFingerprint));
+  assert.ok(!(await run(`document.querySelector('#inbox-panel').textContent`)).includes(runReport.evidence[0].servedFingerprint));
 });

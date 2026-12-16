@@ -2,8 +2,8 @@
 
 **No-go for a consumer.** The [#97 coordination benchmark](../board/README.md#coordination-benchmark)
 measured deterministic coordination first. Here the only question is which Blueprint might fit a new
-unpinned Task. The replies, labels and caller grants are synthetic. This measures the host contract,
-not model quality, production latency, money saved or a reason to route differently.
+unpinned Task. The offline replies, labels and caller grants are synthetic. The [live trials](#live-shadow-trials)
+use the same host contract and synthetic grants, but measure fresh model replies.
 
 From the repository root with dependencies installed (Node 24):
 
@@ -63,6 +63,46 @@ Elapsed time covers question construction through verdict, including failures, n
 it varies by run and the author total is dominated by the intentional timeout. Observer-off adds
 no question time or cost. Scripted calls have no billable inference; live costs are unknown.
 
-Before any consumer, require separate review, authorized catalog and consent checks at the real
-boundary, redacted authorized #104 evidence, and fresh labeled per-caller trials demonstrating
-improvement over default with acceptable failures, latency and actual spend.
+## Live shadow trials
+
+The [runner](live.mjs) makes 24 sequential calls, each with a fresh OpenCode Go session, no tools, no
+client retries, a 30 s bound and at most 512 output tokens. Ctrl-C cancels observation. It uses
+`opencode-go/deepseek-v4.1-flash` with high reasoning, through the project's Pi AI provider. The
+[labels](labels.mjs) were committed before the run (`f3514e7`): 12 requests, each under both synthetic
+grants. A reader must abstain on implementation requests. Neither caller ID nor label goes to the model.
+The paired default and observed claims must match on every trial. No runtime or live worker is involved.
+
+With provider authentication configured (`OPENCODE_API_KEY` via the normal provider environment), use
+a private directory. The explicit flag and environment opt-in are both required. Do not commit the report.
+
+```sh
+umask 077
+dir=$(mktemp -d)
+MANOLO_SHADOW_EVAL=1 node pilots/shadow/live.mjs --live > "$dir/report.json"
+MANOLO_SHADOW_REPORT_FILE="$dir/report.json" MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" \
+  node --test test/shadow-evidence.test.mjs
+```
+
+The runner exits 2 on setup failure, any failed trial or unknown cost. A completed run can still produce
+a report with failures. The [owner-only inspection test](../../docs/prompt-evidence.md#inspect-a-shadow-pilot-snapshot-105)
+exercises the built Inbox reader on the redacted snapshot, not a production execution. Never use these
+observations to label real Task traces.
+
+### Measured result and decision
+
+| Caller | Default correct | Hypothetical correct | Correct / answered | Abstained | Failed | Median / max ms | Input / output tokens | Catalog USD |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| author | 4/12 | 12/12 | 8/8 | 4 | 0 | 1883 / 2449 | 1298 / 670 | 0.0005967 |
+| reader | 8/12 | 12/12 | 4/4 | 8 | 0 | 2032 / 4375 | 1274 / 998 | 0.0007899 |
+
+These are all 24 trials after correcting the transport. An initial run without the provider's required
+session ID failed for **12/12 per caller** (all default fallbacks, no usable usage; cost unknown, not zero).
+Median and maximum above cover the corrected run only. Default routing makes no suggestion call.
+The incremental estimate uses Pi's catalog at USD 0.15 / 0.60 per million input / output tokens, no
+cache reads or writes reported, not an OpenCode subscription invoice. No price is inferred for
+transport diagnostics. Latency measures the observer, not the already acknowledged work.
+
+**No-go for routing.** Twelve distinct prompts are too few to establish real-world lift. They do not
+measure changing catalogs or competing plausible Blueprints, and the extra seconds would be costly on
+the critical path. Keep deterministic defaults. Any consumer requires separate review of real grants,
+consent, latency, failures, spend and independently labeled representative requests.

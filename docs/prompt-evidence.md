@@ -275,6 +275,8 @@ before opening the file and never copies prompts, provider text, error messages 
 
 To check inspection offline, run `MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" node --test test/shadow-evidence.test.mjs`
 with a [built workspace and Chromium](local-development.md). The [test](../test/shadow-evidence.test.mjs) fabricates
-observations, writes a temporary snapshot and seeds those exact bytes as an answered report on a fixture worker.
+observations by default. To inspect the [live pilot](../pilots/shadow/README.md#live-shadow-trials) instead, set
+`MANOLO_SHADOW_REPORT_FILE` to its local 24-row JSON report for that command. The test revalidates the rows, writes a
+temporary Markdown snapshot and seeds those exact bytes as an answered report on a fixture worker.
 It checks that the owner can read the rendered report without decision controls and another principal cannot read it.
 This tests inspection, not live quality or billing.

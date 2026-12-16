@@ -47,9 +47,9 @@ async function ask(model, messages, options, signal, timeoutMs) {
   }
 }
 
-// Called only by the offline runner, with an already committed acknowledgement.
+// Called only by pilot runners, with an already committed acknowledgement.
 // No Task, tools, catalog references, or ledger handles cross the fixture boundary.
-export async function observe(ack, request, { model, signal, timeoutMs = 100 } = {}) {
+export async function observe(ack, request, { model, signal, timeoutMs = 100, live = false } = {}) {
   const { caller, input, blueprint, blueprintRevision, profile, model: pin } = request;
   const options = grants.get(caller);
   if (ack?.status !== 'queued' || !options || [blueprint, blueprintRevision, profile, pin].some(v => v != null)) return;
@@ -65,13 +65,13 @@ export async function observe(ack, request, { model, signal, timeoutMs = 100 } =
     { role: 'user', content: input, timestamp: 0 },
   ];
   const fingerprint = promptFingerprint(messages);
-  const bound = Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 1000 ? timeoutMs : 100;
+  const bound = live ? 30_000 : Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 1000 ? timeoutMs : 100;
   const verdict = await ask(model, messages, options, signal, bound);
   return {
     caller, contract: 'suggest-blueprint', version: question.version,
     servedFingerprint: fingerprint.id, options: [...options],
-    source: 'fixture', model: model ? 'scripted-v1' : null,
+    ...(!live && { source: 'fixture', model: model ? 'scripted-v1' : null, additionalUsd: 0 }),
     outcome: 'failed', value: question.abstain, ...verdict,
-    timeoutMs: bound, latencyMs: performance.now() - start, additionalUsd: 0,
+    timeoutMs: bound, latencyMs: performance.now() - start,
   };
 }
