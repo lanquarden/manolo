@@ -255,6 +255,7 @@ const delay = attempts => Math.min(2 ** Math.min(attempts, 8) * 1000, 120_000);
 function holdView(row) {
   if (row.status !== 'waiting' || !row.hold_code) return undefined;
   return {
+    epoch: row.hold_epoch,
     code: row.hold_code,
     reason: row.hold_reason ?? '',
     at: row.hold_at ?? row.updated_at,
@@ -4426,7 +4427,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // Explicit owner recovery action: move a held Task back to `queued` with `slot_held=0` so re-admission obeys #99
     // capacity limits, increment `hold_epoch` so the runtime resets its bounded recovery counters for the next attempt,
     // and preserve execution identity, bound conversation, durable history, and receipts.
-    releaseHold({ taskId, scope, now = Date.now() } = {}) {
+    releaseHold({ taskId, scope, holdEpoch, now = Date.now() } = {}) {
       if (typeof taskId !== 'string' || taskId.length === 0 || typeof scope !== 'string' || scope.length === 0) {
         throw bad(400, 'A Task and its scope are required');
       }
@@ -4435,6 +4436,10 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         if (!task) throw bad(404, 'Task not found');
         if (task.status !== 'waiting' || !task.hold_code) {
           throw Object.assign(bad(409, 'This Task is not currently held'), { code: 'not_held' });
+        }
+        // Compare the generation the owner actually saw, not a fresh read by the relay.
+        if (!Number.isSafeInteger(holdEpoch) || holdEpoch < 0 || holdEpoch !== task.hold_epoch) {
+          throw Object.assign(bad(409, 'Review the current hold before releasing'), { code: 'stale_hold' });
         }
         const releasedAt = iso(now);
         db.prepare(`UPDATE board_hold SET released_at=? WHERE task_id=? AND execution_id=?

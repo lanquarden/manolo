@@ -524,7 +524,7 @@ async function scenarioReleaseAndCapacity(board) {
   pod.localStore.recordAdmission({ taskId: blocker.id, executionId: blockerClaimed.execution_id, submissionId: 's2-blocker-sub', now: now + 70 })
 
   // Authorized owner calls releaseHold on the local ledger.
-  const released = pod.localStore.releaseHold({ taskId: task.id, scope: SCOPE, now: now + 100 })
+  const released = pod.localStore.releaseHold({ taskId: task.id, scope: SCOPE, holdEpoch: pod.localStore.get(SCOPE, task.id).hold.epoch, now: now + 100 })
   const releaseMeta = {
     taskId: task.id,
     executionId: claimed.execution_id,
@@ -680,7 +680,7 @@ async function scenarioOutageOperatorChoices() {
     privClaimed?.id === privateTask.id && privView?.status === 'done',
     `private status=${privView?.status}`)
 
-  const released = pod.localStore.releaseHold({ taskId: task.id, scope: SCOPE, now: now + 20 })
+  const released = pod.localStore.releaseHold({ taskId: task.id, scope: SCOPE, holdEpoch: pod.localStore.get(SCOPE, task.id).hold.epoch, now: now + 20 })
   const releaseMeta = {
     taskId: task.id,
     executionId: claimed.execution_id,
@@ -803,7 +803,7 @@ async function scenarioCrashAndLostAck(board) {
       text: 's4a held',
       reason: holdReasonFor(task.id, claimed.execution_id, 'context_overflow'),
     })
-    const released = pod.localStore.releaseHold({ taskId: task.id, scope: SCOPE, now: now + 20 })
+    const released = pod.localStore.releaseHold({ taskId: task.id, scope: SCOPE, holdEpoch: pod.localStore.get(SCOPE, task.id).hold.epoch, now: now + 20 })
     const releaseMeta = {
       taskId: task.id, executionId: claimed.execution_id, holdEpoch: released.holdEpoch,
       failureClass: 'context_overflow', releaseActor: OWNER, releaseReason: 'trimmed-context',
@@ -869,7 +869,7 @@ async function scenarioCrashAndLostAck(board) {
       text: 's4b held',
       reason: holdReasonFor(task.id, claimed.execution_id, 'provider_refusal'),
     })
-    const released = pod.localStore.releaseHold({ taskId: task.id, scope: SCOPE, now: now + 20 })
+    const released = pod.localStore.releaseHold({ taskId: task.id, scope: SCOPE, holdEpoch: pod.localStore.get(SCOPE, task.id).hold.epoch, now: now + 20 })
     const releaseMeta = {
       taskId: task.id, executionId: claimed.execution_id, holdEpoch: released.holdEpoch,
       failureClass: 'provider_refusal', releaseActor: OWNER, releaseReason: 'retry-after-fix',
@@ -1012,7 +1012,7 @@ async function scenarioForeignOrMissingRelease(board) {
     kind: HOLD_KIND, reason: holdReasonFor(t5b.id, c5b.execution_id, 'provider_refusal'), epoch: claimedForeign.epoch, token: claimedForeign.token,
   })
   const b5bGrace = { taskId: createdForeign.id, boardEpoch: (await board.readTask(createdForeign.id)).epoch }
-  const rel5b = pod.localStore.releaseHold({ taskId: t5b.id, scope: SCOPE, now: now + 40 })
+  const rel5b = pod.localStore.releaseHold({ taskId: t5b.id, scope: SCOPE, holdEpoch: pod.localStore.get(SCOPE, t5b.id).hold.epoch, now: now + 40 })
   const relMeta5b = {
     taskId: t5b.id, executionId: c5b.execution_id, holdEpoch: rel5b.holdEpoch,
     failureClass: 'provider_refusal', releaseActor: OWNER, releaseReason: 'owner-release',
@@ -1092,7 +1092,7 @@ async function scenarioLivePiFence(board) {
     code: 'unexpected_stop_hold', reason: 'Simulated stale lease fence.', failureClass: 'unexpected_stop',
     attempts: 1, key: 's6:hold', now: now + 10,
   })
-  const rel = pod.localStore.releaseHold({ taskId: task.id, scope: SCOPE, now: now + 20 })
+  const rel = pod.localStore.releaseHold({ taskId: task.id, scope: SCOPE, holdEpoch: pod.localStore.get(SCOPE, task.id).hold.epoch, now: now + 20 })
   const relMeta = {
     taskId: task.id, executionId: claimed.execution_id, holdEpoch: rel.holdEpoch,
     failureClass: 'unexpected_stop', releaseActor: OWNER, releaseReason: 'premature-release-while-pi-live',

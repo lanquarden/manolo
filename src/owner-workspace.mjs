@@ -113,7 +113,8 @@ function holdRow(hold) {
   if (at === undefined || Number.isNaN(Date.parse(at))) return undefined;
   const reason = clipText(hold.reason, LIMITS.note);
   if (reason === undefined) return undefined;
-  return { code: hold.code, reason, at, failureClass: hold.failureClass, attempts: hold.attempts };
+  return { code: hold.code, reason, at, failureClass: hold.failureClass, attempts: hold.attempts,
+    ...(Number.isSafeInteger(hold.epoch) && hold.epoch >= 0 && { epoch: hold.epoch }) };
 }
 
 // One Task row of the browser's list: the fields the workspace renders, bounded, and nothing else. A row that is not a

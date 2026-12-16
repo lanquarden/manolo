@@ -35,6 +35,7 @@ const heldRecord = {
   reason: 'Three identical safety refusals.',
   at: '2026-01-01T08:05:00.000Z',
   failureClass: 'provider_refusal',
+  epoch: 4,
   attempts: 3,
 };
 
@@ -89,7 +90,7 @@ function fixture() {
   };
   let releaseCalls = 0;
   const rows = [row(HEALTHY, 'Healthy detail'), row(UNAVAILABLE, 'Unavailable detail'), row(MALFORMED, 'Malformed detail')];
-  function handler(req, res) {
+  async function handler(req, res) {
     const url = new URL(req.url, 'http://127.0.0.1');
     let payload;
     let statusCode;
@@ -106,6 +107,9 @@ function fixture() {
     else {
       const releaseMatch = /^\/v1\/tasks\/([0-9a-f]{32})\/release-hold$/.exec(url.pathname);
       if (releaseMatch && req.method === 'POST') {
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        assert.deepEqual(JSON.parse(body), { holdEpoch: 4 });
         if (releaseMatch[1] === HELD && heldTask.hold) {
           releaseCalls += 1;
           heldTask = {

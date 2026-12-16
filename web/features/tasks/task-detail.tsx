@@ -71,7 +71,7 @@ export type TaskDetailViewProps = {
   backLabel?: string;
   onBack: () => void;
   onCancel: () => void;
-  onReleaseHold?: () => void;
+  onReleaseHold?: (holdEpoch: number) => void;
   onOpenTask?: (taskId: string) => void;
   onOpenBlueprint?: (blueprintId: string, revision?: string) => void;
   onNotice: (message: string) => void;
@@ -517,7 +517,7 @@ export function TaskDetailView({
             {held.attempts !== undefined ? ` · ${held.attempts} attempts` : ""}
             {held.at && formatTime(held.at) ? ` · Held ${formatTime(held.at)}` : ""}
           </p>
-          {task.permittedActions?.includes("release_hold") && onReleaseHold ? (
+          {task.permittedActions?.includes("release_hold") && held.epoch !== undefined && onReleaseHold ? (
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 className="max-[47rem]:h-[44px]"
@@ -525,7 +525,7 @@ export function TaskDetailView({
                 disabled={actionPending}
                 onClick={() => {
                   releaseHeldFocus.current = true;
-                  onReleaseHold();
+                  if (held.epoch !== undefined) onReleaseHold(held.epoch);
                 }}
                 onFocus={() => {
                   releaseHeldFocus.current = true;

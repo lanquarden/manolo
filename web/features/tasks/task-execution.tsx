@@ -96,7 +96,7 @@ export function TaskExecution({
   canceling?: boolean;
   releasingHold?: boolean;
   onCancel?: () => void;
-  onReleaseHold?: () => void;
+  onReleaseHold?: (holdEpoch: number) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [state, setState] = useState<ExecutionState>({ status: "closed" });

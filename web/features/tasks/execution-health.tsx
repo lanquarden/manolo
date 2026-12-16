@@ -85,7 +85,7 @@ export function ExecutionHealthPanel({
   canceling?: boolean;
   releasingHold?: boolean;
   onCancel?: () => void;
-  onReleaseHold?: () => void;
+  onReleaseHold?: (holdEpoch: number) => void;
 }) {
   const tone = statusTone(health.status);
   const hold = health.status === "unavailable" ? undefined : health.hold;
@@ -267,14 +267,14 @@ export function ExecutionHealthPanel({
               </dl>
               {actions.length > 0 && (onReleaseHold || onCancel) ? (
                 <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                  {actions.includes("release_hold") && onReleaseHold ? (
+                  {actions.includes("release_hold") && hold.epoch !== undefined && onReleaseHold ? (
                     <Button
                       className="max-[47rem]:h-[44px]"
                       data-hold-action="release_hold"
                       disabled={actionPending}
                       onClick={() => {
                         heldFocus.current = "release_hold";
-                        onReleaseHold();
+                        if (hold?.epoch !== undefined) onReleaseHold(hold.epoch);
                       }}
                       onFocus={() => {
                         heldFocus.current = "release_hold";

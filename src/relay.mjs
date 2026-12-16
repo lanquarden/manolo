@@ -748,7 +748,8 @@ function relayTaskHold(hold) {
   if (at === undefined || Number.isNaN(Date.parse(at))) return undefined;
   const reason = clipText(hold.reason, MAX_TASK_NOTE);
   if (reason === undefined) return undefined;
-  return { code: hold.code, reason, at, failureClass: hold.failureClass, attempts: hold.attempts };
+  return { code: hold.code, reason, at, failureClass: hold.failureClass, attempts: hold.attempts,
+    ...(Number.isSafeInteger(hold.epoch) && hold.epoch >= 0 && { epoch: hold.epoch }) };
 }
 function relayPermittedActions(raw, hold) {
   if (!hold || !Array.isArray(raw)) return undefined;
@@ -2124,7 +2125,10 @@ async function web(req, res, path, search = '') {
     const taskReleaseHold = /^\/api\/tasks\/([0-9a-f]{32})\/release-hold$/.exec(path);
     if (req.method === 'POST' && taskReleaseHold) {
       if (!workSessionsEnabled(owner.agent)) throw fail(404);
+      const release = hasBody(req) ? await readJson(req, 512) : {};
+      if (!ownFields(release) && !ownFields(release, 'holdEpoch')) throw fail(400);
       const released = await workerApi(owner.agent, `/v1/tasks/${taskReleaseHold[1]}/release-hold`, {
+        body: release,
         method: 'POST', owner: owner.name, maxBytes: 131_072, timeout: 8000,
       });
       const projected = taskRowView(released);

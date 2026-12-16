@@ -285,8 +285,13 @@ The projection is deliberately narrower than the diagnostic reports:
 - **Zero controls when unheld; explicit owner actions only when held.** When no durable hold is active, the pane renders
   facts only with zero interactive controls, no wake, retry or new slot. When the ledger holds a Task (`status = 'waiting'`
   and `hold_code` set, with `slot_held = 0`), the projection includes `hold` (`code`, `reason`, `at`, `failureClass`,
-  `attempts`) and `permittedActions` (`['release_hold', 'cancel']`) for the authorized owner, and renders **Release hold**
+  `attempts`, `epoch`) and `permittedActions` (`['release_hold', 'cancel']`) for the authorized owner, and renders **Release hold**
   (`POST /api/tasks/:id/release-hold`) and **Cancel task** (`POST /api/tasks/:id/cancel`).
+  Send `{"holdEpoch":0}` for the first hold, using the exact `hold.epoch` displayed for that Task on
+  every release. Missing or older generations return 409 while held. Refresh and review the new reason,
+  never auto-retry against a newer generation. Older clients sending an empty body must upgrade;
+  the new workspace hides Release when an older worker supplies no epoch. Drain or pause release actions
+  during a mixed-version rollout: only an upgraded worker enforces this check.
 - **Honest about absence.** A worker that predates the field, or a relay that drops a projection that does not validate,
   leaves `health` absent; the worker's own projection failure is `unavailable`. Neither is drawn as "no finding". A turn
   whose own `pi.user` message is not on the page - a long turn truncated at the page bound is the usual way - is

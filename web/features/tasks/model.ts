@@ -53,6 +53,7 @@ export const TASK_PERMITTED_ACTIONS = ["release_hold", "cancel"] as const;
 export type TaskPermittedAction = (typeof TASK_PERMITTED_ACTIONS)[number];
 
 export type TaskHold = {
+  epoch?: number;
   code: TaskHoldCode;
   reason: string;
   at?: string;
@@ -809,6 +810,7 @@ function parseTaskHold(raw: unknown): { ok: true; value: TaskHold | undefined } 
       ...(at !== undefined && { at }),
       ...(failureClass !== undefined && { failureClass }),
       ...(attempts !== undefined && { attempts }),
+      ...(isCount(raw.epoch) && { epoch: raw.epoch }),
     },
   };
 }

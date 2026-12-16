@@ -200,7 +200,7 @@ test('joined diagnostic hold fences the cached lease; only an owner release and 
   f.reopen();
   await f.dispatch.reconcile();
   assert.deepEqual(f.mutations, ['block']);
-  f.ledger.releaseHold({ scope, taskId });
+  f.ledger.releaseHold({ scope, taskId, holdEpoch: f.ledger.get(scope, taskId).hold.epoch });
   assert.equal(f.claim(), undefined);
   await f.idle();
   assert.equal(f.claims.length, 1);
@@ -221,6 +221,41 @@ test('joined diagnostic hold fences the cached lease; only an owner release and 
   assert.equal(f.claim().execution_id, executionId);
   assert.deepEqual(receipt(), initial);
   assert.equal(f.count(), 1);
+});
+
+test('a joined owner release cannot advance a later stop on the same execution', async t => {
+  const f = await startJoined(t);
+  const { taskId } = f.attempt;
+  const stop = () => f.ledger.hold({ ...f.attempt, code: 'unexpected_stop_hold' }).hold;
+  const reconcile = async () => {
+    for (let i = 0; i < 3; i++) await f.dispatch.reconcile();
+  };
+  const first = { scope, taskId, holdEpoch: stop().epoch };
+  f.ledger.releaseHold(first);
+  await reconcile();
+  f.claim();
+  await f.idle();
+  assert.ok(f.claim());
+  f.attempt.submissionId = '122';
+  assert.ok(f.ledger.recordAdmission(f.attempt));
+  const second = stop();
+  f.reopen();
+  assert.throws(() => f.ledger.releaseHold(first), { statusCode: 409, code: 'stale_hold' });
+  assert.throws(() => f.ledger.releaseHold({ scope, taskId }), { statusCode: 409, code: 'stale_hold' });
+  await reconcile();
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.equal(f.remote.epoch, 2);
+  assert.deepEqual(f.mutations, ['block', 'unblock', 'block']);
+  assert.equal(f.ledger.task(taskId).status, 'waiting');
+  assert.equal(f.db.prepare('SELECT released_at FROM board_hold WHERE epoch=2').get().released_at, null);
+
+  f.ledger.releaseHold({ scope, taskId, holdEpoch: second.epoch });
+  await reconcile();
+  f.claim();
+  await f.idle();
+  assert.equal(f.claim().execution_id, f.attempt.executionId);
+  assert.equal(f.remote.epoch, 3);
 });
 
 test('joined fast Inbox response cannot skip publication or substitute a different decision receipt', async t => {
@@ -377,7 +412,7 @@ test('unblock alone or an uncertain sent unblock never advances a joined hold or
     await f.dispatch.reconcile();
     if (foreign) Object.assign(f.remote, { state: 'ready', blocked: null });
     else {
-      f.ledger.releaseHold({ scope, taskId });
+      f.ledger.releaseHold({ scope, taskId, holdEpoch: f.ledger.get(scope, taskId).hold.epoch });
       f.boardTransport.unblock = async (_, reserve) => {
         assert.equal(reserve(), true);
         f.mutations.push('uncertain');
@@ -454,7 +489,7 @@ if (process.env.MANOLO_TEST_BOARD_HOLD === '1') test('joined hold on real Board:
     await post('/messages', { re: root.id, text: 'I agree' });
     await f.dispatch.reconcile();
     assert.equal(view().state, 'held');
-    if (diagnostic) f.ledger.releaseHold({ scope, taskId });
+    if (diagnostic) f.ledger.releaseHold({ scope, taskId, holdEpoch: f.ledger.get(scope, taskId).hold.epoch });
     else f.ledger.respond(scope, itemId, 'private answer');
     f.reopen();
     await f.dispatch.reconcile();

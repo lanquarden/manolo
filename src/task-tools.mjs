@@ -4023,6 +4023,7 @@ export function installTasks(registry, {
     const metrics = await conversationUsage(harness, conversation, models, agent.model, context);
     const hold = row?.status === 'waiting' && row.hold_code
       ? {
+          epoch: row.hold_epoch,
           code: row.hold_code,
           reason: row.hold_reason ?? '',
           at: row.hold_at ?? row.updated_at,
