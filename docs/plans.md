@@ -17,6 +17,19 @@ This page documents the shipped pure validator/compiler contract in [`src/plan-d
 | Isolated Board pilot & `#97` benchmark + `#99` capacity admission (`npm --prefix pilots/board run plans`) | [`pilots/board/plan-pilot.mjs`](../pilots/board/plan-pilot.mjs) | Loopback `@vercel/board` `0.75.0`, `openTaskStore` (`maxRunningTasks: 2`), Pi Durable `fauxProvider` |
 | Opt-in read-only evidence snapshot (`npm --prefix pilots/board run plans -- --evidence PATH`) | [`pilots/board/plan-evidence.mjs`](../pilots/board/plan-evidence.mjs) | [`test/board-plan-evidence.test.mjs`](../test/board-plan-evidence.test.mjs) |
 
+## Private review handoff delivery
+
+For a **new private offer** approved by its owner, one successful Task can now queue its bound review
+without also starting a Conversation turn. The owner sees a completion notice linked to the Task;
+inspect the summary and exact handoff there. The notice carries only the Task ID and fixed status text,
+not the assignment or summary. The next eligible owner turn receives it once, subject to normal notice
+batching. Until then it stays pending. Neither inspecting the Task nor running its review pays that debt.
+
+This is not a blanket rule for intermediate steps. The same settlement must release exactly one step,
+a review bound to this Task, with no blocked result. A review's own result, an unapplied steer at settle,
+missing evidence, a failed or cancelled Task, a leaf and any other release keep normal outcome delivery.
+See the [migration gate](board-migration.md#private-review-handoff-cutover) for the exact boundary.
+
 ## Declarative plan v1 contract
 
 A Manolo plan declaration has the shape:

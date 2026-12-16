@@ -319,6 +319,31 @@ Retained deliberately, with the reason and the proof that still runs:
 - **Private workspace and traces**, because shared task visibility must not open another owner's execution detail.
   `test/activity-surfaces.test.mjs`, `test/web-workspace-records.test.mjs`.
 
+### Private review handoff cutover
+
+One exception to the historical root steer row above (#106): for [new private review handoffs](plans.md#private-review-handoff-delivery),
+the ledger owns release and delivery selection together. The redundant caller removed is the root outbox's
+extra Conversation submission for that success. No consumer is removed. In the settlement transaction,
+`src/task-store.mjs` writes **one** `plan_handoff` event instead of `outcome` only for an approved new
+private offer with the exact source bound to the newly queued review. The event is the durable owner
+notice. `src/worker.mjs` admits it with the next eligible turn; `turn_notices` and the submission stamp,
+not a graph edge or Board cursor, prove delivery. The review keeps its own execution and outcome.
+
+- **Gate:** stop intake and the old writer under change control. Verify scoped offline evidence and review
+  remaining callers before switching. Require the #97 comparison, restart coexistence and the local
+  [upgrade](../test/plan-handoff-notice.test.mjs) and [worker](../test/plan-offer-browser.test.mjs)
+  proofs: no handoff steer, owner inspection, exactly one carrying submission and separate review delivery.
+  If scope or proof is uncertain, hold. This does not clear unrelated historical debt or authorize broad retirement.
+- **Rollout:** start one compatible worker. No grant changes. The additive `task_plan_offers.handoff_notice`
+  defaults to zero, including for previously pending offers. Only new private inserts set it. No backfill,
+  event reclassification, receipt edits or debt transfer. Shared plans, direct filing, independent Tasks,
+  existing approvals and exceptional outcomes retain the old path. Check notices through the carrying turn
+  and check the review's own delivery before expanding.
+- **Rollback:** stop intake and the new writer first. Restore the compatible prior worker on the current
+  ledger. Its producer uses steers for future settlements; its notice selector already includes
+  `plan_handoff` and its outbox only takes `outcome`. Keep the column, frozen claims, events and both
+  sets of receipts. Do not replay settled work, restore an older snapshot or run writers together.
+
 ### Local coexistence after a restart
 
 `test/task-coexistence-restart.test.mjs` reopens a ledger with a legacy Orchestrator waiting on children, an unanswered
@@ -352,7 +377,16 @@ inventory for the corresponding checklist rows above. It is not a worker startup
    means obligations or uncertainty remain. Exit **0** (`none-observed`) means only that the measured conditions
    were absent in that file. **No result authorizes deletion.**
 
-Counts overlap; do not sum them. Active means queued, running or waiting, regardless of lease or retry time.
+For an **initial plan cutover only**, run `node scripts/legacy-drain.mjs --plan-cutover /absolute/private/path/to/export.sqlite`
+on the same protected export. This checks for **no plan history**, including offers, decisions and pending shared
+filings; any row in those tables, active Task, slot, abort debt, open Inbox item or notice claim blocks the cutover
+(exit 1). Missing required tables/columns or a damaged export are unavailable (exit 2). A worker with the required
+schema but no Tasks can meet this narrow check (exit 0), even when full historical drainage is unavailable. So can
+a worker with unrelated closed Tasks. [Scope tests](../test/legacy-plan-scope.test.mjs) cover the distinction.
+Do not infer delivery of any historical notice or permission to delete from this result. Keep new admissions
+disabled during the cutover; recheck every worker and preserve the original receipts and recovery path.
+
+Counts in the full report overlap; do not sum them. Active means queued, running or waiting, regardless of lease or retry time.
 
 - `activeOrchestrators` reads the pinned flag, not a catalog name. `activeUnpinned` includes bare Tasks
   (`legacyNameHints` is the subset named `orchestrator`); `activeLegacyPins` counts legacy pins and any pin with the

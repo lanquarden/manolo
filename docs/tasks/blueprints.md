@@ -202,7 +202,8 @@ frozen sequence and the admitted submission.
 slot names the item an answer resolves, an open item is the same fact before the row is rewritten, and the child event
 stays owed until that turn ends.
 
-**A root outcome reaches the Conversation without new wire.** A root Task's terminal outcome becomes a pod-local Pi
+**A root outcome reaches the Conversation without new wire.** Except for [private review handoffs](../plans.md#private-review-handoff-delivery)
+that use normal notices, a root Task's terminal outcome becomes a pod-local Pi
 Durable steer into the originating conversation, under the ledger-derived `manolo.task-update:outcome:<seq>` event id.
 It goes through the pod's Task-update seam, which checks the existing web session's destination - private, Task-enabled,
 and exactly that conversation - and Pi's steer admission; it does not take a user turn's authority or write a turn.

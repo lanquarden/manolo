@@ -424,7 +424,8 @@ proof that Pi consumed an update. A notice is not an Inbox answer.
 
 **Owner and entry points.** `src/task-notices.mjs` selects and stamps notices in the admission transaction;
 `src/task-wait.mjs` owns child-wait state and the single wake; `src/task-update.mjs` delivers a root Task's terminal
-outcome as one native steer.
+outcome as one native steer except for a [private review handoff](../docs/plans.md#private-review-handoff-delivery),
+which uses the notice path instead.
 
 **Lifecycle.** Notice rows are selected once per submission, stamped by that submission, and repaired on restart. A
 child wait is armed while the parent is still the running subscription, then parks the parent or wakes it when the event
