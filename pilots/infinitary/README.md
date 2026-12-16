@@ -20,10 +20,10 @@ printf '%s  %s\n' 7a3f3082dbc96fdfaad25173a700bef338536b0908671ea649de966592e62f
 | #207 check | Observed | Still required |
 | --- | --- | --- |
 | 1. Unattended Kubernetes home | **Pass for graceful replacement with the synthetic fixture:** idle boot, unchanged pending decision, and automatic redelivery of interrupted work without a steer. | Forced replacement with active work or a pending decision; recovery with real inference and externally effective work. |
-| 2. Existing inference proxy | **Blocked:** stock home answered a quick question and delegated scratch work via a loopback model fixture, not the existing proxy. | Approved private reach and test-only proxy access. Verify real proxy compatibility, served models and configuration after restart. |
+| 2. Existing inference proxy | **Offline pass, deployed proxy blocked:** the stock Linux desktop discovered a synthetic model, answered and delegated through the same pinned CLIProxyAPI binary, and retained its setup across desktop and proxy restart. | Approved private reach and model-scoped test access; verify the deployed proxy, served models and restart behavior. |
 | 3. Native computer app | **Local pass:** the [stock Linux controller](devices.md#check-3-pair-restart-revoke) paired, reconnected and was revoked. A separate local trial recovered manually at a changed address without re-pairing, then reconnected automatically after a restart at that new address. | Kubernetes route and controller reconnect across pod replacement. |
 | 4. Paired workstation executes | **Local pass:** a [manually started Linux helper](devices.md#check-4-place-work-disconnect-rejoin) read the scratch repo on the paired workstation. The home answered during a brief route cut and a separate helper stop. Restarting the helper restored work reach with the same pending decision. | Kubernetes and actual proxy; mid-turn loss and recovery at the application level (the short cut never cleared `inReach`), and helper crash recovery. |
-| 5. Manolo conversation and card bridge | **Partial:** stock home with synthetic inference exercised a message, discarded adapter results, local restart/read-back, same-home desktop continuation and a harmless decision. | Actual wire-level acknowledgement loss, continuation of an existing conversation from a paired computer across reconnect, and Manolo integration. |
+| 5. Manolo conversation and card bridge | **Partial:** stock home with synthetic inference exercised an adapter send and a local scratch decision; a paired Linux desktop continued a separate adapter-initiated conversation after a same-address home restart and acknowledged a note. | Actual wire-level acknowledgement loss, exact decision-outcome correlation, and Manolo integration. |
 
 ## Start and restart
 
@@ -102,7 +102,49 @@ The scripted provider ignored the warning. This shows a duplicate card in this f
 
 ## Proxy runbook (not executed against the existing proxy)
 
-The [offline run](offline/README.md) used the stock app's app-scoped Pi provider path with scripted loopback responses. The first mate produced the native note “Four.” and the crewmate read the scratch repo and emitted a decision. A fixture quoting bug required correcting the command and steering the same task once. This verifies the home’s local model/tool plumbing. A [separate paired-workstation trial](devices.md#check-4-place-work-disconnect-rejoin) also checked the worker’s Custom API against its own loopback fixture. Neither trial verifies the existing proxy, production routing or model quality.
+The [offline run](offline/README.md) and [paired-workstation check](devices.md#check-4-place-work-disconnect-rejoin) used the synthetic fixture directly. A separate Linux desktop trial used the **same pinned stock CLIProxyAPI binary** (`v8.1.17`), not the deployed proxy or its configuration. Discovery and streaming tool checks worked, but `/v1/models` omitted context/output limits and `/v1/model/info` returned 404. Manually entering the fixture's known limits (65,536 context, 4,096 output) unblocked Save. The desktop got a native **Four.** note; delegated scratch work reached Waiting with one decision containing the witness from the actual file read. After clean desktop shutdown, proxy restart and desktop relaunch on the same profile, the connection stayed Ready, First mate and Hard model choices persisted without re-entering the placeholder key, task/card lists matched, and a fresh question produced a new note through the restarted proxy.
+
+### Reproduce with the offline fixture
+
+Use the checked-in [Containerfile and rootless build instructions](offline/README.md#build-and-isolate), including the `--network none` desktop container `$C`, fixture provider and synthetic Git project. **Skip copying `models.json` into the profile** so the fresh desktop uses only the Custom API connection. Before starting the apps, require loopback only, no external routes, host mounts or published ports; run the proxy in the desktop's network namespace. Pull the public image before running the isolated test. Save this synthetic config to a disposable file (`$PROXY_CONFIG`):
+
+```yaml
+server:
+  host: "127.0.0.1"
+  port: 8317
+management:
+  allow-remote: false
+  disable-control-panel: true
+  disable-auto-update-panel: true
+access:
+  api-keys: ["fixture-client-placeholder"]
+api-keys:
+  openai-compatibility:
+    - name: "offline-fixture"
+      base-url: "http://127.0.0.1:18707/v1"
+      keys:
+        - api-key: "fixture-upstream-placeholder"
+      models:
+        - name: "pilot207-deterministic"
+          max-context-length: 65536
+oauth:
+  auth-dir: "/tmp/pilot-auth"
+```
+
+```sh
+proxy=docker.io/eceasy/cli-proxy-api:v8.1.17@sha256:e82783f73cfa5032d0b8f6c028117574b2d1c2ddca22b3f00aff41708d3e03ac
+P="$C-proxy"
+podman pull --platform linux/amd64 "$proxy"
+podman create --name "$P" --network "container:$C" --http-proxy=false \
+  --cap-drop=ALL --security-opt no-new-privileges --user 1000:1000 \
+  "$proxy" /CLIProxyAPI/CLIProxyAPI -config /tmp/config.yaml
+podman cp "$PROXY_CONFIG" "$P":/tmp/config.yaml
+podman start "$P"
+```
+
+Open the [private desktop](offline/README.md#enable-the-local-command-in-the-gui), but keep it running in window mode. In **Settings → Intelligence → Custom API** use `http://127.0.0.1:8317/v1`, Chat Completions and the inert client placeholder; approve HTTP for loopback only. Fetch the fixture model, enter its known limits, Save and require Ready. Select it for First mate and place it in Hard. Ask the fixture quick question in the main composer; use the [AXI project adoption and ask](offline/README.md#ask-restart-and-answer) to delegate, then verify the decision witness without answering. Save sorted task/card lists; stop the desktop cleanly, stop/start the proxy, and relaunch the same desktop profile. Compare lists and selections before asking again; verify a fresh note and matching proxy POSTs. Remove only the owned proxy and desktop containers, proxy first. Never substitute live credentials or routes for these placeholders.
+
+### Deployed proxy (not tested)
 
 [Custom API setup and checks](https://github.com/infinitary-labs/infinitary-apps/blob/5f54890380fffedef297b62dfbb40e4afe1584d1/docs/custom-api.md#setup-models-and-selection) is a stock path. Manolo also uses Chat Completions for proxy models. A separate disposable namespace does not automatically have proxy access. Stop here for the existing proxy: approved private reach and scoped test-only access have not been established; borrowing a key or changing a live policy, rollout or deployment is out of scope. Use a disposable synthetic endpoint with no key or a fake value to exercise the steps locally; label those results fixture-only.
 
@@ -117,7 +159,9 @@ The [bridge runbook](bridge.md) exercises the stock captain command alongside on
 
 The adapter checks the displayed offer and lifecycle before pressing, then sends both with the action. Only certain upstream decision kinds enforce that binding atomically. The pinned `inf:cards:past` read-back has no lifecycle ID or offer ID: it can show an ending but cannot attribute it to the offered version or prove this attempt caused it. A button acknowledgement is not an effect receipt.
 
-The offline stock run found one marked native round after discarding the send result; status failed while the home was down and found the same round after restart. A repeat with the same ID was fenced. The same-home Linux desktop continued the exchange once the synthetic fixture was adjusted to emit a reply card; the first attempt produced a generic round and a “may have missed” notice. No paired desktop continued that conversation. The [Linux controller reconnect trial](devices.md#check-3-pair-restart-revoke) showed an unchanged prior card and a fresh reply, not continuation of model conversation history.
+The offline stock run found one marked native round after discarding the send result; status failed while the home was down and found the same round after restart. A repeat with the same ID was fenced. The same-home Linux desktop continued the exchange once the synthetic fixture was adjusted to emit a reply card; the first attempt produced a generic round and a “may have missed” notice.
+
+**Paired Linux desktop continuation.** In a separate trial, the adapter sent one tagged question with local `--drop-ack`. The paired remote desktop reconnected automatically after a clean home restart at the same address, without re-pairing or a resend. Its native main composer submitted a marked follow-up; the synthetic provider logged `native-with-history`, which required the matching original question in an earlier user message of the actual provider request. Bridge read-back found a distinct reply round. Clicking **Got it** on the follow-up note closed that note, not the original, and was not a decision answer or an effect receipt. Read-back proves receipt, not wire acknowledgment; no transport fault was injected. The separate [changed-address trial](devices.md#check-3-pair-restart-revoke) did not test conversation history.
 
 The stock run also rejected a bogus version before pressing, then sent the shown version and discarded the result. Read-back showed the expected choice under that card ID, and the task finished. The adapter fenced another press. As the updated runbook makes explicit, the card-ID observation is separate from the journaled attempt; lifecycle correlation is unverified. Discarding a local result is not a wire failure or proof of exactly-once behavior. Separate `node --test test/infinitary-bridge.test.mjs` fixture coverage checks ambiguity, validation and retry fencing against AXI JSON and a disk journal, not the stock app.
 
