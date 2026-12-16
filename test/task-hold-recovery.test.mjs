@@ -297,6 +297,11 @@ test('1b. 2nd context_overflow after 1 safe recovery enters context_overflow_hol
   assert.deepEqual(held.hold.code, 'context_overflow_hold');
   assert.equal(held.hold.failureClass, 'context_overflow');
   assert.equal(held.hold.attempts, 2);
+  const execution = await pod.harness.snapshot(executionDoc, t1.id, context);
+  const stopped = { execution_id: execution.executionId, submission_id: String(execution.submissionId),
+    hold_epoch: 0, code: held.hold.code };
+  assert.equal(await pod.tasks.boardEvidence(pod.store.task(t1.id), stopped), true);
+  assert.equal(await pod.tasks.boardEvidence(pod.store.task(t1.id), { ...stopped, hold_epoch: 1 }), false);
   assert.equal(pod.store.task(t1.id).slot_held, 0, 'holding a Task releases #99 slot immediately');
   assert.equal(held.waiting, undefined);
 
@@ -742,6 +747,11 @@ test('8. existing finish, post_inbox park, and bare-final corrective turn produc
   );
   assert.equal(parked.hold, undefined);
   assert.ok(parked.activeItem?.id);
+  const row = pod.store.task(parkId);
+  const stop = { execution_id: row.execution_id, submission_id: row.admitted_submission_id,
+    item_id: parked.activeItem.id, hold_epoch: 0 };
+  await until(() => pod.tasks.boardEvidence(row, stop), 'Pi confirms this exact parked Inbox call');
+  assert.equal(await pod.tasks.boardEvidence(row, { ...stop, item_id: 'other' }), false);
   pod.store.respond('scope', parked.activeItem.id, 'owner-answer', pod.now());
   const resumedDone = await until(() => {
     const r = pod.store.get('scope', parkId);

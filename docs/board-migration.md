@@ -406,6 +406,9 @@ never invoke them. Before running one:
   owner `releaseHold` → Board unblock → `#99` capacity admission gate, live-Pi fencing after lease expiry, and
   fail-closed Board outage/conflict recovery exposing closed structured `operatorChoices` instead of silent infinite
   retries. It is an isolated pilot slice only; no worker runtime path imports it.
+  The separate [joined worker path](architecture.md#joined-stops-and-decisions) uses the creating profile,
+  local stop and decision receipts and a single reserved unblock. Its [loopback proof](local-development.md)
+  covers two hold cycles, lost acknowledgements and verified completion; it does not ship the pilot's operator UI.
 - The `#100` cancellation-vs-finish race slice is `npm run cancel` (real Board and real Task ledger, ~1 s, under
   `timeout -k 5s 60s`). It proves atomic single-winner enforcement between `finish` (with exact commit/base hashes) and
   `cancel`, rejecting the opposing outcome with `409` (`outcome-conflict`) while keeping both winner and rejected

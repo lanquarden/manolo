@@ -133,8 +133,9 @@ function joinedSetup(t, list = [east, west]) {
       claim: async token => {
         claims.push([key, token]);
         const until = f.now() + 60_000;
-        Object.assign(task, { state: 'claimed', epoch: 1, claim: { actor: g.assigned, until: new Date(until).toISOString() } });
-        return { epoch: 1, token, until };
+        const epoch = task.epoch + 1;
+        Object.assign(task, { state: 'claimed', epoch, claim: { actor: g.assigned, until: new Date(until).toISOString() } });
+        return { epoch, token, until };
       },
       release: async () => Object.assign(task, { state: 'ready', claim: null }),
       released: async () => true,
@@ -153,6 +154,245 @@ function joinedSetup(t, list = [east, west]) {
   return Object.assign(f, { claims, channels, config, approve, view: g => f.dispatch.preview(review(g)),
     claim: () => f.ledger.claim(f.now()), idle: () => f.dispatch.queue.idle() });
 }
+
+async function startJoined(t) {
+  const f = joinedSetup(t);
+  const { taskId } = await f.approve(east);
+  const transport = f.channels.get('east/' + id);
+  const { task } = transport;
+  f.claim();
+  await f.idle();
+  const attempt = { taskId, executionId: f.claim().execution_id, submissionId: '121' };
+  assert.ok(f.ledger.recordAdmission(attempt));
+  const calls = [];
+  transport.block = async (lease, stop, before) => {
+    assert.equal(before(), true);
+    assert.equal(lease.token, f.claims.at(-1)[1]);
+    calls.push('block');
+    Object.assign(task, { state: 'blocked', claim: null, blocked: { kind: stop.kind, reason: stop.reason } });
+    throw new Error('lost block acknowledgement');
+  };
+  transport.inspectHold = async (_, released) => released ? '8' : '7';
+  transport.unblock = async (_, reserve) => {
+    assert.equal(reserve(), true);
+    calls.push('unblock');
+    Object.assign(task, { state: 'ready', blocked: null });
+    throw new Error('lost unblock acknowledgement');
+  };
+  return Object.assign(f, { attempt, remote: task, boardTransport: transport, mutations: calls });
+}
+
+test('joined diagnostic hold fences the cached lease; only an owner release and proven unblock rejoin capacity', async t => {
+  const f = await startJoined(t);
+  const { taskId, executionId } = f.attempt;
+  const receipt = () => f.db.prepare('SELECT decision,approval_hash FROM board_dispatch').get();
+  const initial = receipt();
+  f.ledger.hold({ ...f.attempt, code: 'unexpected_stop_hold', reason: 'sensitive diagnostic' });
+  assert.throws(() => f.ledger.releaseHold({ scope: 'different', taskId }), { statusCode: 404 });
+  f.evidence.current = false;
+  await f.dispatch.reconcile();
+  assert.deepEqual(f.mutations, []);
+  f.evidence.current = true;
+  await f.dispatch.reconcile();
+  assert.equal(f.remote.blocked.kind, 'execution-hold');
+  assert.match(f.remote.blocked.reason, /^manolo\.hold\.v1:[a-f0-9]{64}$/);
+  assert.equal(f.ledger.task(taskId).slot_held, 0);
+  f.reopen();
+  await f.dispatch.reconcile();
+  assert.deepEqual(f.mutations, ['block']);
+  f.ledger.releaseHold({ scope, taskId });
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.equal(f.claims.length, 1);
+  await f.dispatch.reconcile();
+  f.reopen();
+  await f.dispatch.reconcile();
+  assert.deepEqual(f.mutations, ['block', 'unblock']);
+  const branch = { branchExecutionId: 'private', requestId: 'branch', profileId: 'standard' };
+  assert.ok(f.ledger.reserveBranch(branch).admitted);
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.equal(f.claims.length, 1);
+  f.ledger.settleBranchReservation({ ...branch, evidence: { kind: 'not_admitted', requestId: 'branch' } });
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.notEqual(f.claims[0][1], f.claims[1][1]);
+  f.noToken(f.claims[1][1]);
+  assert.equal(f.claim().execution_id, executionId);
+  assert.deepEqual(receipt(), initial);
+  assert.equal(f.count(), 1);
+});
+
+test('joined fast Inbox response cannot skip publication or substitute a different decision receipt', async t => {
+  const f = await startJoined(t);
+  const { itemId } = f.ledger.park({ ...f.attempt, key: 'park', kind: 'question', title: 'Private', body: 'Secret' });
+  assert.throws(() => f.ledger.respond(scope, itemId, 'yes', { actorKind: 'agent' }), { statusCode: 403 });
+  assert.throws(() => f.ledger.respond(scope, itemId, 'yes', { offerRevision: 'stale' }), { statusCode: 409 });
+  f.ledger.respond(scope, itemId, 'private answer');
+  assert.equal(f.claim(), undefined, 'cached observation of first lease cannot admit the answer');
+  await f.idle();
+  assert.equal(f.claims.length, 1);
+  f.reopen();
+  await f.dispatch.reconcile();
+  assert.equal(f.remote.blocked.kind, 'awaiting-decision');
+  f.db.prepare("UPDATE task_inbox_receipts SET execution_id='other'").run();
+  await f.dispatch.reconcile();
+  assert.deepEqual(f.mutations, ['block']);
+  assert.equal(f.view(east).state, 'unavailable');
+  assert.equal(f.claim(), undefined);
+});
+
+test('joined answer survives restart but a skipped claim generation cannot deliver it', async t => {
+  for (const skip of [false, true]) {
+    const f = await startJoined(t);
+    const { taskId, executionId } = f.attempt;
+    const { itemId } = f.ledger.park({ ...f.attempt, key: 'park', kind: 'question', title: 'Private', body: 'Secret' });
+    await f.dispatch.reconcile();
+    f.ledger.respond(scope, itemId, 'private answer');
+    f.reopen();
+    await f.dispatch.reconcile();
+    f.reopen();
+    await f.dispatch.reconcile();
+    assert.equal(f.claim(), undefined);
+    await f.idle();
+    assert.equal(f.remote.epoch, 2);
+    f.reopen();
+    if (skip) f.remote.epoch++;
+    await f.dispatch.reconcile();
+    const row = f.claim();
+    if (skip) {
+      assert.equal(row, undefined);
+      assert.equal(f.view(east).state, 'conflict');
+    } else {
+      assert.deepEqual([row.id, row.execution_id, row.resume_item_id], [taskId, executionId, itemId]);
+      assert.equal(f.ledger.recordAdmission({ ...f.attempt, itemId }), true);
+      assert.ok(f.ledger.inboxItem(itemId).delivered_at);
+    }
+    assert.equal(f.claims.length, 2);
+    assert.deepEqual(f.mutations, ['block', 'unblock']);
+  }
+});
+
+test('unblock alone or an uncertain sent unblock never advances a joined hold or repeats the POST', async t => {
+  for (const foreign of [true, false]) {
+    const f = await startJoined(t);
+    const { taskId } = f.attempt;
+    f.ledger.hold({ ...f.attempt, code: 'repeated_refusal_hold' });
+    await f.dispatch.reconcile();
+    await f.dispatch.reconcile();
+    if (foreign) Object.assign(f.remote, { state: 'ready', blocked: null });
+    else {
+      f.ledger.releaseHold({ scope, taskId });
+      f.boardTransport.unblock = async (_, reserve) => {
+        assert.equal(reserve(), true);
+        f.mutations.push('uncertain');
+        throw new Error('disconnected');
+      };
+      await f.dispatch.reconcile();
+    }
+    f.reopen();
+    await f.dispatch.reconcile();
+    await f.dispatch.reconcile();
+    assert.equal(f.view(east).state, foreign ? 'conflict' : 'unavailable');
+    assert.deepEqual(f.mutations, foreign ? ['block'] : ['block', 'uncertain']);
+    assert.equal(f.claim(), undefined);
+    assert.equal(f.claims.length, 1);
+  }
+});
+
+// Opt in after installing the isolated pilot dependencies. Runtime never
+// imports the pilot; this test uses only its loopback server and random tokens.
+if (process.env.MANOLO_TEST_BOARD_HOLD === '1') test('joined hold on real Board: two cycles, lost replies and verified completion', async t => {
+  const { newTokens, startBoard } = await import('../pilots/board/server.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'board-hold-'));
+  const keys = newTokens();
+  const posts = [];
+  const server = await startBoard({ dir, tokens: keys, wrapFetch: send => async request => {
+    const response = await send(request);
+    if (request.method === 'POST' && request.headers.has('x-board-can')) {
+      const action = new URL(request.url).pathname.split('/').at(-1);
+      posts.push(action);
+      if (response.ok && (['block', 'unblock'].includes(action)
+          || (action === 'claim' && posts.filter(op => op === 'claim').length === 2))) {
+        await response.body?.cancel();
+        return new Response(null, { status: 503 });
+      }
+    }
+    return response;
+  } });
+  t.after(async () => { await server.close(); rmSync(dir, { recursive: true, force: true }); });
+  const post = async (path, body, asProfile = false) => {
+    const response = await fetch(server.url + path, { method: 'POST',
+      headers: { authorization: 'Bearer ' + keys.ada, 'content-type': 'application/json',
+        ...(asProfile && { 'x-board-profile': 'impl' }) }, body: JSON.stringify(body) });
+    assert.ok(response.ok);
+    return response.json();
+  };
+  await post('/grants', { principals: [{ kind: 'user', userId: 'ada' }], can: { [channel + '/']: 'all' } });
+  await post('/channels', { path: channel });
+  const root = (await post('/tasks', { channel, text: input, for: grant.assigned }, true)).task;
+  const config = joinGrant([{ ...east, url: server.url, id: root.id }], { east: keys.ada });
+  const f = setup(t, { grant: config });
+  const ctx = { ...context, board: east.board, id: root.id };
+  const view = () => f.dispatch.preview(ctx);
+  const { digest } = view();
+  const token = authority.mintApproval({ owner, agent, action: 'board.dispatch', digest });
+  const { taskId } = await f.dispatch.approve(ctx, { decision: 'approve', digest }, token);
+  const acquire = async () => {
+    assert.equal(f.ledger.claim(f.now()), undefined);
+    await f.dispatch.queue.idle();
+    const row = f.ledger.claim(f.now());
+    assert.equal(row?.id, taskId, view().state);
+    return row.execution_id;
+  };
+  const executionId = await acquire();
+  const attempt = { taskId, executionId, submissionId: '121' };
+  assert.ok(f.ledger.recordAdmission(attempt));
+  for (const diagnostic of [false, true]) {
+    let itemId;
+    if (diagnostic) f.ledger.hold({ ...attempt, code: 'unexpected_stop_hold' });
+    else ({ itemId } = f.ledger.park({ ...attempt, key: 'park', kind: 'question', title: 'Private', body: 'Secret' }));
+    await f.dispatch.reconcile();
+    f.reopen();
+    await f.dispatch.reconcile();
+    assert.equal(view().state, 'held');
+    await post('/messages', { re: root.id, text: 'I agree' });
+    await f.dispatch.reconcile();
+    assert.equal(view().state, 'held');
+    if (diagnostic) f.ledger.releaseHold({ scope, taskId });
+    else f.ledger.respond(scope, itemId, 'private answer');
+    f.reopen();
+    await f.dispatch.reconcile();
+    assert.equal(view().state, 'unavailable');
+    f.reopen();
+    await f.dispatch.reconcile();
+    assert.equal(view().state, 'queued');
+    if (!diagnostic) {
+      // Board took the second generation but the worker saw only a 503.
+      assert.equal(f.ledger.claim(f.now()), undefined);
+      await f.dispatch.queue.idle();
+      assert.equal(view().state, 'unavailable');
+      f.reopen();
+    }
+    assert.equal(await acquire(), executionId);
+    if (diagnostic) attempt.submissionId = '122';
+    assert.ok(f.ledger.recordAdmission({ ...attempt, itemId }));
+  }
+  f.finish(attempt);
+  await f.dispatch.reconcile();
+  f.reopen();
+  await f.dispatch.reconcile();
+  assert.equal(view().state, 'published');
+  assert.deepEqual(posts, ['claim', 'block', 'unblock', 'claim', 'claim', 'block', 'unblock', 'claim', 'complete']);
+  const { result } = f.db.prepare('SELECT result FROM board_dispatch').get();
+  const verify = epoch => verifiedOutcome({ board: east.board, channel,
+    verification: { instance: east.instance, publishers: new Map([[grant.actor,
+      { agent, key: publicKey, identity: grant.assigned, allowed: new Set(['impl:standard:fixture-deep']) }]]) } },
+  { ...root, task: { ...root.task, state: 'completed', epoch, result } });
+  assert.equal(verify(3)?.outcome, 'passed');
+  assert.equal(verify(2), null);
+  assert.equal(f.dispatch.ownerTaskId(outcomeLocator(server.url, result)), taskId);
+});
 
 test('joined approvals persist without slots or claims; one fair ledger rotates private, east and west across restart', async t => {
   const list = [east, { ...east, id: '19' }, west, { ...west, id: '19' }];
@@ -418,6 +658,22 @@ test('a lost claim acknowledgment recovers only the same durable token under fre
   f.noToken(proof.token);
   assert.equal(f.calls.claim, 1);
   assert.equal(f.count(), 1);
+});
+
+test('single-mode cold recovery cannot adopt a persisted later generation without a hold', async t => {
+  const f = setup(t);
+  const read = f.transport.read;
+  f.transport.read = async () => {
+    if (f.calls.claim) throw new Error('offline');
+    return read();
+  };
+  await assert.rejects(f.approve());
+  f.db.prepare("UPDATE board_dispatch SET lease=json_set(lease, '$.epoch', 2)").run();
+  f.task.epoch = 2;
+  f.reopen();
+  f.transport.read = read;
+  assert.equal((await f.approve()).state, 'conflict');
+  assert.equal(f.count(), 0);
 });
 
 test('a raced later generation is relinquished without starting another execution', async t => {

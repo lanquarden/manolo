@@ -7,6 +7,7 @@ import { blueprintSnapshot, sealBlueprintSnapshot, verifyBlueprintSnapshot } fro
 import { isBrowserOwner } from './principal.mjs';
 import { MAX_TASK_INPUT } from './view-limits.mjs';
 import { outcomeBytes, outcomeLocator, outcomeNote } from './board-outcome.mjs';
+import { boardHolds } from './board-hold.mjs';
 import { boardTransport, matchesAssignment } from './board-transport.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -92,14 +93,15 @@ function resolvePin(g, catalog) {
 // The first approval hash is durable, the bearer capability is not. Ed25519
 // is deterministic. A restart can reproduce the 32 random-looking bytes only
 // with this worker's original key. Never send the signature itself to Board.
-function claimToken(g, decision, approvalHash) {
-  const challenge = Buffer.from(JSON.stringify(['manolo.board.claim.v1', decision, approvalHash]));
+function claimToken(g, decision, approvalHash, epoch = 1) {
+  const challenge = Buffer.from(JSON.stringify(epoch === 1 ? ['manolo.board.claim.v1', decision, approvalHash]
+    : ['manolo.board.claim.v2', decision, approvalHash, epoch]));
   return createHash('sha256').update(sign(null, challenge, g.privateKey)).digest('base64url');
 }
 
 function holds(g, message, lease, now) {
   const t = message?.task;
-  return matchesAssignment(g, message) && t.state === 'claimed' && lease?.epoch === 1 && t.epoch === lease.epoch
+  return matchesAssignment(g, message) && t.state === 'claimed' && Number.isSafeInteger(lease?.epoch) && lease.epoch > 0 && t.epoch === lease.epoch
     && t.claim?.actor === g.assigned && Date.parse(t.claim.until) >= lease.until && lease.until > now + 2500;
 }
 
@@ -114,9 +116,11 @@ function signedResult(g, record, task) {
   // "passed" certifies only the pinned lifecycle finish gate, never review or human approval.
   const commitment = digest(['manolo.board.finish.v1', record.decision, record.approval_hash,
     task.id, task.execution_id, task.admitted_submission_id, task.finish_accepted_at]);
+  const epoch = JSON.parse(record.lease).epoch;
   const note = outcomeNote({ agent: g.agent, actor: g.actor, blueprint: pin.id, revision: pin.revision,
-    catalogRevision: pin.catalogRevision, profile: pin.profile.id, model: g.model, outcome: 'passed' }, commitment, 'manolo.outcome.v2');
-  return note + ':' + sign(null, outcomeBytes({ ...g, epoch: 1 }, note), g.privateKey).toString('base64url');
+    catalogRevision: pin.catalogRevision, profile: pin.profile.id, model: g.model, outcome: 'passed' }, commitment,
+    epoch === 1 ? 'manolo.outcome.v2' : 'manolo.outcome.v3');
+  return note + ':' + sign(null, outcomeBytes({ ...g, epoch }, note), g.privateKey).toString('base64url');
 }
 
 export function openBoardDispatch(options) {
@@ -184,7 +188,10 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
   let stopped = false;
   let timer;
   const active = () => !stopped && !paused();
+  const stops = joined && boardHolds({ db, transport, evidence, active, now, local, grant: g, scope });
+  let observedEpoch;
   function observe(lease) {
+    observedEpoch = lease.epoch;
     unavailable = false;
     liveUntil = Math.min(now() + 10_000, lease.until - 2500);
   }
@@ -206,7 +213,7 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
     if (task?.status === 'failed' || task?.status === 'cancelled') return task.status;
     if (record.state === 'claiming') return 'claiming';
     if (!task) return 'conflict';
-    if (task.hold_code || task.blocked_reason) return 'held';
+    if (task.hold_code || task.blocked_reason || (joined && stops.read(record)?.unblock_cursor === null)) return 'held';
     if (task.status === 'waiting') return 'waiting';
     if (joined && task.status === 'queued') return busy ? 'claiming' : 'queued';
     return task.status === 'done' ? 'publishing' : 'running';
@@ -280,7 +287,7 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
           return review(context).view;
         }
       }
-      if (!holds(g, await transport.read(), lease, now())) {
+      if (lease.epoch !== 1 || !holds(g, await transport.read(), lease, now())) {
         conflict();
         return review(context).view;
       }
@@ -300,10 +307,13 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
 
   function eligible(task) {
     const record = receipt();
-    return active() && !busy && retryAt <= now() && record?.state === 'linked'
+    const stop = joined && record && stops.read(record);
+    const lease = JSON.parse(record?.lease ?? 'null');
+    return joined && active() && !busy && retryAt <= now() && record?.state === 'linked'
       && record.grant_hash === g.grantHash && record.task_id === task.id && task.status === 'queued'
-      && task.owner === g.owner && task.agent === g.agent && task.scope === scope && !task.execution_id
-      && (!record.lease || JSON.parse(record.lease).pending === true);
+      && task.owner === g.owner && task.agent === g.agent && task.scope === scope
+      && (stop ? !!stop.unblock_cursor && stops.matches(task, stop) && (lease.pending || lease.epoch === stop.epoch)
+        : !task.execution_id && (!lease || lease.pending === true));
   }
 
   // Called only for a queue winner after the ledger has checked capacity.
@@ -316,10 +326,18 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
     try {
       const pin = verifyBlueprintSnapshot(JSON.parse(record.snapshot));
       if (resolvePin(g, catalog()).revision !== pin.revision) return conflict(local(record));
-      const token = claimToken(g, record.decision, record.approval_hash);
+      const stop = stops.read(record);
+      const epoch = (stop?.epoch ?? 0) + 1;
+      const token = claimToken(g, record.decision, record.approval_hash, epoch);
+      const current = () => active() && local(record).status === 'queued' && (!stop || stops.matches(local(record), stop));
+      if (stop && (!await evidence(local(record), stop) || !current())) {
+        unavailable = true;
+        retryAt = now() + 5000;
+        return;
+      }
       db.prepare('UPDATE board_dispatch SET lease=? WHERE root=?').run(JSON.stringify({ pending: true }), g.root);
-      const lease = await transport.claim(token, () => active() && local(record).status === 'queued'
-        && ledger.boardRoom(pin.profile.id, now()) && resolvePin(g, catalog()).revision === pin.revision);
+      const lease = await transport.claim(token, () => current()
+        && ledger.boardRoom(pin.profile.id, now()) && resolvePin(g, catalog()).revision === pin.revision, stop);
       if (lease === undefined) {
         // A preflight veto says nothing about an earlier, uncertain POST.
         if (!record.lease) db.prepare('UPDATE board_dispatch SET lease=NULL WHERE root=?').run(g.root);
@@ -327,14 +345,14 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
       }
       requireThat(lease.token === token);
       saveLease(lease);
-      if (lease.epoch !== 1) {
+      if (lease.epoch !== epoch) {
         conflict(local(record));
         await transport.release(lease);
         return;
       }
       const message = await transport.read();
       if (!holds(g, message, lease, now())) return conflict(local(record));
-      if (active() && local(record).status === 'queued') observe(lease);
+      if (current()) observe(lease);
     } catch (error) {
       if ([403, 404, 409].includes(error.statusCode)) return conflict(local(record));
       liveUntil = 0;
@@ -348,18 +366,23 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
     if (busy || !active()) return;
     const record = receipt();
     if (!record || record.grant_hash !== g.grantHash || !['linked', 'publishing'].includes(record.state)) return;
-    if (joined && (!record.lease || JSON.parse(record.lease).pending)) {
+    const stop = joined ? stops.read(record) : undefined;
+    // Until the attributed unblock is receipted, only the old generation
+    // can be addressed. Afterwards only the scheduler may ask for the next.
+    const generation = stop ? stop.epoch + (stop.unblock_cursor ? 1 : 0) : 1;
+    const saved = JSON.parse(record.lease);
+    if (joined && (!saved || saved.pending || (stop?.unblock_cursor && saved.epoch === stop.epoch))) {
       // A cancellation before the first POST owes no release. After an
       // ambiguous POST never acquire to clean up: release only a matching
-      // first-generation claim with this receipt's derived token.
+      // generation with this receipt's derived token.
       if (local(record)?.status !== 'cancelled') return;
-      if (!record.lease) return setState('released');
+      if (!saved?.pending) return setState('released');
       busy = true;
       try {
         const message = await transport.read();
         if (!matchesAssignment(g, message)) return conflict();
-        if (message.task.epoch === 0 && message.task.state === 'ready') return setState('released');
-        const lease = { epoch: 1, until: Date.parse(message.task.claim?.until) };
+        if (message.task.epoch === generation - 1 && message.task.state === 'ready') return setState('released');
+        const lease = { epoch: generation, until: Date.parse(message.task.claim?.until) };
         if (!holds(g, message, lease, now())) return conflict();
         saveLease(lease);
       } catch { unavailable = true; }
@@ -368,13 +391,27 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
     }
     busy = true;
     try {
-      const lease = { ...JSON.parse(record.lease), token: claimToken(g, record.decision, record.approval_hash) };
+      const lease = { ...saved, token: claimToken(g, record.decision, record.approval_hash, generation) };
       const message = await transport.read();
       if (!active()) return;
       const task = local(record);
       unavailable = false;
-      if (!task || !matchesAssignment(g, message) || message.task.epoch !== 1) return conflict(task);
+      if (!task || !matchesAssignment(g, message) || message.task.epoch !== generation
+          || lease.epoch !== generation || (stop && stop.execution_id !== task.execution_id)) return conflict(task);
       const stoppedTask = task.status === 'failed' || task.status === 'cancelled';
+      if (stop && !stop.unblock_cursor && (!stoppedTask || message.task.state !== 'claimed')) {
+        liveUntil = 0;
+        if (stoppedTask || (message.task.state === 'blocked' && (message.task.claim !== null
+            || message.task.blocked?.kind !== stop.kind || message.task.blocked.reason !== stop.reason))
+            || (message.task.state === 'claimed' && !holds(g, message, lease, now()))
+            || (message.task.state === 'ready' && !stop.unblock_at)) return conflict(task);
+        const pin = verifyBlueprintSnapshot(JSON.parse(record.snapshot));
+        if (task.blueprint_revision !== pin.revision || !isDeepStrictEqual(pin, JSON.parse(task.blueprint_snapshot))
+            || !isDeepStrictEqual(pin.profile, JSON.parse(task.profile_snapshot))
+            || resolvePin(g, catalog()).revision !== pin.revision) return conflict(task);
+        unavailable = !await stops.reconcile(record, stop, lease, message.task.state);
+        return;
+      }
       if (lease.releasing) {
         liveUntil = 0;
         if (!stoppedTask || task.abort_pending || task.slot_held) return conflict(task);
@@ -402,7 +439,12 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
         }
         return;
       }
-      if (task.status === 'done' || lease.until - now() < 20_000) {
+      // Restart after a successful reacquisition but before the scheduler
+      // spent it: the stop must still name this exact parked Pi execution.
+      if (stop && task.status === 'queued') {
+        requireThat(stops.matches(task, stop) && await evidence(task, stop)
+          && active() && stops.matches(local(record), stop) && holds(g, message, lease, now()));
+      } else if (task.status === 'done' || lease.until - now() < 20_000) {
         requireThat(!task.admission_pending && !task.admission_withdrawn && task.admitted_submission_id
           && await evidence(task));
         const latest = local(record);
@@ -448,7 +490,12 @@ function openAssignment({ grant: g, ledger, catalog, admission, evidence, scope,
     },
     owner: g.owner, approve, preview: context => review(context).view, reconcile, eligible, prepare,
     canAdmit(link, task) {
-      return active() && now() < liveUntil && link.root === g.root && link.decision === receipt()?.decision
+      const record = receipt();
+      const stop = joined && record && stops.read(record);
+      return active() && now() < liveUntil && link.root === g.root && link.decision === record?.decision
+        && (!stop || (!!stop.unblock_cursor && observedEpoch === stop.epoch + 1
+          && stop.execution_id === task.execution_id && (task.status !== 'queued' || stops.matches(task, stop))))
+        && !(joined && !stop && task.status === 'queued' && task.execution_id)
         && task.scope === scope && task.owner === g.owner && task.agent === g.agent;
     },
     start() {

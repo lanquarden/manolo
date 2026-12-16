@@ -3690,10 +3690,11 @@ export function installTasks(registry, {
     }
     // A resume whose child this pod no longer records is a stated failure, never a fresh conversation. Starting one would
     // mint a second child for an execution that was already answered, and the answer would never be delivered to anyone.
-    if (!record && task.execution_kind === 'resume' && task.resume_item_id) {
+    if (!record && ((task.execution_kind === 'resume' && task.resume_item_id) || task.hold_epoch > 0)) {
       store.resumeUnavailable({
         taskId, executionId, itemId: task.resume_item_id, now: now(),
-        reason: 'The execution this answer was for is no longer available; the Task was stopped.',
+        reason: task.resume_item_id ? 'The execution this answer was for is no longer available; the Task was stopped.'
+          : 'The held execution is no longer available; the Task was stopped.',
       });
       return { outcome: 'failed' };
     }
@@ -4116,13 +4117,21 @@ export function installTasks(registry, {
     retryWatches,
     // Passive proof for Board renewal/publication. Never abort a submission
     // to learn whether the exact execution is still present.
-    async boardEvidence(task) {
+    async boardEvidence(task, stop) {
       const record = await harness.snapshot(TaskExecution, task.id, context);
       if (record?.taskId !== task.id || !boundToLedger(record, task) || record.state === 'cancelled'
-          || !sameSubmission(record.submissionId, task.admitted_submission_id)) return false;
+          || !sameSubmission(record.submissionId, stop?.submission_id ?? task.admitted_submission_id)) return false;
       const submission = await harness.commit(tx => tx.submission(record.submissionId), context);
-      return submission?.id === record.submissionId && submission.conversationId === record.conversationId
-        && (task.status !== 'done' || (record.finishAccepted === true && submission.status === 'done'));
+      if (submission?.id !== record.submissionId || submission.conversationId !== record.conversationId) return false;
+      if (!stop) return task.status !== 'done' || (record.finishAccepted === true && submission.status === 'done');
+      if (record.executionId !== stop.execution_id || Number(record.holdEpoch ?? 0) !== stop.hold_epoch) return false;
+      if (stop.code) return record.state === 'held' && record.hold?.code === stop.code
+        && ['done', 'unanswered'].includes(submission.status);
+      // SQLite park precedes the durable sleep marker. Never infer it from
+      // the Inbox row, even if an answer already arrived.
+      const run = await harness.snapshot(TaskRun, record.conversationId, context);
+      return submission.status === 'placed' && run?.executionId === stop.execution_id
+        && run.state === 'parked' && run.itemId === stop.item_id && run.yielded !== undefined;
     },
     restoreWatch(task) { watch(task.id, task.execution_id, task.admitted_submission_id); },
     reattach,

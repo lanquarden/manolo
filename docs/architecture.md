@@ -150,7 +150,7 @@ it at the activity mirror. A reader grant alone enables no execution.
    checks the granted expiry, fences new admission on
    uncertainty, and checks Pi's exact submission before renewing or publishing. A Board
    outage does not prove death. A lost claim or explicit denial stops local progression;
-   cancellation retains any owed abort. Private questions and holds stay local.
+   cancellation retains any owed abort. In single-assignment mode questions and holds stay local.
    Once a failed or cancelled Task owes no abort or slot, the worker records `releasing`
    before returning its exact live claim. A lost response is repaired only from the same
    ready root and a unique attributed release in the latest 100 thread events. Missing
@@ -196,6 +196,39 @@ uses the same derived capability after restart; cancellation never takes a claim
 `unavailable` means verification failed or a request is uncertain. Check connectivity and
 grants, not a second assignment. The normal publication and cancellation fences still apply.
 Drain before switching grant formats: approval digests differ and receipts cannot be recycled.
+
+#### Joined stops and decisions
+
+For a resumable joined root, **file as the assigned Board profile**, not as the bare
+principal. Keep that profile the sole writer for the root. Board 0.75.0 allows the
+creating profile to unblock with the existing narrowed read/label rights. A personally
+filed root can run and be blocked, but this worker will not drop its profile or request
+manage to lift the block. Drain any pre-upgrade parked work first.
+
+A diagnostic stop or Inbox park journals the exact Task, execution, submission and
+hold counter or offer revision in the local transaction. Even an immediate answer
+cannot use the cached claim. After Pi confirms the stopped submission or parked
+call, the worker spends the live claim on one `execution-hold` or `awaiting-decision`
+with an opaque commitment. No question, answer, diagnostic text or local ID is posted.
+The Board block ends the claim. Waiting and queued resumes hold no execution slot.
+
+Only the scoped owner release or the matching accepted human Inbox receipt (including
+an explicit decline) permits reconciliation. A reply, replaced offer, Board edit or
+unblock alone does not. The worker checks the fresh root and attributed events in the
+latest 100 thread events. Event messages reflect **current** state; the worker binds
+the cycle to the claim event's epoch and journals the block cursor before unblock.
+Board has no conditional unblock. The single-writer rule is essential: a concurrent
+external writer can race even the final read. The worker reserves one POST durably,
+never resends it, and requires one later attributed unblock not predating the reservation.
+After a lost acknowledgement it repairs by reading only. A crash before send, missing
+or compacted evidence, clock skew, cancellation on a blocked root or a changed offer
+can leave `unavailable` or `conflict`. Inspect the owner Task and Board independently;
+do not clear the receipt, manually unblock to force a resume or file a replacement.
+
+Only a new scheduler win can reacquire exactly the next epoch with a new derived token,
+the original approval and pin, and the same Task and execution. A resumed finish uses
+v3, binding the actual later epoch and the same root facts as v2; a first-epoch v2
+result cannot move to it. See the [loopback test](local-development.md).
 
 ### Personal links on a shared outcome
 
