@@ -63,6 +63,20 @@ test('fix the handle before I/O; no writes for foreign, malformed, deleted or re
   assert.ok(requests.every(r => r.method === 'GET'));
 });
 
+test('a queue winner that lost its slot or was cancelled during preflight never posts a claim', async t => {
+  const { requests, responses } = fixture(t);
+  responses.push(write, { message: root });
+  let calls = 0;
+  const answer = await boardTransport(config).claim(lease.token, () => {
+    calls++;
+    assert.equal(requests.length, 2);
+    return false;
+  });
+  assert.equal(calls, 1);
+  assert.equal(answer, undefined);
+  assert.deepEqual(requests.map(r => r.method), ['GET', 'GET']);
+});
+
 test('every operation checks exact identity and capabilities before reading or writing', async t => {
   const { requests, responses, board } = fixture(t);
   for (const run of [board.read, board.claim, () => board.renew(lease), () => board.complete(lease, result),

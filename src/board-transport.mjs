@@ -109,7 +109,7 @@ export function boardTransport(config) {
   // 0.75.0 includes replies even on reads by ID. Request the minimum and discard the envelope.
   const read = async send => root((await send(`/messages/${id}?limit=1`))?.message);
 
-  async function mutate(action, lease, result) {
+  async function mutate(action, lease, result, beforeClaim) {
     const claiming = action === 'claim';
     const { epoch, token: secret, until } = lease ?? {};
     if (!claiming && (!validEpoch(epoch) || !claimToken(secret) || !Number.isSafeInteger(until) || until <= Date.now())) {
@@ -132,6 +132,9 @@ export function boardTransport(config) {
       }
       if (claiming || action === 'renew') body.lease = LEASE_SECONDS;
       if (action === 'complete') body.result = result;
+      // No await between the worker's final capacity/cancellation check
+      // and the POST. Undefined means this attempt sent no mutation.
+      if (claiming && beforeClaim && beforeClaim() !== true) return;
       const answer = await send(`/tasks/${id}/${action}`, body);
       const updated = root(answer?.task).task;
       if (claiming) {
@@ -165,7 +168,7 @@ export function boardTransport(config) {
 
   return {
     read: () => operation(false, read),
-    claim: token => mutate('claim', { token }),
+    claim: (token, beforeClaim) => mutate('claim', { token }, undefined, beforeClaim),
     renew: lease => mutate('renew', lease),
     complete: (lease, result) => mutate('complete', lease, result),
     release: lease => mutate('release', lease),

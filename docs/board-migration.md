@@ -50,8 +50,10 @@ can read Board-native task metadata and closed outcome codes from a personal-pri
 The [loopback test](../pilots/board/inspection.mjs) proves read access and revocation. An optional
 [verification policy](architecture.md#optional-worker-evidence) checks a signed completion against
 the assignee and shows the worker's pin. A separate [single-root worker path](architecture.md#one-shared-assignment)
-can claim and publish one explicitly approved assignment. Its [process proof](../pilots/board/dispatch.mjs)
-runs on loopback. This is not a live rollout, general shared dispatch or cross-owner execution access.
+can claim and publish one explicitly approved assignment. [Joined mode](architecture.md#joined-board-queues)
+queues separately approved roots and rotates admission across private and shared work. The
+[process tests](../pilots/board/dispatch.mjs) run on loopback. Neither is a live dispatch rollout,
+automatic discovery or cross-owner execution access.
 
 ## Ownership matrix
 

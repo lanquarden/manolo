@@ -1422,16 +1422,17 @@ async function decidePlanOffer(req, owner, path, offerId) {
   return receipt;
 }
 
-// This addresses an owner turn, never a caller-selected Board root. Neither the Board reader's
-// token nor the worker's private binding fields and rejection hints cross the browser boundary.
-async function boardDispatch(req, owner, clientId) {
+// A selector narrows the owner's grant; it never chooses a worker or supplies assignment fields.
+// Keep the same route through preview and approval, including the legacy unqualified form.
+async function boardDispatch(req, owner, clientId, selector) {
   const site = req.headers['sec-fetch-site'];
   const origin = req.headers.origin;
   const expected = publicOrigin ? URL.parse(publicOrigin)?.origin : `${cookieSecure ? 'https' : 'http'}://${req.headers.host}`;
   if ((site !== undefined && site !== 'same-origin') || (origin !== undefined && (origin === 'null' || origin !== expected))) throw fail(403);
   const grants = config.sharedBoards.get(owner.name);
-  if (!canDispatch(grants, owner.agent)) throw fail(403);
-  const path = `/v1/turns/${clientId}/board-dispatch`;
+  if (!canDispatch(grants, owner.agent, selector)) throw fail(403);
+  const suffix = selector ? `/${selector.board}/${selector.id}` : '';
+  const path = `/v1/turns/${clientId}/board-dispatch${suffix}`;
   async function readView(options, preview) {
     let raw;
     try {
@@ -1442,7 +1443,7 @@ async function boardDispatch(req, owner, clientId) {
     // Logout during either hop must withhold the input, even if Basic auth could now take over.
     const current = ownerAuth(req);
     if (current?.name !== owner.name || current.via !== owner.via) throw fail(401);
-    return boardDispatchView(raw, grants, owner.agent, preview);
+    return boardDispatchView(raw, grants, owner.agent, preview, selector);
   }
   if (req.method === 'GET') return readView();
   if (req.headers['x-manolo-request'] !== '1') throw fail(403);
@@ -2039,15 +2040,16 @@ async function web(req, res, path, search = '') {
       method: req.method, body, owner: owner.name, maxBytes: 16_384, timeout: 8000,
     }));
   }
-  const dispatch = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})\/board-dispatch$/.exec(path);
+  const dispatch = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})\/board-dispatch(?:\/([a-z][a-z0-9_-]{0,62})\/([1-9]\d{0,15}))?$/.exec(path);
   if (dispatch) {
-    if (!workSessionsEnabled(owner.agent)) throw fail(404);
+    const [, clientId, board, id] = dispatch;
+    if (!workSessionsEnabled(owner.agent) || (board && !Number.isSafeInteger(Number(id)))) throw fail(404);
     if (!['GET', 'POST'].includes(req.method)) {
       res.setHeader('allow', 'GET, POST');
       throw fail(405);
     }
     if (req.url !== path || (req.method === 'GET' && hasBody(req))) throw fail(400);
-    return respond(res, 200, await boardDispatch(req, owner, dispatch[1]));
+    return respond(res, 200, await boardDispatch(req, owner, clientId, board ? { board, id } : undefined));
   }
   const planOffer = /^\/api\/turns\/([A-Za-z0-9_-]{1,128})\/plan-offers(?:\/([A-Za-z0-9_-]{1,128})(\/decision)?)?$/.exec(path);
   if (planOffer) {

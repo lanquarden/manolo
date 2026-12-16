@@ -11,6 +11,11 @@
 // baseline key that disappears is a warning because pruning it changes no behaviour.
 
 export const CLASSIFIED = {
+  'src/board-dispatch.mjs::MAX_JOINED_ROOTS': {
+    class: 'physical-resource', kind: 'concurrency-admission', owner: 'Worker joined Board dispatcher',
+    rationale: 'Bound the scheduler scan, independent reconciliation timers and concurrent remote proof reads per worker. A configured root is not a slot or an approval.',
+    wayOut: 'Drain completed assignments and remove their grants before provisioning more. A larger bound requires measuring reconciliation load against the lease horizon.',
+  },
   'src/board-transport.mjs::MAX_BYTES': {
     class: 'physical-resource', kind: 'response-budget', owner: 'Worker Board dispatch',
     rationale: 'Bound each decompressed identity, task and receipt response before parsing it in a worker.',

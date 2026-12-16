@@ -462,7 +462,7 @@ function detailView(row, items, progress, now, receiptsById, plan) {
 }
 
 export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_ACTIVE_CHILDREN, quotaCooldownMs,
-  maxRunningTasks, maxRunningTasksByProfile, planAuthority, boardAdmission } = {}) {
+  maxRunningTasks, maxRunningTasksByProfile, planAuthority, boardAdmission, boardQueue } = {}) {
   // The fan-out cap is a boundary's setting, not a Task's: one number for this pod, read here once so a create cannot see a
   // different one halfway through. A value that is not a positive integer is a wiring error and stops the open, rather than
   // silently becoming a cap nobody expects.
@@ -506,6 +506,12 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       task_id TEXT UNIQUE,
       result TEXT,
       state TEXT NOT NULL CHECK(state IN ('claiming','linked','publishing','published','conflict','released'))
+    );
+    -- One turn counter per joined Board instance and one for the private
+    -- queue. Both a remote attempt and a local claim consume a turn.
+    CREATE TABLE IF NOT EXISTS board_turn (
+      lane TEXT PRIMARY KEY NOT NULL,
+      served INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS task_ledger (
       id TEXT PRIMARY KEY NOT NULL,
@@ -1854,22 +1860,23 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     const link = boardLink.get(task.id);
     return !link || boardAdmission?.(link, task) === true;
   }
-  function nextClaim(now) {
+  function nextClaim(now, privateOnly = false) {
+    const allowed = task => privateOnly ? !boardLink.get(task.id) : boardAllows(task);
     // A disconnected Board must not reserve a slot or block private work.
     const head = headClaim.get(now, now);
     if (!head) return;
-    if (capacity.off && boardAllows(head)) return head;
+    if (capacity.off && allowed(head)) return head;
     const reserved = capacityHolders();
     if (capacity.maxRunningTasks !== undefined && reserved.length >= capacity.maxRunningTasks) return undefined;
     const limits = capacity.profileLimits;
-    if (limits === undefined && boardAllows(head)) return head;
+    if (limits === undefined && allowed(head)) return head;
     const used = new Map();
     if (limits) for (const reservedRow of reserved) {
       const bucket = capacityBucket(reservedRow, limits);
       used.set(bucket, (used.get(bucket) ?? 0) + 1);
     }
     const hasRoom = row => {
-      if (!boardAllows(row)) return false;
+      if (!allowed(row)) return false;
       if (!limits) return true;
       const bucket = capacityBucket(row, limits);
       const limit = limits[bucket];
@@ -1886,6 +1893,37 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
       afterNotBefore = last.not_before;
       afterRowid = last.row_id;
     }
+  }
+
+  // Only for explicitly joined Boards. Read the bounded set of pinned
+  // roots, not all historical receipts or the whole private backlog.
+  const dueRoot = db.prepare(`SELECT t.rowid AS row_id, t.* FROM board_dispatch b
+    JOIN task_ledger t ON t.id=b.task_id WHERE b.root=? AND b.grant_hash=? AND b.state='linked'
+      AND t.status='queued' AND t.hold_code IS NULL AND t.not_before<=? AND t.next_at<=?`);
+  const served = db.prepare('SELECT served FROM board_turn WHERE lane=?');
+  const advanceLane = db.prepare(`INSERT OR REPLACE INTO board_turn(lane,served)
+    VALUES(?,(SELECT COALESCE(MAX(served),0)+1 FROM board_turn))`);
+  function joinedClaim(queue, now) {
+    const usage = capacityUsage();
+    if (capacity.maxRunningTasks === undefined || usage.total >= capacity.maxRunningTasks) return;
+    const choices = [];
+    const personal = nextClaim(now, true);
+    if (personal) choices.push({ task: personal, lane: '', served: served.get('')?.served ?? 0 });
+    for (const { root, grantHash, instance } of queue.assignments) {
+      const task = dueRoot.get(root, grantHash, now, now);
+      if (!task || waitingFor(task, usage, now)) continue;
+      const profile = pinnedSnapshot(task.profile_snapshot)?.id;
+      if (!profile || profiles.cooling(profile, now)) continue;
+      const live = boardAllows(task);
+      if (!live && !queue.eligible(root, task)) continue;
+      choices.push({ task, lane: instance, served: served.get(instance)?.served ?? 0,
+        prepare: live ? undefined : root, acquired: live && !task.execution_id });
+    }
+    // Complete a winning acquisition before starting another. Otherwise
+    // least recently served wins; within one Board keep ledger order.
+    return choices.sort((a, b) => Number(!!b.acquired) - Number(!!a.acquired)
+      || a.served - b.served || a.task.not_before - b.task.not_before
+      || (a.task.row_id ?? 0) - (b.task.row_id ?? 0))[0];
   }
 
   // Every other committed slot, excluding one row: an acquisition re-checks the bucket the row is about to be charged to,
@@ -2763,8 +2801,11 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // Do not acquire a remote claim behind private work or a full profile.
     // The local claim repeats the slot decision in its own transaction.
     boardCapacity(profileId, now) {
+      return this.boardRoom(profileId, now) && !nextClaim(now);
+    },
+    boardRoom(profileId, now) {
       return capacity.maxRunningTasks !== undefined && !profiles.cooling(profileId, now)
-        && !nextClaim(now) && !waitingFor({ status: 'queued', resolved_profile: profileId }, capacityUsage(), now);
+        && !waitingFor({ status: 'queued', resolved_profile: profileId }, capacityUsage(), now);
     },
 
     // The terminal root outcomes a Conversation may be told about, oldest first (design §6). This is the read half of a
@@ -2860,7 +2901,7 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // conversation. `parentExecution` is internal: the runtime passes it, the model never does, and the ledger verifies it
     // against the parent row rather than believing it. `blueprint.catalogRevision` is optional answer metadata: it records
     // the catalog revision the create validated, and only ever decorates the view this call commits as its receipt.
-    create({ owner, agent, scope, originTurnId, title, input, blueprint, blueprintSnapshot, profile, review, boardDecision,
+    create({ owner, agent, scope, originTurnId, title, input, blueprint, blueprintSnapshot, profile, review, boardDecision, boardQueueEntry,
       requiresPr = false, finishRequired = true, notBefore = 0, key, now = Date.now(), parentSessionId, parentExecution }) {
       // A refused review is still a decision the ledger should be able to show, and the refusal itself rolls back the
       // transaction that made it: nothing was written, which is the point - a duplicate must not become a run. The fields
@@ -2982,6 +3023,15 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
               review === undefined ? null : JSON.stringify(rereviewOf === undefined ? review : { ...review, rereviewOf }),
               identity?.sourceTaskId ?? null, identity?.commit ?? null, requiresPr ? 1 : 0,
               finishRequired ? 1 : 0, notBefore, createdAt, createdAt);
+          if (boardQueueEntry !== undefined) {
+            const { root, grantHash, decision, approvalHash } = boardQueueEntry;
+            if (key || parentExecution || boardDecision !== undefined || capacity.maxRunningTasks === undefined
+              || !boardQueue?.()?.assignments.some(g => g.root === root && g.grantHash === grantHash)) {
+              throw bad(409, 'Board assignment is not current');
+            }
+            db.prepare(`INSERT INTO board_dispatch(root,grant_hash,decision,approval_hash,snapshot,task_id,state)
+              VALUES(?,?,?,?,?,?,'linked')`).run(root, grantHash, decision, approvalHash, JSON.stringify(blueprintSnapshot), id);
+          }
           if (boardDecision !== undefined) {
             const linked = db.prepare(`UPDATE board_dispatch SET task_id=?, state='linked'
               WHERE decision=? AND state='claiming' AND task_id IS NULL AND lease IS NOT NULL`).run(id, boardDecision);
@@ -3305,8 +3355,18 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
     // never a lost claim and never a second execution. The slot is taken in this same UPDATE, so a claim that won the
     // capacity check is a reservation every other handle sees.
     claim(now) {
-      return transaction(() => {
-        const next = nextClaim(now);
+      const queue = boardQueue?.();
+      let prepare;
+      const claimed = transaction(() => {
+        const choice = queue && joinedClaim(queue, now);
+        if (choice?.prepare) {
+          // A slow or unreachable Board must yield its turn even if its
+          // backoff expires before the next tick (or the worker restarts).
+          advanceLane.run(choice.lane);
+          prepare = choice.prepare;
+          return;
+        }
+        const next = queue ? choice?.task : nextClaim(now);
         if (!next) return undefined;
         // A retry of a resume keeps its execution identity, so the same child is continued instead of a second one being
         // started. Only a Task without one mints a new ID - and a new execution is a new run, so its restart count starts
@@ -3321,10 +3381,15 @@ export function openTaskStore(db, { pendingEvent, feed, maxActiveChildren = MAX_
         // Queued -> running is what the Active list and the running count show, and it is the row's own recorded owner whose
         // topic moves: the scheduler runs for every owner in this pod. The slot this claim took is worker-wide, though, so
         // every other owner whose queued row now has a bound to explain is announced too.
+        if (choice) advanceLane.run(choice.lane);
         publisher.bump(next.owner, TASKS_TOPIC);
         announceWaiting(next.owner);
         return row.get(next.id);
       });
+      // No HTTP inside SQLite or on the scheduler's awaited path. Neither
+      // execution nor slot exists until a later claim repeats every check.
+      if (prepare) queue.prepare(prepare);
+      return claimed;
     },
 
     // A branch reservation (issue #99, second slice) taken *before* Pi is asked to place the request. A branch is not a

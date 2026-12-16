@@ -1,8 +1,8 @@
 # Board pilot — read and coordination only (#101)
 
 Proves one shared coordination flow on the **shipped** `@vercel/board` backend, pinned to the
-version the deployment already runs. It is a pilot, not a runtime path: nothing here dispatches
-work, admits an execution, or changes the worker, chart, home-ops, CI or the root package.
+version the deployment already runs. The original coordination pilot does not dispatch work.
+Separate process proofs exercise the real worker in isolation; nothing here enables live dispatch.
 
 | Fact | Value |
 | --- | --- |
@@ -32,6 +32,8 @@ npm run fairness       # opt-in #99 slice: 82 checks, ~1 s (two real Boards, one
 npm run decision       # opt-in #100/#92 slice: 64 checks, ~1 s (real Board + real ledger, under `timeout`)
 npm run hold           # opt-in #96/#100 slice: 25 checks, ~2 s (Board execution-hold + #99 capacity + Pi fencing)
 npm run cancel         # opt-in #100 slice: 18 checks, ~1 s (cancellation-vs-finish race on real Board + ledger)
+npm run dispatch       # wire checks + one assignment; optional built workspace browser pass
+npm run dispatch:joined # two Boards + one worker slot, API only
 npm run e2e            # opt-in #101 end-to-end two-agent pilot: ~33 s (Board + 2 pods + Chromium)
 npm run benchmark97    # opt-in #97 §6 / #106 before-vs-after benchmark on #101 path: 26 checks (27 with --evidence), ~32 s (Board + Pi + Chromium)
 ```
@@ -122,6 +124,17 @@ It verifies the [single-assignment path](../../docs/architecture.md#one-shared-a
 claim token recovery (re-derived on the worker, never stored as a bearer in SQLite),
 owner approval, private scheduling, signed completion, contributor inspection
 and retry. It provisions no live credentials or readers.
+
+From the repository root, `npm --prefix pilots/board run dispatch:joined` runs the same pilot with
+`--joined` (also required in the PR workspace job). Two independent loopback Boards have different
+tokens and instances but the same numeric root ID, channel, assignee and input. Ada reviews and
+approves each on one placed turn at `/api/turns/:clientId/board-dispatch/:board/:id`. Grace cannot
+approve either, and swapping the review digests must fail without a claim or a local Task.
+Each fresh approval returns `queued` and a distinct Task ID. The fixture model holds the first
+submission so the pilot can check that an interactive turn finishes while the only background slot
+is occupied and the second root remains ready.
+After both verified completions, it restarts the worker, retries both approvals and checks that
+only Ada's detail views link to the exact private Tasks. No browser or live Board is needed.
 
 ## What the pilot proves
 

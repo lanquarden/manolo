@@ -24,7 +24,7 @@ const scope = 'private-session';
 const context = { origin: 'origin', turn: { sessionId: scope, workSessions: true, isRoom: false,
   conversationId: '44', submissionId: '50' } };
 
-function setup(t) {
+function setup(t, joined) {
   const dir = mkdtempSync(join(tmpdir(), 'board-dispatch-'));
   const clock = { value: Date.now() };
   const now = () => clock.value;
@@ -68,9 +68,10 @@ function setup(t) {
     f.db?.close();
     f.db = new DatabaseSync(join(dir, 'harness.sqlite'));
     f.ledger = openTaskStore(f.db, { maxRunningTasks: 2, maxRunningTasksByProfile: { standard: 1 },
-      boardAdmission: (link, task) => f.dispatch?.canAdmit(link, task) });
-    f.dispatch = openBoardDispatch({ grant: enabled ? grant : undefined, ledger: f.ledger, catalog,
-      admission: authority, transport, scope, now, evidence: async () => evidence.current });
+      boardAdmission: (link, task) => f.dispatch?.canAdmit(link, task),
+      boardQueue: () => f.dispatch?.queue });
+    f.dispatch = openBoardDispatch({ grant: enabled ? (joined?.grant ?? grant) : undefined, ledger: f.ledger, catalog,
+      admission: authority, transport: joined ? undefined : transport, transportFor: joined?.transportFor, scope, now, evidence: async () => evidence.current });
   };
   t.after(() => { f.dispatch?.stop(); f.db.close(); rmSync(dir, { recursive: true, force: true }); });
   f.reopen();
@@ -91,11 +92,235 @@ function setup(t) {
   };
   f.finish = attempt => {
     const close = { ...attempt, summary: 'Secret finish summary', now: now() };
-    f.ledger.acceptFinish({ ...close, key: 'finish' });
-    f.ledger.settle({ ...close, key: 'settle', outcome: 'done' });
+    f.ledger.acceptFinish({ ...close, key: 'finish-' + attempt.taskId });
+    f.ledger.settle({ ...close, key: 'settle-' + attempt.taskId, outcome: 'done' });
   };
   return f;
 }
+
+const east = { ...assignment, board: 'east', instance: 'e'.repeat(64), url: 'https://east.invalid' };
+const west = { ...assignment, board: 'west', instance: 'f'.repeat(64), url: 'https://west.invalid' };
+const tokens = { east: 'e'.repeat(36), west: 'w'.repeat(36) };
+const joinGrant = (list, keys = tokens) => read({ ...env, MANOLO_BOARD_DISPATCH: JSON.stringify(list),
+  MANOLO_BOARD_DISPATCH_TOKEN: JSON.stringify(keys) });
+
+test('joined grants bind Board identity, endpoint, credential, owner and distinct roots', () => {
+  const valid = joinGrant([east, west, { ...east, id: '19' }]);
+  const batch = Array.from({ length: 17 }, (_, i) => ({ ...east, id: String(i + 1) }));
+  assert.equal(joinGrant(batch.slice(1), { east: tokens.east }).assignments.length, 16);
+  assert.throws(() => joinGrant(batch, { east: tokens.east }));
+  assert.equal(valid.assignments.length, 3);
+  assert.equal(valid.assignments[1].token, tokens.west);
+  for (const other of [east, { ...west, url: east.url }, { ...west, instance: east.instance },
+    { ...west, board: 'east' }, { ...west, input: tokens.east }]) {
+    assert.throws(() => joinGrant([east, other]));
+  }
+  for (const keys of [{ east: tokens.east }, { ...tokens, extra: 'unexpected' }, { ...tokens, west: tokens.east }]) {
+    assert.throws(() => joinGrant([east, west], keys));
+  }
+});
+
+function joinedSetup(t, list = [east, west]) {
+  const channels = new Map();
+  const claims = [];
+  const config = { grant: joinGrant(list), transportFor(g) {
+    const key = g.board + '/' + g.id;
+    if (channels.has(key)) return channels.get(key);
+    const task = { for: g.assigned, owner: principal, state: 'ready', claim: null, epoch: 0, needs: [] };
+    const transport = {
+      task,
+      read: async () => ({ id: g.id, channel, text: input, re: null, deleted: false, task: structuredClone(task) }),
+      claim: async token => {
+        claims.push([key, token]);
+        const until = f.now() + 60_000;
+        Object.assign(task, { state: 'claimed', epoch: 1, claim: { actor: g.assigned, until: new Date(until).toISOString() } });
+        return { epoch: 1, token, until };
+      },
+      release: async () => Object.assign(task, { state: 'ready', claim: null }),
+      released: async () => true,
+    };
+    channels.set(key, transport);
+    return transport;
+  } };
+  const f = setup(t, config);
+  const review = ({ board, id }) => ({ ...context, board, id });
+  const approve = async g => {
+    const ctx = review(g);
+    const { digest } = f.dispatch.preview(ctx);
+    const token = authority.mintApproval({ owner, agent, action: 'board.dispatch', digest });
+    return f.dispatch.approve(ctx, { decision: 'approve', digest }, token);
+  };
+  return Object.assign(f, { claims, channels, config, approve, view: g => f.dispatch.preview(review(g)),
+    claim: () => f.ledger.claim(f.now()), idle: () => f.dispatch.queue.idle() });
+}
+
+test('joined approvals persist without slots or claims; one fair ledger rotates private, east and west across restart', async t => {
+  const list = [east, { ...east, id: '19' }, west, { ...west, id: '19' }];
+  const f = joinedSetup(t, list);
+  assert.throws(() => f.dispatch.preview(context));
+  const privateTask = n => f.ledger.create({ owner, agent, scope, originTurnId: 'private' + n,
+    title: 'Private ' + n, input, profile: { id: 'standard' }, now: f.now() });
+  const first = privateTask(1);
+  const second = privateTask(2);
+  const ids = [];
+  for (const g of list) {
+    const view = await f.approve(g);
+    assert.equal(view.state, 'queued');
+    ids.push(view.taskId);
+  }
+  assert.equal((await f.approve(east)).taskId, ids[0]);
+  assert.equal(f.count(), 6);
+  assert.deepEqual(f.claims, []);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM task_ledger WHERE slot_held OR execution_id IS NOT NULL').get().n, 0);
+  for (const expected of [first.id, ids[0], ids[2], second.id, ids[1], ids[3]]) {
+    let row = f.claim();
+    if (!row) {
+      await f.idle();
+      row = f.claim();
+    }
+    assert.equal(row?.id, expected);
+    const n = f.claims.length;
+    assert.equal(f.claim(), undefined, 'full profile must not claim another root');
+    await f.idle();
+    assert.equal(f.claims.length, n);
+    const attempt = { taskId: row.id, executionId: row.execution_id, submissionId: '12' + n, now: f.now() };
+    assert.equal(f.ledger.beginAdmission(attempt).allowed, true);
+    assert.ok(f.ledger.recordAdmission(attempt));
+    f.finish(attempt);
+    f.reopen();
+  }
+  assert.deepEqual(f.claims.map(([key]) => key), ['east/18', 'west/18', 'east/19', 'west/19']);
+});
+
+test('joined queues respect branch reservations and cooldown without claiming or consuming a probe', async t => {
+  const f = joinedSetup(t);
+  const branch = { branchExecutionId: 'private', requestId: 'branch', profileId: 'standard' };
+  assert.ok(f.ledger.reserveBranch(branch).admitted);
+  assert.equal(f.view(east).state, 'capacity');
+  const { taskId } = await f.approve(east);
+  assert.ok(taskId);
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.deepEqual(f.claims, []);
+  assert.ok(f.ledger.settleBranchReservation({ ...branch, evidence: { kind: 'not_admitted', requestId: 'branch' } }).released);
+  f.ledger.profiles.cool({ profileId: 'standard', until: f.now() + 60_000, now: f.now(), reason: 'quota' });
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.deepEqual(f.claims, []);
+  f.clock.value += 61_000;
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.equal(f.claim()?.id, taskId);
+});
+
+test('one stalled Board never blocks private claims or a healthy Board after the bounded request fails', async t => {
+  const f = joinedSetup(t);
+  const gate = Promise.withResolvers();
+  f.channels.get('east/18').claim = () => gate.promise;
+  await f.approve(east);
+  const healthy = await f.approve(west);
+  assert.equal(f.claim(), undefined);
+  const privateTask = f.ledger.create({ owner, agent, scope, originTurnId: 'private',
+    title: 'Private', input, now: f.now() });
+  assert.equal(f.claim().id, privateTask.id);
+  assert.equal(f.claim(), undefined);
+  assert.deepEqual(f.claims, []);
+  gate.reject(new Error('offline'));
+  await f.idle();
+  assert.equal(f.view(east).state, 'unavailable');
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.equal(f.claim()?.id, healthy.taskId);
+  assert.equal(f.claims.length, 1);
+});
+
+test('an offline queue cannot monopolize turns when each scheduler tick arrives after its retry delay', async t => {
+  const f = joinedSetup(t);
+  f.channels.get('east/18').claim = async () => { throw new Error('offline'); };
+  await f.approve(east);
+  const healthy = await f.approve(west);
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  f.clock.value += 6000;
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.equal(f.claim()?.id, healthy.taskId);
+});
+
+test('the last preflight gate sees a concurrent private reservation or cancellation', async t => {
+  for (const cancelled of [false, true]) {
+    const f = joinedSetup(t);
+    const { taskId } = await f.approve(east);
+    let allowed;
+    f.channels.get('east/18').claim = async (_, beforeSend) => {
+      if (cancelled) f.ledger.cancel(scope, taskId, f.now());
+      else f.ledger.reserveBranch({ branchExecutionId: 'private', requestId: 'branch', profileId: 'standard' });
+      allowed = beforeSend();
+    };
+    assert.equal(f.claim(), undefined);
+    await f.idle();
+    assert.equal(allowed, false);
+    assert.equal(f.view(east).state, cancelled ? 'cancelled' : 'queued');
+    assert.equal(f.db.prepare('SELECT lease FROM board_dispatch').get().lease, null);
+  }
+});
+
+test('a joined lost claim acknowledgement restarts with one token and no second approval or admission', async t => {
+  const f = joinedSetup(t);
+  const { taskId } = await f.approve(east);
+  const transport = f.channels.get('east/18');
+  const claim = transport.claim;
+  transport.claim = async token => { await claim(token); throw new Error('dropped'); };
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.equal(f.view(east).state, 'unavailable');
+  f.noToken(f.claims[0][1]);
+  f.reopen();
+  transport.claim = async token => {
+    assert.equal(token, f.claims[0][1]);
+    return { token, epoch: 1, until: Date.parse(transport.task.claim.until) };
+  };
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.equal(f.claim().id, taskId);
+  assert.equal(f.claim(), undefined);
+  assert.equal(f.claims.length, 1);
+  assert.equal(f.count(), 1);
+});
+
+test('joined cancellation during a lost claim response releases only its own proof, never acquires again', async t => {
+  const f = joinedSetup(t);
+  const { taskId } = await f.approve(east);
+  const transport = f.channels.get('east/18');
+  const claim = transport.claim;
+  transport.claim = async token => {
+    await claim(token);
+    f.ledger.cancel(scope, taskId, f.now());
+    throw new Error('lost');
+  };
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  f.reopen();
+  for (let i = 0; i < 3; i++) await f.dispatch.reconcile();
+  assert.equal(f.db.prepare('SELECT state FROM board_dispatch').get().state, 'released');
+  assert.equal(f.claims.length, 1);
+  assert.equal(f.claim(), undefined);
+});
+
+test('removing one joined grant or changing its pin never cancels another Board with the same numeric root', async t => {
+  const f = joinedSetup(t);
+  const a = await f.approve(east);
+  const b = await f.approve(west);
+  f.config.grant = joinGrant([west], { west: tokens.west });
+  f.reopen();
+  assert.throws(() => f.view(east));
+  assert.equal(f.db.prepare('SELECT status FROM task_ledger WHERE id=?').get(a.taskId).status, 'cancelled');
+  assert.equal(f.view(west).taskId, b.taskId);
+  assert.equal(f.claim(), undefined);
+  await f.idle();
+  assert.equal(f.claim()?.id, b.taskId);
+  assert.equal(f.claims[0][0], 'west/18');
+});
 
 test('disabled by default; reject bad scopes, hostile inputs, partial grants and admission key reuse', () => {
   assert.equal(read({}), undefined);

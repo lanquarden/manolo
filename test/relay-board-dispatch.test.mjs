@@ -30,6 +30,22 @@ const team = {
   },
   verification: { instance: view.instance, publishers: [publisher] },
 };
+const lab = { ...view, board: 'lab', instance: 'f'.repeat(64) };
+const labWorker = { ...workerView, ...lab, url: 'http://127.0.0.1:2/api/board' };
+const joined = {
+  sharedBoards: {
+    team,
+    lab: {
+      ...team, url: labWorker.url, verification: { instance: lab.instance, publishers: [publisher] },
+      readers: { owner: { ...team.readers.owner, tokenEnv: 'LAB_READER' } },
+    },
+    spectator: {
+      ...team, url: 'http://127.0.0.1:3/api/board',
+      readers: { owner: { ...team.readers.other, tokenEnv: 'SPECTATOR_READER' } },
+    },
+  },
+  env: { LAB_READER: 'z'.repeat(32), SPECTATOR_READER: 'w'.repeat(32) },
+};
 const other = { authorization: 'Basic ' + Buffer.from('other:' + 'q'.repeat(32)).toString('base64') };
 const approve = { decision: 'approve', digest: view.digest };
 const postHeaders = { 'x-manolo-request': '1', 'content-type': 'application/json' };
@@ -53,8 +69,8 @@ async function fixture(t, options = {}) {
   const { base } = await startRelay(t, {
     agents: { primary: url, secondary: url }, tokens: { secondary: 's'.repeat(32) },
     owners: { owner: { agent: 'primary', passwordEnv: 'OWNER_PASSWORD' }, other: { agent: 'secondary', passwordEnv: 'OTHER_PASSWORD' } },
-    passwords: { OTHER_PASSWORD: 'q'.repeat(32) }, env: { ADA_READER: 'x'.repeat(32), GRACE_READER: 'y'.repeat(32) },
-    sharedBoards: { team }, ...options,
+    passwords: { OTHER_PASSWORD: 'q'.repeat(32) }, sharedBoards: { team }, ...options,
+    env: { ADA_READER: 'x'.repeat(32), GRACE_READER: 'y'.repeat(32), ...options.env },
   });
   async function request(status, { route = path, auth = basic, body, method = body === undefined ? 'GET' : 'POST', headers = {} } = {}) {
     const response = await fetch(base + route, {
@@ -99,6 +115,64 @@ test('only the owner sees the closed view; approval is over a fresh worker diges
   state.GET = { ...workerView, digest: '1'.repeat(64) };
   await request(409, { body: approve });
   assert.deepEqual(state.calls.slice(4).map(call => call.method), ['GET']);
+});
+
+test('a qualified approval rechecks the selected assignment and returns its queued receipt', async t => {
+  const { state, request } = await fixture(t, joined);
+  const route = path + '/lab/32';
+  state.GET = labWorker;
+  state.POST = { ...labWorker, state: 'queued' };
+  assert.deepEqual(await request(200, { route }), lab);
+  assert.deepEqual(await request(200, { route, body: approve, headers: spoof }), { ...lab, state: 'queued' });
+  assert.deepEqual(state.calls.map(call => call.method), ['GET', 'GET', 'POST']);
+  for (const call of state.calls) {
+    assert.equal(call.path, '/v1/turns/web-turn_1/board-dispatch/lab/32');
+    assert.equal(call.headers[OWNER_HEADER], 'owner');
+  }
+  const post = state.calls[2];
+  assert.deepEqual(post.body, approve);
+  createAdmission({ publicKeys: publicKeysJwk, kid: KID }).verifyApproval({
+    token: post.headers[APPROVAL_HEADER], owner: 'owner', agent: 'primary', digest: lab.digest, action: 'board.dispatch',
+  });
+  // The relay cannot infer a default from reader grants or retry a refusal on another route.
+  state.status = 404;
+  await request(404, { body: approve });
+  await request(404, { route, body: approve });
+  assert.deepEqual(state.calls.slice(3).map(call => call.path), [
+    '/v1/turns/web-turn_1/board-dispatch', '/v1/turns/web-turn_1/board-dispatch/lab/32',
+  ]);
+});
+
+test('a publisher on one Board cannot probe another; selectors are complete, canonical and path-only', async t => {
+  const { state, request } = await fixture(t, joined);
+  for (const body of [undefined, approve]) {
+    for (const board of ['unknown', 'spectator']) await request(403, { route: `${path}/${board}/32`, body });
+    for (const suffix of ['/', '/team', '/team/', '/Team/32', '/te%61m/32', '/team/0', '/team/032', '/team/-1',
+      '/team/3.2', '/team/9007199254740992', '/team/32/extra']) await request(404, { route: path + suffix, body });
+    await request(400, { route: path + '/team/32?board=lab', body });
+  }
+  await request(403, { route: path + '/team/32', body: approve, headers: { 'x-manolo-request': '' } });
+  await request(400, { route: path + '/team/32', body: { ...approve, board: 'lab' } });
+  assert.deepEqual(state.calls, []);
+});
+
+test('a crossed Board or root never supplies a preview, approval or receipt even with a matching digest', async t => {
+  const { state, request } = await fixture(t, joined);
+  const route = path + '/lab/32';
+  for (const [response, status] of [
+    [workerView, 503], // Same root ID and a valid grant, but for team.
+    [{ ...labWorker, id: '33' }, 503],
+    [{ ...labWorker, url: workerView.url }, 403],
+  ]) {
+    state.GET = response;
+    await request(status, { route });
+    await request(status, { route, body: approve });
+    assert.deepEqual(state.calls.splice(0).map(call => call.method), ['GET', 'GET']);
+    state.GET = labWorker;
+    state.POST = { ...response, ...running };
+    await request(status, { route, body: approve });
+    assert.deepEqual(state.calls.splice(0).map(call => call.method), ['GET', 'POST']);
+  }
 });
 
 test('no dispatch via Shared, agent credentials, cross-origin requests, caller routing or ambiguous approvals', async t => {
@@ -173,7 +247,7 @@ test('malformed or off-grant previews never sign, and changed receipts and worke
 
 test('revoking the browser session during preview withholds the input and stops approval', async t => {
   const { base, state, request } = await fixture(t);
-  for (const body of [undefined, approve]) {
+  for (const [route, body] of [[path], [path, approve], [path + '/team/32', approve]]) {
     const login = await fetch(base + '/login', {
       method: 'POST', redirect: 'manual', body: new URLSearchParams({ username: 'owner', password: PASSWORD }),
     });
@@ -182,7 +256,7 @@ test('revoking the browser session during preview withholds the input and stops 
     const gate = Promise.withResolvers();
     state.delay = gate.promise;
     const before = state.calls.length;
-    const pending = request(401, { body, auth: { cookie, ...basic } });
+    const pending = request(401, { route, body, auth: { cookie, ...basic } });
     try {
       await until(() => state.calls.length > before, 'worker preview', 3000);
       const logout = await fetch(base + '/logout', { method: 'POST', headers: { cookie, 'x-manolo-request': '1' } });
@@ -190,5 +264,5 @@ test('revoking the browser session during preview withholds the input and stops 
     } finally { gate.resolve(); }
     await pending;
   }
-  assert.deepEqual(state.calls.map(call => call.method), ['GET', 'GET']);
+  assert.deepEqual(state.calls.map(call => call.method), ['GET', 'GET', 'GET']);
 });
