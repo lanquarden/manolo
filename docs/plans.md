@@ -239,6 +239,25 @@ turn cannot be reviewed. Only the authenticated owner's explicit decision can fi
 See the [real tool and restart tests](../test/relay-worker-plan-offers.test.mjs) and
 [Chat-to-Tasks browser test](../test/plan-offer-browser.test.mjs).
 
+### Blocked-step reports
+
+For an approved private offer, the ledger records a report revision with a failed prerequisite or
+rejected verdict gate (including `no_go` and `unstated`). It binds the worker owner and agent, scope,
+Conversation and origin turn, plan and declaration, blocked step and Task, and the blocking executions,
+review snapshots and outcomes. A fresh approved plan with a corrected commit gets its own review;
+a passing gate creates no report and does not change the earlier plan.
+
+Delivery is **on read**, not a push. When the owner reads the completed turn or reloads Chat history,
+the worker rechecks the offer, approval, current pins and grant, ledger revision and private Pi placement.
+In one Pi commit it records a host-only `manolo.plan-exception` entry and its delivery receipt. A retry or
+restart checks the same entry rather than appending another. Chat shows up to 100 current reports on the
+original turn, with a link to the existing owner-authorized Task view. It never uses the latest turn as a
+fallback. No report is sent to another channel or added to a model prompt. There is no polling, wake,
+fork, tool call, approval, gate override or automatic replan.
+
+This path excludes shared plans, direct ledger filings without a matching approval and blocks without
+a recorded revision. See the [worker, restart and Chat browser tests](../test/plan-offer-browser.test.mjs).
+
 ### Worker offers and owner review
 
 The same grant, worker bearer, browser owner and original turn checks apply to these internal routes.

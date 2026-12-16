@@ -22,6 +22,7 @@ export type Turn = {
   // ask the relay for the turn's evidence.
   relayConfirmed?: true;
   planOfferId?: string;
+  planReports?: HistoryTurn["planReports"];
   quickBranch?: true;
   activity?: "queued" | "running";
   reply?: string;
@@ -54,6 +55,7 @@ export function fromHistory(row: HistoryTurn): Turn {
     text: row.text,
     createdAt: row.createdAt,
     status: row.status,
+    ...(row.status === "done" && row.planReports && { planReports: row.planReports }),
     ...(row.status === "done" && row.planOfferId !== undefined && { planOfferId: row.planOfferId }),
     ...(row.status === "done" && row.quickBranch === true && { quickBranch: true as const }),
     relayConfirmed: true,
@@ -109,6 +111,7 @@ export function replyPatch(turn: Turn, result: TurnReply): TurnPatch {
       status: "done",
       relayConfirmed: true,
       reply: result.text ?? "",
+      ...(result.planReports && { planReports: result.planReports }),
       planOfferId: result.planOfferId,
       quickBranch: result.quickBranch === true ? true : undefined,
       tools: result.tools,

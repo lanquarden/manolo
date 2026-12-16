@@ -559,7 +559,20 @@ function relayLive(value) {
 
 function turnActions(turn, agent) {
   if (turn.status !== 'done' || !workSessionsEnabled(agent)) return {};
+  const reports = new Map();
+  if (Array.isArray(turn.planReports)) {
+    for (const item of turn.planReports.slice(0, 100)) {
+      if (typeof item?.revision !== 'string' || !/^[a-f0-9]{64}$/.test(item.revision) ||
+          typeof item.taskId !== 'string' || !/^[a-f0-9]{32}$/.test(item.taskId) ||
+          typeof item.step !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(item.step) ||
+          !Array.isArray(item.reasons) || !item.reasons.length || item.reasons.length > 7 ||
+          !item.reasons.every(r => ['prerequisite_failed', 'no_go', 'unstated', 'go', 'go_with_nits', 'missing', 'unknown'].includes(r))) continue;
+      const { revision, taskId, step, reasons } = item;
+      reports.set(revision, { revision, taskId, step, reasons });
+    }
+  }
   return {
+    ...(reports.size && { planReports: [...reports.values()] }),
     ...(typeof turn.planOfferId === 'string' && /^[a-f0-9]{64}$/.test(turn.planOfferId) && { planOfferId: turn.planOfferId }),
     ...(turn.quickBranch === true && { quickBranch: true }),
   };

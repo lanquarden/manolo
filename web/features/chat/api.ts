@@ -104,7 +104,10 @@ export type Live = {
 
 // The answer to a submit or a status read. `pending` is an answer, not a failure: the relay holds the turn.
 // `usage` is the settled turn's own input/output aggregate, present once the turn has finished and its worker recorded one.
+export type PlanReport = { revision: string; taskId: string; step: string; reasons: string[] };
+
 export type TurnReply = {
+  planReports?: PlanReport[];
   status?: "pending" | "done" | "failed";
   text?: string;
   planOfferId?: string;
@@ -123,6 +126,7 @@ export type PromptImageRef = {
 // One row of `GET /api/turns`, already projected by the relay: no base64, bounded text, settled tools only, and the
 // turn's own recorded token aggregate when it has one.
 export type HistoryTurn = {
+  planReports?: PlanReport[];
   id: string;
   text: string;
   createdAt: string;
