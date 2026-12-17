@@ -18,6 +18,30 @@ const CHECK_TOKEN = 'FIRSTMATE_CUSTOM_API_OK';
 const readText = (message) => typeof message?.content === 'string'
   ? message.content : (message?.content ?? []).map(({ text }) => text ?? '').join('\n');
 
+const CAPTAIN_FRAME = 'FIRSTMATE_OP: v1 user captain: ';
+const ROUTE = /^PILOT207 quick question \[route207:(dm-a|dm-b|family):([a-z0-9][a-z0-9-]{0,31})\]: What is 2 \+ 2\?\n\n\[bridge207:[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\](?![\s\S])/;
+const ANSWER_RETRY = `FIRSTMATE_OP: v1 wake agent: [fm-op] Nothing took effect after the captain's message, so they have no answer yet. Their words, verbatim: `;
+
+function framedSegments(message) {
+  // Stock Pi can cut the captain's words into their own text block.
+  const content = message?.content;
+  const framed = typeof content === 'string' ? content
+    : (content ?? []).map((part) => part?.type === 'text' ? part.text : '').join('');
+  const [lead, ...segments] = framed.split('\u2063');
+  return lead === '' ? segments.map((segment, i) => i === segments.length - 1 ? segment : segment.replace(/\n\n$/, '')) : [];
+}
+
+function captainRoute(segments) {
+  const captains = segments.filter((segment) => segment.startsWith(CAPTAIN_FRAME));
+  if (captains.length !== 1) return;
+  // Stock AXI adds a fixed host note after the captain's typed words.
+  let words = captains[0].slice(CAPTAIN_FRAME.length)
+    .replace(/^\[user\]\n/, '').replace(/\n\n\(Sent from infinitary-axi\.\)(?![\s\S])/, '');
+  if (words.startsWith('\u2064') && words.endsWith('\u2064')) words = words.slice(1, -1);
+  const route = ROUTE.exec(words);
+  if (route) return { words, text: `PILOT207 reply ${route[1]} ${route[2]}` };
+}
+
 function plan({ messages, tools = [] }) {
   const names = new Set(tools.map((tool) => tool.function?.name));
   const call = (name, args, stage) => {
@@ -43,6 +67,23 @@ function plan({ messages, tools = [] }) {
   }
   if (instructions.includes('You sort one piece of software work') || user.startsWith('You sort one piece of software work'))
     return { stage: 'classifier', text: 'research' };
+
+  if (userIndex !== -1 && after.length === 0) {
+    const segments = framedSegments(messages[userIndex]);
+    const route = captainRoute(segments);
+    if (route) return { stage: 'route', text: route.text };
+
+    // Stock retries when a plain reply did not also show a card. Leave the
+    // public reply intact: only close that exact retry silently, never answer a wake.
+    const active = segments.filter((segment) => !segment.startsWith('FIRSTMATE_OP: v1 context: '));
+    if (active.length === 1 && active[0].startsWith(ANSWER_RETRY) && userIndex >= 2 &&
+        messages[userIndex - 1].role === 'assistant' && messages[userIndex - 2].role === 'user') {
+      const previous = captainRoute(framedSegments(messages[userIndex - 2]));
+      if (previous && readText(messages[userIndex - 1]) === previous.text &&
+          active[0].startsWith(`${ANSWER_RETRY}"${previous.words.replaceAll('\n\n', ' ')}".`))
+        return { stage: 'route-retry', text: '' };
+    }
+  }
 
   if (names.has('spawn_crewmate')) {
     // Only the current captain segment, not a quoted marker in a wake or context.

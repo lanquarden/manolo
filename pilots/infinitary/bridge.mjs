@@ -16,6 +16,7 @@ const exportCardActions = [...exportFormats, 'app-decline'];
 const safeId = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
 const versionId = /^[a-zA-Z0-9_.:-]{1,128}\/[a-zA-Z0-9_.:-]{1,128}$/;
 const sha = (text) => createHash('sha256').update(text).digest('hex');
+const messageText = (text, token) => `${text.trim()}\n\n[bridge207:${token}]`;
 const isId = (id) => typeof id === 'string' && safeId.test(id);
 const isTaskId = (id) => isId(id) && id.length <= 64;
 const isVersion = (version) => typeof version === 'string' && versionId.test(version);
@@ -119,7 +120,9 @@ async function record(path, value) {
 
 async function stored(path) {
   try {
-    return JSON.parse(await readFile(path, 'utf8'));
+    const value = JSON.parse(await readFile(path, 'utf8'));
+    check(value && typeof value === 'object' && !Array.isArray(value), 'Invalid journal record.');
+    return value;
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw new Error('Unusable journal record; do not resend. Inspect the disposable home.');
@@ -171,6 +174,13 @@ export async function connectBridge({ data, state, binary, call = axicall, insta
   async function intent(kind, id) {
     const saved = await stored(intentFile(kind, id));
     check(!saved || saved.home === home, 'Journal belongs to another home. Do not replay.');
+    return saved;
+  }
+  async function messageIntent(id) {
+    check(safeId.test(id ?? ''), 'Invalid operation ID.');
+    const saved = await intent('message', id);
+    check(!saved || (isSubmissionId(saved.token) && typeof saved.textHash === 'string' && /^[a-f0-9]{64}$/.test(saved.textHash)),
+      'Malformed intent. Do not resend.');
     return saved;
   }
   async function once(kind, id, fields, act, dropAck) {
@@ -325,19 +335,25 @@ export async function connectBridge({ data, state, binary, call = axicall, insta
         'Supply 1–2000 UTF-8 bytes of synthetic text.');
       check(!text.trimStart().startsWith('/'), 'Slash commands are outside the pilot.');
       const token = randomUUID();
-      const message = `${text.trim()}\n\n[bridge207:${token}]`;
+      const message = messageText(text, token);
       return once('message', id, { token, textHash: sha(message) }, async () => {
         const ack = await api('inf:converse', message);
         check(ack?.ok === true, 'Missing converse acknowledgement.');
       }, dropAck);
     },
 
+    // A caller can check presence or match the exact bytes that send would
+    // journal, without receiving the marker, hash, stock text or home path.
+    async matchesMessage(id, text) {
+      const saved = await messageIntent(id);
+      if (!saved) return undefined;
+      return text === undefined || sha(messageText(text, saved.token)) === saved.textHash;
+    },
+
     async status(id) {
-      check(safeId.test(id ?? ''), 'Invalid operation ID.');
-      const saved = await intent('message', id);
+      const saved = await messageIntent(id);
       check(saved, 'No message intent for that ID. Do not create a new ID to retry.');
       const { token, textHash } = saved;
-      check(typeof token === 'string' && typeof textHash === 'string', 'Malformed intent. Do not resend.');
       const page = await api('inf:conversation:thread', { limit: LIMIT });
       check(Array.isArray(page?.rounds) && page.rounds.length <= LIMIT && typeof page.more === 'boolean',
         'Unexpected conversation page.');
