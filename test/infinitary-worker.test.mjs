@@ -136,7 +136,8 @@ test('closed worker API requires an exact signed scoped submission and active ow
 
 function launch(t, file, env) {
   const child = spawn(process.execPath, [`src/${file}.mjs`], { cwd: ROOT,
-    env: { PATH: '/usr/bin:/bin', TMPDIR: tmpdir(), NODE_NO_WARNINGS: '1', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    env: { PATH: '/usr/bin:/bin', TMPDIR: tmpdir(), NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE,
+      NODE_NO_WARNINGS: '1', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { log += chunk; });
   const exited = once(child, 'close');
@@ -247,6 +248,177 @@ async function fakeTelegram(t) {
   } };
 }
 
+test('real relay advertises the exact Infinitary owner only and rejects contradictory opt-in settings', { timeout: 15_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'manolo-infinitary-relay-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = join(root, 'relay.json');
+  const url = 'http://127.0.0.1:1';
+  await writeFile(config, JSON.stringify({
+    agents: {
+      [AGENT]: { url, tokenEnv: 'TEST_WORKER_TOKEN' },
+      pi: { url, tokenEnv: 'TEST_PI_TOKEN' },
+      unowned: { url, tokenEnv: 'TEST_UNOWNED_TOKEN' },
+    },
+    owners: { [OWNER]: { agent: AGENT, passwordEnv: 'TEST_PASSWORD' }, bob: { agent: 'pi', passwordEnv: 'TEST_OTHER_PASSWORD' } },
+    routes: [], inbox: [],
+  }));
+  const env = {
+    MANOLO_RELAY_CONFIG: config, PORT: '0', MANOLO_INTERNAL_PORT: '0',
+    MANOLO_ADMISSION_KID: 'test', MANOLO_ADMISSION_PRIVATE_KEY: JSON.stringify(creds.privateKey.export({ format: 'jwk' })),
+    TEST_WORKER_TOKEN: TOKEN, TEST_PI_TOKEN: 'b'.repeat(40), TEST_UNOWNED_TOKEN: 'u'.repeat(40),
+    TEST_PASSWORD: PASSWORD, TEST_OTHER_PASSWORD: OTHER_PASSWORD,
+  };
+  const ownerHeaders = { authorization: basic(OWNER, PASSWORD) };
+  const piHeaders = { authorization: basic('bob', OTHER_PASSWORD) };
+  const ownerSession = { user: OWNER, agent: AGENT, via: 'basic', browser: false };
+  const piSession = { user: 'bob', agent: 'pi', via: 'basic', browser: false };
+  const defaultRelay = launch(t, 'relay', { ...env, MANOLO_DATA_DIR: join(root, 'default') });
+  const defaultUrl = await defaultRelay.url('web');
+  assert.deepEqual(await request(defaultUrl, '/api/session?workspace=infinitary', { headers: ownerHeaders }),
+    { status: 200, body: ownerSession }, 'query cannot opt in and the default session contract is unchanged');
+  await defaultRelay.stop();
+
+  const optIn = { ...env, MANOLO_INFINITARY_AGENT: AGENT };
+  const enabled = launch(t, 'relay', { ...optIn, MANOLO_DATA_DIR: join(root, 'enabled'),
+    MANOLO_WORK_SESSION_AGENT: 'pi', MANOLO_BROWSER_URLS: JSON.stringify({ unowned: url }) });
+  const enabledUrl = await enabled.url('web');
+  assert.deepEqual(await request(enabledUrl, '/api/session', { headers: ownerHeaders }),
+    { status: 200, body: { ...ownerSession, workspace: 'infinitary' } });
+  assert.deepEqual(await request(enabledUrl, `/api/session?agent=${AGENT}&workspace=infinitary`, { headers: piHeaders }),
+    { status: 200, body: piSession });
+  for (const headers of [{}, { [OWNER_HEADER]: OWNER }, { authorization: `Bearer ${TOKEN}` },
+    { authorization: basic(OWNER, OTHER_PASSWORD) }]) {
+    assert.deepEqual(await request(enabledUrl, '/api/session', { headers }),
+      { status: 401, body: { error: 'Sign in as an owner' } });
+  }
+  assert.deepEqual(await request(enabledUrl, '/api/session', { method: 'POST', headers: { ...ownerHeaders, 'x-manolo-request': '1' } }),
+    { status: 404, body: { error: 'Request rejected' } });
+  await enabled.stop();
+
+  const invalid = [
+    { MANOLO_INFINITARY_AGENT: '' }, { MANOLO_INFINITARY_AGENT: ` ${AGENT}` }, { MANOLO_INFINITARY_AGENT: AGENT.toUpperCase() },
+    { MANOLO_INFINITARY_AGENT: 'unknown' }, { MANOLO_INFINITARY_AGENT: 'unowned' },
+    { MANOLO_RUNTIME_AGENT: AGENT }, { MANOLO_WORK_SESSION_AGENT: `pi, ${AGENT}` },
+    { MANOLO_BROWSER_URLS: JSON.stringify({ [AGENT]: url }) },
+  ];
+  for (const [index, overrides] of invalid.entries()) {
+    const relay = launch(t, 'relay', { ...optIn, ...overrides, MANOLO_DATA_DIR: join(root, `invalid-${index}`) });
+    assert.deepEqual(await Promise.race([relay.exited, relay.url('web')]), [1, null], JSON.stringify(overrides));
+    assert.match(relay.log(), /Error: MANOLO_INFINITARY_AGENT /);
+    assert.doesNotMatch(relay.log(), /listening on/);
+    await assert.rejects(stat(join(root, `invalid-${index}`)), { code: 'ENOENT' });
+  }
+});
+
+test('real mixed relay binds private chat requests to the signed-in cookie owner', { timeout: 15_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'manolo-private-chat-identity-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const header = 'x-manolo-private-chat';
+  const deliveries = [];
+  const downstream = createServer(async (req, res) => {
+    for await (const _ of req) { /* drain the synthetic payload */ }
+    if (req.url !== '/healthz') deliveries.push([req.method, req.url, req.headers[OWNER_HEADER], req.headers[header]]);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(req.url === '/healthz' ? healthz(COMPONENT.worker)
+      : req.url === '/v1/conversations' ? { turns: [] } : { status: 'pending' }));
+  });
+  downstream.listen(0, '127.0.0.1');
+  await once(downstream, 'listening');
+  t.after(() => new Promise(resolve => { downstream.close(resolve); downstream.closeAllConnections(); }));
+  const url = `http://127.0.0.1:${downstream.address().port}`;
+  const config = join(root, 'relay.json');
+  await writeFile(config, JSON.stringify({
+    agents: { [AGENT]: { url, tokenEnv: 'TEST_WORKER_TOKEN' }, pi: { url, tokenEnv: 'TEST_PI_TOKEN' } },
+    owners: { [OWNER]: { agent: AGENT, passwordEnv: 'TEST_PASSWORD' }, bob: { agent: 'pi', passwordEnv: 'TEST_OTHER_PASSWORD' } },
+    routes: [], inbox: [],
+  }));
+  const env = {
+    MANOLO_RELAY_CONFIG: config, PORT: '0', MANOLO_INTERNAL_PORT: '0', MANOLO_COOKIE_SECURE: '0',
+    MANOLO_ADMISSION_KID: 'test', MANOLO_ADMISSION_PRIVATE_KEY: JSON.stringify(creds.privateKey.export({ format: 'jwk' })),
+    TEST_WORKER_TOKEN: TOKEN, TEST_PI_TOKEN: 'b'.repeat(40), TEST_PASSWORD: PASSWORD, TEST_OTHER_PASSWORD: OTHER_PASSWORD,
+  };
+  const mixed = launch(t, 'relay', { ...env, MANOLO_DATA_DIR: join(root, 'mixed'), MANOLO_INFINITARY_AGENT: AGENT });
+  const relayUrl = await mixed.url('web');
+  // Both tabs share this cookie; only the private tab retains Alice's original session identity.
+  let cookie;
+  async function signIn(base, username, password) {
+    const login = await fetch(`${base}/login`, { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(6000),
+      headers: cookie ? { cookie } : {}, body: new URLSearchParams({ username, password }) });
+    assert.equal(login.status, 303);
+    cookie = login.headers.get('set-cookie').split(';')[0];
+    await login.text();
+  }
+  const get = (path, headers = {}, base = relayUrl) => request(base, path, { headers: { cookie, ...headers } });
+  const post = (id, headers = {}) => request(relayUrl, '/api/turns', { method: 'POST', headers: {
+    cookie, 'content-type': 'application/json', 'x-manolo-request': '1', ...headers,
+  }, body: JSON.stringify({ id, text: 'synthetic input' }) });
+  const logout = headers => fetch(`${relayUrl}/logout`, { method: 'POST', headers: {
+    cookie, 'x-manolo-request': '1', ...headers,
+  }, signal: AbortSignal.timeout(6000) });
+  const denied = { status: 401, body: { error: 'Sign in as an owner' } };
+
+  await signIn(relayUrl, OWNER, PASSWORD);
+  const aliceCookie = cookie;
+  const alice = (await get('/api/session')).body;
+  assert.deepEqual(alice, { user: OWNER, agent: AGENT, via: 'cookie', browser: false, workspace: 'infinitary' });
+  const exact = { [header]: JSON.stringify([alice.user, alice.agent]) };
+  assert.deepEqual(await get('/api/turns', { ...exact, cookie: '' }), denied, 'header is not a credential');
+  assert.deepEqual(await get('/api/turns', exact), { status: 200, body: { turns: [] } });
+  assert.deepEqual(await get('/api/turns/exact', exact), { status: 200, body: { status: 'pending' } });
+  assert.deepEqual(await post('exact', exact), { status: 200, body: { status: 'pending', activity: 'queued' } });
+  assert.deepEqual(deliveries.splice(0), [
+    ['GET', '/v1/conversations', OWNER, undefined], ['GET', '/v1/turns/exact', OWNER, undefined],
+    ['PUT', `/v1/turns/${key('web', OWNER, AGENT, 'exact')}`, OWNER, undefined],
+  ], 'only relay-established identity is forwarded');
+
+  await signIn(relayUrl, 'bob', OTHER_PASSWORD);
+  const bobCookie = cookie;
+  assert.notEqual(bobCookie, aliceCookie);
+  const bob = { user: 'bob', agent: 'pi', via: 'cookie', browser: false };
+  assert.deepEqual(await get('/api/session'), { status: 200, body: bob });
+  assert.deepEqual(await get('/api/turns', exact), denied, 'stale Alice tab cannot read the new owner’s history');
+  assert.deepEqual(await get('/api/turns/exact', exact), denied);
+  assert.deepEqual(await post('stale', exact), denied);
+  const staleLogout = await logout(exact);
+  assert.equal(staleLogout.status, 401);
+  assert.equal(staleLogout.headers.get('set-cookie'), null);
+  assert.deepEqual(await staleLogout.json(), denied.body);
+  assert.deepEqual(await get('/api/session'), { status: 200, body: bob }, 'stale logout cannot revoke Bob');
+  assert.deepEqual(await get('/api/turns', { [header]: JSON.stringify([bob.user, bob.agent]) }), denied,
+    'an exact identity does not opt a Pi workspace in');
+  assert.deepEqual(deliveries, [], 'refused reads and sends never reach either worker');
+  assert.deepEqual(await get('/api/turns'), { status: 200, body: { turns: [] } });
+  assert.deepEqual(await post('normal'), { status: 200, body: { status: 'pending', activity: 'queued' } });
+  assert.deepEqual(deliveries.splice(0), [
+    ['GET', '/v1/conversations', 'bob', undefined], ['PUT', `/v1/turns/${key('web', 'bob', 'pi', 'normal')}`, 'bob', undefined],
+  ]);
+
+  cookie = aliceCookie;
+  for (const mismatch of ['', JSON.stringify(['bob', alice.agent]), JSON.stringify([alice.user, 'pi']),
+    `["${alice.user}", "${alice.agent}"]`]) {
+    assert.deepEqual(await get('/api/turns', { [header]: mismatch }), denied, 'header must match byte for byte');
+  }
+  assert.deepEqual(deliveries, []);
+  const exactLogout = await logout(exact);
+  assert.equal(exactLogout.status, 200);
+  assert.deepEqual(await exactLogout.json(), { ok: true });
+  assert.deepEqual(await get('/api/session'), denied, 'exact logout revokes the authenticated cookie');
+  assert.deepEqual(await get('/api/session', { cookie: bobCookie }), { status: 200, body: bob });
+  await mixed.stop();
+
+  const optOut = launch(t, 'relay', { ...env, MANOLO_DATA_DIR: join(root, 'opt-out') });
+  const optOutUrl = await optOut.url('web');
+  cookie = undefined;
+  await signIn(optOutUrl, OWNER, PASSWORD);
+  assert.deepEqual(await get('/api/turns', exact, optOutUrl), denied, 'matching identity cannot enable Private chat on an opt-out relay');
+  assert.deepEqual(deliveries, []);
+  await optOut.stop();
+
+  const proxy = launch(t, 'relay', { ...env, MANOLO_DATA_DIR: join(root, 'proxy'), MANOLO_PROXY_AUTH_HEADER: header });
+  assert.deepEqual(await proxy.exited, [1, null]);
+  assert.match(proxy.log(), /MANOLO_PROXY_AUTH_HEADER cannot use the Private chat precondition/);
+});
+
 test('real relay serializes overlapping web and linked DM turns across worker restart', { timeout: 25_000 }, async t => {
   const home = await syntheticHome(t);
   const worker = launch(t, 'infinitary-worker', home.env);
@@ -264,10 +436,18 @@ test('real relay serializes overlapping web and linked DM turns across worker re
     MANOLO_RELAY_CONFIG: config, MANOLO_DATA_DIR: join(home.root, 'relay-state'), PORT: '0', MANOLO_INTERNAL_PORT: '0',
     MANOLO_ADMISSION_KID: 'test', MANOLO_ADMISSION_PRIVATE_KEY: JSON.stringify(creds.privateKey.export({ format: 'jwk' })),
     TEST_WORKER_TOKEN: TOKEN, TEST_PASSWORD: PASSWORD,
+    MANOLO_INFINITARY_AGENT: AGENT, MANOLO_COOKIE_SECURE: '0',
     MANOLO_TELEGRAM_TOKEN: `${BOT}:synthetic`, MANOLO_TELEGRAM_BASE_URL: telegram.url,
   });
   const relayUrl = await relay.url('web');
-  const auth = { authorization: basic(OWNER, PASSWORD) };
+  const login = await fetch(`${relayUrl}/login`, { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(6000),
+    body: new URLSearchParams({ username: OWNER, password: PASSWORD }) });
+  assert.equal(login.status, 303);
+  const auth = { cookie: login.headers.get('set-cookie').split(';')[0] };
+  await login.text();
+  assert.deepEqual(await request(relayUrl, '/api/session', { headers: auth }),
+    { status: 200, body: { user: OWNER, agent: AGENT, via: 'cookie', browser: false, workspace: 'infinitary' } });
+  assert.deepEqual(await home.calls(), ['inf:app:healthcheck'], 'session advertisement does not probe the worker');
   const post = (id, text, auth) => request(relayUrl, '/api/turns', { method: 'POST', headers: {
     'content-type': 'application/json', 'x-manolo-request': '1', ...auth,
   }, body: JSON.stringify({ id, text }) });
@@ -338,6 +518,12 @@ test('real relay serializes overlapping web and linked DM turns across worker re
   ]);
   const dmHistory = await request(workerUrl, '/v1/conversations', { headers: workerHeaders(DM) });
   assert.deepEqual(dmHistory.body.turns.map(({ id, reply }) => [id, reply]), [[dmId, 'reply: DM synthetic input']]);
+  assert.deepEqual(await request(relayUrl, '/logout', { method: 'POST', headers: { ...auth, 'x-manolo-request': '1' } }),
+    { status: 200, body: { ok: true } });
+  for (const path of ['/api/session', '/api/turns', '/api/turns/browser-id']) {
+    assert.deepEqual(await read(path), { status: 401, body: { error: 'Sign in as an owner' } });
+  }
+  assert.equal((await post('after-logout', 'synthetic input after logout', auth)).status, 401);
   await relay.stop();
   await recovery.stop();
   assert.doesNotMatch(worker.log() + recovery.log() + relay.log(), /synthetic input|\[manolo:|private-worker-state|disposable-profile/);

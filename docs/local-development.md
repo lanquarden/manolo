@@ -27,6 +27,25 @@ Telegram requests. It uses `MANOLO_DEMO=1` for short passwords and disables
 the `Secure` cookie attribute for plain HTTP on loopback. Use the
 [deployment guide](deployment.md) for a shared instance.
 
+## Package Next for standalone private chat
+
+The [loopback Infinitary launcher](infinitary-worker.md#launch-local-browser-chat)
+reads the image-style `workspace/bundled-next.json`. Use the export bundled
+in a matching official Manolo image, or package it from a fresh trusted
+checkout of the same Manolo revision. With Node 24, from that checkout:
+
+```sh
+npm ci
+npm --prefix web ci
+mkdir -p workspace
+NEXT_TELEMETRY_DISABLED=1 node tools/build-bundled-next.mjs build web workspace/bundled-next.json "$(git rev-parse HEAD)"
+```
+
+The build writes `web/out`; do not run it alongside another build in the
+same checkout. This packages a local UI for the standalone loopback origin.
+It does not activate a signed workspace and is not the offline demo. Never
+serve an unsigned preview or this standalone export on a shared origin.
+
 ## Run tests
 
 ```sh

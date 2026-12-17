@@ -19,6 +19,37 @@ bypasses the sign-in form. Enable it only when the gateway strips any
 client-supplied copy, sets the verified identity, and is the only way to reach
 the relay.
 
+## Infinitary private chat
+
+A dedicated relay can opt in with `MANOLO_INFINITARY_AGENT=private-home`.
+Only the configured browser owner of that agent receives `workspace: "infinitary"`
+from authenticated `GET /api/session`. This selects the UI, not permissions.
+Next checks the session before requesting workspace data: it opens **Private chat**
+instead of the Pi workspace for that owner. It does not start Pi reads or the
+freshness stream. Neither a URL parameter nor a missing turn endpoint can select
+or switch the mode. Other owners keep the Pi workspace described below.
+Private chat sends the expected owner and agent in `X-Manolo-Private-Chat`
+on turn requests and sign-out. This header cannot authenticate anyone. If a
+different account has signed in since the tab opened, the relay refuses the
+request before dispatch or sign-out and the tab clears its view.
+
+**Private chat** shows the agent identifier. Type in **Message** and select
+**Send**. Questions and replies are plain multiline text; HTML and Markdown
+links are not rendered. Use **Sign out** to end a cookie session; sign in
+again if the session expires. This view has no Pi Tasks, cards, approvals,
+attachments or Inbox. See [local setup](infinitary-worker.md#launch-local-browser-chat).
+
+The page reads your receipt history and checks pending turns by ID. One adapter
+turn can be unresolved per stock home, across clients. The browser never
+automatically sends a message again on reload, a redirect, a lost reply,
+HTTP 409 (the ID conflicts), or HTTP 429 (the home is busy). If the result is
+uncertain, check the original receipt and the native conversation before
+deciding whether to send anything new. A missing or expired receipt is not
+proof that stock did nothing. The tab saves only a receipt ID for recovery, not
+message text. If a lookup finds no receipt, **Clear draft** releases the composer
+without retrying or cancelling anything. If the home is busy, wait for the pending turn
+to finish before choosing to send again.
+
 ## Chat
 
 - **Queued** means the worker hasn't accepted the turn yet; **Running** means

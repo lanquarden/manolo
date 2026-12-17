@@ -1,6 +1,6 @@
 # Run an Infinitary private text worker
 
-Manolo ships this worker as an opt-in CLI, not a deployment default. It runs beside one fresh stock Infinitary home and uses its public captain AXI commands. The relay admits private text turns; the stock app runs them. This is not a replacement for the Pi workspace: use the relay's text turn API for submit, status, and history, and the native app for stock work. The worker has no Task, card, approval, attachment, runtime, work-session, or Inbox API. Text is not consent for any of those actions.
+Manolo ships this worker as an opt-in CLI, not a deployment default. It runs beside one fresh stock Infinitary home and uses its public captain AXI commands. The relay admits private text turns; the stock app runs them. Use [Private chat](workspace.md#infinitary-private-chat) in the browser or the relay's text turn API for receipts. Use the native app for stock work. The worker has no Task, card, approval, attachment, runtime, work-session, or Inbox API. Text is not consent for any of those actions.
 
 ## Start a fresh home on Linux
 
@@ -18,7 +18,25 @@ Manolo ships this worker as an opt-in CLI, not a deployment default. It runs bes
 
 Use one Manolo agent and one worker process per home. Keep the profile and the worker state private to the trusted operator account; AXI is a captain interface, not a privilege boundary against another local process acting as that account. Mutually trusted projects may share this home. Use separate homes for people or projects that must not share model context. The first mate sees a single stock conversation, including native input and any explicitly linked DM. Owner-scoped Manolo status and history receipts do not partition what the first mate can recall in a new reply.
 
-## Connect the relay
+## Launch local browser chat
+
+Use Node 24, a running stock home from the steps above with **Infinitary command** enabled, and a [trusted packaged Next export](local-development.md#package-next-for-standalone-private-chat). Run the launcher under the same unprivileged OS account as the stock home. Keep the existing persistent profile separate from `MANOLO_HOME_ROOT`, a private persistent directory for the standalone relay and worker state. Use absolute paths and owner-only directory permissions (`0700`); the parent of `MANOLO_HOME_ROOT` must already exist. Provision a separate owner-only file (`0600`) containing a randomly generated password of 32–256 non-space printable ASCII bytes, optionally followed by one newline. Keep the password out of the command, shell history, and logs.
+
+From the repository root, for example:
+
+```sh
+INFINITARY_DATA="$HOME/infinitary-private/profile" \
+INFINITARY_AXI=/usr/bin/infinitary-axi \
+MANOLO_HOME_ROOT="$HOME/infinitary-private/manolo" \
+MANOLO_INFINITARY_OWNER=alice \
+MANOLO_AGENT_ID=private-home \
+MANOLO_PASSWORD_FILE="$HOME/infinitary-private/browser-password" \
+PORT=8090 node tools/infinitary-home.mjs
+```
+
+Open `http://127.0.0.1:8090/` (use the port the launcher prints when setting `PORT=0`) and sign in as `alice` with the password from the file. Both listeners are loopback-only; do not expose this launcher through a public endpoint or proxy it onto a shared origin. The launcher opts the dedicated relay into Infinitary browser mode and provisions ephemeral admission signing keys; it keeps no persistent signing secret. It reads the packaged `workspace/bundled-next.json` only, not a loose export, demo UI, or signed override. It does not install or start stock Infinitary, reset its profile, configure chat channels, or activate schedules. Stop the standalone relay and worker with Ctrl+C; retain the profile and Manolo state for the next launch.
+
+## Connect the relay manually
 
 Use Node 24 and install the checkout's dependencies (`npm ci`). Run the worker under the same OS account as the stock home. From the checkout, using the paths from above:
 
@@ -43,7 +61,7 @@ In a separate relay process, set `MANOLO_RELAY_CONFIG` to a JSON file with this 
 }
 ```
 
-Set `PRIVATE_HOME_TOKEN` to the matching worker token and `ALICE_PASSWORD` to a different random value of 32–256 non-space printable ASCII characters. Set `MANOLO_ADMISSION_KID=local` and `MANOLO_ADMISSION_PRIVATE_KEY` to the matching Ed25519 private JWK; only the relay receives it. Provision these values through a private launcher or secret store, not in the JSON file, shell history, or logs. Give the relay its own `MANOLO_DATA_DIR`, separate from both directories above. Start it with `HOST=127.0.0.1 PORT=8080 MANOLO_INTERNAL_HOST=127.0.0.1 node src/relay.mjs`. Leave demo mode, work-session and runtime options off and keep the worker listener private.
+Set `PRIVATE_HOME_TOKEN` to the matching worker token and `ALICE_PASSWORD` to a different random value of 32–256 non-space printable ASCII characters. Set `MANOLO_ADMISSION_KID=local` and `MANOLO_ADMISSION_PRIVATE_KEY` to the matching Ed25519 private JWK; only the relay receives it. Provision these values through a private launcher or secret store, not in the JSON file, shell history, or logs. Give the relay its own `MANOLO_DATA_DIR`, separate from both directories above. Start it with `HOST=127.0.0.1 PORT=8080 MANOLO_INTERNAL_HOST=127.0.0.1 node src/relay.mjs`. For Private chat on this dedicated relay, also set `MANOLO_INFINITARY_AGENT=private-home` and provide the matching packaged Next export. This selects the browser UI; it does not grant worker access. Leave demo mode, work-session and runtime options off and keep the worker listener private.
 
 ### Optional: link one Telegram DM
 
@@ -58,13 +76,19 @@ Verify with harmless text from the linked DM and confirm an unconfigured sender 
 
 Authenticate to the **relay** as `alice` (the `/login` session or HTTP Basic on a trusted local connection). Send `POST /api/turns` with `Content-Type: application/json`, `X-Manolo-Request: 1`, and a body such as `{"id":"hello-1","text":"Reply with hello."}`. Use a client ID of 1–128 ASCII letters, digits, underscores, or hyphens; `inbox-answer-` followed by 64 lowercase hex digits is reserved. Send ordinary text of 1–4,000 UTF-16 code units with some non-whitespace. Avoid control characters, invalid Unicode, slash commands, and `[manolo:` markers. Send neither images nor extra fields.
 
-**Busy (HTTP 429) is not a failed turn.** The worker allows one unresolved adapter turn per home across the browser and linked DM. While it is pending, a different principal/client ID pair gets 429 without reserving that ID or dispatching it. The relay requeues a busy Telegram submission before admission. For Web, poll your original admitted `GET /api/turns/:id` to terminal before trying the unadmitted request again. A busy response exposes nothing about the pending turn and does not trigger a stock read on another principal's behalf.
+**Busy (HTTP 429) is not a failed turn.** The worker allows one unresolved adapter turn per home across the browser and linked DM. While it is pending, a different principal/client ID pair gets 429 without reserving that ID or dispatching it. The relay requeues a busy Telegram submission before admission. For Web, if the pending turn is yours, read its original `GET /api/turns/:id` until it settles. If not, wait for the other client; do not retry an unadmitted submission automatically. A busy response exposes nothing about the pending turn and does not trigger a stock read on another principal's behalf.
 
 **Keep the original ID and exact text.** The durable receipt binds the input including whitespace; only the dispatched text is trimmed. An identical repeat under the same ID returns pending or the cached outcome without another send. Changed input under that ID returns 409. An admitted send is never retried, even after an error or restart.
 
 **Poll as the submitting principal.** `GET /api/turns/hello-1` checks a pending receipt against the full marked question in the newest 30 stock rounds. An ACK is not a reply. Queued, withdrawn, problem, or ambiguous rounds are not successful evidence. Only an exact completed round with a safe reply can succeed: the worker uses the [native conversation's display text](https://github.com/infinitary-labs/infinitary-apps/blob/5f54890380fffedef297b62dfbb40e4afe1584d1/src/shared/lastTurn.ts#L21-L43), `reply.words` when present, otherwise `reply.text`, up to 16,000 UTF-16 code units. `GET /api/turns` lists up to 30 of your own receipts and can expire them, but does not check stock for replies. Verify a completed reply and that an unauthenticated request cannot read it.
 
 **Keep native asks separate in time.** Stock [attributes a reply to only the latest overlapping ask](https://github.com/infinitary-labs/infinitary-apps/blob/5f54890380fffedef297b62dfbb40e4afe1584d1/src/core/orchestrator/takeBack.ts#L292-L296); the worker's limit does not cover the native composer or other captain clients. Let a native ask finish before submitting through Manolo, and don't send a native ask while an adapter turn is unresolved. An unresolved receipt expires after five minutes and is reported as failed on the next check; that only settles the receipt. It cannot suppress a late stock reply, cancel stock work, or prove that nothing happened. Inspect the native conversation before deciding whether to send anything new.
+
+## Carry over preferences and review jobs separately
+
+After private chat is usable, decide which preferences to re-enter. In the native Infinitary composer, give the First mate a short, explicit request to remember just the selected tone or reply preferences as a standing direction scoped to **First mate only**. Verify the saved wording and scope in **Knowledge → Directions**. This scope does not put those directions into crewmate instructions. Do not copy personality or profile files, conversation history, or secrets into the new home or repository. See the [pinned Knowledge guide](https://github.com/infinitary-labs/infinitary-apps/blob/5f54890380fffedef297b62dfbb40e4afe1584d1/docs/knowledge.md#standing-directions).
+
+Review old jobs without moving or enabling them as part of chat setup. Stock recurring intervals have a 15-minute minimum, and additional daily or weekly times must be at least 15 minutes apart. A shorter cadence is not a direct match. When separately authorized to port a compatible job, review its prompt, time zone, next runs, missed-run behavior, and integration needs in native **Settings → Automation**. Use **Save draft** to keep it inactive; turning it on is a separate owner decision. This launcher does not move WhatsApp, Discord, voice, or jobs. See the [pinned Automation guide](https://github.com/infinitary-labs/infinitary-apps/blob/5f54890380fffedef297b62dfbb40e4afe1584d1/docs/automation.md#a-rule).
 
 ## Change the pin deliberately
 

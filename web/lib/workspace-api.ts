@@ -19,7 +19,14 @@
 //   - a request that simply did not arrive or did not finish: a transport rejection, a timeout, or the relay's 503 when
 //     its worker is unreachable. Neither is a sign-in problem, and both must keep saying what they are.
 
-export type WorkspaceSession = { user: string; agent: string; via?: string; browser?: boolean; sharedBoards?: string[] };
+export type WorkspaceSession = {
+  user: string;
+  agent: string;
+  via?: string;
+  browser?: boolean;
+  sharedBoards?: string[];
+  workspace?: "infinitary";
+};
 
 // The one sentence every panel and the shell use for an ended sign-in, so one cause reads as one thing.
 export const SIGN_IN_EXPIRED = "Your Manolo sign-in expired. Sign in again to keep working.";
@@ -123,6 +130,8 @@ export function renewSignIn() {
 export const WORKSPACE_EVENTS_PATH = "/api/workspace/events";
 
 export type WorkspaceRequestOptions = {
+  // A precondition, not authentication: reject a stale private tab after another tab switches accounts.
+  privateChat?: WorkspaceSession;
   method?: string;
   body?: unknown;
   signal?: AbortSignal;
@@ -139,6 +148,9 @@ export async function workspaceFetch(path: string, options: WorkspaceRequestOpti
   if (signedOut) throw new SignInExpiredError();
   const method = options.method ?? "GET";
   const headers: Record<string, string> = { Accept: "application/json" };
+  if (options.privateChat) {
+    headers["X-Manolo-Private-Chat"] = JSON.stringify([options.privateChat.user, options.privateChat.agent]);
+  }
   if (method !== "GET" && method !== "HEAD") headers["X-Manolo-Request"] = "1";
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
   const timeout = AbortSignal.timeout(options.timeoutMs ?? WORKSPACE_TIMEOUT_MS);

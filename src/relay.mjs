@@ -140,6 +140,16 @@ for (const name of workSessionAgents) {
   // never inherits the parent's paired-device authority, which is the property this used to enforce by exclusion.
 }
 const workSessionsEnabled = agentName => workSessionAgents.has(agentName);
+// This selects a browser view, not a worker capability or an admission policy.
+const infinitaryAgent = process.env.MANOLO_INFINITARY_AGENT;
+if (infinitaryAgent !== undefined) {
+  if (!config.agents.has(infinitaryAgent) || ![...config.owners.values()].some(owner => owner.agent === infinitaryAgent)) {
+    throw new Error('MANOLO_INFINITARY_AGENT must name an exact configured agent with a browser owner');
+  }
+  if (infinitaryAgent === runtimeAgent || workSessionsEnabled(infinitaryAgent) || browserUrls.has(infinitaryAgent)) {
+    throw new Error('MANOLO_INFINITARY_AGENT cannot select an agent configured for runtime, work sessions, or browser desktop');
+  }
+}
 // The finish protocol is the only success path a Task has. The relay-wide `MANOLO_TASK_FINISH=legacy` rollout override died
 // with the wire: it existed to let a pre-finish worker settle a bare final, and no such worker can be dispatched now that the
 // admission happens inside the pod that holds the tool.
@@ -280,9 +290,11 @@ const workspaceEvents = createRelayEvents({
   rotateMs: Number(process.env.MANOLO_EVENTS_ROTATE_MS ?? STREAM_ROTATE_MS),
 });
 const COOKIE = 'manolo_session';
+const PRIVATE_CHAT_HEADER = 'x-manolo-private-chat';
 const cookieSecure = process.env.MANOLO_COOKIE_SECURE !== '0';
 const proxyHeader = process.env.MANOLO_PROXY_AUTH_HEADER;
 if (proxyHeader !== undefined && !/^[a-z0-9-]{1,64}$/.test(proxyHeader)) throw new Error('MANOLO_PROXY_AUTH_HEADER must be a lowercase header name');
+if (proxyHeader === PRIVATE_CHAT_HEADER) throw new Error('MANOLO_PROXY_AUTH_HEADER cannot use the Private chat precondition');
 if (proxyHeader) {
   console.warn('WARNING: MANOLO_PROXY_AUTH_HEADER trusts an upstream identity header; enable it only behind an authenticating gateway');
 }
@@ -394,6 +406,16 @@ function ownerAuth(req) {
   const name = decoded.slice(0, sep);
   const entry = config.owners.get(name);
   if (equal(decoded.slice(sep + 1), entry?.password ?? '\0') && entry) return { name, ...entry, via: 'basic' };
+}
+
+// A Private chat tab remembers the identity it rendered, while another tab can replace the shared cookie.
+// This optional precondition only narrows an already authenticated request; it never supplies an identity.
+function requirePrivateChatIdentity(req, owner) {
+  const values = req.headersDistinct[PRIVATE_CHAT_HEADER];
+  if (values !== undefined && (values.length !== 1 || owner.agent !== infinitaryAgent ||
+      values[0] !== JSON.stringify([owner.name, owner.agent]))) {
+    throw fail(401, { error: 'Sign in as an owner' });
+  }
 }
 
 function agentAuth(req) {
@@ -1798,8 +1820,9 @@ async function web(req, res, path, search = '') {
     return respond(res, 405, { error: 'Method not allowed' }, { allow: 'GET, POST' });
   }
   if (path === '/logout' && req.method === 'POST') {
-    if (req.headers['x-manolo-request'] !== '1') throw fail(403);
     const owner = ownerAuth(req);
+    if (owner) requirePrivateChatIdentity(req, owner);
+    if (req.headers['x-manolo-request'] !== '1') throw fail(403);
     if (!owner) return respond(res, 401, { error: 'Sign in as an owner' });
     if (owner.token !== undefined) sessions.revoke(owner.token);
     return respond(res, 200, { ok: true }, { 'set-cookie': clearedCookie() });
@@ -1820,6 +1843,7 @@ async function web(req, res, path, search = '') {
     }
     return respond(res, 401, { error: 'Sign in as an owner' }, { 'www-authenticate': 'Basic realm="Manolo", charset="UTF-8"' });
   }
+  requirePrivateChatIdentity(req, owner);
   // The workspace freshness stream. It is claimed after the owner check and before every JSON route, because it is the one
   // response on this surface that is not a JSON document and is not bounded by the JSON client. A relay whose agent hosts
   // no work sessions has no such state (404, exactly like the counts), and a skewed worker degrades the browser instead of
@@ -1852,7 +1876,8 @@ async function web(req, res, path, search = '') {
   if (req.method === 'GET' && path === '/api/session') {
     const boards = config.sharedBoards.get(owner.name);
     return respond(res, 200, { user: owner.name, agent: owner.agent, via: owner.via, browser: browserUrls.has(owner.agent),
-      ...(boards && { sharedBoards: [...boards.keys()] }) });
+      ...(boards && { sharedBoards: [...boards.keys()] }),
+      ...(owner.agent === infinitaryAgent && { workspace: 'infinitary' }) });
   }
   // The Conversations browser: a read-only view of the retained conversations of the signed-in owner's own agent. The
   // agent, the owner and every principal come from the authenticated session and from the relay's own routing rows; the

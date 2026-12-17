@@ -105,7 +105,7 @@ jobs:
         if: matrix.suite == 'workspace'
         run: |
           node tools/build-bundled-next.mjs pack web/out "$RUNNER_TEMP/bundled-next.json" "$GITHUB_SHA"
-          MANOLO_TEST_BUNDLED_NEXT="$RUNNER_TEMP/bundled-next.json" node --test --test-timeout=120000 test/signed-next-relay.test.mjs
+          MANOLO_TEST_BUNDLED_NEXT="$RUNNER_TEMP/bundled-next.json" node --test --test-timeout=120000 test/signed-next-relay.test.mjs test/infinitary-chat-browser.test.mjs
       # Activation, not just packing: the artifacts the tests build and sign below are served by a relay that is not
       # restarted, and rollback is exercised on the same processes. No signing key exists on a pull request.
       - name: Test the signed Next.js workspace through the relay
