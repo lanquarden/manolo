@@ -59,7 +59,7 @@ function privateDatabase(state, profile) {
       throw new Error('Infinitary turn database is not private');
     }
   }
-  return new DatabaseSync(file);
+  return new DatabaseSync(file, { timeout: 1000 });
 }
 
 export function openInfinitaryTurns({ state, identity, axi, now = Date.now }) {
@@ -86,13 +86,14 @@ export function openInfinitaryTurns({ state, identity, axi, now = Date.now }) {
     } else if (stored.value !== serialized) {
       throw new Error('Infinitary state binding does not match');
     }
-    db.exec('COMMIT');
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS turns_one_pending ON turns(status) WHERE status = 'pending'; COMMIT;");
 
     const get = db.prepare('SELECT * FROM turns WHERE owner = ? AND client_id = ?');
-    const insert = db.prepare(`INSERT INTO turns(owner, client_id, session_id, text, marker, created_at)
-      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(owner, client_id) DO NOTHING`);
+    const occupied = db.prepare("SELECT 1 FROM turns WHERE status = 'pending'");
+    const insert = db.prepare(`INSERT INTO turns(owner, client_id, session_id, text, marker, created_at) VALUES (?, ?, ?, ?, ?, ?)`);
     const finish = db.prepare("UPDATE turns SET status = ?, reply = ? WHERE seq = ? AND status = 'pending'");
     const expire = db.prepare("UPDATE turns SET status = 'failed' WHERE owner = ? AND status = 'pending' AND created_at <= ?");
+    const expireHome = db.prepare("UPDATE turns SET status = 'failed' WHERE status = 'pending' AND created_at <= ?");
     const recent = db.prepare('SELECT * FROM turns WHERE owner = ? ORDER BY seq DESC LIMIT 30');
     const inFlight = new Map();
     const queuedHere = new Set();
@@ -129,24 +130,46 @@ export function openInfinitaryTurns({ state, identity, axi, now = Date.now }) {
         if (!name(clientId) || !name(sessionId) || !plainText(text, 4000) || /^[\p{Cf}]*\//u.test(text.trimStart())) {
           throw invalid(400, 'Invalid Infinitary text turn');
         }
-        const existing = row => row.session_id !== sessionId || row.text !== text ? { status: 'conflict' } : cached(row);
-        const current = get.get(owner, clientId);
-        if (current) return existing(current);
-        const marker = randomUUID();
-        const createdAt = now();
-        if (!Number.isSafeInteger(createdAt) || createdAt < 0 || createdAt > 8.64e15) throw new Error('Invalid turn clock');
-        const { changes, lastInsertRowid } = insert.run(owner, clientId, sessionId, text, marker, createdAt);
-        if (changes === 0) return existing(get.get(owner, clientId));
-        queuedHere.add(lastInsertRowid);
-        setImmediate(async () => {
-          queuedHere.delete(lastInsertRowid);
-          try {
-            if (!closed && now() - createdAt < DEADLINE && get.get(owner, clientId).status === 'pending') {
-              await axi.send(marked({ text, marker }));
+        // Stock attributes a reply to the latest outstanding ask. Hold one home-wide slot, not one per principal.
+        // Time out an old fence and reserve the new one under the same write lock; never read its stock evidence here.
+        db.exec('BEGIN IMMEDIATE');
+        let reservation;
+        let result;
+        try {
+          const current = get.get(owner, clientId);
+          if (current) {
+            result = current.session_id !== sessionId || current.text !== text ? { status: 'conflict' } : cached(current);
+          } else {
+            const createdAt = now();
+            if (!Number.isSafeInteger(createdAt) || createdAt < 0 || createdAt > 8.64e15) throw new Error('Invalid turn clock');
+            expireHome.run(createdAt - DEADLINE);
+            if (occupied.get()) {
+              result = { status: 'busy' };
+            } else {
+              const marker = randomUUID();
+              const { lastInsertRowid } = insert.run(owner, clientId, sessionId, text, marker, createdAt);
+              reservation = { marker, seq: lastInsertRowid, createdAt };
+              result = { status: 'pending' };
             }
-          } catch { /* Lost or invalid ACK: only a later evidence read can settle the turn. */ }
-        });
-        return { status: 'pending' };
+          }
+          db.exec('COMMIT');
+        } catch (error) {
+          db.exec('ROLLBACK');
+          throw error;
+        }
+        if (reservation) {
+          const { marker, seq, createdAt } = reservation;
+          queuedHere.add(seq);
+          setImmediate(async () => {
+            try {
+              if (!closed && now() - createdAt < DEADLINE && get.get(owner, clientId).status === 'pending') {
+                await axi.send(marked({ text, marker }));
+              }
+            } catch { /* Lost or invalid ACK: only a later evidence read can settle the turn. */ }
+            finally { queuedHere.delete(seq); }
+          });
+        }
+        return result;
       },
       async status(owner, clientId) {
         if (closed || !allowed.has(owner) || !name(clientId)) return undefined;

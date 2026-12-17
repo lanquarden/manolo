@@ -8,9 +8,11 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { openInfinitaryTurns } from '../src/infinitary-turns.mjs';
 
 const pending = { status: 'pending' };
+const busy = { status: 'busy' };
 const failed = { status: 'failed' };
 const done = text => ({ status: 'done', text });
 const owner = 'alice';
@@ -73,6 +75,62 @@ test('durable exact input fence admits one concurrent sender; ACK is not evidenc
   assert.deepEqual(read, [sent[0], sent[0]]);
 });
 
+test('one home-wide pending turn across handles; busy admissions leave no row, send or evidence read', async t => {
+  const { open } = fixture(t);
+  const sent = [];
+  const reads = [];
+  const axi = { send: message => sent.push(message), read(message) { reads.push(message); return done('reply'); } };
+  const browser = open(axi);
+  const telegram = open(axi);
+  const dmInput = { ...input, owner: dm, sessionId: 'private-dm', text: 'DM text' }; // The same client ID is a different key.
+  const next = { ...input, clientId: 'next' };
+  assert.deepEqual(await Promise.all([browser.submit(input), telegram.submit(dmInput), browser.submit(next)]), [pending, busy, busy]);
+  await setImmediate();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(await telegram.history(dm), []);
+  assert.equal(await telegram.status(dm, input.clientId), undefined);
+  assert.equal(await browser.status(owner, next.clientId), undefined);
+  assert.deepEqual(await telegram.submit(input), pending);
+  assert.deepEqual(await telegram.submit({ ...input, text: input.text.trim() }), { status: 'conflict' });
+  assert.deepEqual(reads, []);
+  assert.deepEqual(await browser.status(owner, input.clientId), done('reply'));
+  assert.deepEqual(await telegram.submit({ ...dmInput, text: 'changed before first admission' }), pending);
+  await setImmediate();
+  assert.equal(sent.length, 2);
+  assert.match(sent[1], /^changed before first admission\n/);
+  assert.equal(reads.length, 1);
+});
+
+test('independent SQLite writers racing across threads persist only one reservation', { timeout: 5000 }, async t => {
+  const { open, state, identity } = fixture(t);
+  const observer = open();
+  const entry = new URL('../src/infinitary-turns.mjs', import.meta.url).href;
+  const gate = new Int32Array(new SharedArrayBuffer(4));
+  const contenders = [input, { ...input, owner: dm, sessionId: 'private-dm' }];
+  const workers = contenders.map(candidate => new Worker(`
+    const { parentPort, workerData: { gate, state, identity, candidate } } = require('node:worker_threads');
+    (async () => {
+      const { openInfinitaryTurns } = await import(${JSON.stringify(entry)});
+      const turns = openInfinitaryTurns({ state, identity, axi: { send() {}, read() {} } });
+      parentPort.postMessage('ready');
+      Atomics.wait(gate, 0, 0);
+      const result = await turns.submit(candidate);
+      turns.close();
+      parentPort.postMessage(result.status);
+    })();
+  `, { eval: true, workerData: { gate, state, identity, candidate } }));
+  t.after(() => Promise.all(workers.map(worker => worker.terminate())));
+  assert.deepEqual(await Promise.all(workers.map(worker => once(worker, 'message'))), [['ready'], ['ready']]);
+  const results = Promise.all(workers.map(async worker => (await once(worker, 'message'))[0]));
+  Atomics.store(gate, 0, 1);
+  Atomics.notify(gate, 0);
+  const actual = await results;
+  assert.deepEqual([...actual].sort(), ['busy', 'pending']);
+  for (const [i, status] of actual.entries()) {
+    assert.equal((await observer.history(contenders[i].owner)).length, status === 'pending' ? 1 : 0);
+  }
+});
+
 test('SIGKILL during send loses ACK, not the fence; only exact polling can settle after restart', { timeout: 5000 }, async t => {
   const { open, state, identity } = fixture(t);
   const entry = new URL('../src/infinitary-turns.mjs', import.meta.url).href;
@@ -103,6 +161,7 @@ test('SIGKILL during send loses ACK, not the fence; only exact polling can settl
     return done('stock completed the exact marked turn');
   } });
   assert.deepEqual(await turns.submit(input), pending);
+  assert.deepEqual(await turns.submit({ ...input, owner: dm, sessionId: 'private-dm' }), busy);
   assert.deepEqual(polls, []);
   assert.deepEqual(await turns.status(owner, input.clientId), pending);
   assert.deepEqual(await turns.status(owner, input.clientId), done('stock completed the exact marked turn'));
@@ -114,17 +173,21 @@ test('SIGKILL during send loses ACK, not the fence; only exact polling can settl
 test('lost ACK and closing before dispatch never authorize another send', async t => {
   const { open } = fixture(t);
   const sent = [];
-  const turns = open({ send(message) { sent.push(message); throw new Error('lost ACK'); } });
+  let evidence = pending;
+  const turns = open({ send(message) { sent.push(message); throw new Error('lost ACK'); }, read: () => evidence });
   assert.deepEqual(await turns.submit(input), pending);
   await setImmediate();
   assert.deepEqual(await turns.status(owner, input.clientId), pending);
   assert.deepEqual(await turns.submit(input), pending);
   const stopped = { ...input, clientId: 'stopped' };
+  assert.deepEqual(await turns.submit(stopped), busy);
+  evidence = failed;
+  assert.deepEqual(await turns.status(owner, input.clientId), failed);
   assert.deepEqual(await turns.submit(stopped), pending);
   turns.close();
   await setImmediate();
   const reopened = open({ send(message) { sent.push(message); } });
-  assert.deepEqual(await reopened.submit(input), pending);
+  assert.deepEqual(await reopened.submit(input), failed);
   assert.deepEqual(await reopened.submit(stopped), pending);
   await setImmediate();
   assert.equal(sent.length, 1);
@@ -203,7 +266,10 @@ test('single-flight status settles only from validated evidence before the persi
   const last = reopened.status(owner, input.clientId);
   await setImmediate();
   assert.equal(reads, 2);
+  const dmInput = { ...input, owner: dm, sessionId: 'private-dm' };
+  assert.deepEqual(await reopened.submit(dmInput), busy);
   time++;
+  assert.deepEqual(await reopened.submit(dmInput), pending); // Releases elapsed browser fence without reading it.
   assert.deepEqual(await reopened.status(owner, input.clientId), failed);
   complete(done('too late'));
   assert.deepEqual(await last, failed);
