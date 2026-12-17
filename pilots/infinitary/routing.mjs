@@ -13,7 +13,7 @@ const loopback = '127.0.0.1';
 const origin = port => `http://${loopback}:${port}`;
 const personal = new Map([['alice', { userId: '101', agent: 'dm-a' }], ['bob', { userId: '202', agent: 'dm-b' }]]);
 const homes = ['dm-a', 'dm-b', 'family'];
-const replies = new Set(homes.map(agent => `PILOT207 reply ${agent}`));
+const taggedReply = /^PILOT207 reply (?:dm-a|dm-b|family) [a-z0-9][a-z0-9-]{0,31}$/;
 const relayPath = fileURLToPath(new URL('../../src/relay.mjs', import.meta.url));
 const secret = () => randomBytes(24).toString('hex');
 
@@ -68,7 +68,7 @@ async function startBot(token, lifecycle) {
           }
           const chatId = String(body.chat_id);
           deliveries.push({ chatId: /^-?[1-9][0-9]{0,15}$/.test(chatId) ? chatId : '[redacted]',
-            text: replies.has(body.text) ? body.text : '[redacted]' });
+            text: taggedReply.test(body.text) ? body.text : '[redacted]' });
           result = { message_id: deliveries.length };
           break;
         }
@@ -153,8 +153,9 @@ export async function startRoutingFixture(root, { bridges, revoked = false, pair
   }
   const selected = homes.map(agent => bridges[agent]);
   if (new Set(selected).size !== homes.length ||
-      selected.some(bridge => typeof bridge?.send !== 'function' || typeof bridge?.status !== 'function')) {
-    throw new Error('Supply a separate send/status bridge for each pilot home');
+      selected.some(bridge => typeof bridge?.send !== 'function' || typeof bridge?.status !== 'function' ||
+        typeof bridge?.matchesMessage !== 'function')) {
+    throw new Error('Supply a separate send/status bridge with journal matching for each pilot home');
   }
   if (typeof revoked !== 'boolean' || (pair !== undefined && typeof pair !== 'function')) throw new Error('Invalid pilot operator config');
   root = resolve(root);
