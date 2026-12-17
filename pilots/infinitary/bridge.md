@@ -136,9 +136,11 @@ and origin in the private journal, then uses `cardStatus` to verify the exact
 interaction without replay or an active-offer read. Reopening does not enable
 answer dispatch. The journal and in-process fixture are trusted local state,
 not a transferable or signed proof. There is no recovery queue or atomic
-transaction across Manolo and AXI. This proves the Manolo HTTP path and adapter
-correlation against an injected AXI fixture, not stock Infinitary behavior or
-safety against concurrent stock redraws.
+transaction across Manolo and AXI. These tests use mock AXI, including the
+controls for unrelated attempts and a different authenticated question winning
+the shared fence. The separate [stock owner-answer trial](README.md#stock-owner-answer-trial)
+injected a checked transport to actual stock AXI for one synthetic format choice.
+It did not test concurrent stock redraws, wire loss or production authority.
 
 ## What the boundary proves and does not prove
 
