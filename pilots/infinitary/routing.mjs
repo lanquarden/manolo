@@ -1,18 +1,21 @@
 // Disposable #207 launcher: real relay, synthetic loopback Telegram, three separate trusted bridges.
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { get, createServer } from 'node:http';
+import { request, createServer } from 'node:http';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { RELAY_ENV, publicKeysJwk } from '../../fixtures/admission.mjs';
-import { startRoutingHome } from './routing-home.mjs';
+import { ID, key } from '../../src/relay-config.mjs';
+import { isScheduleResult, startRoutingHome } from './routing-home.mjs';
 
 const loopback = '127.0.0.1';
 const origin = port => `http://${loopback}:${port}`;
 const personal = new Map([['alice', { userId: '101', agent: 'dm-a' }], ['bob', { userId: '202', agent: 'dm-b' }]]);
 const homes = ['dm-a', 'dm-b', 'family'];
+const familyReader = 'family-reader';
+const readers = new Map([['dm-a', 'alice'], ['dm-b', 'bob'], ['family', familyReader]]);
 const taggedReply = /^PILOT207 reply (?:dm-a|dm-b|family) [a-z0-9][a-z0-9-]{0,31}$/;
 const relayPath = fileURLToPath(new URL('../../src/relay.mjs', import.meta.url));
 const secret = () => randomBytes(24).toString('hex');
@@ -28,7 +31,7 @@ async function json(stream) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-async function startBot(token, lifecycle) {
+async function startBot(token, lifecycle, connected) {
   const paths = Object.fromEntries(['getUpdates', 'sendMessage', 'sendChatAction'].map(method => [`/bot${token}/${method}`, method]));
   const queue = new Map();
   const waiting = new Set();
@@ -67,7 +70,8 @@ async function startBot(token, lifecycle) {
             return res.writeHead(400).end();
           }
           const chatId = String(body.chat_id);
-          const safeText = taggedReply.test(body.text) || body.text === 'This turn could not be completed.';
+          const safeText = taggedReply.test(body.text) || body.text === 'This turn could not be completed.' ||
+            (connected && chatId === '-1001' && isScheduleResult(body.text));
           deliveries.push({ chatId: /^-?[1-9][0-9]{0,15}$/.test(chatId) ? chatId : '[redacted]',
             text: safeText ? body.text : '[redacted]' });
           result = { message_id: deliveries.length };
@@ -106,12 +110,15 @@ function launchRelay(env, lifecycle) {
   child.once('error', () => lifecycle.abort());
   child.once('exit', () => lifecycle.abort());
   const lines = createInterface({ input: child.stdout });
-  const url = new Promise((resolve, reject) => {
+  const urls = new Promise((resolve, reject) => {
     const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(10_000)]);
     const stopped = () => done(reject, new Error('Pilot relay did not start'));
+    const bound = {};
     const read = line => {
-      const port = /^web listening on 127\.0\.0\.1:(\d+)$/.exec(line)?.[1];
-      if (port) done(resolve, origin(port));
+      const match = /^(web|internal) listening on 127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(line);
+      if (!match || Number(match[2]) > 65_535) return;
+      bound[match[1]] = origin(match[2]);
+      if (bound.web && bound.internal && bound.web !== bound.internal) done(resolve, bound);
     };
     function done(settle, value) {
       lines.off('line', read);
@@ -123,7 +130,7 @@ function launchRelay(env, lifecycle) {
     if (signal.aborted) stopped();
   });
   return {
-    url,
+    urls,
     async close() {
       child.kill('SIGTERM');
       const kill = setTimeout(() => child.kill('SIGKILL'), 3000).unref();
@@ -133,21 +140,26 @@ function launchRelay(env, lifecycle) {
   };
 }
 
-// Fresh request, no ambient proxy/cookie settings and no redirect handling. Only the local relay is contacted.
-function browserSession(url, authorization, lifecycle) {
+// Fresh request, no ambient proxy/cookie settings or redirect handling. Only a captured local listener is contacted.
+function relayRequest(url, path, authorization, lifecycle, note) {
   return new Promise((resolve, reject) => {
-    const request = get(`${url}/api/session`, {
-      agent: false, headers: { authorization }, signal: AbortSignal.any([lifecycle, AbortSignal.timeout(5000)]),
+    const body = note && JSON.stringify({ to: note.to, text: note.text });
+    const req = request(`${url}${path}`, {
+      agent: false, method: note ? 'POST' : 'GET', signal: AbortSignal.any([lifecycle, AbortSignal.timeout(5000)]),
+      headers: { authorization, ...(note && { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
+        'idempotency-key': note.idem }) },
     }, response => {
-      if (response.statusCode === 200) json(response).then(resolve, reject);
-      else { response.destroy(); resolve(undefined); }
+      const status = response.statusCode;
+      if (status === 200) json(response).then(data => resolve({ status, data }), reject);
+      else { response.destroy(); resolve({ status }); }
     });
-    request.once('error', reject);
+    req.once('error', reject);
+    req.end(body);
   });
 }
 
 // root is a private disposable directory. Relay cursor and jobs survive a close/reopen; credentials do not.
-export async function startRoutingFixture(root, { bridges, revoked = false, pair } = {}) {
+export async function startRoutingFixture(root, { bridges, revoked = false, connected = false, pair } = {}) {
   if (!bridges || ![Object.prototype, null].includes(Object.getPrototypeOf(bridges)) ||
       Reflect.ownKeys(bridges).length !== homes.length || !homes.every(agent => Object.hasOwn(bridges, agent))) {
     throw new Error('Supply exactly three pilot home bridges');
@@ -158,20 +170,22 @@ export async function startRoutingFixture(root, { bridges, revoked = false, pair
         typeof bridge?.matchesMessage !== 'function')) {
     throw new Error('Supply a separate send/status bridge with journal matching for each pilot home');
   }
-  if (typeof revoked !== 'boolean' || (pair !== undefined && typeof pair !== 'function')) throw new Error('Invalid pilot operator config');
+  if (typeof revoked !== 'boolean' || typeof connected !== 'boolean' || (pair !== undefined && typeof pair !== 'function')) {
+    throw new Error('Invalid pilot operator config');
+  }
   root = resolve(root);
   await mkdir(root, { recursive: true, mode: 0o700 });
   const run = await mkdtemp(join(root, 'routing-'));
   const lifecycle = new AbortController();
   const workers = [];
   const credentials = new Map();
-  let bot, relay, closing;
+  let bot, relay, endpoints, scheduling, closing;
   const close = () => {
     lifecycle.abort();
     credentials.clear();
     return closing ??= (async () => {
-      let failed = false;
-      try { await relay?.close(); } catch { failed = true; }
+      const stopped = await Promise.allSettled([relay, scheduling].map(async service => service?.close()));
+      let failed = stopped.some(result => result.status === 'rejected');
       const results = await Promise.allSettled([...workers, ...(bot ? [bot] : [])].map(async service => service.close()));
       try { await rm(run, { recursive: true, force: true }); } catch { failed = true; }
       if (failed || results.some(result => result.status === 'rejected')) throw new Error('Pilot routing teardown failed');
@@ -179,18 +193,72 @@ export async function startRoutingFixture(root, { bridges, revoked = false, pair
   };
   try {
     const token = `707207:${secret()}`;
-    bot = await startBot(token, lifecycle.signal);
+    bot = await startBot(token, lifecycle.signal, connected);
     // No inherited service settings, provider keys, profiles, proxy options or NODE_OPTIONS.
     const env = { ...RELAY_ENV, HOME: run, HOST: loopback, PORT: '0', MANOLO_INTERNAL_HOST: loopback,
       MANOLO_INTERNAL_PORT: '0', MANOLO_DATA_DIR: join(root, 'routing-relay'), MANOLO_TELEGRAM_TOKEN: token,
       MANOLO_TELEGRAM_BASE_URL: bot.url, MANOLO_TELEGRAM_MODE: 'direct', MANOLO_RELAY_CONFIG: join(run, 'relay.json') };
     for (const key of ['TMPDIR', 'NODE_COMPILE_CACHE']) if (process.env[key]) env[key] = process.env[key];
+    const signal = lifecycle.signal;
+    const homeTokens = new Map(homes.map(agent => [agent, secret()]));
+    const basic = owner => `Basic ${Buffer.from(`${owner}:${credentials.get(owner) ?? ''}`).toString('base64')}`;
+    async function verifiedSession(owner, agent) {
+      if (signal.aborted || !endpoints) return;
+      try {
+        const { data } = await relayRequest(endpoints.web, '/api/session', basic(owner), signal);
+        if (!signal.aborted && agent && data?.user === owner && data.agent === agent && data.via === 'basic') {
+          return { user: data.user, agent: data.agent };
+        }
+      } catch { /* No verified grant. */ }
+    }
+    async function authenticate(browserOwner) {
+      // The family reader is not a selectable browser role, even by exact name.
+      const owner = personal.has(browserOwner) ? browserOwner : 'unlinked';
+      const session = await verifiedSession(owner, personal.get(owner)?.agent);
+      return revoked && owner === 'alice' ? undefined : session;
+    }
+    async function notes(agent) {
+      const owner = readers.get(agent);
+      if (owner && await verifiedSession(owner, agent)) {
+        try {
+          const { data } = await relayRequest(endpoints.web, '/api/inbox', basic(owner), signal);
+          if (!signal.aborted && Array.isArray(data?.messages) && data.messages.every(note => note &&
+              typeof note.id === 'string' && typeof note.from === 'string' &&
+              typeof note.text === 'string' && typeof note.createdAt === 'string')) {
+            return data.messages.map(({ id, from, text, createdAt }) => ({ id, from, text, createdAt }));
+          }
+        } catch { /* Report only the generic refusal below. */ }
+      }
+      throw new Error('Pilot Inbox read failed');
+    }
+    async function postNote(from, to, text, idem) {
+      const credential = homeTokens.get(from);
+      if (!endpoints || !credential || !homeTokens.has(to) || typeof idem !== 'string' || !ID.test(idem) || signal.aborted) {
+        throw new Error('Pilot Inbox post failed');
+      }
+      try {
+        return await relayRequest(endpoints.internal, '/v1/inbox', `Bearer ${credential}`, signal, { to, text, idem });
+      } catch { throw new Error('Pilot Inbox post failed'); }
+    }
+    async function post(from, to, text, idem) {
+      const { data, status } = await postNote(from, to, text, idem);
+      if (signal.aborted || status !== 200 || data?.id !== key('inbox', from, idem)) throw new Error('Pilot Inbox post failed');
+      return { id: data.id };
+    }
+    async function probeDeniedEdge() {
+      const { status } = await postNote('dm-a', 'dm-b', 'PILOT207 denied edge probe', 'pilot207-denied-edge-probe');
+      return status;
+    }
+    if (connected) {
+      const { createScheduling } = await import('./scheduling.mjs');
+      scheduling = createScheduling({ root, bridges, revoked, post, notes, authenticate, signal });
+    }
     const agents = {};
     for (const [i, agent] of homes.entries()) {
       const tokenEnv = `PILOT_HOME_TOKEN_${i}`;
-      env[tokenEnv] = secret();
+      env[tokenEnv] = homeTokens.get(agent);
       const worker = await startRoutingHome({ agent, token: env[tokenEnv], publicKeys: publicKeysJwk,
-        bridge: selected[i], revoked });
+        bridge: selected[i], revoked, scheduling: agent === 'family' ? scheduling : undefined });
       workers.push(worker);
       if (!/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(worker.url)) throw new Error('Pilot home is not loopback HTTP');
       agents[agent] = { url: worker.url, tokenEnv };
@@ -209,24 +277,35 @@ export async function startRoutingFixture(root, { bridges, revoked = false, pair
     }
     const rooms = [{ transport: 'telegram', chatId: '-1001', agent: 'family', wake: 'all',
       instructions: '', members: revoked ? ['202'] : ['101', '202'] }];
-    await writeFile(env.MANOLO_RELAY_CONFIG, JSON.stringify({ agents, owners, routes, rooms, inbox: [] }),
+    const inbox = [];
+    if (connected) {
+      const passwordEnv = 'PILOT_FAMILY_READER_PASSWORD';
+      env[passwordEnv] = secret();
+      credentials.set(familyReader, env[passwordEnv]);
+      owners[familyReader] = { agent: 'family', passwordEnv };
+      if (!revoked) for (const agent of ['dm-a', 'dm-b']) {
+        inbox.push({ from: 'family', to: agent }, { from: agent, to: 'family' });
+      }
+    }
+    await writeFile(env.MANOLO_RELAY_CONFIG, JSON.stringify({ agents, owners, routes, rooms, inbox }),
       { flag: 'wx', mode: 0o600 });
     relay = launchRelay(env, lifecycle);
-    const [web] = await Promise.all([relay.url, bot.ready()]);
+    endpoints = await relay.urls;
+    await bot.ready();
     async function pairDevice(browserOwner, requestedAgent) {
-      if (lifecycle.signal.aborted) return false;
-      const owner = personal.has(browserOwner) ? browserOwner : 'unlinked';
-      const auth = `Basic ${Buffer.from(`${owner}:${credentials.get(owner) ?? ''}`).toString('base64')}`;
-      let session;
-      try { session = await browserSession(web, auth, lifecycle.signal); } catch { return false; }
-      const permitted = personal.get(owner)?.agent;
-      if (!pair || !permitted || (revoked && owner === 'alice') || lifecycle.signal.aborted ||
-          requestedAgent !== permitted || session?.user !== owner || session.agent !== permitted || session.via !== 'basic') return false;
+      const session = await authenticate(browserOwner);
+      if (!pair || !session || requestedAgent !== session.agent || signal.aborted) return false;
       // Use the authenticated home, never a caller-provided target. No device API or invite exists in this fixture.
       try { await pair(session.agent); } catch { throw new Error('Pilot pairing callback failed'); }
       return true;
     }
-    return { close, update: bot.update, deliveries: bot.deliveries, pairDevice };
+    return { close, update: bot.update, deliveries: bot.deliveries, pairDevice,
+      ...(connected && { schedule: {
+        offer: async owner => scheduling.offer(owner),
+        answer: async (owner, body) => scheduling.answer(owner, body),
+        notes, probeDeniedEdge,
+      } }),
+    };
   } catch {
     await close();
     throw new Error('Pilot routing fixture failed to start');
