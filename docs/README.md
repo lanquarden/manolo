@@ -54,7 +54,7 @@ Read these to understand why a decision was made. They are not the running syste
 [What ships](tasks/README.md#what-ships) disagree, the shipped table and the code win.
 
 - [Board migration](board-migration.md) — current owners, proposed shared coordination, replacement tests and rollback gates.
-- [Infinitary pilots](../pilots/infinitary/README.md) — #207 Phase 1 runtime evidence, synthetic enrollment and routing, and the adoption gate; no Manolo rollout.
+- [Infinitary pilots](../pilots/infinitary/README.md) — #207 runtime evidence, synthetic routing and family scheduling, and the next isolated migration-decision gate; no Manolo rollout.
 - [Relay split: agent-owned state](relay-split.md) — decided direction, partly shipped: the Task ledger now lives in the pod (S2); the remainder of the relay-as-proxy and A2A design is still a proposal.
 - [S2: the Task ledger moves into the pod](s2-task-ledger.md) — the design note that the shipped ledger implements: atomic boundaries, recovery order, and the test-migration rule.
 - [S2a: test classification](s2-test-classification.md) — the inventory of 81 Task/Inbox cases taken before deletion, and where the estimate disagreed with the measurement.
