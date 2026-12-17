@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { open, readFile, realpath, stat } from 'node:fs/promises';
+import { link, open, readFile, realpath, stat, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -10,6 +10,9 @@ const exec = promisify(execFile);
 const RELEASE = '0.8.20-alpha.208';
 const PROTOCOL = '16.0.0';
 const LIMIT = 30;
+export const exportFormats = Object.freeze(['csv', 'json']);
+// Stock exposes this reserved control in both card projections. It is not a format.
+const exportCardActions = [...exportFormats, 'app-decline'];
 const safeId = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
 const versionId = /^[a-zA-Z0-9_.:-]{1,128}\/[a-zA-Z0-9_.:-]{1,128}$/;
 const sha = (text) => createHash('sha256').update(text).digest('hex');
@@ -90,15 +93,21 @@ function taskChoice(detail, taskId, id) {
   return { version: `${offerId}/${lifecycleId}`, action: data.action, at: choice.at, interactionId };
 }
 
-// A write-once send fence, not a workflow ledger or retry queue. Never replace a
-// file, even one left incomplete by a crash. Persist the name before effects.
+// Publish the complete record at the write-once fence. A racing reader can
+// check the winning origin, never a partial write. Never replace an old fence.
 async function record(path, value) {
-  const fd = await open(path, 'wx', 0o600);
+  const pending = `${path}.${randomUUID()}.pending`;
+  const fd = await open(pending, 'wx', 0o600);
   try {
-    await fd.writeFile(JSON.stringify(value));
-    await fd.sync();
+    try {
+      await fd.writeFile(JSON.stringify(value));
+      await fd.sync();
+    } finally {
+      await fd.close();
+    }
+    await link(pending, path);
   } finally {
-    await fd.close();
+    await unlink(pending);
   }
   const dir = await open(dirname(path), 'r');
   try {
@@ -130,7 +139,7 @@ async function axicall(binary, args, data, state) {
   return JSON.parse(stdout);
 }
 
-export async function connectBridge({ data, state, binary, call = axicall }) {
+export async function connectBridge({ data, state, binary, call = axicall, installOwnerChoice }) {
   check([data, state, binary].every((p) => p && isAbsolute(p)),
     'Set absolute INFINITARY_DATA, MANOLO_BRIDGE_STATE and INFINITARY_AXI paths for the disposable home.');
   const home = await realpath(data);
@@ -208,22 +217,106 @@ export async function connectBridge({ data, state, binary, call = axicall }) {
       interactionId: choice.interactionId };
   }
 
-  async function cardOffer(id, action) {
+  async function cardOffer(id, action, exactActions) {
     check(isId(id) && isId(action), 'Supply card ID and action ID.');
     const cards = await api('inf:cards:list');
     check(Array.isArray(cards) && cards.every((row) => typeof row?.id === 'string'), 'Unexpected open cards response.');
     const matches = cards.filter((row) => row.id === id);
     const [shown] = matches;
     check(matches.length === 1 && shown.ended === undefined && isTaskId(shown.taskId) &&
-      isId(shown.offerId) && isId(shown.lifecycleId) && offers(shown, action),
+      isId(shown.offerId) && isId(shown.lifecycleId) && offers(shown, action, exactActions),
     'Expected one open task-linked card with a complete version and the offered action.');
     return { taskId: shown.taskId, id, version: `${shown.offerId}/${shown.lifecycleId}`, action };
   }
 
-  function offers(shown, action) {
+  function offers(shown, action, exactActions) {
     return Array.isArray(shown.actions) && shown.actions.every((item) => typeof item?.id === 'string') &&
-      shown.actions.filter((item) => item.id === action).length === 1;
+      shown.actions.filter((item) => item.id === action).length === 1 && (!exactActions ||
+        shown.actions.length === exactActions.length && exactActions.every((id) =>
+          shown.actions.filter((item) => item.id === id).length === 1));
   }
+
+  async function currentOffer(taskId, id, action, version, exactActions) {
+    const shown = await card(id);
+    check(shown.closed === undefined && isVersion(shown.version) &&
+      (version === undefined || shown.version === version) && offers(shown, action, exactActions) &&
+      Array.isArray(shown.questions) && shown.questions.length === 0,
+    'Expected one current questionless offer with the offered action; no button sent.');
+    const open = await cardOffer(id, action, exactActions);
+    check(open.taskId === taskId && open.version === shown.version, 'Task or card version changed; no button sent.');
+    return open.version;
+  }
+
+  function checkOrigin(saved, taskId, version, origin, answer) {
+    const { operationId, questionId } = origin;
+    check(saved?.taskId === taskId && saved.version === version && isSubmissionId(saved.submissionId) &&
+      saved.origin?.operationId === operationId && saved.origin?.questionId === questionId &&
+      exportFormats.includes(saved.action) && saved.origin.answer === saved.action &&
+      (answer === undefined || answer === saved.action), 'Outside the issued export attempt. Do not resend.');
+  }
+
+  async function answerOffer(taskId, id, version, action, { dropAck = false, exportFormat = false } = {}, origin) {
+    check(isTaskId(taskId) && isId(id) && isVersion(version) && isId(action),
+      'Supply pre-click task ID, card ID, offer/lifecycle version, and action ID.');
+    const [offerId, lifecycleId] = version.split('/');
+    check([offerId, lifecycleId].every((part) => isId(part) && part.length <= 64), 'Invalid submission version.');
+    check(!(exportFormat || origin) || exportFormats.includes(action), 'Not a literal export format.');
+    const saved = await intent('card', id);
+    if (saved) {
+      if (origin) checkOrigin(saved, taskId, version, origin, action);
+      return { status: 'already-attempted', id };
+    }
+    const submissionId = randomUUID();
+    const fields = { taskId, version, action, submissionId,
+      ...(origin && { origin: { operationId: origin.operationId, questionId: origin.questionId, answer: action } }) };
+    try {
+      await currentOffer(taskId, id, action, version, exportFormat || origin ? exportCardActions : undefined);
+    } catch (error) {
+      // The winner can close the offer before a simultaneous duplicate finishes its preflight.
+      const winner = origin && await intent('card', id);
+      if (!winner) throw error;
+      checkOrigin(winner, taskId, version, origin, action);
+      return { status: 'already-attempted', id };
+    }
+    const result = await once('card', id, fields, async () => {
+      const ack = await api('inf:cards:act', id, action, 'chrome', null, { id: submissionId, offerId, lifecycleId });
+      // An empty ACK is transport evidence only (the host can also return {} if the card vanished).
+      check(ack && typeof ack === 'object' && !Array.isArray(ack) && Object.keys(ack).length === 0,
+        'Unexpected or refused card acknowledgement.');
+    }, dropAck);
+    if (origin && result.status === 'already-attempted') {
+      checkOrigin(await intent('card', id), taskId, version, origin, action);
+    }
+    return result;
+  }
+
+  async function cardStatus(id, taskId, expected) {
+    check(isId(id) && (taskId === undefined || isTaskId(taskId)), 'Invalid card or task ID.');
+    const saved = await intent('card', id);
+    check(saved, 'No card answer intent.');
+    if (expected) checkOrigin(saved, taskId, expected.version, expected);
+    const { version, action, submissionId, taskId: savedTask } = saved;
+    const bound = submissionId !== undefined || savedTask !== undefined;
+    check(isVersion(version) && isId(action) && (!bound || (isTaskId(savedTask) && isSubmissionId(submissionId))),
+      'Malformed card intent. Do not resend.');
+    const target = bound ? savedTask : taskId;
+    const evidence = taskId === undefined || taskId === target ? await correlate(target, id, version, action) : undefined;
+    const choice = evidence?.choice ?? 'unverified';
+    const attempt = { version, action, ackRecorded: (await stored(ackFile('card', id)))?.acknowledged === true };
+    if (bound) attempt.interaction = choice === 'matched' && evidence.interactionId === submissionId
+      ? 'matched' : 'unverified';
+    return { id, attempt, choice };
+  }
+
+  // Private handoff to the trusted, in-process relay fixture. The generic adapter/CLI cannot set an origin.
+  installOwnerChoice?.({
+    answer: ({ operationId, questionId, selection: { taskId, cardId, version } }, action, options) => {
+      check(isSubmissionId(operationId) && /^[0-9a-f]{64}$/.test(questionId), 'Invalid issued export question.');
+      return answerOffer(taskId, cardId, version, action, options, { operationId, questionId });
+    },
+    status: ({ operationId, questionId, selection: { taskId, cardId, version } }) =>
+      cardStatus(cardId, taskId, { operationId, questionId, version }),
+  });
 
   return {
     async send(id, text, { dropAck = false } = {}) {
@@ -301,28 +394,14 @@ export async function connectBridge({ data, state, binary, call = axicall }) {
       }, dropAck);
     },
 
-    cardOffer,
-    async answerOffer(taskId, id, version, action, { dropAck = false } = {}) {
-      check(isTaskId(taskId) && isId(id) && isVersion(version) && isId(action),
-        'Supply pre-click task ID, card ID, offer/lifecycle version, and action ID.');
-      const [offerId, lifecycleId] = version.split('/');
-      check([offerId, lifecycleId].every((part) => isId(part) && part.length <= 64), 'Invalid submission version.');
-      if (await intent('card', id)) return { status: 'already-attempted', id };
-      const shown = await card(id);
-      check(shown.closed === undefined && shown.version === version && offers(shown, action) &&
-        Array.isArray(shown.questions) && shown.questions.length === 0,
-      'Expected one current questionless offer with the offered action; no button sent.');
-      const open = await cardOffer(id, action);
-      check(open.taskId === taskId && open.version === version, 'Task or card version changed; no button sent.');
-      const submissionId = randomUUID();
-      return once('card', id, { taskId, version, action, submissionId }, async () => {
-        const ack = await api('inf:cards:act', id, action, 'chrome', null, { id: submissionId, offerId, lifecycleId });
-        // An empty ACK is transport evidence only (the host can also return
-        // {} if the card vanished). Anything else stays uncertain.
-        check(ack && typeof ack === 'object' && !Array.isArray(ack) && Object.keys(ack).length === 0,
-          'Unexpected or refused card acknowledgement.');
-      }, dropAck);
+    cardOffer: (id, action) => cardOffer(id, action),
+    // Only the synthetic export fixture uses this narrowed pre-read.
+    async exportOffer(taskId, id) {
+      check(isTaskId(taskId) && isId(id), 'Invalid export task or card ID.');
+      check(!(await intent('card', id)), 'Export card already attempted.');
+      return currentOffer(taskId, id, 'csv', undefined, exportCardActions);
     },
+    answerOffer: (taskId, id, version, action, options) => answerOffer(taskId, id, version, action, options),
 
     async cardChoice(taskId, id, version, action) {
       check(isTaskId(taskId) && isId(id) && isVersion(version) && isId(action),
@@ -331,22 +410,7 @@ export async function connectBridge({ data, state, binary, call = axicall }) {
       return { choice: evidence?.choice ?? 'unverified' };
     },
 
-    async cardStatus(id, taskId) {
-      check(isId(id) && (taskId === undefined || isTaskId(taskId)), 'Invalid card or task ID.');
-      const saved = await intent('card', id);
-      check(saved, 'No card answer intent.');
-      const { version, action, submissionId, taskId: savedTask } = saved;
-      const bound = submissionId !== undefined || savedTask !== undefined;
-      check(isVersion(version) && isId(action) && (!bound || (isTaskId(savedTask) && isSubmissionId(submissionId))),
-        'Malformed card intent. Do not resend.');
-      const target = bound ? savedTask : taskId;
-      const evidence = taskId === undefined || taskId === target ? await correlate(target, id, version, action) : undefined;
-      const choice = evidence?.choice ?? 'unverified';
-      const attempt = { version, action, ackRecorded: (await stored(ackFile('card', id)))?.acknowledged === true };
-      if (bound) attempt.interaction = choice === 'matched' && evidence.interactionId === submissionId
-        ? 'matched' : 'unverified';
-      return { id, attempt, choice };
-    },
+    cardStatus: (id, taskId) => cardStatus(id, taskId),
   };
 }
 

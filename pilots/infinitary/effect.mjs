@@ -2,14 +2,16 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { RELAY_ENV, workerEnv } from '../../fixtures/admission.mjs';
+import { questionIdOf } from '../../src/inbox-store.mjs';
 import { key } from '../../src/relay-config.mjs';
+import { connectBridge, exportFormats } from './bridge.mjs';
 
 const loopback = '127.0.0.1';
 const base = port => `http://${loopback}:${port}`;
@@ -85,7 +87,17 @@ async function loseAck(write) {
 }
 
 // root must be a private, disposable directory. Reopen the same root after close() to retain the binding and both DBs.
-export async function startExportQuestionFixture(root) {
+export async function startExportQuestionFixture(root, { choice } = {}) {
+  // Operator-only configuration. The choice path requires an injected synthetic AXI adapter, never a real binary.
+  let adapter, ownerChoice, target, issuedHere;
+  if (choice) {
+    const { data, state, taskId, cardId, call } = choice;
+    if (typeof call !== 'function') throw new Error('Supply the synthetic AXI fixture');
+    const [home, journal] = await Promise.all([realpath(data), realpath(state)]);
+    adapter = await connectBridge({ data: home, state: journal, binary: '/fixture/infinitary-axi', call,
+      installOwnerChoice: handlers => { ownerChoice = handlers; } });
+    target = { home, journal, taskId, cardId, actions: exportFormats };
+  }
   const run = await mkdtemp(join(root, 'run-'));
   const binding = join(root, 'export-question.json');
   const processes = [];
@@ -139,6 +151,23 @@ export async function startExportQuestionFixture(root) {
         200, 'Manolo parent scope refused');
       if (scope.owner !== owner) throw new Error('Manolo parent scope owner mismatch');
     };
+    const readBinding = async () => JSON.parse(await readFile(binding, 'utf8'));
+    const saveBinding = operation => writeFile(binding, JSON.stringify(operation) + '\n',
+      { flag: 'wx', mode: 0o400, flush: true });
+    const questionKey = operation => key('pilot207-export-question', operation.operationId);
+    const writeQuestion = operation => request(internal + askPath, { method: 'POST', headers: {
+      ...bearer, 'content-type': 'application/json', 'idempotency-key': questionKey(operation),
+    }, body: JSON.stringify({ turnId: operation.destination.parentTurn, ...payload }) });
+    const readChoice = async () => {
+      const operation = await readBinding();
+      const { selection, destination, questionId } = operation;
+      if (!target || !isDeepStrictEqual(selection, { ...target, version: selection?.version }) ||
+          questionId !== questionIdOf(agent, questionKey(operation)) || destination?.owner !== 'owner') {
+        throw new Error('Outside the issued export choice');
+      }
+      await verifyParent(destination);
+      return operation;
+    };
     return {
       close,
       async admitParent(owner, id) {
@@ -152,24 +181,59 @@ export async function startExportQuestionFixture(root) {
         const operation = { operationId: randomUUID(), source: structuredClone(source),
           destination: structuredClone(destination), payload };
         await verifyParent(operation.destination);
-        await writeFile(binding, JSON.stringify(operation) + '\n', { flag: 'wx', mode: 0o400, flush: true });
+        await saveBinding(operation);
         return operation;
       },
       // The driver must independently look up this source in the disposable home. This is not a source-authentication API.
       async deliver({ operationId, source, destination, payload: proposal }, { dropAck = false } = {}) {
-        const expected = JSON.parse(await readFile(binding, 'utf8'));
+        const expected = await readBinding();
         if (!isDeepStrictEqual(expected, { operationId, source, destination, payload: proposal }) ||
             !isDeepStrictEqual(expected.payload, payload) || !sourceScope(expected.source) ||
             typeof expected.operationId !== 'string' || !/^[0-9a-f-]{36}$/.test(expected.operationId)) {
           throw new Error('Manolo delivery outside the issued operation');
         }
         await verifyParent(expected.destination);
-        const write = () => request(internal + askPath, { method: 'POST', headers: {
-          ...bearer, 'content-type': 'application/json',
-          'idempotency-key': key('pilot207-export-question', expected.operationId),
-        }, body: JSON.stringify({ turnId: expected.destination.parentTurn, ...payload }) });
-        if (dropAck) return loseAck(write);
-        return readJson(await write(), 200, 'Manolo question refused');
+        if (dropAck) return loseAck(() => writeQuestion(expected));
+        return readJson(await writeQuestion(expected), 200, 'Manolo question refused');
+      },
+      async issueChoice(destination) {
+        destination = structuredClone(destination);
+        if (!target || destination?.owner !== 'owner') throw new Error('Outside the configured export parent');
+        await verifyParent(destination);
+        const version = await adapter.exportOffer(target.taskId, target.cardId);
+        const operation = { operationId: randomUUID(), destination, selection: { ...target, version } };
+        operation.questionId = questionIdOf(agent, questionKey(operation));
+        await saveBinding(operation);
+        const receipt = await readJson(await writeQuestion(operation), 200, 'Manolo question refused');
+        if (!isDeepStrictEqual(receipt, { id: operation.questionId, status: 'open' })) {
+          throw new Error('Unexpected question receipt');
+        }
+        issuedHere = receipt.id;
+        return receipt;
+      },
+      async respondChoice(browserOwner, questionId, body, { dropAck = false } = {}) {
+        const action = body?.answer;
+        if (!exportFormats.includes(action) || !isDeepStrictEqual(body, { answer: action })) {
+          throw new Error('Expected only a literal csv or json answer');
+        }
+        const operation = await readChoice();
+        if (questionId !== operation.questionId || questionId !== issuedHere) {
+          throw new Error('Outside the fresh issued question');
+        }
+        // browserOwner only selects which real fixture credential sends the request. No caller assertion or model
+        // output can stand in for the relay receipt, which does not itself echo the action or identify the owner.
+        const receipt = await readJson(await browser(browserOwner, `/api/inbox/questions/${questionId}/respond`,
+          { answer: action }), 200, 'Manolo response refused');
+        if (browserOwner !== operation.destination.owner || !isDeepStrictEqual(receipt,
+          { id: questionId, status: 'answered', continuationTurnId: `inbox-answer-${questionId}` })) {
+          throw new Error('Unexpected answer receipt');
+        }
+        const dispatch = await ownerChoice.answer(operation, action, { dropAck });
+        return { receipt, dispatch };
+      },
+      async choiceStatus() {
+        const operation = await readChoice();
+        return ownerChoice.status(operation);
       },
       async readInbox(owner) {
         return (await readJson(await browser(owner, '/api/inbox'), 200, 'Read owner Inbox')).questions;

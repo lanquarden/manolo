@@ -100,6 +100,52 @@ as the captain; this pilot does not establish a narrower authority.
      choice comparison. For legacy `answer`, omitting `TASK_ID` leaves the
      choice unverified; do not infer the pre-click task from the current card ID.
 
+## Offline owner-answer proof
+
+Run `node --test test/infinitary-export-choice.test.mjs` in a disposable checkout.
+This test starts real loopback Manolo relay and worker processes with generated
+fixture credentials. The local test driver configures one synthetic home, AXI
+fixture and private journal, pre-reads one exact task/card/offer/lifecycle with
+no form questions and exactly the stock dummy card's three controls: `csv`,
+`json`, and the reserved `app-decline`. It binds the tuple and the two allowed
+formats to the owner's authenticated parent turn and issued Conversation Inbox
+question before accepting an answer. The reserved control is never forwarded.
+Text, markers, peer claims and model output cannot select the destination or
+authorize a dispatch.
+
+Only an exact literal `csv` or `json` answer is POSTed to the existing owner
+route. Another signed-in owner gets the real HTTP 404; a different answer to
+the closed question gets HTTP 409. A successful response is Manolo's receipt
+for the submitted answer and the intent to continue its Conversation. It is not
+a continuation admission, a Task review or approval, Infinitary admission, or
+an external effect. The AXI fixture records only the synthetic format choice;
+it performs no export.
+
+For a fresh dispatch `answerOffer` rechecks the exact active tuple and action
+set. Only after the owner POST returns a valid receipt does the trusted fixture
+write an origin (issued operation, question and exact answer) in the same
+atomic one-attempt card fence as the task/version/action and submission ID.
+Generic bridge calls cannot set that origin. An unrelated attempt still spends
+the shared fence; the fixture refuses to return its status or ACK, even when
+its task, version and action match. A stale offer or occupied fence can leave
+a committed Manolo answer with no AXI dispatch for that question.
+
+The test drops the AXI ACK and reopens the relay, workers and adapter on the
+same state. Before reading AXI evidence, `choiceStatus` checks the issued tuple
+and origin in the private journal, then uses `cardStatus` to verify the exact
+interaction without replay or an active-offer read. Reopening does not enable
+answer dispatch. The journal and in-process fixture are trusted local state,
+not a transferable or signed proof. There is no recovery queue or atomic
+transaction across Manolo and AXI. These tests use mock AXI, including the
+controls for unrelated attempts and a different authenticated question winning
+the shared fence. The separate [stock owner-answer trial](README.md#stock-owner-answer-trial)
+injected a checked transport to stock AXI for one synthetic format choice and
+suppressed its ACK locally. In the separate [command reply-loss trial](README.md#stock-command-reply-loss),
+the harness instead closed the stdout pipe's read end before executing stock AXI.
+The CLI died on SIGPIPE, with no JSON delivered to the bridge. The exact
+owner-bound choice still reconciled after restart without a new action. These
+trials did not test socket/TLS loss, concurrent redraws or production authority.
+
 ## What the boundary proves and does not prove
 
 - Supported, pinned interfaces: `infinitary-axi api inf:app:healthcheck`,
@@ -121,7 +167,7 @@ as the captain; this pilot does not establish a narrower authority.
   for the decision kinds its
   [card evidence contract](https://github.com/infinitary-labs/infinitary-apps/blob/5f54890380fffedef297b62dfbb40e4afe1584d1/docs/card-evidence.md#what-a-click-carries)
   names. Ordinary cards can still race with a redraw between read and press; use
-  one operator and no consequential or externally effective actions. A button
+  one operator and benign choices only, never approvals or external effects. A button
   ACK is not an effect receipt.
 - Choice correlation uses the task detail's `timeline[].entry` card-choice
   observation and its `events[]` resolution joined by observation ID. It
