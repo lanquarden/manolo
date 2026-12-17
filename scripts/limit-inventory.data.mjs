@@ -11,6 +11,26 @@
 // baseline key that disappears is a warning because pruning it changes no behaviour.
 
 export const CLASSIFIED = {
+  'src/infinitary-axi.mjs::LIMIT': {
+    class: 'physical-resource', kind: 'query-page-size', owner: 'Infinitary AXI reconciliation',
+    rationale: 'Request and validate one newest-30 page of native AXI rounds to bound the search for the full marked input. This is measured in stock rounds, not owner history receipts, and a missing match is not proof that no send occurred.',
+    wayOut: 'Leave unmatched evidence pending until the receipt expires; never resubmit on a miss. Review both the query and response validation together; test/infinitary-axi.test.mjs checks the requested page size and rejects a 31-round response.',
+  },
+  'src/infinitary-axi.mjs::INPUT_LIMIT': {
+    class: 'physical-resource', kind: 'projection-budget', owner: 'Relay turn input projection and Infinitary AXI adapter',
+    rationale: 'Bound trimmed input before the private marker in UTF-16 code units, matching the relay turn input projection. The adapter checks both send and reconciliation inputs and never clips the text used to establish identity.',
+    wayOut: 'Shorten new input before admission; keep the exact original input for an existing receipt. Coordinate changes with relay, worker and turn-store validation; test/infinitary-axi.test.mjs rejects a 4,001-unit input without launching a command.',
+  },
+  'src/infinitary-axi.mjs::REPLY_LIMIT': {
+    class: 'physical-resource', kind: 'projection-budget', owner: 'Relay completed-turn projection and Infinitary AXI adapter',
+    rationale: 'Bound the completed native reply line and any closing words in UTF-16 code units so the relay can return the exact done text and history reply. This is not the live stream budget, even though the values match.',
+    wayOut: 'Fail an oversized reply rather than clipping it or substituting the shorter line for oversized words. Coordinate changes with turn-store validation and relay done projections; test/infinitary-axi.test.mjs checks both fields at and over the bound.',
+  },
+  'src/infinitary-worker.mjs::MAX_HISTORY_BYTES': {
+    class: 'physical-resource', kind: 'transport-budget', owner: 'Infinitary worker history response and relay history reader',
+    rationale: 'Keep the serialized owner-scoped /v1/conversations JSON envelope strictly below the relay reader’s 2 MiB limit, measured in UTF-8 bytes. This is a response-size bound, not a receipt count or an AXI read window.',
+    wayOut: 'Return unavailable instead of truncating receipts or returning a partial list. Coordinate changes with the relay reader; test/infinitary-worker.test.mjs covers scoped history through the worker and relay, not the byte cutoff.',
+  },
   'src/board-dispatch.mjs::MAX_JOINED_ROOTS': {
     class: 'physical-resource', kind: 'concurrency-admission', owner: 'Worker joined Board dispatcher',
     rationale: 'Bound the scheduler scan, independent reconciliation timers and concurrent remote proof reads per worker. A configured root is not a slot or an approval.',
