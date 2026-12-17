@@ -89,12 +89,13 @@ async function loseAck(write) {
 // root must be a private, disposable directory. Reopen the same root after close() to retain the binding and both DBs.
 export async function startExportQuestionFixture(root, { choice } = {}) {
   // Operator-only configuration. The choice path requires an injected synthetic AXI adapter, never a real binary.
-  let adapter, target, issuedHere;
+  let adapter, ownerChoice, target, issuedHere;
   if (choice) {
     const { data, state, taskId, cardId, call } = choice;
     if (typeof call !== 'function') throw new Error('Supply the synthetic AXI fixture');
     const [home, journal] = await Promise.all([realpath(data), realpath(state)]);
-    adapter = await connectBridge({ data: home, state: journal, binary: '/fixture/infinitary-axi', call });
+    adapter = await connectBridge({ data: home, state: journal, binary: '/fixture/infinitary-axi', call,
+      installOwnerChoice: handlers => { ownerChoice = handlers; } });
     target = { home, journal, taskId, cardId, actions: exportFormats };
   }
   const run = await mkdtemp(join(root, 'run-'));
@@ -227,17 +228,12 @@ export async function startExportQuestionFixture(root, { choice } = {}) {
           { id: questionId, status: 'answered', continuationTurnId: `inbox-answer-${questionId}` })) {
           throw new Error('Unexpected answer receipt');
         }
-        const { taskId, cardId, version } = operation.selection;
-        const dispatch = await adapter.answerOffer(taskId, cardId, version, action, { dropAck, exportFormat: true });
+        const dispatch = await ownerChoice.answer(operation, action, { dropAck });
         return { receipt, dispatch };
       },
       async choiceStatus() {
-        const { selection: { taskId, cardId, version } } = await readChoice();
-        const result = await adapter.cardStatus(cardId, taskId);
-        if (result.attempt.version !== version || !exportFormats.includes(result.attempt.action)) {
-          throw new Error('Outside the issued export attempt');
-        }
-        return result;
+        const operation = await readChoice();
+        return ownerChoice.status(operation);
       },
       async readInbox(owner) {
         return (await readJson(await browser(owner, '/api/inbox'), 200, 'Read owner Inbox')).questions;

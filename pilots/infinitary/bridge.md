@@ -122,14 +122,23 @@ an external effect. The AXI fixture records only the synthetic format choice;
 it performs no export.
 
 For a fresh dispatch `answerOffer` rechecks the exact active tuple and action
-set and uses its existing durable one-attempt fence. A stale offer can leave a
-committed Manolo answer with no AXI dispatch. The test drops the AXI ACK and
-reopens the relay, workers and adapter on the same state, then reads
-`cardStatus` to verify the exact journaled interaction, without replay or an
-active-offer read. Reopening does not enable answer dispatch. There is no
-recovery queue or atomic transaction across Manolo and AXI. This proves the
-Manolo HTTP path and adapter correlation against an injected AXI fixture, not
-stock Infinitary behavior or safety against concurrent stock redraws.
+set. Only after the owner POST returns a valid receipt does the trusted fixture
+write an origin (issued operation, question and exact answer) in the same
+atomic one-attempt card fence as the task/version/action and submission ID.
+Generic bridge calls cannot set that origin. An unrelated attempt still spends
+the shared fence; the fixture refuses to return its status or ACK, even when
+its task, version and action match. A stale offer or occupied fence can leave
+a committed Manolo answer with no AXI dispatch for that question.
+
+The test drops the AXI ACK and reopens the relay, workers and adapter on the
+same state. Before reading AXI evidence, `choiceStatus` checks the issued tuple
+and origin in the private journal, then uses `cardStatus` to verify the exact
+interaction without replay or an active-offer read. Reopening does not enable
+answer dispatch. The journal and in-process fixture are trusted local state,
+not a transferable or signed proof. There is no recovery queue or atomic
+transaction across Manolo and AXI. This proves the Manolo HTTP path and adapter
+correlation against an injected AXI fixture, not stock Infinitary behavior or
+safety against concurrent stock redraws.
 
 ## What the boundary proves and does not prove
 

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { connectBridge } from '../pilots/infinitary/bridge.mjs';
 import { startExportQuestionFixture } from '../pilots/infinitary/effect.mjs';
 
 const taskId = 'export-task';
@@ -23,8 +24,10 @@ async function setup(t) {
   const shown = { id: cardId, version, actions, questions: [] };
   const axi = { active, shown, calls: [], presses: 0 };
   let choice, fixture;
+  const others = [];
   t.after(async () => {
     await fixture?.close();
+    await Promise.all(others.map(other => other.close()));
     await rm(root, { recursive: true, force: true });
   });
   async function call(binary, argv, home, journal) {
@@ -39,25 +42,30 @@ async function setup(t) {
     assert.equal(verb, 'api');
     switch (noun) {
       case 'inf:app:healthcheck': return envelope({ version: '0.8.20-alpha.208', protocolVersion: '16.0.0' });
-      case 'inf:cards:list': return envelope(choice ? [] : [axi.active]);
+      case 'inf:cards:list': {
+        const snapshot = choice ? [] : [axi.active];
+        await axi.listGate?.();
+        return envelope(snapshot);
+      }
       case 'inf:cards:act': {
         const [id, action, source, answers, interaction] = args.map(JSON.parse);
         assert.deepEqual([id, action, source, answers], [cardId, 'json', 'chrome', null]);
         assert.match(interaction.id, /^[0-9a-f-]{36}$/);
         assert.deepEqual(interaction, { id: interaction.id, offerId, lifecycleId });
+        const chosenTask = axi.active.taskId;
         axi.presses++;
         await axi.beforeChoice?.();
-        choice = { action, interactionId: interaction.id };
+        choice = { action, interactionId: interaction.id, taskId: chosenTask };
         return envelope({});
       }
       case 'inf:cards:past':
         assert.deepEqual(args.map(JSON.parse), [cardId]);
-        return envelope(choice && { id: cardId, taskId, ending: { how: 'chose', by: 'captain',
+        return envelope(choice && { id: cardId, taskId: choice.taskId, ending: { how: 'chose', by: 'captain',
           actionId: choice.action, at: 1000 } });
       case 'inf:tasks:detail':
-        assert.deepEqual(args.map(JSON.parse), [taskId]);
-        return envelope({ id: taskId, timeline: [{ entry: {
-          id: 'card-observation:chosen', taskId, schemaVersion: 1, actor: { kind: 'captain' }, at: 1000,
+        assert.deepEqual(args.map(JSON.parse), [choice.taskId]);
+        return envelope({ id: choice.taskId, timeline: [{ entry: {
+          id: 'card-observation:chosen', taskId: choice.taskId, schemaVersion: 1, actor: { kind: 'captain' }, at: 1000,
           links: [{ rel: 'reply', to: `card-observation:${offerId}` }], aliases: ['task-event:1'],
           content: { kind: 'card-choice', version: 1, ref: { source: 'card-observation', cardId, offerId, lifecycleId,
             observationId: 'chosen', interactionId: axi.otherInteraction ?? choice.interactionId, messageId: null } },
@@ -66,10 +74,16 @@ async function setup(t) {
       default: assert.fail(`Unexpected AXI call ${verb} ${noun}`);
     }
   }
-  return { axi, active, shown, state, async start(overrides) {
+  const config = { data, state, taskId, cardId, call };
+  return { axi, active, shown, state, root, async start(overrides) {
     await fixture?.close();
-    return fixture = await startExportQuestionFixture(root, { choice: { data, state, taskId, cardId, call, ...overrides } });
-  } };
+    return fixture = await startExportQuestionFixture(root, { choice: { ...config, ...overrides } });
+  }, async startOther() {
+    const otherRoot = await mkdtemp(join(root, 'other-'));
+    const other = await startExportQuestionFixture(otherRoot, { choice: config });
+    others.push(other);
+    return other;
+  }, connectGeneric: () => connectBridge({ ...config, binary: '/fixture/infinitary-axi' }) };
 }
 
 const json = { answer: 'json' };
@@ -122,6 +136,11 @@ test('real authenticated export answer dispatches one exact synthetic interactio
     }
     assert.deepEqual(results.map(({ dispatch }) => dispatch.status).sort(),
       ['already-attempted', 'already-attempted', 'uncertain']);
+    const [journalName] = await readdir(home.state);
+    const journaled = JSON.parse(await readFile(join(home.state, journalName), 'utf8'));
+    const issued = JSON.parse(await readFile(join(home.root, 'export-question.json'), 'utf8'));
+    assert.deepEqual(journaled.origin, { operationId: issued.operationId, questionId: id, answer: 'json' });
+    assert.equal(journaled.taskId, taskId);
     const calls = home.axi.calls.slice();
     assert.deepEqual(await fixture.respondChoice('owner', id, json), {
       receipt: { id, status: 'answered', continuationTurnId }, dispatch: { status: 'already-attempted', id: cardId },
@@ -173,4 +192,57 @@ test('stale or changed active export offers leave a real answer receipt but no A
       value: { version: '0.8.20-alpha.208', protocolVersion: '16.0.0' } }) });
     await assert.rejects(reopened.choiceStatus(), /Outside the issued export choice/);
     await assert.rejects(reopened.respondChoice('owner', id, json), /Outside the issued export choice/);
+  });
+
+for (const attemptedTask of [taskId, 'different-task']) {
+  test(`generic attempt on ${attemptedTask} cannot be attributed to the owner question`,
+    { timeout: 45_000 }, async t => {
+      const home = await setup(t);
+      let fixture = await home.start();
+      const { id } = await fixture.issueChoice(await fixture.admitParent('owner', 'parent'));
+      home.axi.active = { ...home.active, taskId: attemptedTask };
+      const adapter = await home.connectGeneric();
+      assert.equal((await adapter.answerOffer(attemptedTask, cardId, version, 'json')).status, 'acknowledged');
+      const calls = home.axi.calls.slice();
+      await assert.rejects(fixture.choiceStatus(), /Outside the issued export attempt/);
+      assert.equal((await fixture.readInbox('owner'))[0].status, 'open');
+      await assert.rejects(fixture.respondChoice('owner', id, { answer: 'csv' }), /Outside the issued export attempt/);
+      assert.equal((await fixture.readInbox('owner'))[0].status, 'answered');
+      await assert.rejects(fixture.choiceStatus(), /Outside the issued export attempt/);
+      assert.deepEqual(home.axi.calls, calls, 'no reads, replay, or unrelated ACK exposed');
+      fixture = await home.start();
+      await assert.rejects(fixture.choiceStatus(), /Outside the issued export attempt/);
+      assert.equal(home.axi.presses, 1);
+    });
+}
+
+test('a different authenticated question winning the shared fence never supplies this question’s attempt',
+  { timeout: 45_000 }, async t => {
+    const home = await setup(t);
+    const fixture = await home.start();
+    const other = await home.startOther();
+    const { id } = await fixture.issueChoice(await fixture.admitParent('owner', 'parent'));
+    const { id: otherId } = await other.issueChoice(await other.admitParent('owner', 'parent'));
+    assert.notEqual(id, otherId);
+    const preflight = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    home.axi.listGate = () => {
+      home.axi.listGate = undefined;
+      preflight.resolve();
+      return release.promise;
+    };
+    // Both questions receive the same literal owner answer. Pause the first after its preflight read so it
+    // loses at the atomic fence, rather than at the preliminary check for an existing intent.
+    const first = fixture.respondChoice('owner', id, json);
+    const rejected = assert.rejects(first, /Outside the issued export attempt/);
+    rejected.catch(() => {});
+    try {
+      await Promise.race([preflight.promise, first]);
+      assert.equal((await other.respondChoice('owner', otherId, json)).dispatch.status, 'acknowledged');
+    } finally { release.resolve(); }
+    await rejected;
+    assert.equal((await fixture.readInbox('owner'))[0].status, 'answered');
+    await assert.rejects(fixture.choiceStatus(), /Outside the issued export attempt/);
+    assert.equal((await other.choiceStatus()).attempt.interaction, 'matched');
+    assert.equal(home.axi.presses, 1);
   });
