@@ -159,12 +159,14 @@ export async function proveRouting({ root, stocks, pair, revoke, inspect }) {
     await pairing('alice', 'dm-a', true);
     await pairing('bob', 'dm-b', true);
 
-    // Malformed admitted updates get a generic failure, not a tagged routing reply. Check this prefix separately.
+    // Check the relay's exact static refusal separately. Redacted unknown output is never a passing reply.
     expected = [];
     const malformed = ['BadTag', 'bad_tag', '-leading', 'a'.repeat(33)].map(tag => [ALICE, ALICE, route(tag)]);
     malformed.push([ALICE, ALICE, 'PILOT207 route'], [ALICE, ALICE, prompt('dm-b', 'inject')], [BOB, FAMILY, route('BadFam')]);
-    for (const [user, chat, text] of malformed) await deliver(update(user, chat, text), chat, '[redacted]');
-    const redactions = expected.length;
+    for (const [user, chat, text] of malformed) {
+      await deliver(update(user, chat, text), chat, 'This turn could not be completed.');
+    }
+    const refusals = expected.length;
     watch.check();
 
     // Cursor confirms ingestion; later positive replies are FIFO progress barriers, not sleep-based silence checks.
@@ -180,7 +182,7 @@ export async function proveRouting({ root, stocks, pair, revoke, inspect }) {
     await fixture.update(duplicate);
     for (const row of initial.slice(1)) await positive(row);
     await inspectPhase('before-revoke', initial);
-    const before = fixture.deliveries.length - redactions;
+    const before = fixture.deliveries.length - refusals;
     await fixture.close();
     fixture = undefined;
     await safely('revoke dm-a', () => revoke?.('dm-a'));
@@ -196,7 +198,7 @@ export async function proveRouting({ root, stocks, pair, revoke, inspect }) {
     for (const row of remaining) await positive(row);
     await inspectPhase('after-revoke', [...initial, ...remaining]);
     assert.equal(pairAttempts, 3, 'Unexpected pairing callback count');
-    return { result: 'PASS', deliveries: { before, after: fixture.deliveries.length }, redactions,
+    return { result: 'PASS', deliveries: { before, after: fixture.deliveries.length }, refusals,
       rounds: { 'dm-a': 1, 'dm-b': 2, family: 3 }, pairing: pairAttempts };
   } finally {
     await fixture?.close();

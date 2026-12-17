@@ -73,6 +73,6 @@ test('shared routing proof uses the real relay and bridge journal over synthetic
     },
   });
   assert.deepEqual(lifecycle, ['pair dm-a', 'pair dm-b', 'before-revoke', 'revoke dm-a', 'pair dm-b', 'after-revoke']);
-  assert.deepEqual(summary, { result: 'PASS', deliveries: { before: 4, after: 2 }, redactions: 7,
+  assert.deepEqual(summary, { result: 'PASS', deliveries: { before: 4, after: 2 }, refusals: 7,
     rounds: { 'dm-a': 1, 'dm-b': 2, family: 3 }, pairing: 3 });
 });

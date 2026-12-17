@@ -67,8 +67,9 @@ async function startBot(token, lifecycle) {
             return res.writeHead(400).end();
           }
           const chatId = String(body.chat_id);
+          const safeText = taggedReply.test(body.text) || body.text === 'This turn could not be completed.';
           deliveries.push({ chatId: /^-?[1-9][0-9]{0,15}$/.test(chatId) ? chatId : '[redacted]',
-            text: taggedReply.test(body.text) ? body.text : '[redacted]' });
+            text: safeText ? body.text : '[redacted]' });
           result = { message_id: deliveries.length };
           break;
         }
