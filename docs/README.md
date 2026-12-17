@@ -25,6 +25,7 @@ not resolve, when a documented page is reachable from nowhere, when a shipped ro
 ## Deploy and configure
 
 - [Kubernetes deployment](deployment.md) — images, secrets, canary checks, and pod troubleshooting.
+- [Infinitary private text worker](infinitary-worker.md) — opt into a fresh stock home on Linux with authenticated relay text and an optional linked Telegram DM.
 - [Messaging](messaging.md) — Telegram DMs, attachments, and rooms, plus Discord DMs.
 - [Cross-surface continuity](surface-continuity.md) — verified identity links, reply-to correlation, strict principal isolation, and bounded recency across Web, Telegram, Discord, and WhatsApp (contract fixture).
 - [Worker tools and integrations](worker-tools.md) — shell and file access, Chromium, MCP, and SSH workspace targets.
