@@ -2,8 +2,13 @@
 
 Private messages match an exact `(transport, userId, chatId)` route to one
 agent. There is no fallback. IDs belong to the transport, not to the model.
-DMs, rooms, and browser chat use separate conversations. Use Manolo-specific
-bots so any existing OpenClaw bots can keep running.
+For Pi workers, DMs, rooms, and browser chat use separate conversations. Use
+Manolo-specific bots so any existing OpenClaw bots can keep running.
+
+The [opt-in Infinitary worker](infinitary-worker.md#optional-link-one-telegram-dm) supports only ordinary private text
+and at most one explicitly linked Telegram DM. Its browser owner and linked DM share one stock conversation, not
+HTTP turn receipts. The Pi features below (attachments, rooms, Discord, Inbox, and work correlation) do not extend
+to this worker. The relay can still answer its own commands without delivering a turn; an Inbox link grants nothing.
 
 ## Telegram DMs
 

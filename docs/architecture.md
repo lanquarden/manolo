@@ -5,7 +5,7 @@ agent, serves the workspace shell, and keeps durable messaging queues. It signs
 turn admission; workers get only the public verification keys. A worker also
 checks its configured set of principals.
 
-Each **worker** owns its Pi Durable conversations, web turn history, dashboard,
+Each **Pi worker** owns its Pi Durable conversations, web turn history, dashboard,
 Task ledger, and workspace on its own volume. A restart on the same volume
 reopens conversations and resumes unfinished runs. Worker submissions are
 deduplicated by turn ID; interrupted side-effecting tools are not replayed.
@@ -23,6 +23,14 @@ the receipt in the same transaction as any local Tasks.
 Board batch on the owner offer API. The same worker executes all its Tasks through the joined
 queue, subject to both the local ledger gates and the corresponding Board claims. Upstream
 completion is an opaque commitment, not an independently verifiable verdict or artifact.
+
+## Opt-in Infinitary worker
+
+The [private text worker](infinitary-worker.md) is a separate CLI behind the same relay. Its HTTP API accepts signed,
+scoped text turn submissions and serves principal-scoped status and history. The worker owns the durable attempt
+records; the stock app owns the conversation. The worker uses public captain AXI to send once and match a completed
+round, not Pi recovery, and never treats text as approval. This worker does not provide the Pi workspace, Tasks, Board
+execution, or Inbox described elsewhere on this page.
 
 ## Shared Board readers
 
@@ -270,7 +278,8 @@ open tools, or send an automatic reply. The chart's sample edge is
 | Routing, durable delivery, reply correlation | [relay.mjs](../src/relay.mjs), [relay-store.mjs](../src/relay-store.mjs) |
 | Telegram and Discord transport adapters | [telegram.mjs](../src/telegram.mjs), [discord.mjs](../src/discord.mjs) |
 | Telegram attachments: file id, bounds, sniff, chunks, workspace write | [telegram-image.mjs](../src/telegram-image.mjs), [telegram-document.mjs](../src/telegram-document.mjs) |
-| Durable conversations and dashboard revisions | [worker.mjs](../src/worker.mjs), [dashboard.mjs](../src/dashboard.mjs) |
+| Pi durable conversations and dashboard revisions | [worker.mjs](../src/worker.mjs), [dashboard.mjs](../src/dashboard.mjs) |
+| Opt-in Infinitary text admission, receipts and captain AXI | `src/infinitary-worker.mjs`, `src/infinitary-turns.mjs`, `src/infinitary-axi.mjs` |
 | The Conversation context cut | [conversation-context.mjs](../src/conversation-context.mjs), [conversation-context-extension.mjs](../src/conversation-context-extension.mjs), [notes](conversation-context.md) |
 | Prompt evidence: per-layer hashes of the composed request, linked to its generation and pinned model, each request's budget, plus each attempt's refusal or provider dispatch | [prompt-evidence.mjs](../src/prompt-evidence.mjs), [notes](prompt-evidence.md) |
 | Prompt composition: the ordered instruction layers of a Conversation, a room and a Task child | [prompt-composition.mjs](../src/prompt-composition.mjs), [task-tools.mjs](../src/task-tools.mjs) |
