@@ -1,8 +1,10 @@
 # Manolo
 
 Manolo is a self-hosted agent workspace. A relay handles sign-in and routes web
-chat, Telegram, and optional Discord DMs. Each agent runs in its own Pi Durable
-worker with separate storage, credentials, and tools.
+chat, Telegram, and optional Discord DMs. By default, each agent runs in its own
+Pi Durable worker with separate storage, credentials, and tools. The opt-in
+[Infinitary private text worker](docs/infinitary-worker.md) runs with a fresh
+stock Linux home; use the native app for stock tasks and cards.
 
 Use the web workspace to chat, follow tool activity, and track durable Tasks
 that can pause for your input. You can try it locally without an API key or a
