@@ -141,13 +141,13 @@ function launchRelay(env, lifecycle) {
 }
 
 // Fresh request, no ambient proxy/cookie settings or redirect handling. Only a captured local listener is contacted.
-function relayRequest(url, path, authorization, lifecycle, note) {
+function relayRequest(url, path, authorization, lifecycle, payload, idem) {
   return new Promise((resolve, reject) => {
-    const body = note && JSON.stringify({ to: note.to, text: note.text });
+    const body = payload && JSON.stringify(payload);
     const req = request(`${url}${path}`, {
-      agent: false, method: note ? 'POST' : 'GET', signal: AbortSignal.any([lifecycle, AbortSignal.timeout(5000)]),
-      headers: { authorization, ...(note && { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
-        'idempotency-key': note.idem }) },
+      agent: false, method: payload ? 'POST' : 'GET', signal: AbortSignal.any([lifecycle, AbortSignal.timeout(5000)]),
+      headers: { authorization, ...(payload && { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) }),
+        ...(idem && { 'idempotency-key': idem }) },
     }, response => {
       const status = response.statusCode;
       if (status === 200) json(response).then(data => resolve({ status, data }), reject);
@@ -237,7 +237,7 @@ export async function startRoutingFixture(root, { bridges, revoked = false, conn
         throw new Error('Pilot Inbox post failed');
       }
       try {
-        return await relayRequest(endpoints.internal, '/v1/inbox', `Bearer ${credential}`, signal, { to, text, idem });
+        return await relayRequest(endpoints.internal, '/v1/inbox', `Bearer ${credential}`, signal, { to, text }, idem);
       } catch { throw new Error('Pilot Inbox post failed'); }
     }
     async function post(from, to, text, idem) {
@@ -248,6 +248,18 @@ export async function startRoutingFixture(root, { bridges, revoked = false, conn
     async function probeDeniedEdge() {
       const { status } = await postNote('dm-a', 'dm-b', 'PILOT207 denied edge probe', 'pilot207-denied-edge-probe');
       return status;
+    }
+    // A trusted operator contrast: an Inbox edge does not grant Bob's Telegram destination to family.
+    async function probeNotification(asHome) {
+      if ((asHome !== 'family' && asHome !== 'dm-b') || !endpoints || signal.aborted) {
+        throw new Error('Pilot notification probe refused');
+      }
+      try {
+        const { status } = await relayRequest(endpoints.internal, '/v1/notify', `Bearer ${homeTokens.get(asHome)}`, signal, {
+          key: 'pilot207-notify-bob', transport: 'telegram', target: '202', text: 'PILOT207 reply dm-b notify-control',
+        });
+        return status;
+      } catch { throw new Error('Pilot notification probe failed'); }
     }
     if (connected) {
       const { createScheduling } = await import('./scheduling.mjs');
@@ -303,7 +315,7 @@ export async function startRoutingFixture(root, { bridges, revoked = false, conn
       ...(connected && { schedule: {
         offer: async owner => scheduling.offer(owner),
         answer: async (owner, body) => scheduling.answer(owner, body),
-        notes, probeDeniedEdge,
+        notes, probeDeniedEdge, probeNotification,
       } }),
     };
   } catch {
