@@ -9,6 +9,7 @@ const ASK = 'PILOT207 weekends', REFUSED = 'This turn could not be completed.';
 const DATES = ['2030-01-12', '2030-01-26'];
 const COMMON = `PILOT207 common weekends: ${DATES.join(', ')}`;
 const masks = { 'dm-a': '1101', 'dm-b': '0111' };
+const hexId = value => typeof value === 'string' && value.length === 64 && /^[a-f0-9]+$/.test(value);
 const suffix = /\n\n\[bridge207:[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\](?![\s\S])/;
 const fields = (value, ...keys) => value && typeof value === 'object' && Reflect.ownKeys(value).length === keys.length &&
   keys.every(key => Object.hasOwn(value, key));
@@ -81,7 +82,9 @@ export async function proveScheduling({ root, stocks, inspect }) {
     deliveries();
     observer.end();
   }
-  const notes = () => Promise.all(HOMES.map(home => safely('recipient Inbox read', () => fixture.schedule.notes(home))));
+  const notes = (...homes) => Promise.all(homes.map(home => safely('recipient Inbox read', () => fixture.schedule.notes(home))));
+  const noteSnapshot = rows => JSON.stringify(rows.map(({ id, from, text, createdAt }) =>
+    JSON.stringify([id, from, text, createdAt])).sort());
   function verifyNotes(all) {
     const ids = new Set();
     for (const [i, wanted] of [[['family', `PILOT207 ask ${id} dm-a`]], [['family', `PILOT207 ask ${id} dm-b`]],
@@ -122,6 +125,12 @@ export async function proveScheduling({ root, stocks, inspect }) {
     fixture = await startRoutingFixture(root, { bridges: observer.bridges, connected: true, revoked,
       pair() { throw new Error('Scheduling proof must not pair a device'); } });
   }
+  async function closeChecked() {
+    await fixture.close();
+    deliveries();
+    observer.check();
+    fixture = undefined;
+  }
   const offer = owner => safely('browser offer', () => fixture.schedule.offer(owner));
   const answer = (owner, body) => safely('browser answer', () => fixture.schedule.answer(owner, body));
   const probe = () => safely('denied edge probe', () => fixture.schedule.probeDeniedEdge());
@@ -136,8 +145,13 @@ export async function proveScheduling({ root, stocks, inspect }) {
     await open();
     assert.ok(await offer('alice') === undefined, 'An empty exercise must not yield an offer');
     assert.equal(await probe(), 403, 'Unconfigured personal edge must refuse');
-    assert.ok((await notes()).every(rows => Array.isArray(rows) && rows.length === 0), 'Unexpected initial notes');
+    assert.ok((await notes(...HOMES)).every(rows => Array.isArray(rows) && rows.length === 0), 'Unexpected initial notes');
     for (const [user, home, tag] of [[ALICE, 'dm-a', 'private-a'], [BOB, 'dm-b', 'private-b']]) {
+      // Bob's next real DM reply is the same-session FIFO barrier; don't count a probe as a delivery.
+      if (user === BOB) {
+        assert.equal(await safely('family notification probe', () => fixture.schedule.probeNotification('family')), 400,
+          'A family Inbox edge must not authorize notifying Bob’s private chat');
+      }
       const raw = update(user, user, `PILOT207 route ${tag}`);
       const row = { home, id: target(user, user, home, raw.update_id),
         input: `PILOT207 quick question [route207:${home}:${tag}]: What is 2 + 2?`, reply: `PILOT207 reply ${home} ${tag}` };
@@ -158,14 +172,16 @@ export async function proveScheduling({ root, stocks, inspect }) {
     observer.begin(...scheduled); history.push(...scheduled);
     await deliver(raw, COMMON);
     assert.equal(await probe(), 403, 'Unconfigured personal edge must still refuse');
-    verifyNotes(await notes());
+    const stored = await notes(...HOMES);
+    verifyNotes(stored);
+    const snapshots = stored.map(noteSnapshot);
     const preference = await offer('alice');
     assert.ok(fields(preference, 'id', 'revision', 'choices') && preference.id === id &&
-      ['number', 'string'].includes(typeof preference.revision) && Array.isArray(preference.choices) &&
+      hexId(preference.revision) && Array.isArray(preference.choices) &&
       preference.choices.length === 2 && DATES.every((date, i) => preference.choices[i] === date), 'Wrong browser offer');
     const { revision } = preference, body = { id, revision, choice: DATES[0] };
     await deliver(update(ALICE, ROOM, `PILOT207 answer ${id} ${DATES[1]}`), REFUSED);
-    const stale = typeof revision === 'number' ? revision + 1 : `stale-${revision}`;
+    const stale = { ...body, revision: (revision[0] === '0' ? '1' : '0') + revision.slice(1) };
     const deny = async (owner, body) => assert.ok(await answer(owner, body) === undefined, 'Unexpected browser answer');
     const accepts = async () => {
       const result = await answer('alice', body);
@@ -178,25 +194,30 @@ export async function proveScheduling({ root, stocks, inspect }) {
       assert.ok(await offer(owner) === undefined, 'Unexpected browser offer');
       await deny(owner, body);
     }
-    for (const invalid of [null, { ...body, revision: stale }, { ...body, choice: '2030-01-19' },
+    for (const invalid of [null, stale, { ...body, choice: '2030-01-19' },
       { ...body, book: true }, { ...body, id: '0'.repeat(64) }]) await deny('alice', invalid);
     await accepts(); await accepts();
     await deny('alice', { ...body, choice: DATES[1] });
     await refuseNewRoomTurn();
     await checkpoint('before-restart');
-    await fixture.close(); await open();
+    await closeChecked(); await open();
+    await deny('alice', stale); // No fallback to the stored receipt, even with the same date.
     await accepts();
-    verifyNotes(await notes());
+    assert.ok((await notes(...HOMES)).every((rows, i) => Array.isArray(rows) && noteSnapshot(rows) === snapshots[i]),
+      'Stored notes changed across restart');
     await checkpoint('after-restart');
-    await fixture.close(); await open(true);
+    await closeChecked(); await open(true);
     assert.ok(await offer('alice') === undefined && await offer('bob') === undefined, 'Revoked family must not offer a decision');
     await deny('alice', body);
+    await deny('alice', stale);
     await ingest(update(ALICE, ROOM, ASK));
     await refuseNewRoomTurn(true);
     assert.equal(await probe(), 403, 'Revoked family must not enable an unconfigured edge');
-    const remaining = await Promise.all(['dm-b', 'family'].map(home => safely('revoked Inbox read', () => fixture.schedule.notes(home))));
-    assert.ok(remaining.every((rows, i) => Array.isArray(rows) && rows.length === i + 1), 'Unexpected notes after revocation');
+    const remaining = await notes('dm-b', 'family');
+    assert.ok(remaining.every((rows, i) => Array.isArray(rows) && noteSnapshot(rows) === snapshots[i + 1]),
+      'Stored notes changed after revocation');
     await checkpoint('after-revoke');
+    await closeChecked();
     return { result: 'PASS', shortlist: 1, notes: 4, rounds: { 'dm-a': 2, 'dm-b': 2, family: 1 } };
   } finally {
     await fixture?.close();
