@@ -100,6 +100,37 @@ as the captain; this pilot does not establish a narrower authority.
      choice comparison. For legacy `answer`, omitting `TASK_ID` leaves the
      choice unverified; do not infer the pre-click task from the current card ID.
 
+## Offline owner-answer proof
+
+Run `node --test test/infinitary-export-choice.test.mjs` in a disposable checkout.
+This test starts real loopback Manolo relay and worker processes with generated
+fixture credentials. The local test driver configures one synthetic home, AXI
+fixture and private journal, pre-reads one exact task/card/offer/lifecycle with
+no form questions and exactly the stock dummy card's three controls: `csv`,
+`json`, and the reserved `app-decline`. It binds the tuple and the two allowed
+formats to the owner's authenticated parent turn and issued Conversation Inbox
+question before accepting an answer. The reserved control is never forwarded.
+Text, markers, peer claims and model output cannot select the destination or
+authorize a dispatch.
+
+Only an exact literal `csv` or `json` answer is POSTed to the existing owner
+route. Another signed-in owner gets the real HTTP 404; a different answer to
+the closed question gets HTTP 409. A successful response is Manolo's receipt
+for the submitted answer and the intent to continue its Conversation. It is not
+a continuation admission, a Task review or approval, Infinitary admission, or
+an external effect. The AXI fixture records only the synthetic format choice;
+it performs no export.
+
+For a fresh dispatch `answerOffer` rechecks the exact active tuple and action
+set and uses its existing durable one-attempt fence. A stale offer can leave a
+committed Manolo answer with no AXI dispatch. The test drops the AXI ACK and
+reopens the relay, workers and adapter on the same state, then reads
+`cardStatus` to verify the exact journaled interaction, without replay or an
+active-offer read. Reopening does not enable answer dispatch. There is no
+recovery queue or atomic transaction across Manolo and AXI. This proves the
+Manolo HTTP path and adapter correlation against an injected AXI fixture, not
+stock Infinitary behavior or safety against concurrent stock redraws.
+
 ## What the boundary proves and does not prove
 
 - Supported, pinned interfaces: `infinitary-axi api inf:app:healthcheck`,
