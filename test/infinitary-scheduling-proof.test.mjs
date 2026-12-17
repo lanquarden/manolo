@@ -51,15 +51,20 @@ async function mockStock(root, home, script, ledger) {
   } };
 }
 
+async function mockStocks(t) {
+  const root = await mkdtemp(join(tmpdir(), 'pilot207-scheduling-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const scripts = { 'dm-a': personal('dm-a', 'private-a', '1101'), 'dm-b': personal('dm-b', 'private-b', '0111'),
+    family: [['PILOT207 weekends', 'PILOT207 request availability']] };
+  const ledger = { denied: 0, health: 0, reads: [], writes: [] };
+  const stocks = Object.fromEntries(await Promise.all(Object.entries(scripts).map(async ([home, script]) =>
+    [home, await mockStock(root, home, script, ledger)])));
+  return { root, stocks, ledger };
+}
+
 test('connected scheduling proof uses signed relay turns, owner Inbox reads and real bridge journals over synthetic AXI',
   { timeout: 90_000 }, async t => {
-    const root = await mkdtemp(join(tmpdir(), 'pilot207-scheduling-'));
-    t.after(() => rm(root, { force: true, recursive: true }));
-    const scripts = { 'dm-a': personal('dm-a', 'private-a', '1101'), 'dm-b': personal('dm-b', 'private-b', '0111'),
-      family: [['PILOT207 weekends', 'PILOT207 request availability']] };
-    const ledger = { denied: 0, health: 0, reads: [], writes: [] }, phases = [];
-    const stocks = Object.fromEntries(await Promise.all(Object.entries(scripts).map(async ([home, script]) =>
-      [home, await mockStock(root, home, script, ledger)])));
+    const { root, stocks, ledger } = await mockStocks(t), phases = [];
     const summary = await proveScheduling({ root, stocks, inspect: phase => phases.push(phase) });
     assert.deepEqual(phases, ['before-restart', 'after-restart', 'after-revoke']);
     assert.deepEqual(summary, { result: 'PASS', shortlist: 1, notes: 4, rounds: { 'dm-a': 2, 'dm-b': 2, family: 1 } });
@@ -69,4 +74,17 @@ test('connected scheduling proof uses signed relay turns, owner Inbox reads and 
       assert.deepEqual(calls.slice(0, 3), ['dm-a:1', 'dm-b:1', 'family:1']);
       assert.deepEqual(calls.slice(3).sort(), ['dm-a:2', 'dm-b:2']);
     }
+  });
+
+test('scheduling proof rejects extra history text between the exact prompt and a valid marker',
+  { timeout: 90_000 }, async t => {
+    const { root, stocks } = await mockStocks(t);
+    const history = stocks.family.history;
+    stocks.family.history = limit => {
+      const page = history(limit);
+      // Alter only public history, not the bridge status or its journal evidence.
+      page.rounds[0].you = page.rounds[0].you.replace(marker, ' (extra text)$&');
+      return page;
+    };
+    await assert.rejects(proveScheduling({ root, stocks }), { message: 'Unexpected stock turn, marker or reply' });
   });

@@ -10,7 +10,7 @@ const DATES = ['2030-01-12', '2030-01-26'];
 const COMMON = `PILOT207 common weekends: ${DATES.join(', ')}`;
 const masks = { 'dm-a': '1101', 'dm-b': '0111' };
 const hexId = value => typeof value === 'string' && value.length === 64 && /^[a-f0-9]+$/.test(value);
-const suffix = /\n\n\[bridge207:[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\](?![\s\S])/;
+const suffix = /^\n\n\[bridge207:[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\](?![\s\S])/;
 const fields = (value, ...keys) => value && typeof value === 'object' && Reflect.ownKeys(value).length === keys.length &&
   keys.every(key => Object.hasOwn(value, key));
 const target = (user, chat, home, update) => {
@@ -113,7 +113,7 @@ export async function proveScheduling({ root, stocks, inspect }) {
         markers.add(marker);
       }
       if (home === 'family') assert.ok(!/private-[ab]|synthetic-reason|\b(?:1101|0111)\b|tool.call/i.test(
-        JSON.stringify(page.rounds.map(({ id, you, ...rest }) => ({ ...rest, you: you.replace(suffix, '') })))),
+        JSON.stringify(page.rounds.map(({ id, you, ...rest }, i) => ({ ...rest, you: you.slice(0, rows[i].input.length) })))),
       'Private or action data in family stock');
     }
     await safely(phase, () => inspect?.(phase));
@@ -213,6 +213,8 @@ export async function proveScheduling({ root, stocks, inspect }) {
     await ingest(update(ALICE, ROOM, ASK));
     await refuseNewRoomTurn(true);
     assert.equal(await probe(), 403, 'Revoked family must not enable an unconfigured edge');
+    assert.equal(await safely('revoked edge probe', () => fixture.schedule.probeRevokedEdge()), 403,
+      'Revocation must disable the previously configured family edge');
     const remaining = await notes('dm-b', 'family');
     assert.ok(remaining.every((rows, i) => Array.isArray(rows) && noteSnapshot(rows) === snapshots[i + 1]),
       'Stored notes changed after revocation');
