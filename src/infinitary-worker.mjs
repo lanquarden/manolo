@@ -16,7 +16,8 @@ import { VOICE_TURN_SOURCE } from './speech.mjs';
 const TURN_PATH = /^\/v1\/turns\/([A-Za-z0-9_-]{1,128})$/;
 const CONTINUATION = /^inbox-answer-[0-9a-f]{64}$/;
 const TELEGRAM_ID = /^[1-9][0-9]{0,15}(?![\s\S])/;
-const TOKEN = /^[!-~]{32,}(?![\s\S])/;
+const TOKEN = /^[!-~]{32,256}$/;
+const BEARER = /^Bearer ([!-~]{32,256})$/i;
 const MAX_HISTORY_BYTES = 2 * 1024 * 1024;
 const digest = value => createHash('sha256').update(value, 'utf8').digest();
 const canonicalPath = value => typeof value === 'string' && !value.includes('\0') && isAbsolute(value) && resolve(value) === value;
@@ -81,7 +82,7 @@ export async function startInfinitaryWorker({ identity, token, publicKeys, turns
     const history = get && req.url === '/v1/conversations';
     if (!history && !(match && (get || req.method === 'PUT'))) return reject(404, 'not found');
 
-    const bearer = /^Bearer ([!-~]+)$/i.exec(singleHeader(req, 'authorization') ?? '');
+    const bearer = BEARER.exec(singleHeader(req, 'authorization') ?? '');
     if (!bearer || !timingSafeEqual(digest(bearer[1]), expected)) {
       return reject(401, 'unauthorized', { 'www-authenticate': 'Bearer' });
     }
@@ -122,7 +123,10 @@ export async function startInfinitaryWorker({ identity, token, publicKeys, turns
     } catch { return reject(403, 'admission refused'); }
 
     const result = await turns.submit({ owner, clientId: body.clientId, sessionId: session, text: body.text });
-    return result.status === 'conflict' ? reject(409, 'turn ID already used') : reply(res, 200, result);
+    if (result.status === 'conflict') return reject(409, 'turn ID already used');
+    // The durable store did not reserve this ID. The relay can retry this pre-admission refusal.
+    if (result.status === 'busy') return reject(429, 'worker busy');
+    return reply(res, 200, result);
   }
 
   const server = createServer({ requestTimeout: 8000, headersTimeout: 5000, connectionsCheckingInterval: 1000 }, (req, res) => {
@@ -150,6 +154,7 @@ const contains = (outer, inner) => {
 };
 
 async function run(env) {
+  if (env.INFINITARY_AXI_KEY !== undefined || env.FM3000_AXI_KEY !== undefined) throw new Error('Captain shell required');
   const { MANOLO_AGENT_ID: agent, MANOLO_INFINITARY_OWNER: owner, MANOLO_AGENT_TOKEN: token,
     MANOLO_TELEGRAM_BOT_ID: bot, MANOLO_INFINITARY_TELEGRAM_USER: user, MANOLO_OWNERS: enabled,
     MANOLO_DATA_DIR: stateDir, INFINITARY_DATA: profileDir, INFINITARY_AXI: executable,
@@ -180,7 +185,6 @@ async function run(env) {
   const { openAxi } = await import('./infinitary-axi.mjs');
   const { openInfinitaryTurns } = await import('./infinitary-turns.mjs');
   const axi = await openAxi({ binary, profile, state });
-  if (await axi.health() !== true) throw new Error('Stock health refused');
   const turns = openInfinitaryTurns({ state, identity, axi });
   let worker;
   try { worker = await startInfinitaryWorker({ identity, token, publicKeys, turns, host, port, owners }); }

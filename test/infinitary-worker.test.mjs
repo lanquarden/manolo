@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -50,14 +51,18 @@ test('closed worker API requires an exact signed scoped submission and active ow
   const identity = { agent: AGENT, profile: '/synthetic/profile', owner: OWNER, telegram: { bot: BOT, user: '101' } };
   const calls = [];
   const turns = {
-    submit: entry => { calls.push(['submit', entry]); return { status: 'pending' }; },
+    submit: entry => {
+      calls.push(['submit', entry]);
+      return { status: entry.clientId === 'busy-fixture' ? 'busy' : 'pending' };
+    },
     status: (owner, clientId) => { calls.push(['status', owner, clientId]); },
     history: owner => { calls.push(['history', owner]); return []; },
     close: () => { calls.push(['close']); },
   };
   const options = { identity, token: TOKEN, publicKeys, turns, owners: [OWNER, DM] };
   for (const invalid of [
-    { owners: ['bob'] }, { owners: [OWNER, OWNER] }, { owners: ['101'] }, { token: 'short' }, { publicKeys: {} },
+    { owners: ['bob'] }, { owners: [OWNER, OWNER] }, { owners: ['101'] }, { token: 'short' },
+    { token: 'x'.repeat(257) }, { publicKeys: {} },
     { publicKeys: { test: creds.privateKey.export({ format: 'jwk' }) } }, { port: -1 },
     { identity: { ...identity, profile: 'relative' } }, { identity: { ...identity, agent: 'device:wrong' } },
     { identity: { ...identity, telegram: { bot: '08001', user: '101' } } },
@@ -110,11 +115,13 @@ test('closed worker API requires an exact signed scoped submission and active ow
 
   assert.deepEqual(await put(url), { status: 200, body: { status: 'pending' } });
   assert.deepEqual(await put(url, { owner: DM, sessionId: dmSession }), { status: 200, body: { status: 'pending' } });
+  assert.deepEqual(await put(url, { clientId: 'busy-fixture' }), { status: 429, body: { error: 'worker busy' } });
   assert.equal((await request(url, '/v1/turns/client', { headers: workerHeaders(OWNER) })).status, 404);
   assert.deepEqual(await request(url, '/v1/conversations', { headers: workerHeaders(DM) }), { status: 200, body: { turns: [] } });
   assert.deepEqual(calls, [
     ['submit', { owner: OWNER, clientId: 'client', sessionId: browserSession, text: '  private text  ' }],
     ['submit', { owner: DM, clientId: 'client', sessionId: dmSession, text: '  private text  ' }],
+    ['submit', { owner: OWNER, clientId: 'busy-fixture', sessionId: browserSession, text: '  private text  ' }],
     ['status', OWNER, 'client'], ['history', DM],
   ]);
   await worker.close();
@@ -174,10 +181,11 @@ const path = require('node:path');
 const profile = process.env.INFINITARY_DATA;
 assert.equal(profile, ${JSON.stringify(profile)});
 assert.equal(process.cwd(), ${JSON.stringify(state)});
-assert.equal(process.env.MANOLO_AGENT_TOKEN, undefined);
+for (const name of ['MANOLO_AGENT_TOKEN', 'INFINITARY_AXI_KEY', 'FM3000_AXI_KEY']) assert.equal(process.env[name], undefined);
 const [operation, channel, ...args] = process.argv.slice(2);
 assert.equal(operation, 'api');
 assert.equal(args.pop(), '--json');
+fs.appendFileSync(path.join(profile, 'synthetic-axi-calls'), channel + '\\n');
 let value;
 const sends = path.join(profile, 'synthetic-sends.ndjson');
 const listed = () => fs.existsSync(sends) ? fs.readFileSync(sends, 'utf8').trim().split('\\n').map(JSON.parse) : [];
@@ -194,10 +202,13 @@ if (channel === 'inf:app:healthcheck') {
   value = {ok: true};
 } else if (channel === 'inf:conversation:thread') {
   assert.deepEqual(args.map(JSON.parse), [{limit: 30}]);
-  const complete = fs.existsSync(path.join(profile, 'show-evidence'));
+  const evidence = path.join(profile, 'complete-through');
+  const completed = fs.existsSync(evidence) ? Number(fs.readFileSync(evidence, 'utf8')) : 0;
   value = {more: false, rounds: listed().map((you, i) => ({
     kind: 'message', id: 'round-' + i, at: i + 1, you, through: 'command',
-    reply: complete ? {eligibility: 'completed', text: 'reply: ' + you.split('\\n\\n')[0]} : null,
+    reply: i >= completed ? null : i === 0
+      ? {eligibility: 'completed', text: 'short fallback', words: 'reply: browser synthetic input\\nkept line break'}
+      : {eligibility: 'completed', text: 'reply: ' + you.split('\\n\\n')[0]},
   })).reverse()};
 } else throw new Error('Unsupported synthetic command');
 console.log(JSON.stringify({channel, value}));
@@ -206,6 +217,9 @@ console.log(JSON.stringify({channel, value}));
     MANOLO_AGENT_ID: AGENT, MANOLO_AGENT_TOKEN: TOKEN, MANOLO_ADMISSION_PUBLIC_KEYS: JSON.stringify(publicKeys),
     MANOLO_INFINITARY_OWNER: OWNER, MANOLO_TELEGRAM_BOT_ID: BOT, MANOLO_INFINITARY_TELEGRAM_USER: '101',
     MANOLO_OWNERS: `${OWNER},${DM}`, MANOLO_DATA_DIR: state, INFINITARY_DATA: profileAlias, INFINITARY_AXI: binary, PORT: '0',
+  }, async calls() {
+    try { return (await readFile(join(profile, 'synthetic-axi-calls'), 'utf8')).trim().split('\n'); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   }, async sends() {
     try { return (await readFile(join(profile, 'synthetic-sends.ndjson'), 'utf8')).trim().split('\n').map(JSON.parse); }
     catch (error) { if (error.code === 'ENOENT') return []; throw error; }
@@ -233,10 +247,11 @@ async function fakeTelegram(t) {
   } };
 }
 
-test('real loopback relay and CLI exchange browser and linked DM text with stock-shaped synthetic AXI', { timeout: 25_000 }, async t => {
+test('real relay serializes overlapping web and linked DM turns across worker restart', { timeout: 25_000 }, async t => {
   const home = await syntheticHome(t);
   const worker = launch(t, 'infinitary-worker', home.env);
   const workerUrl = await worker.url('infinitary worker');
+  assert.deepEqual(await home.calls(), ['inf:app:healthcheck'], 'openAxi alone checks startup health');
   assert.equal((await stat(home.state)).mode & 0o777, 0o700);
   const telegram = await fakeTelegram(t);
   const config = join(home.root, 'relay.json');
@@ -266,35 +281,66 @@ test('real loopback relay and CLI exchange browser and linked DM text with stock
   assert.deepEqual(await post('browser-id', original, auth), { status: 200, body: { status: 'pending', activity: 'queued' } });
   await until(async () => (await home.sends()).length === 1);
   assert.deepEqual(await read('/api/turns/browser-id'), { status: 200, body: { status: 'pending' } }, 'ACK is not completion');
-  assert.equal((await post('browser-id', original, auth)).status, 200);
+  assert.deepEqual(await post('browser-id', original, auth), { status: 200, body: { status: 'pending', activity: 'queued' } });
   assert.equal((await post('browser-id', original.trim(), auth)).status, 409);
   assert.equal((await read('/api/turns/browser-id?evidence=1')).status, 404);
 
+  const completeThrough = join(home.profile, 'complete-through');
+  const browserReply = 'reply: browser synthetic input\nkept line break';
+  const dmId = key(dmSession, 3);
+  // Exact stock evidence exists, but an overlapping submission cannot settle the original owner's row.
+  await writeFile(completeThrough, '1');
+  const callsBeforeOverlap = await home.calls();
+  assert.equal((await post('never-reserved', 'overlap from web', auth)).status, 429);
+  assert.equal((await read('/api/turns/never-reserved')).status, 404);
   telegram.push(1, 202, 202, 'private', 'wrong DM');
   telegram.push(2, 101, -10042, 'supergroup', 'wrong room');
   telegram.push(3, 101, 101, 'private', 'DM synthetic input');
-  await until(async () => (await home.sends()).length === 2);
-  assert.deepEqual((await home.sends()).map(message => message.split('\n\n')[0]), ['browser synthetic input', 'DM synthetic input']);
+  const relayDB = new DatabaseSync(join(home.root, 'relay-state', 'relay.sqlite'), { readOnly: true });
+  try {
+    const job = relayDB.prepare('SELECT state, attempts FROM telegram_jobs WHERE turn_id = ?');
+    await until(() => job.get(dmId)?.attempts > 0);
+    assert.equal(job.get(dmId).state, 'submit', '429 retained the DM job for pre-admission retry');
+  } finally { relayDB.close(); }
+  assert.equal((await request(workerUrl, `/v1/turns/${dmId}`, { headers: workerHeaders(DM) })).status, 404);
+  assert.deepEqual(await home.calls(), callsBeforeOverlap, 'refused keys do not send or reconcile the original');
   assert.deepEqual(telegram.sent, []);
-  await writeFile(join(home.profile, 'show-evidence'), 'yes');
+
+  await worker.stop();
+  const recovery = launch(t, 'infinitary-worker', { ...home.env, PORT: new URL(workerUrl).port });
+  assert.equal(await recovery.url('infinitary worker'), workerUrl);
+  assert.deepEqual(await post('browser-id', original, auth), { status: 200, body: { status: 'pending', activity: 'queued' } });
+  assert.equal((await post('never-reserved', 'overlap from web', auth)).status, 429, 'pending fence survived worker restart');
+  assert.equal((await home.sends()).length, 1, 'restart and identical admission do not resubmit');
+
+  const wrongWirePath = join(home.profile, 'wrong-wire');
+  await writeFile(wrongWirePath, 'yes');
+  const callsBeforeSkew = (await home.calls()).length;
+  assert.deepEqual(await read('/api/turns/browser-id'), { status: 200, body: { status: 'pending' } });
+  assert.deepEqual((await home.calls()).slice(callsBeforeSkew), ['inf:app:healthcheck'], 'skew refuses the evidence read');
+  await rm(wrongWirePath);
   const browser = await read('/api/turns/browser-id');
   assert.equal(browser.status, 200);
   assert.equal(browser.body.status, 'done');
-  assert.equal(browser.body.text, 'reply: browser synthetic input');
+  assert.equal(browser.body.text, browserReply);
+
+  await until(async () => (await home.sends()).length === 2);
+  assert.deepEqual((await home.sends()).map(message => message.split('\n\n')[0]), ['browser synthetic input', 'DM synthetic input']);
+  assert.deepEqual(telegram.sent, [], 'DM is not delivered before its own completed evidence');
+  await writeFile(completeThrough, '2');
   await until(() => telegram.sent.length > 0);
   assert.deepEqual(telegram.sent.map(msg => [msg.chat_id, msg.text]), [['101', 'reply: DM synthetic input']]);
-  const dmId = key(dmSession, 3);
   assert.equal((await read(`/api/turns/${dmId}`)).status, 404);
   assert.equal((await request(workerUrl, '/v1/turns/browser-id', { headers: workerHeaders(DM) })).status, 404);
   const history = (await read('/api/turns')).body.turns;
   assert.deepEqual(history.map(({ id, text, status, reply }) => ({ id, text, status, reply })), [
-    { id: 'browser-id', text: original, status: 'done', reply: 'reply: browser synthetic input' },
+    { id: 'browser-id', text: original, status: 'done', reply: browserReply },
   ]);
   const dmHistory = await request(workerUrl, '/v1/conversations', { headers: workerHeaders(DM) });
   assert.deepEqual(dmHistory.body.turns.map(({ id, reply }) => [id, reply]), [[dmId, 'reply: DM synthetic input']]);
   await relay.stop();
-  await worker.stop();
-  assert.doesNotMatch(worker.log() + relay.log(), /synthetic input|\[manolo:|private-worker-state|disposable-profile/);
+  await recovery.stop();
+  assert.doesNotMatch(worker.log() + recovery.log() + relay.log(), /synthetic input|\[manolo:|private-worker-state|disposable-profile/);
 
   const restarted = launch(t, 'infinitary-worker', { ...home.env, MANOLO_OWNERS: DM });
   const restartedUrl = await restarted.url('infinitary worker');
@@ -313,8 +359,15 @@ test('real loopback relay and CLI exchange browser and linked DM text with stock
   assert.equal((await home.sends()).length, 2);
 });
 
-test('CLI fails closed with wrong stock wire, incomplete linkage, or unsafe state', { timeout: 15_000 }, async t => {
+test('CLI fails closed with crew keys, wrong stock wire, incomplete linkage, or unsafe state', { timeout: 15_000 }, async t => {
   const home = await syntheticHome(t);
+  for (const name of ['INFINITARY_AXI_KEY', 'FM3000_AXI_KEY']) {
+    const crew = launch(t, 'infinitary-worker', { ...home.env, [name]: 'synthetic-crew-key' });
+    assert.deepEqual(await crew.exited, [1, null]);
+    assert.equal(crew.log(), 'Infinitary worker startup failed\n');
+  }
+  assert.deepEqual(await home.calls(), [], 'crew shells cannot invoke AXI even for health');
+  await assert.rejects(stat(home.state), { code: 'ENOENT' });
   await writeFile(join(home.profile, 'wrong-wire'), 'yes');
   const wrongWire = launch(t, 'infinitary-worker', home.env);
   assert.deepEqual(await wrongWire.exited, [1, null]);
