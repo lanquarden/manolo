@@ -139,8 +139,12 @@ not a transferable or signed proof. There is no recovery queue or atomic
 transaction across Manolo and AXI. These tests use mock AXI, including the
 controls for unrelated attempts and a different authenticated question winning
 the shared fence. The separate [stock owner-answer trial](README.md#stock-owner-answer-trial)
-injected a checked transport to actual stock AXI for one synthetic format choice.
-It did not test concurrent stock redraws, wire loss or production authority.
+injected a checked transport to stock AXI for one synthetic format choice and
+suppressed its ACK locally. In the separate [command reply-loss trial](README.md#stock-command-reply-loss),
+the harness instead closed the stdout pipe's read end before executing stock AXI.
+The CLI died on SIGPIPE, with no JSON delivered to the bridge. The exact
+owner-bound choice still reconciled after restart without a new action. These
+trials did not test socket/TLS loss, concurrent redraws or production authority.
 
 ## What the boundary proves and does not prove
 
@@ -163,7 +167,7 @@ It did not test concurrent stock redraws, wire loss or production authority.
   for the decision kinds its
   [card evidence contract](https://github.com/infinitary-labs/infinitary-apps/blob/5f54890380fffedef297b62dfbb40e4afe1584d1/docs/card-evidence.md#what-a-click-carries)
   names. Ordinary cards can still race with a redraw between read and press; use
-  one operator and no consequential or externally effective actions. A button
+  one operator and benign choices only, never approvals or external effects. A button
   ACK is not an effect receipt.
 - Choice correlation uses the task detail's `timeline[].entry` card-choice
   observation and its `events[]` resolution joined by observation ID. It
