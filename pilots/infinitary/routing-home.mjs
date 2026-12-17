@@ -14,6 +14,9 @@ const people = [
 const tagPattern = '([a-z0-9][a-z0-9-]{0,31})';
 const routeText = new RegExp(`^PILOT207 route ${tagPattern}$`);
 const telegramId = /^[a-f0-9]{64}$/;
+const requestSchedule = 'PILOT207 weekends';
+const schedulePrefix = 'PILOT207 common weekends: ';
+const candidates = ['2030-01-05', '2030-01-12', '2030-01-19', '2030-01-26'];
 const prompt = (agent, tag) => `PILOT207 quick question [route207:${agent}:${tag}]: What is 2 + 2?`;
 
 function grant(agent, owner, revoked) {
@@ -42,6 +45,21 @@ async function readTurn(req) {
 }
 
 const pending = res => json(res, 200, { status: 'pending' });
+
+export function isScheduleResult(text) {
+  if (typeof text !== 'string' || !text.startsWith(schedulePrefix)) return false;
+  const suffix = text.slice(schedulePrefix.length);
+  const choices = suffix.split(', ');
+  return suffix === 'none' || (!!suffix && candidates.filter(date => choices.includes(date)).join(', ') === suffix);
+}
+
+function scheduleResult(res, result, revoked) {
+  if (!revoked && result?.status === 'pending') return pending(res);
+  if (!revoked && result?.status === 'done' && isScheduleResult(result.text)) {
+    return json(res, 200, { status: 'done', text: result.text });
+  }
+  return json(res, 409);
+}
 
 async function submit(res, bridge, id, text) {
   const saved = await bridge.matchesMessage(id, text);
@@ -77,14 +95,34 @@ async function readResult(res, bridge, id, agent, replyText) {
 
 // A pilot-only HTTP surface for the real relay. The trusted home bridge owns
 // the durable write-once fence; no worker process state authorizes a replay.
-export async function startRoutingHome({ agent, token, publicKeys, bridge, revoked = false }) {
+export async function startRoutingHome({ agent, token, publicKeys, bridge, revoked = false, scheduling }) {
   if (!['dm-a', 'dm-b', 'family'].includes(agent) || typeof token !== 'string' || !/^[\x21-\x7e]{1,256}$/.test(token) ||
       typeof revoked !== 'boolean' || typeof bridge?.send !== 'function' || typeof bridge?.status !== 'function' ||
-      typeof bridge?.matchesMessage !== 'function') {
+      typeof bridge?.matchesMessage !== 'function' || (scheduling !== undefined &&
+        (agent !== 'family' || typeof scheduling?.submit !== 'function' || typeof scheduling?.status !== 'function'))) {
     throw new TypeError('Invalid routing home configuration');
   }
   const admission = createAdmission({ publicKeys });
   const replyText = new RegExp(`^PILOT207 reply ${agent} ${tagPattern}$`);
+  // The scheduling ledger and ordinary bridge journal share the worker ID namespace.
+  // Serialize only competing PUTs for one ID across the two admission paths.
+  const writes = new Map();
+  async function submitConnected(res, id, schedulingTurn, tag) {
+    const run = (writes.get(id) ?? Promise.resolve()).then(async () => {
+      if (schedulingTurn) {
+        if (revoked) return json(res, 409);
+        const saved = await bridge.matchesMessage(id, requestSchedule);
+        if (saved !== undefined && saved !== true) return json(res, 409);
+        return scheduleResult(res, await scheduling.submit(id), revoked);
+      }
+      if (await scheduling.status(id) !== undefined) return json(res, 409);
+      return submit(res, bridge, id, prompt(agent, tag));
+    });
+    const settled = run.catch(() => {});
+    writes.set(id, settled);
+    try { return await run; }
+    finally { if (writes.get(id) === settled) writes.delete(id); }
+  }
   const server = createServer({ headersTimeout: 5000, requestTimeout: 10_000 }, async (req, res) => {
     try {
       if (req.method === 'GET' && req.url === '/healthz' && !hasBody(req)) {
@@ -100,7 +138,12 @@ export async function startRoutingHome({ agent, token, publicKeys, bridge, revok
 
       if (req.method === 'GET') {
         if (hasBody(req) || (isTelegram && !telegramId.test(target))) return json(res, 404);
-        return await readResult(res, bridge, key('web', owner, agent, target), agent, replyText);
+        const id = key('web', owner, agent, target);
+        if (scheduling) {
+          const result = await scheduling.status(id);
+          if (result !== undefined) return scheduleResult(res, result, revoked);
+        }
+        return await readResult(res, bridge, id, agent, replyText);
       }
 
       if (!matchingContentType(req, 'application/json', { single: true })) return json(res, 415);
@@ -111,12 +154,14 @@ export async function startRoutingHome({ agent, token, publicKeys, bridge, revok
       if (body.sessionId !== session || target !== key('web', owner, agent, body.clientId) ||
           (isTelegram && !telegramId.test(body.clientId)) || (agent === 'family' &&
             (!ownFields(body.room, 'instructions') || body.room.instructions !== ''))) return json(res, 403);
+      const schedulingTurn = Boolean(scheduling && isTelegram && body.text === requestSchedule);
       const [text, tag] = routeText.exec(body.text) ?? [];
-      if (!tag || text !== body.text) return json(res, 400);
+      if (!schedulingTurn && (!tag || text !== body.text)) return json(res, 400);
       try {
-        const claim = admission.verify({ token: header(req, ADMISSION_HEADER), turn: target, agent, input: text });
+        const claim = admission.verify({ token: header(req, ADMISSION_HEADER), turn: target, agent, input: body.text });
         if (claim.owner !== owner) return json(res, 403);
       } catch { return json(res, 403); }
+      if (scheduling) return await submitConnected(res, target, schedulingTurn, tag);
       return await submit(res, bridge, target, prompt(agent, tag));
     } catch { return json(res, 503); }
   });
