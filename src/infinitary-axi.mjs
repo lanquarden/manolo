@@ -11,14 +11,15 @@ const HEALTH = 'inf:app:healthcheck';
 const CONVERSE = 'inf:converse';
 const THREAD = 'inf:conversation:thread';
 const LIMIT = 30;
-const TEXT_LIMIT = 4000;
+const INPUT_LIMIT = 4000;
+const REPLY_LIMIT = 16_000;
 const MARKER = /\n\n(\[manolo:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\])(?![\s\S])/;
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-const noMarker = (text) => !/\[manolo:/i.test(text);
-const plainText = (text) => typeof text === 'string' && text.length <= TEXT_LIMIT &&
-  text.isWellFormed() && !text.includes('\0') && !!text.trim() && noMarker(text);
+const plainText = (text, limit) => typeof text === 'string' && text.length <= limit &&
+  text.isWellFormed() && !!text.trim() && !/\[manolo:/i.test(text) &&
+  !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(text);
 const pending = () => ({ status: 'pending' });
 const failed = () => ({ status: 'failed' });
 
@@ -26,7 +27,7 @@ function markerFor(message) {
   const match = typeof message === 'string' && MARKER.exec(message);
   if (!match) return;
   const text = message.slice(0, match.index);
-  if (plainText(text) && text === text.trim() && !text.startsWith('/')) return match[1];
+  if (plainText(text, INPUT_LIMIT) && text === text.trim() && !/^[\p{Cf}]*\//u.test(text)) return match[1];
 }
 
 function validReply(reply) {
@@ -69,10 +70,12 @@ function correlate(page, message, marker) {
   const { reply } = matched;
   if (matched.takenBack || reply?.withdrawn || reply?.problem) return failed();
   if (reply === null || reply.eligibility === 'queued') return pending();
-  // In stock lastTurnReply, absent eligibility means unknown, not completed.
-  if (reply.eligibility !== 'completed' || !plainText(reply.text) ||
-    /[\x01-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(reply.text)) return failed();
-  return { status: 'done', text: reply.text };
+  // Absent eligibility means unknown, not completed. Stock conversation shows
+  // the full closing words when present; never substitute the one-line variant
+  // to mask unsafe words, and never emit either without validating the line.
+  if (reply.eligibility !== 'completed' || !plainText(reply.text, REPLY_LIMIT)) return failed();
+  if (reply.words === undefined) return { status: 'done', text: reply.text };
+  return plainText(reply.words, REPLY_LIMIT) ? { status: 'done', text: reply.words } : failed();
 }
 
 function within(root, path) {
@@ -163,6 +166,7 @@ export async function openAxi({ binary, profile, state }) {
     async read(message) {
       const marker = markerFor(message);
       if (!marker) return failed();
+      await health();
       return correlate(await api(THREAD, JSON.stringify({ limit: LIMIT })), message, marker);
     },
   };

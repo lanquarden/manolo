@@ -97,7 +97,7 @@ test('AXI uses pinned captain health and stock private --input argv with an isol
   assert.deepEqual(await axi.read(MESSAGE), { status: 'pending' });
   const argv = await f.argv();
   const h = ['api', HEALTH, '--json'];
-  assert.deepEqual(argv, [h, h, h, ['api', CONVERSE, '--input', argv[3][3], '--json'],
+  assert.deepEqual(argv, [h, h, h, ['api', CONVERSE, '--input', argv[3][3], '--json'], h,
     ['api', THREAD, '{"limit":30}', '--json']]);
   assert.ok(!JSON.stringify(argv).includes(MARKER));
 });
@@ -118,11 +118,26 @@ test('AXI refuses a different release, protocol, platform or unhealthy home befo
   await assert.rejects(openAxi({ ...f.config, state: f.config.profile }), /separate profile and private state/);
 });
 
+test('AXI rechecks the release and protocol before every thread read', async (t) => {
+  const f = await fixture(t);
+  const axi = await f.open();
+  await f.page(round());
+  assert.deepEqual(await axi.read(MESSAGE), { status: 'done', text: completed.text });
+  for (const mismatch of [{ version: '0.8.20-alpha.209' }, { protocolVersion: '17.0.0' }]) {
+    await f.replyWith('health', { ...INFO, ...mismatch });
+    await assert.rejects(axi.read(MESSAGE), /healthy Linux/);
+  }
+  await f.replyWith('health', INFO);
+  assert.deepEqual(await axi.read(MESSAGE), { status: 'done', text: completed.text });
+  assert.deepEqual((await f.argv()).map((args) => args[1]), [HEALTH, HEALTH, THREAD, HEALTH, HEALTH, HEALTH, THREAD]);
+});
+
 test('AXI rejects malformed marker and text without launching commands', async (t) => {
   const f = await fixture(t);
   const axi = await f.open();
   for (const text of ['hello', `${MESSAGE}\n`, MESSAGE.replace('4123', '5123'), MESSAGE.replace('a000', 'A000'),
     `\n\n${MARKER}`, `/native-command\n\n${MARKER}`, `\u0000\n\n${MARKER}`, `\ud800\n\n${MARKER}`,
+    `hidden\x1bcode\n\n${MARKER}`, `\u200b/native-command\n\n${MARKER}`, `in\u202eput\n\n${MARKER}`,
     `embedded [Manolo:other]\n\n${MARKER}`, `${'x'.repeat(4001)}\n\n${MARKER}`]) {
     await assert.rejects(axi.send(text), { message: 'Invalid AXI private text.' });
     assert.deepEqual(await axi.read(text), { status: 'failed' });
@@ -156,9 +171,38 @@ test('AXI reads only one exact completed round and returns no other private fiel
   assert.deepEqual(await axi.read(MESSAGE), { status: 'pending' });
   await f.page(other, round({ reply: { ...completed, eligibility: 'queued' } }));
   assert.deepEqual(await axi.read(MESSAGE), { status: 'pending' });
-  await f.page(other, round({ reply: { ...completed, words: 'private alternative', task: 'not returned' } }),
-    { kind: 'choice', id: 'o:1', at: 1, label: 'private card', card: { title: 'private title' } });
+  // Equal timestamps are ordered by descending ID. Card reply/choice rounds
+  // are valid neighbors but cannot be evidence of a Manolo converse send.
+  const card = { id: 'card', title: 'private card', presentation: 'note' };
+  const underCard = { kind: 'reply', id: 'm:1', at: 2, you: UNRELATED, card, answer: null };
+  const choice = { kind: 'choice', id: 'o:1', at: 2, label: 'private choice', card };
+  await f.page(other, choice, underCard, round({ reply: { ...completed, task: 'not returned' } }));
   assert.deepEqual(await axi.read(MESSAGE), { status: 'done', text: completed.text });
+  await f.page(other, underCard, choice, round());
+  assert.deepEqual(await axi.read(MESSAGE), { status: 'failed' });
+  await f.page({ ...underCard, you: MESSAGE, reply: completed });
+  assert.deepEqual(await axi.read(MESSAGE), { status: 'failed' });
+});
+
+test('AXI returns native completed words verbatim and enforces the 16,000 UTF-16 unit bound', async (t) => {
+  const f = await fixture(t);
+  const axi = await f.open();
+  const words = '  First line\n\n\t second line\r\n';
+  await f.page(round({ reply: { ...completed, words, task: 'not returned' } }));
+  assert.deepEqual(await axi.read(MESSAGE), { status: 'done', text: words });
+  const boundary = '𐐷'.repeat(8000);
+  await f.page(round({ reply: { ...completed, words: boundary } }));
+  assert.deepEqual(await axi.read(MESSAGE), { status: 'done', text: boundary });
+  await f.page(round({ reply: { ...completed, text: boundary } }));
+  assert.deepEqual(await axi.read(MESSAGE), { status: 'done', text: boundary });
+  for (const unsafe of ['', ' \n ', null, '\ud800', '\0', '\x1b', '\u202e', '[MANOLO:other]', `${boundary}a`]) {
+    await f.page(round({ reply: { ...completed, words: unsafe } }));
+    assert.deepEqual(await axi.read(MESSAGE), { status: 'failed' });
+  }
+  for (const unsafe of ['', '\x1b', '\u2066', MARKER, `${boundary}a`]) {
+    await f.page(round({ reply: { ...completed, text: unsafe, words } }));
+    assert.deepEqual(await axi.read(MESSAGE), { status: 'failed' });
+  }
 });
 
 test('AXI fails closed on ambiguous, invalid, taken-back, problem and unsafe exact evidence', async (t) => {
@@ -174,7 +218,7 @@ test('AXI fails closed on ambiguous, invalid, taken-back, problem and unsafe exa
     [round({ reply: { ...completed, problem: 'false' } })], [round({ reply: { text: 'unknown completion' } })],
     [round({ reply: { ...completed, text: MARKER } })], [round({ reply: { ...completed, text: '\0' } })],
     [round({ reply: { ...completed, text: '\ud800' } })], [round({ reply: { ...completed, text: '   ' } })],
-    [round({ reply: { ...completed, text: 'x'.repeat(4001) } })],
+    [round({ reply: { ...completed, text: 'x'.repeat(16_001) } })],
     [round({ id: null })], [round({ at: null })],
     Array.from({ length: 31 }, (_, i) => round({ id: `round-${i}`, at: 40 - i })),
   ]) {
