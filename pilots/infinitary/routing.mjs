@@ -316,6 +316,10 @@ export async function startRoutingFixture(root, { bridges, revoked = false, conn
         offer: async owner => scheduling.offer(owner),
         answer: async (owner, body) => scheduling.answer(owner, body),
         notes, probeDeniedEdge, probeNotification,
+        ...(revoked && { async probeRevokedEdge() {
+          const { status } = await postNote('dm-b', 'family', 'PILOT207 revoked edge probe', 'pilot207-revoked-edge-probe');
+          return status;
+        } }),
       } }),
     };
   } catch {
