@@ -1,6 +1,8 @@
-# Run an Infinitary private text worker
+# Legacy Infinitary private text worker
 
-Manolo ships this worker as an opt-in CLI, not a deployment default. It runs beside one fresh stock Infinitary home and uses its public captain AXI commands. The relay admits private text turns; the stock app runs them. Use [Private chat](workspace.md#infinitary-private-chat) in the browser or the relay's text turn API for receipts. Use the native app for stock work. The worker has no Task, card, approval, attachment, runtime, work-session, or Inbox API. Text is not consent for any of those actions.
+For the primary deployment target, follow the [stock Infinitary runbook](deployment.md#maintainer-runbook) and use the native controller and separate trusted workstation worker. Neither uses this adapter.
+
+The optional Linux text adapter runs beside a fresh stock home and uses public captain AXI commands. The relay admits private text turns and the stock app runs them. Use [Private chat](workspace.md#infinitary-private-chat) in a local browser or the relay's text API to submit a turn and read its receipt or history. Use the native app for stock work; the worker has no Task, card, approval, attachment, runtime, work-session, or Inbox API. Text is not consent for any of those actions. Neither the local browser launcher nor the optional Telegram example below is a step in the stock Kubernetes deployment.
 
 ## Start a fresh home on Linux
 

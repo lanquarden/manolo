@@ -1,4 +1,70 @@
-# Deploy Manolo on Kubernetes
+# Deploy stock Infinitary on Kubernetes
+
+The primary deployment target is one fresh, private stock Infinitary home.
+It replaces the legacy Kubernetes relay and Pi workers, not their data or
+features. This runbook describes what to deploy and verify; it is not evidence
+that the home is live or that the legacy workloads have been retired.
+
+## Maintainer runbook
+
+1. **Review the GitOps change.** The workload belongs in `home-ops` at
+   `kubernetes/apps/infinitary-home`, not in the Manolo Helm chart. Use the
+   original stock [v0.8.20-alpha.208 release](https://github.com/infinitary-labs/infinitary-apps/releases/tag/v0.8.20-alpha.208)
+   (source commit `5f54890380fffedef297b62dfbb40e4afe1584d1`). Verify the
+   release artifact checksum and pin the image digest. Run one stock home
+   with [`infinitary run`](https://github.com/infinitary-labs/infinitary-apps/blob/5f54890380fffedef297b62dfbb40e4afe1584d1/docs/run.md)
+   and fresh persistent state under a dedicated, unprivileged identity.
+   Review the rendered resources: **unrestricted outbound network access** for
+   this workload, **no public ingress**, and only a private path for paired
+   devices. Unrestricted outbound access is not a grant to use credentials or
+   perform external actions.
+2. **Configure inference per device.** In native **Settings → Intelligence**,
+   give the home and workstation their own dedicated CLIProxyAPI connections
+   with scoped identities. Use only the privileges each needs and provision
+   credentials privately; do not share connections or copy old Manolo
+   credentials or profiles. Verify each connection from the device that
+   uses it and have the operator approve its exact endpoint wherever prompted.
+   Select the home's First mate and place the workstation's model in an
+   active role. A control-only device need not run inference.
+3. **Pair control and work separately.** Use a pinned native controller over
+   the private device path. Enroll a separate trusted native workstation for
+   work and verify project placement there. Its worker runs as the host user
+   with access to that user's files, credentials, and network; it has no host
+   shell isolation. Use native interfaces first for control, tasks, cards and
+   approvals. If browser automation is needed, use isolated Chromium only as
+   a fallback; its isolation does not confine the host shell.
+4. **Keep authority explicit.** Review the device, project, and effect before
+   approving work in the native UI; grant approvals per device as needed.
+   Pairing, a chat message, or access to a browser is not approval. The user
+   controls `gh` authentication on the workstation, selects the scoped
+   account, and approves any change of identity or permissions. Do not copy
+   tokens from the home or sign in on the user's behalf. Do not migrate
+   channels or schedules automatically; add either only as a separate,
+   explicitly reviewed change.
+5. **Verify before declaring cutover.** On an approved rollout, record the
+   reconciled revision and image digest, private-only connectivity, and a
+   native reply. Run harmless work on the intended workstation and see the
+   exact pending decision on the controller. Check that the home retains
+   state and the same enrolled devices reconnect after replacement. Treat
+   delivery as **at least once**: interrupted work can run again. Make effects
+   idempotent where possible and reconcile external state before retrying an
+   uncertain action; a missing reply does not prove nothing happened.
+6. **Verify legacy retirement separately.** Review and reconcile the GitOps
+   removal of the old relay and Pi worker deployments. Verify the old
+   workloads and routes are absent; do not infer this from repository
+   edits or from a healthy stock home. Data retention or removal is a
+   separate operator decision. Keep source and the
+   [offline Pi demo](local-development.md) as reference.
+
+The [device trials](../pilots/infinitary/devices.md) show how pairing, worker
+placement and reconnect were observed on temporary pilot paths. They do not
+verify the GitOps workload or its device path.
+
+## Legacy Pi chart reference
+
+The sections below explain the retained Pi deployment and its old canary
+procedure. They are not steps for the stock rollout and should not be used to
+recreate the legacy stack in GitOps.
 
 The [Helm chart](../deploy/helm/manolo) defaults to a relay and two workers,
 `primary` and `canary`. Each uses one replica, a separate PVC, and the

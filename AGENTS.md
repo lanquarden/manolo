@@ -1,11 +1,12 @@
 # AGENTS.md
 
-Manolo is a self-hosted agent workspace. A **relay** authenticates owners and routes web chat, Telegram and optional
-Discord DMs; each personal agent runs in its own Pi Durable **worker**, which owns its conversations, Task ledger, Inbox
-and workspace on its own volume. [README.md](README.md) is the overview, [docs/README.md](docs/README.md) is the one
-documentation index, and [GLOSSARY.md](GLOSSARY.md) fixes the words: Task, Execution, Blueprint, Steer, Inbox item,
-Board projection. Before changing how these compose, read the [primitives catalog](primitives/README.md).
-For shared work, check the [migration gates](docs/board-migration.md) before moving authority.
+Manolo's primary deployment target is [stock Infinitary on Kubernetes](docs/deployment.md), with native devices and
+no Manolo relay in the path. Do not infer a completed cutover from the target or the pilots.
+[README.md](README.md) is the overview; [docs/README.md](docs/README.md) is the documentation index.
+
+This repo retains the Pi Durable relay, workers, web workspace and [offline demo](docs/local-development.md) as legacy
+reference. For legacy terminology use [GLOSSARY.md](GLOSSARY.md). Before composing legacy primitives, read the
+[primitives catalog](primitives/README.md); before moving shared authority, read the [Board gates](docs/board-migration.md).
 
 ## Verify with one command
 
@@ -18,7 +19,7 @@ A change is done when `npm run check` is clean on your commit. Verify each accep
 describes, and report the command and its result as evidence - not the tests you chose, and not that the code "should"
 work.
 
-## Invariants the checks cannot prove
+## Legacy invariants the checks cannot prove
 
 The checks prove shape, not judgement. These hold by reasoning and review:
 
@@ -41,7 +42,7 @@ The checks prove shape, not judgement. These hold by reasoning and review:
 - **No model turn exists to advance a known edge.** A deterministic transition is a dependency, an output binding or a
   condition, and it costs no inference.
 
-## When touching X, read Y
+## Before changing the legacy implementation
 
 | Touching | Read first |
 | --- | --- |
@@ -53,7 +54,7 @@ The checks prove shape, not judgement. These hold by reasoning and review:
 | Web workspace, Tasks view, freshness stream | [Workspace](docs/workspace.md), [Freshness](docs/workspace-events.md) |
 | Shipping a UI change, activating a signed build | [Workspace UI updates](docs/workspace-updates.md) |
 | Changing worker code in place | [In-place worker updates](docs/worker-updates.md) |
-| Chart, secrets, canary, pod troubleshooting | [Deployment](docs/deployment.md), `deploy/helm/manolo` |
+| Chart, secrets, canary, pod troubleshooting | [Legacy chart reference](docs/deployment.md#legacy-pi-chart-reference), `deploy/helm/manolo` |
 | Local run, demo, browser tests | [Local development](docs/local-development.md) |
 | Conversation context, eviction of old turns | [Conversation context cut](docs/conversation-context.md) |
 | The instructions and skills the agent maintains | [Global context](docs/global-context.md) |
@@ -78,8 +79,7 @@ neighbours still make sense.
 
 - Every page under `docs/`, `primitives/` and `pilots/` must be reachable from the index, directly or through the guide that owns it -
   `docs/tasks/README.md` lists `docs/tasks/*.md`.
-- Sections carry the status: "Use Manolo", "Deploy and configure" and "Develop and maintain" describe behaviour that
-  ships; "Design records and history" never does.
+- Keep the stock deployment target, legacy behaviour available in this checkout, and historical pilot evidence distinct.
 - Root `README.md`, this file and `GLOSSARY.md` are linked from the index.
 - This file is loaded on every turn and has a 1,200-word budget: push detail into the page that owns it, and keep each
   pointer one line.

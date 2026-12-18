@@ -1,4 +1,6 @@
-# Local demo and tests
+# Legacy local demo and tests
+
+The Pi Durable demo and tests are retained for offline development of this checkout. For the primary deployment target, see [stock Infinitary](deployment.md); this demo does not connect to it.
 
 ## Run the offline demo
 
@@ -24,8 +26,7 @@ to put mise's toolchain first on `PATH`.
 The demo starts a real relay and two Pi Durable workers with a deterministic
 fixture model. It listens only on loopback and makes no model-provider or
 Telegram requests. It uses `MANOLO_DEMO=1` for short passwords and disables
-the `Secure` cookie attribute for plain HTTP on loopback. Use the
-[deployment guide](deployment.md) for a shared instance.
+the `Secure` cookie attribute for plain HTTP on loopback. Do not expose the demo on a shared network.
 
 ## Package Next for standalone private chat
 
