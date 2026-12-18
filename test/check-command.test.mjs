@@ -172,3 +172,23 @@ test('CI runs this command, so the local list and the workflow cannot drift apar
   assert.match(workflow, /node scripts\/check-workspace\.mjs/);
   assert.match(workflow, /Build and sign the Next workspace artifact/);
 });
+
+test('CI keeps PR checks and the unsigned preview but only publishes legacy artifacts on manual dispatch', async () => {
+  const workflow = await readFile(join(repoRoot, '.github/workflows/ci.yaml'), 'utf8');
+  const triggers = workflow.match(/^"on":\n((?:  +[^\n]*\n)+)/m)?.[1];
+  assert.ok(triggers, 'workflow event block exists');
+  assert.deepEqual([...triggers.matchAll(/^  (\w+):/gm)].map(([, event]) => event).sort(),
+    ['pull_request', 'workflow_dispatch']);
+
+  const job = name => {
+    const body = workflow.match(new RegExp(`^  ${name}:\\n((?: {4}[^\\n]*\\n|\\n)*)`, 'm'))?.[1];
+    assert.ok(body, `job ${name} exists`);
+    return body;
+  };
+  for (const name of ['test', 'workspace-preview']) {
+    assert.match(job(name), /^    if: github\.event_name == 'pull_request'$/m);
+  }
+  assert.match(job('workspace-preview'), /^    needs: test$/m);
+  assert.match(job('image'), /^    if: github\.event_name == 'workflow_dispatch'$/m);
+  assert.match(job('workspace-next'), /^    if: github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main'$/m);
+});

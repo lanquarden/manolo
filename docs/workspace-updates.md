@@ -1,6 +1,6 @@
 # Workspace UI updates
 
-The production image includes the Next.js workspace. After sign-in, the relay serves it directly at `/`; the gateway does not need a redirect or rewrite. A new image starts with its bundled Next workspace unless a compatible signed Next override is selected. No artifact activation is needed to serve the bundled UI.
+The legacy Pi image includes the Next.js workspace; these update procedures do not apply to stock Infinitary. After sign-in, the relay serves it directly at `/`; the gateway does not need a redirect or rewrite. A new image starts with its bundled Next workspace unless a compatible signed Next override is selected. No artifact activation is needed to serve the bundled UI.
 
 Next is the only workspace renderer. Use a signed `next-v2` artifact to try a UI change in Pepijn without replacing the worker process or rolling pods. The artifact must match the running worker's [backend fingerprint](#what-the-backend-fingerprint-covers). To update worker code instead, see [in-place worker updates](worker-updates.md).
 
@@ -47,7 +47,7 @@ To enable signed hot updates, set `inPlaceUpdates` on Pepijn in Helm and set `wo
 
 ## Activate a signed Next workspace on Pepijn
 
-After a merge to `main`, **Next workspace artifact (signed)** signs and uploads `workspace-next-<full merged sha>` containing `workspace.json`. This job runs independently of **Image**, including for UI-only changes that skip the image build. Require all **Tests** jobs on the PR before merging; those tests do not run again on `main`.
+After the reviewed change merges to `main`, an authorized operator can use **Run workflow** on `main`. The **Next workspace artifact (signed)** job signs and uploads `workspace-next-<full merged sha>` containing `workspace.json`. Manual dispatch also runs **Image** independently. Neither a push to `main` nor a tag triggers publication. Require all **Tests** jobs on the PR before merging; dispatch does not rerun them.
 
 A signed artifact is a candidate, not an instruction to apply it. The procedure has three separate phases: a read-only preflight (including the backend comparison), an explicitly authorized UI-only activation, and verification or operator handoff. Being signed, green, and compatible is still not authority to activate. An activation only selects a compatible override for the Next workspace the image already serves at `/`; it changes no route, image, or Helm value, and an image rollout never needs a second step to serve its own bundled UI.
 
@@ -61,12 +61,12 @@ a branch name.
 sha=$(gh api repos/lanquarden/manolo/commits/main --jq .sha)
 gh api "repos/lanquarden/manolo/actions/workflows/ci.yaml/runs?branch=main&head_sha=$sha&per_page=100" |
   jq -r --arg sha "$sha" '.workflow_runs[] | select(.head_sha == $sha and
-    .head_branch == "main" and (.event == "push" or .event == "workflow_dispatch")) | .id'
+    .head_branch == "main" and .event == "workflow_dispatch") | .id'
 gh run view <run-id> -R lanquarden/manolo --json jobs \
   --jq '.jobs[] | select(.name == "Next workspace artifact (signed)") | [.status, .conclusion] | @tsv'
 ```
 
-Use the `push` (or `workflow_dispatch`) run whose `headSha` is that full SHA and
+Use the `workflow_dispatch` run whose `headSha` is that full SHA and
 whose **Next workspace artifact (signed)** job is `completed` / `success`. Judge
 the job, not the run: the signing and Image jobs are independent, so another failing job does not disqualify a successful Next artifact. A pending
 or failed Next job means the signed bundle is not ready; say so and stop.
@@ -164,8 +164,8 @@ If the hashes differ, stop and report:
     grep -o 'ghcr.io/lanquarden/manolo@sha256:[0-9a-f]\{64\}' | tail -1
   ```
 
-  If CI [skipped the image build](worker-updates.md#bootstrap-once) for this
-  commit, say that no digest was published.
+  If no [manual Image job](worker-updates.md#bootstrap-once) published a
+  digest for this commit, say so.
 
 Stopping means: no activation, no route change, and no unsigned bundle as a workaround. A mismatch is a statement about the pair, not a fault
 in the artifact, and the fingerprint no longer moves for implementation-only
@@ -252,7 +252,7 @@ action is still authorized.
 
 ## Promote after testing
 
-The operator pushes a `v*` tag at the tested commit, waits for **Image** to publish the full image with bundled Next, and verifies its digest before rollout. The tag and GitHub Release do not deploy the image or activate a UI artifact.
+The operator verifies the manually published **Image** digest for the tested commit before any rollout. A `v*` tag can label that commit, but neither a tag nor a GitHub Release publishes or deploys the image or activates a UI artifact.
 
 If publishing a tested hot override as a release attachment, save the signed Next `workspace.json` before the Actions download expires. Before promotion, compare `jq -r '.manifest.revision' workspace.json` to the release tag's commit and `jq -r '.manifest.bundleId' workspace.json` to the tested selection recorded from Pepijn's `manolo-update ui status`. Upload the **same file** from the operator workstation (`gh release upload "$tag" workspace.json -R lanquarden/manolo`), without rebuilding or re-signing it. The bundled UI needs no release attachment.
 

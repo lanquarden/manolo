@@ -101,5 +101,5 @@ Unlike the default suite, these jobs fail on any skipped test. The `workspace` j
 SHA-namespaced export for the packaging, bundled workspace and signed activation tests.
 
 The [CI workflow](../.github/workflows/ci.yaml) runs the check list on PRs
-before building the unsigned workspace preview. Backend image builds run separately;
-ordinary pushes to `main` skip the build when image inputs haven't changed.
+before building the unsigned workspace preview. Publishing legacy images and signed workspace artifacts requires
+manual dispatch; pushes to `main` and tags do not start publication.

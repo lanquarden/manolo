@@ -3,16 +3,13 @@ name: ci
 "on":
   pull_request:
     branches: ["main"]
-  push:
-    branches: ["main"]
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  # A newer UI-only merge must not cancel an earlier push that is building a backend image.
+  # Only superseded PR checks are cancelled; manual publishing runs are independent.
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -117,7 +114,7 @@ jobs:
 
   image:
     name: Image
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -129,40 +126,15 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Check whether to build the image
-        id: image-inputs
-        env:
-          BEFORE: ${{ github.event.before }}
-        run: |
-          # Release tags and manual builds always ship a complete image, including the baked workspace.
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]] &&
-             git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            # Match Dockerfile/.dockerignore. Ordinary Next UI sources have a signed hot-update path, so they do not
-            # trigger an image build; web dependencies and build config do. Nothing under `src/` has an artifact path any
-            # more - the relay's login page (`src/relay-web/`) and the worker are image code - so a change there is an
-            # image change like any other.
-            if git diff --quiet "$BEFORE" "$GITHUB_SHA" -- \
-              Dockerfile .dockerignore package.json package-lock.json src/ ':(glob)tools/*.mjs' \
-              web/package.json web/package-lock.json web/next.config.ts web/postcss.config.mjs web/tsconfig.json \
-              web/scripts/check-static-export.mjs web/LICENSE-AI-ELEMENTS web/LICENSE-SHADCN-UI; then
-              echo 'No image inputs changed; skipping the image build.'
-              echo 'build=false' >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-          echo 'build=true' >> "$GITHUB_OUTPUT"
       - name: Build
-        if: steps.image-inputs.outputs.build == 'true'
         run: docker build --build-arg MANOLO_BUILD_REVISION="$GITHUB_SHA" -t "$IMAGE:sha-$GITHUB_SHA" .
       # `manolo-update` reads /app/tools/build-revision for its ancestry and staged-file checks, so the image must carry
       # the commit it claims.
       - name: Check the baked revision
-        if: steps.image-inputs.outputs.build == 'true'
         run: |
           baked=$(docker run --rm --entrypoint cat "$IMAGE:sha-$GITHUB_SHA" /app/tools/build-revision)
           test "$baked" = "$GITHUB_SHA" || { echo "::error::build-revision is '$baked', not '$GITHUB_SHA'"; exit 1; }
       - name: Check the baked Next workspace
-        if: steps.image-inputs.outputs.build == 'true'
         run: |
           docker run --rm --entrypoint node "$IMAGE:sha-$GITHUB_SHA" --input-type=module -e '
             import assert from "node:assert/strict";
@@ -174,12 +146,10 @@ jobs:
             assert.ok(bundle.page.includes(`/workspace-next/${bundle.revision}/_next/static/`));
           '
       - name: Sign in to the registry
-        if: steps.image-inputs.outputs.build == 'true'
         run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Push
-        if: steps.image-inputs.outputs.build == 'true'
         run: |
           docker push "$IMAGE:sha-$GITHUB_SHA"
           digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:sha-$GITHUB_SHA" | cut -d@ -f2)
@@ -232,7 +202,7 @@ jobs:
   workspace-next:
     # A failing Next build must not block the image job: the artifact is independent of publication.
     name: Next workspace artifact (signed)
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

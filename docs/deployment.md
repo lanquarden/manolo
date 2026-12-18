@@ -19,7 +19,8 @@ that the home is live or that the legacy workloads have been retired.
    devices. Unrestricted outbound access is not a grant to use credentials or
    perform external actions.
 2. **Configure inference per device.** In native **Settings → Intelligence**,
-   give the home and workstation their own dedicated CLIProxyAPI connections
+   give the home and workstation their own dedicated CLIProxyAPI
+   [Custom API connections](https://github.com/infinitary-labs/infinitary-apps/blob/5f54890380fffedef297b62dfbb40e4afe1584d1/docs/custom-api.md)
    with scoped identities. Use only the privileges each needs and provision
    credentials privately; do not share connections or copy old Manolo
    credentials or profiles. Verify each connection from the device that
@@ -36,11 +37,11 @@ that the home is live or that the legacy workloads have been retired.
 4. **Keep authority explicit.** Review the device, project, and effect before
    approving work in the native UI; grant approvals per device as needed.
    Pairing, a chat message, or access to a browser is not approval. The user
-   controls `gh` authentication on the workstation, selects the scoped
-   account, and approves any change of identity or permissions. Do not copy
-   tokens from the home or sign in on the user's behalf. Do not migrate
-   channels or schedules automatically; add either only as a separate,
-   explicitly reviewed change.
+   controls `gh` authentication on each device that needs GitHub, selects the
+   scoped account, and approves any change of identity or permissions. See
+   [GitHub CLI sign-in for the stock home](#github-cli-sign-in-for-the-stock-home).
+   Do not migrate channels or schedules automatically; add either only as a
+   separate, explicitly reviewed change.
 5. **Verify before declaring cutover.** On an approved rollout, record the
    reconciled revision and image digest, private-only connectivity, and a
    native reply. Run harmless work on the intended workstation and see the
@@ -60,6 +61,31 @@ The [device trials](../pilots/infinitary/devices.md) show how pairing, worker
 placement and reconnect were observed on temporary pilot paths. They do not
 verify the GitOps workload or its device path.
 
+## GitHub CLI sign-in for the stock home
+
+Only the trusted operator should run this from a private interactive terminal,
+after verifying the Kubernetes context and the intended home. Use a dedicated
+GitHub account isolated from the owner's personal login, with access limited
+to the intended repositories. An agent must not run this for the owner.
+
+```sh
+kubectl -n infinitary-home exec -it deploy/manolo-pepijn -c stock -- gh auth login --hostname github.com --web --git-protocol https
+```
+
+Complete the device-code flow in the operator's own trusted browser as that
+dedicated account. Never paste device codes or tokens into chat, tickets, or
+logs. This assumes the stock container sets `HOME=/state` on its persistent
+volume. If no credential store is available, GitHub CLI can persist its token
+in plaintext under `$HOME/.config/gh`. Treat that directory, the volume and any
+backups as credential-bearing, and keep access restricted.
+
+`gh auth login` does not itself connect Infinitary to GitHub. In native
+**Settings → Integrations**, explicitly choose
+[GitHub CLI's sign-in](https://github.com/infinitary-labs/infinitary-apps/blob/5f54890380fffedef297b62dfbb40e4afe1584d1/docs/forge.md#github-clis-sign-in)
+and verify the account shown before using it. A paired workstation uses its own
+sign-in; do not copy credentials between devices. Sign-in is not approval for
+a push, merge, or deployment.
+
 ## Legacy Pi chart reference
 
 The sections below explain the retained Pi deployment and its old canary
@@ -75,7 +101,7 @@ egress sandbox.
 
 ## Prepare a canary
 
-1. **Pin images.** Use a published digest from the
+1. **Pin images.** Use the digest from an explicitly dispatched
    [Image job](../.github/workflows/ci.yaml) or build and push the supplied
    [Dockerfile](../Dockerfile) to your registry. Confirm the registry digest
    before setting `relayImage`, `agents.primary.image`, and
