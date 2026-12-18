@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -240,7 +240,9 @@ test('private directory and durable full identity binding fail closed on reopen'
   symlinkSync(state, alias);
   assert.throws(() => open({}, { state: alias }), /private canonical directory/);
   const unsafe = join(root, 'unsafe');
-  mkdirSync(unsafe, { mode: 0o755 });
+  mkdirSync(unsafe, { mode: 0o700 });
+  // Exercise an unsafe mode even when the runner has umask 077; the fixture parent remains private.
+  chmodSync(unsafe, 0o755);
   assert.throws(() => open({}, { state: unsafe }), /private canonical directory/);
   open({}, { identity: { telegram: { user: '101', bot: '503' }, owner, profile: identity.profile, agent: identity.agent } }).close();
 });

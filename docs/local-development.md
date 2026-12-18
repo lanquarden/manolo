@@ -1,4 +1,6 @@
-# Local demo and tests
+# Legacy local demo and tests
+
+The Pi Durable demo and tests are retained for offline development of this checkout. For the primary deployment target, see [stock Infinitary](deployment.md); this demo does not connect to it.
 
 ## Run the offline demo
 
@@ -24,8 +26,26 @@ to put mise's toolchain first on `PATH`.
 The demo starts a real relay and two Pi Durable workers with a deterministic
 fixture model. It listens only on loopback and makes no model-provider or
 Telegram requests. It uses `MANOLO_DEMO=1` for short passwords and disables
-the `Secure` cookie attribute for plain HTTP on loopback. Use the
-[deployment guide](deployment.md) for a shared instance.
+the `Secure` cookie attribute for plain HTTP on loopback. Do not expose the demo on a shared network.
+
+## Package Next for standalone private chat
+
+The [loopback Infinitary launcher](infinitary-worker.md#launch-local-browser-chat)
+reads the image-style `workspace/bundled-next.json`. Use the export bundled
+in a matching official Manolo image, or package it from a fresh trusted
+checkout of the same Manolo revision. With Node 24, from that checkout:
+
+```sh
+npm ci
+npm --prefix web ci
+mkdir -p workspace
+NEXT_TELEMETRY_DISABLED=1 node tools/build-bundled-next.mjs build web workspace/bundled-next.json "$(git rev-parse HEAD)"
+```
+
+The build writes `web/out`; do not run it alongside another build in the
+same checkout. This packages a local UI for the standalone loopback origin.
+It does not activate a signed workspace and is not the offline demo. Never
+serve an unsigned preview or this standalone export on a shared origin.
 
 ## Run tests
 
@@ -81,5 +101,5 @@ Unlike the default suite, these jobs fail on any skipped test. The `workspace` j
 SHA-namespaced export for the packaging, bundled workspace and signed activation tests.
 
 The [CI workflow](../.github/workflows/ci.yaml) runs the check list on PRs
-before building the unsigned workspace preview. Backend image builds run separately;
-ordinary pushes to `main` skip the build when image inputs haven't changed.
+before building the unsigned workspace preview. Publishing legacy images and signed workspace artifacts requires
+manual dispatch; pushes to `main` and tags do not start publication.

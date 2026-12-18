@@ -3,29 +3,31 @@
 [Back to the project overview](../README.md) · [Agent guide](../AGENTS.md) · [Glossary](../GLOSSARY.md)
 
 **This page is the index.** Every other documentation page is reachable from here, directly or through the guide that
-owns it. The sections say which kind of page each link is:
-
-- **Use Manolo**, **Deploy and configure** and **Develop and maintain** describe behaviour that ships in this checkout.
-- **Design records and history** describes decisions, not the running system. Each entry says what shipped and what is
-  still a proposal, and [Deferred](tasks/README.md#deferred) is the list of what does not exist yet.
+owns it. Stock Infinitary is the primary deployment target. The legacy reference describes code and offline workflows
+retained here, not the stock deployment. Design records and pilots are not deployment evidence.
 
 `node scripts/check-docs.mjs` - part of `npm run check` - fails when a page here is missing, when a link or heading does
 not resolve, when a documented page is reachable from nowhere, when a shipped row in
 [What ships](tasks/README.md#what-ships) does not map to the test that asserts it, or when a shipped tool in the
 [tool contract](tasks/tools.md#shipped-tool-coverage) does not name a behavior test that exists.
 
-## Use Manolo
+## Stock Infinitary
 
-- [Local demo and tests](local-development.md) — run Manolo offline with fixture workers.
+- [Kubernetes deployment and maintainer runbook](deployment.md) — pinned stock home, native devices, and cutover checks.
+- [Architecture](architecture.md) — stock device and trust boundaries, followed by the legacy source map.
+
+## Legacy Pi: use and offline development
+
+- [Local demo and tests](local-development.md) — run the Pi stack offline with fixture workers.
 - [Web workspace](workspace.md) — sign in, chat, follow tool output, and manage the dashboard.
 - [Workspace freshness](workspace-events.md) — how Task, Inbox and counts updates reach a tab: one invalidation stream, and the bounded fallback when it is gone.
 - [Tasks](tasks/README.md#use-tasks) — queue durable work and answer questions or review reports in the Inbox.
 - [Work sessions](work-sessions.md) — delegate from chat and follow the child transcript.
 
-## Deploy and configure
+## Legacy Pi: deployment and integrations reference
 
-- [Kubernetes deployment](deployment.md) — images, secrets, canary checks, and pod troubleshooting.
-- [Infinitary private text worker](infinitary-worker.md) — opt into a fresh stock home on Linux with authenticated relay text and an optional linked Telegram DM.
+- [Legacy Kubernetes chart](deployment.md#legacy-pi-chart-reference) — former Pi canary and pod troubleshooting.
+- [Legacy Infinitary text adapter](infinitary-worker.md) — optional relay text and Telegram DM experiment; not used by the stock deployment.
 - [Messaging](messaging.md) — Telegram DMs, attachments, and rooms, plus Discord DMs.
 - [Cross-surface continuity](surface-continuity.md) — verified identity links, reply-to correlation, strict principal isolation, and bounded recency across Web, Telegram, Discord, and WhatsApp (contract fixture).
 - [Worker tools and integrations](worker-tools.md) — shell and file access, Chromium, MCP, and SSH workspace targets.
@@ -36,12 +38,11 @@ not resolve, when a documented page is reachable from nowhere, when a shipped ro
 - [Task Blueprints and workspaces](tasks/blueprints.md) — pin instructions, tools, models, and repositories.
 - [GitHub policy](tasks/github-policy.md) — allowed destinations and Task branch handoff.
 
-## Develop and maintain
+## Legacy Pi: maintenance and internals
 
 - [Primitives catalog](../primitives/README.md) — owners, entry points, recovery and tests. Proposed primitives are marked separately.
 - [Workspace UI updates](workspace-updates.md) — preview a PR, activate a signed build, or promote it.
 - [In-place worker updates](worker-updates.md) — stage, activate, and roll back development worker code.
-- [Architecture](architecture.md) — component boundaries, source map, and design notes.
 - [Prompt evidence](prompt-evidence.md) — what each model request was composed of, the budget it was prepared under, and whether it was refused, dispatched, or unmeasured.
 - [Behavioral evaluation](behavioral-evaluation.md) — ask the model fresh routing, clarification and completion scenarios against the current host prompt, on demand, and compare the first move to a reviewed baseline.
 - [Execution health](execution-health.md) — the read-only diagnostics: real retained Pi operations and outcomes become one repetition candidate per streak, and Pi's own measured durations become inference, tool and whole-turn timing with no lease clock.
@@ -52,7 +53,8 @@ not resolve, when a documented page is reachable from nowhere, when a shipped ro
 ## Design records and history
 
 Read these to understand why a decision was made. They are not the running system: where a page here and
-[What ships](tasks/README.md#what-ships) disagree, the shipped table and the code win.
+[What ships](tasks/README.md#what-ships) disagree on the legacy implementation, the shipped table and the code win.
+See [Deferred](tasks/README.md#deferred) for legacy proposals that were not implemented.
 
 - [Board migration](board-migration.md) — current owners, proposed shared coordination, replacement tests and rollback gates.
 - [Infinitary pilots](../pilots/infinitary/README.md) — #207 clean-start decision, stock Linux everyday-use evidence, and earlier runtime, routing and scheduling trials; no rollout.

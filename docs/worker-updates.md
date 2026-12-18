@@ -1,12 +1,12 @@
 # In-place development worker updates
 
-Use this for a dedicated Manolo development worker with its own PVC. An update replaces the **worker process** inside the running container; it does not replace the pod, browser sidecar, relay, or any other worker. There is a brief interruption at the switch. Helm, Kubernetes credentials, a registry push, and a fresh image pull are not needed for each compatible change.
+Use this for a dedicated legacy Pi development worker with its own PVC; it does not apply to stock Infinitary. An update replaces the **worker process** inside the running container; it does not replace the pod, browser sidecar, relay, or any other worker. There is a brief interruption at the switch. Helm, Kubernetes credentials, a registry push, and a fresh image pull are not needed for each compatible change.
 
 For a UI-only update from a CI artifact, use [Workspace UI updates](workspace-updates.md) instead. That path does not switch the worker process.
 
 ## Bootstrap once
 
-1. Use the CI **Image** job's published digest for the reviewed upstream `main` commit containing the launcher. On pushes to `main`, CI can skip the image build when its image-input check finds no relevant changes. A release tag pushed as `v*` (for example `v1.2.0`) always builds the full image, including the bundled Next workspace; use a manual **Run workflow** to force another build. For a local build, pass `--build-arg MANOLO_BUILD_REVISION="$(git rev-parse HEAD)"` from a clean checkout. Verify the digest and its baked revision before rolling out.
+1. Use the CI **Image** job's published digest for the reviewed upstream `main` commit containing the launcher. An authorized operator must use **Run workflow** to publish the full image with its bundled Next workspace. Neither a push to `main` nor a release tag triggers a build. For a local build, pass `--build-arg MANOLO_BUILD_REVISION="$(git rev-parse HEAD)"` from a clean checkout. Verify the digest and its baked revision before rolling out.
 2. Set that digest on the development worker and set `agents.<id>.inPlaceUpdates: true` in Helm. Leave this off elsewhere. The paired runtime worker cannot opt in. Roll out the chart normally once; no new Secrets, RBAC or mounts are needed.
 3. Verify `manolo-update status` shows `active: "image"`, the expected `imageRevision`, and `busy: false`.
 

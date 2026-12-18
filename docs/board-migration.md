@@ -480,7 +480,7 @@ Rollback is per boundary and requires no data migration:
   leaves rows a previous build ignores.
 
 Do not deploy an image digest or a chart change as part of #94. Any later step that does follows the
-[deployment guide](../docs/deployment.md) and the cluster repository's own render and digest-pinning instructions; its
+[legacy chart reference](deployment.md#legacy-pi-chart-reference) and the cluster repository's own render and digest-pinning instructions; its
 generated workload file is not edited by hand.
 
 ## Unproven and open

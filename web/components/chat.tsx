@@ -89,6 +89,7 @@ type Scope = { owner: string; agent: string };
 const notExpired = () => false;
 
 export function Chat({
+  authenticatedSession,
   events,
   refreshToken = 0,
   visible = true,
@@ -97,6 +98,7 @@ export function Chat({
   onOpenSession,
   onRefreshSessionsForTurn,
 }: {
+  authenticatedSession?: Session;
   events?: WorkspaceEventFeed;
   refreshToken?: number;
   // Whether this panel is the one the owner is looking at. The shell keeps a visited panel mounted behind another tab and
@@ -254,7 +256,7 @@ export function Chat({
     void (async () => {
       let value: Session;
       try {
-        value = await request<Session>(SESSION_PATH, { signal: controller.signal });
+        value = authenticatedSession ?? await request<Session>(SESSION_PATH, { signal: controller.signal });
         if (typeof value.user !== "string" || !value.user.trim()) throw new Error("Unexpected session response");
       } catch (error) {
         if (controller.signal.aborted) return;
@@ -272,7 +274,7 @@ export function Chat({
       await loadHistory({ owner: value.user, agent: value.agent }, { quiet: true, signal: controller.signal });
     })();
     return () => controller.abort();
-  }, [loadHistory, loadSettings, refreshNotices]);
+  }, [authenticatedSession, loadHistory, loadSettings, refreshNotices]);
 
   useEffect(() => {
     if (!refreshToken || !session) return;

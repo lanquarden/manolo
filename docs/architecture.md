@@ -1,5 +1,20 @@
 # Architecture and source map
 
+## Stock Infinitary target
+
+One fresh stock **home** runs in Kubernetes and owns its persistent conversations, tasks, cards, and device grants.
+The paired native **controller** is the operator's interface, not a work grant. A separate trusted native **workstation
+worker** executes work placed on that device as its host user, without host shell isolation. Isolated Chromium is a
+browser boundary only, not a sandbox for the worker. Use native interfaces first; browser automation is a fallback.
+
+The home and paired devices connect over a private path with no public ingress. No Manolo relay, Pi worker, or text
+adapter sits in this path. See the [deployment runbook](deployment.md) for per-device intelligence, approvals and
+cutover checks. This describes the target, not a verified deployment.
+
+## Legacy Pi relay and workers
+
+The rest of this page maps code retained in this checkout, not components of the stock deployment.
+
 The **relay** authenticates owners, routes each transport to its configured
 agent, serves the workspace shell, and keeps durable messaging queues. It signs
 turn admission; workers get only the public verification keys. A worker also
@@ -24,9 +39,9 @@ Board batch on the owner offer API. The same worker executes all its Tasks throu
 queue, subject to both the local ledger gates and the corresponding Board claims. Upstream
 completion is an opaque commitment, not an independently verifiable verdict or artifact.
 
-## Opt-in Infinitary worker
+## Legacy Infinitary text adapter
 
-The [private text worker](infinitary-worker.md) is a separate CLI behind the same relay. Its HTTP API accepts signed,
+The [private text worker](infinitary-worker.md) is a separate reference CLI behind the legacy relay. Its HTTP API accepts signed,
 scoped text turn submissions and serves principal-scoped status and history. The worker owns the durable attempt
 records; the stock app owns the conversation. The worker uses public captain AXI to send once and match a completed
 round, not Pi recovery, and never treats text as approval. This worker does not provide the Pi workspace, Tasks, Board

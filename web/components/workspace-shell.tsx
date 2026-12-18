@@ -7,6 +7,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { KeyboardEvent } from "react";
 import { Chat } from "@/components/chat";
+import { InfinitaryChat } from "@/components/infinitary-chat";
 import { Button } from "@/components/ui/button";
 import { WorkspaceBrandMark } from "@/components/workspace-brand-mark";
 import {
@@ -46,6 +47,7 @@ import {
 } from "@/features/workspace/events";
 import { sidebarBadges } from "@/features/workspace/sidebar-badges";
 import {
+  failureMessage,
   isSignInExpired,
   renewSignIn,
   signInExpired,
@@ -130,6 +132,47 @@ function setTheme(value: string) {
 }
 
 export function WorkspaceShell() {
+  const [session, setSession] = useState<WorkspaceSession>();
+  const [problem, setProblem] = useState("");
+  const expired = useSyncExternalStore(subscribeSignInExpired, signInExpired, notExpired);
+  const theme = useSyncExternalStore(watchTheme, themePreference, defaultTheme);
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  // Do not mount either workspace's readers before this authenticated response selects the view.
+  useEffect(() => {
+    const controller = new AbortController();
+    void Promise.resolve().then(async () => {
+      if (controller.signal.aborted) return;
+      try {
+        const value = await workspaceRequest<WorkspaceSession>("/api/session", { signal: controller.signal });
+        if (typeof value?.user !== "string" || !value.user || typeof value.agent !== "string" || !value.agent) {
+          throw new Error("Unexpected session response.");
+        }
+        if (!controller.signal.aborted && !signInExpired()) {
+          setSession(value);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) setProblem(`Could not check the session. ${failureMessage(error)}`);
+      }
+    });
+    return () => controller.abort();
+  }, []);
+
+  if (session?.workspace === "infinitary" && !expired) return <InfinitaryChat session={session} />;
+  if (session && session.workspace !== "infinitary") return <PiWorkspaceShell session={session} />;
+  return <main aria-label="Manolo workspace" className="mx-auto max-w-xl p-6">
+    {expired ? <div className="workspace-expired" role="alert">
+      <p>Your Manolo sign-in expired. Nothing will be sent automatically when you sign in again.</p>
+      <Button type="button" onClick={renewSignIn}>Sign in again</Button>
+    </div> : problem ? <div className="workspace-expired" role="alert">
+      <p>{problem}</p><Button type="button" onClick={renewSignIn}>Reload</Button>
+    </div> : <p role="status">Checking sign-in…</p>}
+  </main>;
+}
+
+function PiWorkspaceShell({ session }: { session: WorkspaceSession }) {
   const [view, setView] = useState<View>("chat");
   const [planOffer, setPlanOffer] = useState<string>();
   // The card a link named (`/?inbox=task:<itemId>`). It is shell state because the tab the owner is on is: the link opens
@@ -180,7 +223,6 @@ export function WorkspaceShell() {
   // "This tab may no longer read": an ended sign-in or a refused stream. Both stop the loop and both take the scoped data
   // off the screen - a ledger that looks live behind a refusal is the shape of the bug this prompt exists to end.
   const ended = expired || denied;
-  const [session, setSession] = useState<WorkspaceSession | null>(null);
   const [sessionStatus, setSessionStatus] = useState("");
   const [signingOut, setSigningOut] = useState(false);
   // The sidebar's counts live here rather than in a panel: the rail is visible before any panel has been opened, so one
@@ -215,8 +257,8 @@ export function WorkspaceShell() {
   const [menuOpen, setMenuOpen] = useState(false);
   const mobile = useSyncExternalStore(watchMobileWidth, isMobileWidth, desktopSnapshot);
   const theme = useSyncExternalStore(watchTheme, themePreference, defaultTheme);
-  const boards = useMemo(() => sharedBoards(session?.sharedBoards), [session]);
-  const available = views.filter(item => (item.key !== "browser" || session?.browser) &&
+  const boards = useMemo(() => sharedBoards(session.sharedBoards), [session]);
+  const available = views.filter(item => (item.key !== "browser" || session.browser) &&
     (item.key !== "shared" || boards.length > 0));
   const [sharedSearch, setSharedSearch] = useState("");
   const sharedReturn = useRef<View>("chat");
@@ -549,24 +591,8 @@ export function WorkspaceShell() {
   const countsShown = ended ? INITIAL_COUNTS : counts;
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
-
-  useEffect(() => {
     if (!mobile) menu.current?.close();
   }, [mobile]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    workspaceRequest<WorkspaceSession>("/api/session", { signal: controller.signal }).then(value => {
-      if (typeof value.user !== "string" || !value.user || typeof value.agent !== "string" || !value.agent) throw new Error("Unexpected session response.");
-      if (!controller.signal.aborted) setSession(value);
-    }).catch(error => {
-      if (controller.signal.aborted) return;
-      setSessionStatus(error instanceof Error ? error.message : "Could not check the session.");
-    });
-    return () => controller.abort();
-  }, []);
 
   async function signOut() {
     setSigningOut(true);
@@ -842,9 +868,9 @@ export function WorkspaceShell() {
         <div className="workspace-identity"><UserRound aria-hidden="true" className="size-4 shrink-0 text-primary" />
           {/* A name is not a session: once the sign-in is known to be over the rail says so instead of implying it holds. */}
           <div className="min-w-0"><span>{expired ? "Sign-in expired" : "Signed in as"}</span>
-            <strong>{session?.user ?? (sessionStatus ? "Unknown" : "Checking…")}</strong></div>
+            <strong>{session.user}</strong></div>
         </div>
-        <button type="button" disabled={!session || signingOut || expired} onClick={() => void signOut()}>Sign out</button>
+        <button type="button" disabled={signingOut || expired} onClick={() => void signOut()}>Sign out</button>
         {sessionStatus && <p role="status" className="workspace-session-status">{sessionStatus}</p>}
       </div>
     </aside>
@@ -872,7 +898,7 @@ export function WorkspaceShell() {
       {mobile && rail}
     </dialog>
     {!mobile && rail}
-    {view === "tasks" && planOffer && session && !ended && (
+    {view === "tasks" && planOffer && !ended && (
       <PlanOfferDialog key={planOffer} target={planOffer} onClose={() => {
         const { pathname, search, hash } = window.location;
         const cleaned = linkSearch(search, ["planOffer"], "planOffer", undefined);
@@ -911,7 +937,7 @@ export function WorkspaceShell() {
           return <section key={key} id={`${panelKey}-panel`} role="tabpanel"
             aria-labelledby={`${panelKey}-tab`} tabIndex={panelShown ? 0 : -1} hidden={!panelShown}
             className={key === "tasks" || key === "inbox" ? "workspace-panel workspace-panel-own-header" : "workspace-panel"}>
-            {key === "chat" ? <Chat events={eventFeed} refreshToken={chatRefresh} visible={panelShown} onOpenTask={openTask} sessionsByTurn={sessionsByTurn}
+            {key === "chat" ? <Chat authenticatedSession={session} events={eventFeed} refreshToken={chatRefresh} visible={panelShown} onOpenTask={openTask} sessionsByTurn={sessionsByTurn}
               onOpenSession={openChatSession} onRefreshSessionsForTurn={refreshSessionsForTurn} /> : panelShown || panelLoaded ? <>
               {key !== "tasks" && key !== "inbox" && <header className="workspace-toolbar"><h1>{key === "shared" ? "Shared work" : label}</h1></header>}
               <div className="workspace-view" data-view={panelKey}>
