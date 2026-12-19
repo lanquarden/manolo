@@ -7,7 +7,7 @@ export const IMAGE = 'image';
 export const COMMIT = /^[0-9a-f]{40}$/;
 export const UPSTREAM = 'https://github.com/lanquarden/manolo.git';
 const UNCHANGED = [
-  'Dockerfile', '.dockerignore', 'package.json', 'package-lock.json', 'deploy/', 'tools/',
+  'Dockerfile', '.dockerignore', 'package.json', 'package-lock.json', 'deploy/', 'archive/pi/', 'tools/',
   'src/protocol.mjs', 'src/worker-update-control.mjs', 'src/*-store.mjs',
   'src/relay*.mjs', 'src/relay-web/', 'src/web-session.mjs', 'src/workspace-release.mjs', 'src/workspace-artifact.mjs',
 ];

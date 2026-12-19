@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -62,6 +62,9 @@ function upstream(t, workspace = false) {
   const worker = join(repo, 'src/worker.mjs');
   writeFileSync(worker, `${readFileSync(worker, 'utf8')}\nprocess.exit(42);\n`);
   const broken = commit('Syntax okay but does not start');
+  mkdirSync(join(repo, 'archive/pi/helm/manolo'), { recursive: true });
+  writeFileSync(join(repo, 'archive/pi/helm/manolo/values.yaml'), 'replicas: 2\n');
+  const archivedDeployment = commit('Archived deployment change');
   writeFileSync(join(repo, 'package-lock.json'), '{}\n');
   const dependencies = commit('Needs a new image');
   git('checkout', '-b', 'review', candidate);
@@ -70,7 +73,7 @@ function upstream(t, workspace = false) {
   // Even after a normal merge, a branch commit is not a first-parent release of main.
   git('checkout', 'main');
   git('merge', '--no-ff', 'review');
-  return { repo, base, candidate, broken, dependencies, unreviewed };
+  return { repo, base, candidate, archivedDeployment, broken, dependencies, unreviewed };
 }
 
 async function until(check, label, timeout = 7_000) {
@@ -181,11 +184,12 @@ async function serve(t, { root, port, uiKey, password, workSessions = false }) {
 
 test('stage accepts only reviewed compatible main snapshots; does not execute candidate code', t => {
   const fixture = upstream(t);
-  const { base, repo, candidate, broken, dependencies, unreviewed } = fixture;
+  const { base, repo, candidate, archivedDeployment, broken, dependencies, unreviewed } = fixture;
   const store = openReleases(app, temp(t), base);
   assert.throws(() => stageRelease(store, 'main', repo), /full reviewed/);
   assert.throws(() => stageRelease(store, unreviewed, repo), /first-parent history/);
   assert.throws(() => stageRelease(store, dependencies, repo), /normal deployment.*package-lock.json/);
+  assert.throws(() => stageRelease(store, archivedDeployment, repo), /normal deployment.*archive\/pi\/helm\/manolo\/values.yaml/);
   assert.equal(store.available(dependencies), false);
   stageRelease(store, candidate, repo);
   stageRelease(store, broken, repo);

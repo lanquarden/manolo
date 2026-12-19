@@ -102,7 +102,11 @@ images, create credentials, or add an HTTPRoute. Worker HTTP is reachable from
 the relay, and web ingress is closed by default. These policies are not an
 egress sandbox.
 
-## Prepare a canary
+## Historical canary procedure (not for use)
+
+The following instructions are retained only to explain the archived deployment.
+Do not apply or register this chart, provision its credentials, or follow its
+canary procedure. Render locally for offline inspection only.
 
 1. **Pin images.** Use the digest from an explicitly dispatched
    [Image job](../.github/workflows/ci.yaml) or build and push the supplied
@@ -159,12 +163,9 @@ migrating users; worker PVCs hold conversations, credentials, and Task state.
 
 ## Updates
 
-- **Workspace UI only:** [preview and apply signed workspace builds](workspace-updates.md).
-- **Development worker code:** [stage and activate an in-place update](worker-updates.md).
-- **Legacy dashboard migration:** update workers before the relay, then reload
-  the browser. Pause dashboard edits during the mixed-version rollout. Legacy
-  relay dashboard rows are not migrated; verify a draft, publish, and rollback
-  through the owner UI afterward. Keep the relay PVC for messaging.
+These update procedures describe the retired deployment and are retained as
+historical reference only. They are not instructions for the stock Infinitary
+home or for recreating the Pi stack.
 
 ## Debugging inside a pod
 
