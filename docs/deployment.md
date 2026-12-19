@@ -137,13 +137,13 @@ canary procedure. The render command is for offline inspection only.
    image. Do not apply the rendered output or register the chart in Flux:
 
    ```sh
-   helm template manolo archive/pi/helm/manolo --namespace manolo \\
-     --set-string relayImage=example.invalid/manolo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \\
-     --set-string agents.primary.image=example.invalid/manolo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \\
-     --set-string agents.canary.image=example.invalid/manolo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \\
-     --set agents.primary.fixture=true \\
-     --set agents.canary.fixture=true \\
-     --set-string admissionKid=fixture \\
+   helm template manolo archive/pi/helm/manolo --namespace manolo \
+     --set-string relayImage=example.invalid/manolo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+     --set-string agents.primary.image=example.invalid/manolo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+     --set-string agents.canary.image=example.invalid/manolo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+     --set agents.primary.fixture=true \
+     --set agents.canary.fixture=true \
+     --set-string admissionKid=fixture \
      --set-json admissionPublicKeys='{"fixture":{"kty":"OKP","crv":"Ed25519","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}'
    ```
 
