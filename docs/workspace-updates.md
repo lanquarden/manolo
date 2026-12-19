@@ -56,10 +56,10 @@ A signed artifact is a candidate, not an instruction to apply it. The procedure 
 
 ### Read-only preflight
 
-For a historical artifact only, resolve the full upstream `main` SHA used by that artifact. Current CI has no signed Next job, so do not expect to find or generate a new artifact. Do not substitute a PR head, an Actions merge commit, a tag, or a branch name.
+For a historical artifact only, set `sha` to the full 40-character commit SHA recorded for that already-produced artifact. Current CI has no signed Next job, so do not expect to find or generate a new artifact. Do not resolve current `main` to select the artifact, and do not substitute a PR head, an Actions merge commit, a tag, or a branch name.
 
 ```sh
-sha=$(gh api repos/lanquarden/manolo/commits/main --jq .sha)
+sha=<full-historical-artifact-sha>
 gh api "repos/lanquarden/manolo/actions/workflows/ci.yaml/runs?branch=main&head_sha=$sha&per_page=100" |
   jq -r --arg sha "$sha" '.workflow_runs[] | select(.head_sha == $sha and
     .head_branch == "main" and .event == "workflow_dispatch") | .id'
@@ -71,9 +71,7 @@ Use the `workflow_dispatch` run whose `headSha` is that full SHA and
 whose **Next workspace artifact (signed)** job is `completed` / `success`. Judge
 the job, not the run: the signing and Image jobs are independent, so another failing job does not disqualify a successful Next artifact. A pending
 or failed Next job means the signed bundle is not ready; say so and stop.
-`tools/preview-ui` repeats the SHA, job, download, and envelope checks, but it
-also activates at the end and never reads the worker's backend, so it is not a
-substitute for this preflight.
+`tools/preview-ui` is a historical activation helper, not a read-only preflight: it activates at the end and does not read the worker's backend. Use it only after this preflight succeeds, the backend comparison matches, and the owner explicitly authorizes activation on the intended worker. Without all three conditions, stop before the helper; current PR preview and local builds are not activation substitutes.
 
 Download the unexpired artifact to a disposable directory:
 
@@ -197,10 +195,7 @@ Choose the path from where you are, never from convenience:
   the owner explicitly asked for this activation, and the worker supports it:
   `ui status` answers with a `backend` instead of an error, which means
   workspace signing and the update launcher are configured.
-- **Operator workstation.** Every other case. Give the owner the full SHA and
-  `bash tools/preview-ui <full-merged-sha>` to run on the workstation,
-  and stop there. Do not copy a kubeconfig, cluster credentials, or a GitHub
-  token into a worker to avoid the handoff.
+- **Operator workstation.** Every other case. Only after the historical preflight succeeds, the backend matches, and the owner explicitly authorizes activation, the operator may run `bash tools/preview-ui <full-historical-sha>` from a workstation. Otherwise stop without giving an activation command. Do not copy a kubeconfig, cluster credentials, or a GitHub token into a worker to avoid the handoff.
 
 Local activation feeds the exact downloaded bytes to the worker:
 
@@ -214,8 +209,7 @@ The workstation form is the same activation through `kubectl`:
 kubectl -n manolo exec -i deploy/manolo-pepijn -c worker -- manolo-update ui activate "$sha" < "$dir/workspace.json"
 ```
 
-`bash tools/preview-ui "$sha"` downloads and checks the envelope, then runs this command. Compare the backend first.
-The supervisor verifies the exact signed bytes and refuses a wrong signature, altered bytes, or a backend mismatch.
+After the historical preflight, exact backend match, and explicit activation authority, `bash tools/preview-ui "$sha"` downloads and checks the envelope, then runs this command. The supervisor verifies the exact signed bytes and refuses a wrong signature, altered bytes, or a backend mismatch.
 
 UI activation is local and UI only. It selects the bundle without draining a
 turn or restarting the worker, relay, or pod, and it changes no route, image, or

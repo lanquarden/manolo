@@ -6,8 +6,8 @@ For current UI review, use the unsigned PR preview and local packaging in [Works
 
 ## Bootstrap once
 
-1. This bootstrap refers to an existing development worker and the retired publishing system: CI no longer has a manual **Image** job. For a locally built image, pass `--build-arg MANOLO_BUILD_REVISION="$(git rev-parse HEAD)"` from a clean checkout and verify its baked revision before an authorized rollout. Do not expect a current CI image digest.
-2. Set that digest on the development worker and set `agents.<id>.inPlaceUpdates: true` in Helm. Leave this off elsewhere. The paired runtime worker cannot opt in. Roll out the chart normally once; no new Secrets, RBAC or mounts are needed.
+1. This bootstrap refers to an existing development worker and the retired publishing system: CI no longer has a manual **Image** job. Pin the worker to an immutable image digest already available in its registry, and verify that digest's baked revision before an authorized rollout; do not infer a digest from a local tag or expect CI to publish one. For a local packaging check only, build with `--build-arg MANOLO_BUILD_REVISION="$(git rev-parse HEAD)"` from a clean checkout.
+2. Set the already-available immutable digest on the development worker and set `agents.<id>.inPlaceUpdates: true` in Helm. Leave this off elsewhere. The paired runtime worker cannot opt in. Roll out the chart normally once; no new Secrets, RBAC or mounts are needed.
 3. Verify `manolo-update status` shows `active: "image"`, the expected `imageRevision`, and `busy: false`.
 
 ## Develop → review → activate
