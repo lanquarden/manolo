@@ -167,28 +167,26 @@ test('CI runs this command, so the local list and the workflow cannot drift apar
   assert.equal(/--test-reporter=tap/.test(workflow), false, 'the suite command is not duplicated in the workflow');
   assert.equal(/--test-force-exit/.test(workflow), false, 'the suite flags are not duplicated in the workflow');
   assert.equal(/npm --prefix web run (lint|typecheck)/.test(workflow), false, 'the web checks are not duplicated in the workflow');
-  // The packaging and signing steps stay in the workflow: they are not local checks.
+  // Signed-format compatibility remains covered by the PR matrix and local packaging tests; publication is retired.
   assert.ok(workflow.includes(`suite: [strict, ${Object.keys(suites).join(', ')}]`));
   assert.match(workflow, /node scripts\/check-workspace\.mjs/);
-  assert.match(workflow, /Build and sign the Next workspace artifact/);
 });
 
-test('CI keeps PR checks and the unsigned preview but only publishes legacy artifacts on manual dispatch', async () => {
+test('CI keeps the PR matrix and unsigned preview without manual publishing', async () => {
   const workflow = await readFile(join(repoRoot, '.github/workflows/ci.yaml'), 'utf8');
   const triggers = workflow.match(/^"on":\n((?:  +[^\n]*\n)+)/m)?.[1];
   assert.ok(triggers, 'workflow event block exists');
-  assert.deepEqual([...triggers.matchAll(/^  (\w+):/gm)].map(([, event]) => event).sort(),
-    ['pull_request', 'workflow_dispatch']);
+  assert.deepEqual([...triggers.matchAll(/^  (\w+):/gm)].map(([, event]) => event), ['pull_request']);
 
   const job = name => {
     const body = workflow.match(new RegExp(`^  ${name}:\\n((?: {4}[^\\n]*\\n|\\n)*)`, 'm'))?.[1];
     assert.ok(body, `job ${name} exists`);
     return body;
   };
-  for (const name of ['test', 'workspace-preview']) {
-    assert.match(job(name), /^    if: github\.event_name == 'pull_request'$/m);
-  }
+  assert.match(job('test'), /suite: \[strict, workspace, freshness, evidence\]/);
+  assert.match(job('test'), /^    if: github\.event_name == 'pull_request'$/m);
+  assert.match(job('workspace-preview'), /^    if: github\.event_name == 'pull_request'$/m);
   assert.match(job('workspace-preview'), /^    needs: test$/m);
-  assert.match(job('image'), /^    if: github\.event_name == 'workflow_dispatch'$/m);
-  assert.match(job('workspace-next'), /^    if: github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main'$/m);
+  assert.doesNotMatch(workflow, /workflow_dispatch|MANOLO_WORKSPACE_SIGNING_KEY|packages: write|docker push/);
+  assert.match(workflow, /Pack the packaged export into a next-v2 artifact/);
 });

@@ -1,5 +1,7 @@
 # Workspace UI updates
 
+> Historical reference: CI publication of Pi images and signed Next workspace artifacts has been retired. The PR unsigned preview, local packaging and compatibility procedures below remain; publication and activation procedures describe historical artifacts only.
+
 The legacy Pi image includes the Next.js workspace; these update procedures do not apply to stock Infinitary. After sign-in, the relay serves it directly at `/`; the gateway does not need a redirect or rewrite. A new image starts with its bundled Next workspace unless a compatible signed Next override is selected. No artifact activation is needed to serve the bundled UI.
 
 Next is the only workspace renderer. Use a signed `next-v2` artifact to try a UI change in Pepijn without replacing the worker process or rolling pods. The artifact must match the running worker's [backend fingerprint](#what-the-backend-fingerprint-covers). To update worker code instead, see [in-place worker updates](worker-updates.md).
@@ -39,15 +41,17 @@ MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" mise exec -- node --test test/next-work
 ```
 
 This path serves an unsigned local build and is not a Pepijn preview. Use
-[the signed Next workspace](#activate-a-signed-next-workspace-on-pepijn) on the shared origin.
+the signed Next workspace on the shared origin.
 
-## Bootstrap once
+## Historical bootstrap reference
 
 To enable signed hot updates, set `inPlaceUpdates` on Pepijn in Helm and set `workspacePublicKey` to the trusted Ed25519 public key (the JWK `x` value) matching the `MANOLO_WORKSPACE_SIGNING_KEY` CI secret. Roll the relay and worker on the **same verified image digest** with Next workspace support. Once both are ready on that digest, sign in and verify the bundled workspace at `/` without activating an artifact. Only the public key belongs in the workloads; keep the private signing key out of the cluster and agent workspace.
 
-## Activate a signed Next workspace on Pepijn
+## Historical signed workspace compatibility and activation
 
-After the reviewed change merges to `main`, an authorized operator can use **Run workflow** on `main`. The **Next workspace artifact (signed)** job signs and uploads `workspace-next-<full merged sha>` containing `workspace.json`. Manual dispatch also runs **Image** independently. Neither a push to `main` nor a tag triggers publication. Require all **Tests** jobs on the PR before merging; dispatch does not rerun them.
+Current CI retains signed-format tests but does not publish Pi images or signed Next workspace artifacts. It has no manual dispatch trigger; do not expect **Run workflow**, a signed artifact job, or an Image job. Pull requests run four **Tests** jobs and build the unsigned workspace preview. Local Docker and Next packaging remain available.
+
+The procedures below apply only to already-produced artifacts and historical references.
 
 A signed artifact is a candidate, not an instruction to apply it. The procedure has three separate phases: a read-only preflight (including the backend comparison), an explicitly authorized UI-only activation, and verification or operator handoff. Being signed, green, and compatible is still not authority to activate. An activation only selects a compatible override for the Next workspace the image already serves at `/`; it changes no route, image, or Helm value, and an image rollout never needs a second step to serve its own bundled UI.
 
