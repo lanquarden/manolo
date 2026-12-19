@@ -2,9 +2,9 @@
 
 > Historical reference: CI publication of Pi images and signed Next workspace artifacts has been retired. The PR unsigned preview, local packaging and compatibility procedures below remain; publication and activation procedures describe historical artifacts only.
 
-The legacy Pi image includes the Next.js workspace; these update procedures do not apply to stock Infinitary. After sign-in, the relay serves it directly at `/`; the gateway does not need a redirect or rewrite. A new image starts with its bundled Next workspace unless a compatible signed Next override is selected. No artifact activation is needed to serve the bundled UI.
+The legacy Pi image includes the Next.js workspace; these procedures do not apply to stock Infinitary. After sign-in, the relay serves it directly at `/`. A new image starts with its bundled Next workspace; no artifact activation is needed to serve it.
 
-Next is the only workspace renderer. Use a signed `next-v2` artifact to try a UI change in Pepijn without replacing the worker process or rolling pods. The artifact must match the running worker's [backend fingerprint](#what-the-backend-fingerprint-covers). To update worker code instead, see [in-place worker updates](worker-updates.md).
+CI no longer publishes Pi images or signed workspace bundles. Current review uses the unsigned PR preview; local packaging remains available below. The signed-format compatibility and activation material is historical guidance for artifacts already produced. To update worker code, see [in-place worker updates](worker-updates.md).
 
 ## Review a PR offline
 
@@ -40,16 +40,15 @@ Sign in at the printed URL with `owner` / `owner`. The relay serves the static e
 MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" mise exec -- node --test test/next-workspace.test.mjs
 ```
 
-This path serves an unsigned local build and is not a Pepijn preview. Use
-the signed Next workspace on the shared origin.
+This path builds and serves an unsigned local export; it is not a shared-origin preview or an installable artifact.
 
-## Historical bootstrap reference
+## Historical signed-update bootstrap
 
-To enable signed hot updates, set `inPlaceUpdates` on Pepijn in Helm and set `workspacePublicKey` to the trusted Ed25519 public key (the JWK `x` value) matching the `MANOLO_WORKSPACE_SIGNING_KEY` CI secret. Roll the relay and worker on the **same verified image digest** with Next workspace support. Once both are ready on that digest, sign in and verify the bundled workspace at `/` without activating an artifact. Only the public key belongs in the workloads; keep the private signing key out of the cluster and agent workspace.
+This bootstrap describes the retired publishing system and is not a current setup procedure. Historical installations enabled signed hot updates by setting `inPlaceUpdates` and `workspacePublicKey`; no current CI job supplies a new signed bundle or image. Keep the public/private key separation if reviewing an existing deployment. New development uses PR previews and local builds, not artifact activation.
 
 ## Historical signed workspace compatibility and activation
 
-Current CI retains signed-format tests but does not publish Pi images or signed Next workspace artifacts. It has no manual dispatch trigger; do not expect **Run workflow**, a signed artifact job, or an Image job. Pull requests run four **Tests** jobs and build the unsigned workspace preview. Local Docker and Next packaging remain available.
+Current CI retains signed-format compatibility tests but does not publish Pi images or signed Next workspace artifacts. It has no manual dispatch trigger; do not expect **Run workflow**, a signed artifact job, or an Image job. Pull requests run four **Tests** jobs and build the unsigned workspace preview. Local Docker and Next packaging remain available. Historical runbooks and old artifacts do not imply that new artifacts can be produced.
 
 The procedures below apply only to already-produced artifacts and historical references.
 
@@ -57,9 +56,7 @@ A signed artifact is a candidate, not an instruction to apply it. The procedure 
 
 ### Read-only preflight
 
-Resolve the full upstream `main` SHA and find the signed Next job for exactly
-that revision. Do not substitute a PR head, an Actions merge commit, a tag, or
-a branch name.
+For a historical artifact only, resolve the full upstream `main` SHA used by that artifact. Current CI has no signed Next job, so do not expect to find or generate a new artifact. Do not substitute a PR head, an Actions merge commit, a tag, or a branch name.
 
 ```sh
 sha=$(gh api repos/lanquarden/manolo/commits/main --jq .sha)
@@ -256,7 +253,7 @@ action is still authorized.
 
 ## Promote after testing
 
-The operator verifies the manually published **Image** digest for the tested commit before any rollout. A `v*` tag can label that commit, but neither a tag nor a GitHub Release publishes or deploys the image or activates a UI artifact.
+This describes historical releases only. No current CI job publishes an **Image** digest. A `v*` tag can label a commit, but neither a tag nor a GitHub Release publishes or deploys an image or activates a UI artifact. For new UI work, use the unsigned PR preview or local packaging.
 
 If publishing a tested hot override as a release attachment, save the signed Next `workspace.json` before the Actions download expires. Before promotion, compare `jq -r '.manifest.revision' workspace.json` to the release tag's commit and `jq -r '.manifest.bundleId' workspace.json` to the tested selection recorded from Pepijn's `manolo-update ui status`. Upload the **same file** from the operator workstation (`gh release upload "$tag" workspace.json -R lanquarden/manolo`), without rebuilding or re-signing it. The bundled UI needs no release attachment.
 

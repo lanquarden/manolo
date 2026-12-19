@@ -161,7 +161,7 @@ test('the built workspace cannot pass on a missing, empty or partially skipped t
 
 test('CI runs this command, so the local list and the workflow cannot drift apart', async () => {
   const workflow = await readFile(join(repoRoot, '.github/workflows/ci.yaml'), 'utf8');
-  assert.match(workflow, /run: npm run check -- --strict/, 'the test job runs the same list, strictly');
+  assert.match(workflow, /- name: Run the check list\n\s+if: matrix\.suite == 'strict'\n\s+run: npm run check -- --strict/, 'the strict matrix job runs the check list');
   // The suite command, its TAP reporter and its guards live in the step list now; a workflow that re-inlined them would be
   // a second list. The browser-evidence steps below it are separate opt-in cases and keep their own invocations.
   assert.equal(/--test-reporter=tap/.test(workflow), false, 'the suite command is not duplicated in the workflow');
@@ -187,6 +187,10 @@ test('CI keeps the PR matrix and unsigned preview without manual publishing', as
   assert.match(job('test'), /^    if: github\.event_name == 'pull_request'$/m);
   assert.match(job('workspace-preview'), /^    if: github\.event_name == 'pull_request'$/m);
   assert.match(job('workspace-preview'), /^    needs: test$/m);
+  assert.match(job('workspace-preview'), /Build the unsigned Next workspace artifact/);
+  assert.match(job('workspace-preview'), /node tools\/workspace-artifact\.mjs build "\$GITHUB_SHA" --next web\/out/);
+  assert.match(job('workspace-preview'), /uses: actions\/upload-artifact@/);
+  assert.match(job('workspace-preview'), /name: workspace-next-preview-\$\{\{ github\.sha \}\}/);
   assert.doesNotMatch(workflow, /workflow_dispatch|MANOLO_WORKSPACE_SIGNING_KEY|packages: write|docker push/);
   assert.match(workflow, /Pack the packaged export into a next-v2 artifact/);
 });

@@ -101,5 +101,6 @@ Unlike the default suite, these jobs fail on any skipped test. The `workspace` j
 SHA-namespaced export for the packaging, bundled workspace and signed activation tests.
 
 The [CI workflow](../.github/workflows/ci.yaml) runs the check list on PRs
-before building the unsigned workspace preview. Publishing legacy images and signed workspace artifacts requires
-manual dispatch; pushes to `main` and tags do not start publication.
+before building and uploading the unsigned workspace preview. CI no longer publishes legacy images or signed workspace
+artifacts and has no manual dispatch trigger. Docker and Next packaging remain available locally; pushes to `main` and
+tags do not publish artifacts.

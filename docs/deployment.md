@@ -108,9 +108,11 @@ The following instructions are retained only to explain the archived deployment.
 Do not apply or register this chart, provision its credentials, or follow its
 canary procedure. The render command is for offline inspection only.
 
-1. **Pin images.** Use the digest from an explicitly dispatched
-   [Image job](../.github/workflows/ci.yaml) or build and push the supplied
-   [Dockerfile](../Dockerfile) to your registry. Confirm the registry digest
+1. **Pin images.** This historical procedure used a digest from an explicitly
+   dispatched [Image job](../.github/workflows/ci.yaml); that job is retired, so
+   no new digest is produced by CI. For offline inspection only, a local build
+   of the supplied [Dockerfile](../Dockerfile) can confirm chart rendering but
+   does not publish an image. Confirm the registry digest
    before setting `relayImage`, `agents.primary.image`, and
    `agents.canary.image` in your values override. The same image supplies both
    entrypoints; you can update the canary independently.

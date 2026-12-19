@@ -41,7 +41,7 @@ not resolve, when a documented page is reachable from nowhere, when a shipped ro
 ## Legacy Pi: maintenance and internals
 
 - [Primitives catalog](../primitives/README.md) — owners, entry points, recovery and tests. Proposed primitives are marked separately.
-- [Workspace UI updates](workspace-updates.md) — preview a PR, activate a signed build, or promote it.
+- [Workspace UI updates](workspace-updates.md) — review unsigned PR previews and local builds; signed activation procedures are historical.
 - [In-place worker updates](worker-updates.md) — stage, activate, and roll back development worker code.
 - [Prompt evidence](prompt-evidence.md) — what each model request was composed of, the budget it was prepared under, and whether it was refused, dispatched, or unmeasured.
 - [Behavioral evaluation](behavioral-evaluation.md) — ask the model fresh routing, clarification and completion scenarios against the current host prompt, on demand, and compare the first move to a reviewed baseline.
