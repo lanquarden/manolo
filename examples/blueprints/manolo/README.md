@@ -12,5 +12,5 @@ Copy this directory to the worker's `MANOLO_BLUEPRINTS_DIR` and edit the manifes
 - Every Task Blueprint lists the lifecycle tools `report_progress`, `post_inbox`, and `finish` explicitly. Unknown tool
   names fail closed. A conversation Blueprint may omit `tools` (or set `null`) for the default set, or use `[]` for none.
 - Install it by copying the directory to the worker and setting `MANOLO_BLUEPRINTS_DIR`, or in Helm with
-  `agents.<id>.blueprintsDir` / `agents.<id>.blueprintsMount.configMap` (see `deploy/helm/manolo/values.yaml`). A
+  `agents.<id>.blueprintsDir` / `agents.<id>.blueprintsMount.configMap` (see `archive/pi/helm/manolo/values.yaml`). A
   configured directory without `manifest.json` stops worker startup rather than running unconfigured.

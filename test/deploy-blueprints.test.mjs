@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-const chart = new URL('../deploy/helm/manolo', import.meta.url).pathname;
+const chart = new URL('../archive/pi/helm/manolo', import.meta.url).pathname;
 const helm = spawnSync('helm', ['version', '--short'], { encoding: 'utf8' });
 const missingHelm = helm.error?.code === 'ENOENT';
 const digest = letter => `example.com/manolo@sha256:${letter.repeat(64)}`;

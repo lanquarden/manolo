@@ -54,7 +54,7 @@ The checks prove shape, not judgement. These hold by reasoning and review:
 | Web workspace, Tasks view, freshness stream | [Workspace](docs/workspace.md), [Freshness](docs/workspace-events.md) |
 | Shipping a UI change, activating a signed build | [Workspace UI updates](docs/workspace-updates.md) |
 | Changing worker code in place | [In-place worker updates](docs/worker-updates.md) |
-| Chart, secrets, canary, pod troubleshooting | [Legacy chart reference](docs/deployment.md#legacy-pi-chart-reference), `deploy/helm/manolo` |
+| Chart, secrets, canary, pod troubleshooting | [Archived chart reference](docs/deployment.md#archived-pi-deployment-reference), `archive/pi/helm/manolo` |
 | Local run, demo, browser tests | [Local development](docs/local-development.md) |
 | Conversation context, eviction of old turns | [Conversation context cut](docs/conversation-context.md) |
 | The instructions and skills the agent maintains | [Global context](docs/global-context.md) |

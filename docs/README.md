@@ -26,7 +26,7 @@ not resolve, when a documented page is reachable from nowhere, when a shipped ro
 
 ## Legacy Pi: deployment and integrations reference
 
-- [Legacy Kubernetes chart](deployment.md#legacy-pi-chart-reference) — former Pi canary and pod troubleshooting.
+- [Archived Kubernetes chart](deployment.md#archived-pi-deployment-reference) — historical Pi canary and pod troubleshooting; source is preserved under `archive/pi`.
 - [Legacy Infinitary text adapter](infinitary-worker.md) — optional relay text and Telegram DM experiment; not used by the stock deployment.
 - [Messaging](messaging.md) — Telegram DMs, attachments, and rooms, plus Discord DMs.
 - [Cross-surface continuity](surface-continuity.md) — verified identity links, reply-to correlation, strict principal isolation, and bounded recency across Web, Telegram, Discord, and WhatsApp (contract fixture).

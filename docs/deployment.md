@@ -59,7 +59,8 @@ that the home is live or that the legacy workloads have been retired.
 
 The [device trials](../pilots/infinitary/devices.md) show how pairing, worker
 placement and reconnect were observed on temporary pilot paths. They do not
-verify the GitOps workload or its device path.
+verify the GitOps workload or its device path. The retired Pi chart and paired
+systemd unit are preserved under [`archive/pi`](../archive/pi); they are not deployment instructions.
 
 ## GitHub CLI sign-in for the stock home
 
@@ -86,13 +87,15 @@ and verify the account shown before using it. A paired workstation uses its own
 sign-in; do not copy credentials between devices. Sign-in is not approval for
 a push, merge, or deployment.
 
-## Legacy Pi chart reference
+## Archived Pi deployment reference
 
-The sections below explain the retained Pi deployment and its old canary
-procedure. They are not steps for the stock rollout and should not be used to
-recreate the legacy stack in GitOps.
+The sections below describe the historical Pi deployment and its old canary
+procedure. They are not steps for the stock rollout and must not be used to
+recreate the retired stack in GitOps. The chart and paired systemd unit are
+preserved under [`archive/pi`](../archive/pi); the offline demo and runtime
+sources remain available separately.
 
-The [Helm chart](../deploy/helm/manolo) defaults to a relay and two workers,
+The [Helm chart](../archive/pi/helm/manolo) defaults to a relay and two workers,
 `primary` and `canary`. Each uses one replica, a separate PVC, and the
 `Recreate` strategy. The chart renders ingress policies, but does not publish
 images, create credentials, or add an HTTPRoute. Worker HTTP is reachable from
@@ -114,7 +117,7 @@ egress sandbox.
    and environment variables; Pi CLI credentials are not reused. Use a fresh
    canary volume when testing a different base provider/model.
 3. **Provision Secrets in a dedicated namespace.** Use the names in
-   [values.yaml](../deploy/helm/manolo/values.yaml). The relay Secret carries
+   [values.yaml](../archive/pi/helm/manolo/values.yaml). The relay Secret carries
    `MANOLO_PRIMARY_TOKEN`, `MANOLO_CANARY_TOKEN`,
    `MANOLO_OWNER_PASSWORD`, and `MANOLO_TESTER_PASSWORD` for the default
    values. Use independent random values of at least 32 characters. Each
@@ -130,7 +133,7 @@ egress sandbox.
    before applying it or registering it in Flux:
 
    ```sh
-   helm template manolo deploy/helm/manolo --namespace manolo -f manolo-values.yaml
+   helm template manolo archive/pi/helm/manolo --namespace manolo -f manolo-values.yaml
    ```
 
 ## Verify the canary
@@ -184,4 +187,4 @@ one-off tool, prefer `mise x <tool>@<version> -- <command>`.
 The worker defaults to a 1 GiB memory limit and a 256 MiB `/tmp` volume. An
 optional [Chromium sidecar](worker-tools.md#shared-chromium) has a separate
 2 GiB limit and profile PVC. See
-[workloads.yaml](../deploy/helm/manolo/templates/workloads.yaml) for sizing.
+[workloads.yaml](../archive/pi/helm/manolo/templates/workloads.yaml) for sizing.
