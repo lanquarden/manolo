@@ -479,8 +479,10 @@ Rollback is per boundary and requires no data migration:
 - **Local state:** the ledger has no Board columns, and the pilot's handles and receipts are additive. Rolling back code
   leaves rows a previous build ignores.
 
-Do not deploy an image digest or a chart change as part of #94. Any later step that does follows the
-[archived chart reference](deployment.md#archived-pi-deployment-reference) and the cluster repository's own render and digest-pinning instructions; its
+Do not deploy an image digest or a chart change as part of #94. The
+[archived chart reference](deployment.md#archived-pi-deployment-reference) is
+historical context only; it is not a route for a future deployment. Any future
+stock deployment follows the cluster repository's own instructions, and its
 generated workload file is not edited by hand.
 
 ## Unproven and open
