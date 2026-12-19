@@ -59,7 +59,8 @@ that the home is live or that the legacy workloads have been retired.
 
 The [device trials](../pilots/infinitary/devices.md) show how pairing, worker
 placement and reconnect were observed on temporary pilot paths. They do not
-verify the GitOps workload or its device path.
+verify the GitOps workload or its device path. The retired Pi chart and paired
+systemd unit are preserved under [`archive/pi`](../archive/pi); they are not deployment instructions.
 
 ## GitHub CLI sign-in for the stock home
 
@@ -86,20 +87,26 @@ and verify the account shown before using it. A paired workstation uses its own
 sign-in; do not copy credentials between devices. Sign-in is not approval for
 a push, merge, or deployment.
 
-## Legacy Pi chart reference
+## Archived Pi deployment reference
 
-The sections below explain the retained Pi deployment and its old canary
-procedure. They are not steps for the stock rollout and should not be used to
-recreate the legacy stack in GitOps.
+The sections below describe the historical Pi deployment and its old canary
+procedure. They are not steps for the stock rollout and must not be used to
+recreate the retired stack in GitOps. The chart and paired systemd unit are
+preserved under [`archive/pi`](../archive/pi); the offline demo and runtime
+sources remain available separately.
 
-The [Helm chart](../deploy/helm/manolo) defaults to a relay and two workers,
-`primary` and `canary`. Each uses one replica, a separate PVC, and the
-`Recreate` strategy. The chart renders ingress policies, but does not publish
-images, create credentials, or add an HTTPRoute. Worker HTTP is reachable from
-the relay, and web ingress is closed by default. These policies are not an
-egress sandbox.
+The archived [Helm chart](../archive/pi/helm/manolo) is retained for offline
+inspection. It defaults to a relay and two workers, `primary` and `canary`.
+Each uses one replica, a separate PVC, and the `Recreate` strategy. The chart
+renders ingress policies, but does not publish images, create credentials, or
+add an HTTPRoute. Worker HTTP is reachable from the relay, and web ingress is
+closed by default. These policies are not an egress sandbox.
 
-## Prepare a canary
+## Historical canary procedures (offline reference only)
+
+The following instructions are retained only to explain the archived deployment.
+Do not apply or register this chart, provision its credentials, or follow its
+canary procedure. The render command is for offline inspection only.
 
 1. **Pin images.** Use the digest from an explicitly dispatched
    [Image job](../.github/workflows/ci.yaml) or build and push the supplied
@@ -114,7 +121,7 @@ egress sandbox.
    and environment variables; Pi CLI credentials are not reused. Use a fresh
    canary volume when testing a different base provider/model.
 3. **Provision Secrets in a dedicated namespace.** Use the names in
-   [values.yaml](../deploy/helm/manolo/values.yaml). The relay Secret carries
+   [values.yaml](../archive/pi/helm/manolo/values.yaml). The relay Secret carries
    `MANOLO_PRIMARY_TOKEN`, `MANOLO_CANARY_TOKEN`,
    `MANOLO_OWNER_PASSWORD`, and `MANOLO_TESTER_PASSWORD` for the default
    values. Use independent random values of at least 32 characters. Each
@@ -126,35 +133,23 @@ egress sandbox.
    [The demo](../scripts/demo.mjs) shows how the key pair is generated. Keep
    the private key out of Helm values and worker Secrets. Set
    `agents.<id>.owners` to the principals that worker may serve.
-5. **Render and review.** Start without messaging routes. Render the chart
-   before applying it or registering it in Flux:
+5. **Render for offline review.** Do not apply the rendered output or register
+   the chart in Flux:
 
    ```sh
-   helm template manolo deploy/helm/manolo --namespace manolo -f manolo-values.yaml
+   helm template manolo archive/pi/helm/manolo --namespace manolo -f manolo-values.yaml
    ```
 
-## Verify the canary
+### Historical canary verification (not for use)
 
-Port-forward the relay from a trusted workstation:
+The retired procedure used a trusted workstation to port-forward the relay,
+then signed in as the canary owner, sent a chat message and restarted the
+canary pod to check persistence. The sample `primary → canary` Inbox edge,
+Telegram setup, HTTPS gateway, credential and cookie settings, and backup,
+recovery, and retention guidance below are retained as historical context;
+they are not instructions to recreate or operate the retired stack.
 
-```sh
-kubectl -n manolo port-forward svc/manolo-relay 8080:8080
-```
-
-Open `http://localhost:8080` and sign in as the canary owner. Send a chat
-message, restart the canary pod, and verify the conversation is still there. If testing the sample
-`primary → canary` Inbox edge with real workers, send a note from primary and
-confirm it appears for the canary owner. Then follow the
-[messaging guide](messaging.md) to add a dedicated Telegram bot and test allowed
-and denied senders before adding more accounts.
-
-For shared access, serve the UI over HTTPS. To use an authenticating gateway,
-read [gateway sign-in](workspace.md#gateway-sign-in) before allowing its
-namespace or pods in `webIngressFrom`. Keep `relayDemoCredentials` off and
-leave secure cookies enabled. Plan backups, recovery, and retention before
-migrating users; worker PVCs hold conversations, credentials, and Task state.
-
-## Updates
+## Historical updates and migration notes
 
 - **Workspace UI only:** [preview and apply signed workspace builds](workspace-updates.md).
 - **Development worker code:** [stage and activate an in-place update](worker-updates.md).
@@ -162,6 +157,10 @@ migrating users; worker PVCs hold conversations, credentials, and Task state.
   the browser. Pause dashboard edits during the mixed-version rollout. Legacy
   relay dashboard rows are not migrated; verify a draft, publish, and rollback
   through the owner UI afterward. Keep the relay PVC for messaging.
+
+These procedures describe the retired deployment and are historical reference
+only, not instructions for the stock Infinitary home or for recreating the Pi
+stack.
 
 ## Debugging inside a pod
 
@@ -184,4 +183,4 @@ one-off tool, prefer `mise x <tool>@<version> -- <command>`.
 The worker defaults to a 1 GiB memory limit and a 256 MiB `/tmp` volume. An
 optional [Chromium sidecar](worker-tools.md#shared-chromium) has a separate
 2 GiB limit and profile PVC. See
-[workloads.yaml](../deploy/helm/manolo/templates/workloads.yaml) for sizing.
+[workloads.yaml](../archive/pi/helm/manolo/templates/workloads.yaml) for sizing.

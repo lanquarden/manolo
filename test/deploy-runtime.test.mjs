@@ -10,7 +10,7 @@ import { test } from 'node:test';
 // ceiling arrives on, that no signing key reaches a worker, and that the pre-existing duplicate `manolo-runtimes` Service
 // is gone. `helm template` is the renderer, because the repo's deploy tests already use it; where it is missing the file
 // skips rather than passing silently.
-const chart = new URL('../deploy/helm/manolo', import.meta.url).pathname;
+const chart = new URL('../archive/pi/helm/manolo', import.meta.url).pathname;
 const helm = spawnSync('helm', ['version', '--short'], { encoding: 'utf8' });
 const missingHelm = helm.error?.code === 'ENOENT';
 const digest = letter => `example.com/manolo@sha256:${letter.repeat(64)}`;
