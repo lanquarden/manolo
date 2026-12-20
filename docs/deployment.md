@@ -108,12 +108,11 @@ The following instructions are retained only to explain the archived deployment.
 Do not apply or register this chart, provision its credentials, or follow its
 canary procedure. The render command is for offline inspection only.
 
-1. **Pin images.** Use the digest from an explicitly dispatched
-   [Image job](../.github/workflows/ci.yaml) or build and push the supplied
-   [Dockerfile](../Dockerfile) to your registry. Confirm the registry digest
-   before setting `relayImage`, `agents.primary.image`, and
-   `agents.canary.image` in your values override. The same image supplies both
-   entrypoints; you can update the canary independently.
+1. **Use image fixtures for rendering.** This historical procedure used
+   digests from an explicitly dispatched [Image job](../.github/workflows/ci.yaml);
+   that job is retired. `helm template` below uses syntactically valid fixture
+   references, not pullable images or registry claims. The same image field is
+   used for both entrypoints, and each worker has its own fixture value.
 2. **Choose workers.** Set `agents.<id>.fixture: true` for a credentialless
    smoke test. The chart disables relay-write tools for a fixture worker. For a
    real worker, configure its provider and catalog model. See
@@ -133,12 +132,29 @@ canary procedure. The render command is for offline inspection only.
    [The demo](../scripts/demo.mjs) shows how the key pair is generated. Keep
    the private key out of Helm values and worker Secrets. Set
    `agents.<id>.owners` to the principals that worker may serve.
-5. **Render for offline review.** Do not apply the rendered output or register
-   the chart in Flux:
+5. **Render for offline review.** `helm template` renders manifests from the
+   chart and fixture values; it does not build, tag, or publish a container
+   image. Do not apply the rendered output or register the chart in Flux:
 
    ```sh
-   helm template manolo archive/pi/helm/manolo --namespace manolo -f manolo-values.yaml
+   helm template manolo archive/pi/helm/manolo --namespace manolo \
+     --set-string relayImage=example.invalid/manolo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+     --set-string agents.primary.image=example.invalid/manolo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+     --set-string agents.canary.image=example.invalid/manolo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+     --set agents.primary.fixture=true \
+     --set agents.canary.fixture=true \
+     --set-string admissionKid=fixture \
+     --set-json admissionPublicKeys='{"fixture":{"kty":"OKP","crv":"Ed25519","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}'
    ```
+
+   For local container packaging, build separately from a clean checkout:
+
+   ```sh
+   docker build --build-arg MANOLO_BUILD_REVISION="$(git rev-parse HEAD)" -t manolo:local .
+   ```
+
+   The locally tagged image is for local packaging checks only; it is not the
+   immutable registry digest expected by these historical chart values.
 
 ### Historical canary verification (not for use)
 
