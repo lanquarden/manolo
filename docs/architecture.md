@@ -1,5 +1,8 @@
 # Architecture and source map
 
+For the proposed successor, see [Manolo on Roam](roam-architecture.md) and its [implementation plan](roam-plan.md).
+Neither changes the deployment described here.
+
 ## Stock Infinitary target
 
 One fresh stock **home** runs in Kubernetes and owns its persistent conversations, tasks, cards, and device grants.

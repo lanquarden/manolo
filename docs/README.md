@@ -16,6 +16,11 @@ not resolve, when a documented page is reachable from nowhere, when a shipped ro
 - [Kubernetes deployment and maintainer runbook](deployment.md) — pinned stock home, native devices, and cutover checks.
 - [Architecture](architecture.md) — stock device and trust boundaries, followed by the legacy source map.
 
+## Proposed Manolo on Roam
+
+- [Architecture](roam-architecture.md) — one personal home across family and engineering work, ownership and failure boundaries.
+- [Implementation plan](roam-plan.md) — ordered experiments, acceptance criteria and adoption decision after the first offline pilot.
+
 ## Legacy Pi: use and offline development
 
 - [Local demo and tests](local-development.md) — run the Pi stack offline with fixture workers.

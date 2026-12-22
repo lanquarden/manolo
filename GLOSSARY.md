@@ -1,5 +1,24 @@
 # Manolo
 
+## Proposed Manolo on Roam
+
+These terms belong to the [proposed architecture](docs/roam-architecture.md), not the legacy runtime.
+
+**Personal home** (proposed):
+One person's private Manolo, across devices, conversations and kinds of work. A home is not a household.
+
+**Household** (proposed):
+A group of people and the resources they explicitly share. Membership does not confer access to personal homes.
+
+**Project** (proposed):
+A continuing area of work with its own context, resources and defaults. A Project can contain many conversations and tasks; it is neither an assistant nor a grant of authority.
+_Avoid_: Blueprint for a Project; the legacy recipe is narrower.
+
+**Model tier** (proposed):
+A named level of reasoning and cost appropriate for a step. It is not a particular model, a permission or a budget increase.
+
+## Legacy Pi terminology
+
 Language for task orchestration. See [Task orchestration](docs/tasks/README.md) for what ships in this checkout, [Primitives](primitives/README.md) for the contracts the words name, and [Board migration](docs/board-migration.md) for which owner holds which fact.
 
 One human has one personal agent; Blueprints specialize its behavior; Boards coordinate its work; Conversations exercise judgment; executions provide the evidence.
