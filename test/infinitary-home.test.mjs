@@ -36,7 +36,7 @@ const fs = require('node:fs');
 const [operation, channel] = process.argv.slice(2);
 if (operation !== 'api' || channel !== 'inf:app:healthcheck') process.exit(1);
 fs.writeFileSync(process.env.INFINITARY_DATA + '/worker-pid', String(process.ppid));
-console.log(JSON.stringify({channel, value: {ok: true, platform: 'linux', version: '0.8.20-alpha.208', protocolVersion: '16.0.0'}}));
+console.log(JSON.stringify({channel, value: {ok: true, platform: 'linux', version: '0.8.21-alpha.244', protocolVersion: '16.0.0'}}));
 `, { mode: 0o700 });
   const cleanup = [];
   t.after(async () => {

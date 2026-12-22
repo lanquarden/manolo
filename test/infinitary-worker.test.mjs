@@ -192,7 +192,7 @@ const sends = path.join(profile, 'synthetic-sends.ndjson');
 const listed = () => fs.existsSync(sends) ? fs.readFileSync(sends, 'utf8').trim().split('\\n').map(JSON.parse) : [];
 if (channel === 'inf:app:healthcheck') {
   assert.deepEqual(args, []);
-  value = {ok: true, platform: 'linux', version: '0.8.20-alpha.208', protocolVersion: fs.existsSync(path.join(profile, 'wrong-wire')) ? '15.0.0' : '16.0.0'};
+  value = {ok: true, platform: 'linux', version: '0.8.21-alpha.244', protocolVersion: fs.existsSync(path.join(profile, 'wrong-wire')) ? '15.0.0' : '16.0.0'};
 } else if (channel === 'inf:converse') {
   assert.equal(args.length, 2);
   assert.equal(args[0], '--input');

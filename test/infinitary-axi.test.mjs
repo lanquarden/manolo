@@ -8,7 +8,7 @@ import { openAxi } from '../src/infinitary-axi.mjs';
 const HEALTH = 'inf:app:healthcheck';
 const CONVERSE = 'inf:converse';
 const THREAD = 'inf:conversation:thread';
-const INFO = { ok: true, platform: 'linux', version: '0.8.20-alpha.208', protocolVersion: '16.0.0',
+const INFO = { ok: true, platform: 'linux', version: '0.8.21-alpha.244', protocolVersion: '16.0.0',
   capabilities: ['connection'], changes: [] };
 const MARKER = '[manolo:90000000-abcd-4123-a000-123456789abc]';
 const MESSAGE = `synthetic private chat $(no-shell) — Ω\n\n${MARKER}`;
@@ -84,7 +84,7 @@ process.stdout.write(JSON.stringify({ channel, value }));
   };
 }
 
-test('AXI uses pinned captain health and stock private --input argv with an isolated environment', async (t) => {
+test('AXI accepts healthy Linux alpha.244 with protocol 16 and uses isolated private input', async (t) => {
   const f = await fixture(t);
   const alternate = `${f.config.profile}-alias`;
   await symlink(f.config.profile, alternate);
@@ -104,10 +104,10 @@ test('AXI uses pinned captain health and stock private --input argv with an isol
 
 test('AXI refuses a different release, protocol, platform or unhealthy home before any dispatch', async (t) => {
   const f = await fixture(t);
-  for (const mismatch of [{ version: '0.8.20-alpha.209' }, { protocolVersion: '17.0.0' },
+  for (const mismatch of [{ version: '0.8.20-alpha.208' }, { protocolVersion: '17.0.0' },
     { platform: 'win32' }, { ok: false }]) {
     await f.replyWith('health', { ...INFO, ...mismatch });
-    await assert.rejects(f.open(), { message: 'AXI requires a healthy Linux Infinitary 0.8.20-alpha.208 / protocol 16.0.0.' });
+    await assert.rejects(f.open(), /healthy Linux Infinitary/);
   }
   await f.replyWith('health', INFO);
   const axi = await f.open();
@@ -123,7 +123,7 @@ test('AXI rechecks the release and protocol before every thread read', async (t)
   const axi = await f.open();
   await f.page(round());
   assert.deepEqual(await axi.read(MESSAGE), { status: 'done', text: completed.text });
-  for (const mismatch of [{ version: '0.8.20-alpha.209' }, { protocolVersion: '17.0.0' }]) {
+  for (const mismatch of [{ version: '0.8.20-alpha.208' }, { protocolVersion: '17.0.0' }]) {
     await f.replyWith('health', { ...INFO, ...mismatch });
     await assert.rejects(axi.read(MESSAGE), /healthy Linux/);
   }

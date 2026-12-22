@@ -69,7 +69,7 @@ assert.equal(args.pop(), '--json');
 let value;
 if (channel === 'inf:app:healthcheck') {
   assert.deepEqual(args, []);
-  value = {ok: true, platform: 'linux', version: '0.8.20-alpha.208', protocolVersion: '16.0.0'};
+  value = {ok: true, platform: 'linux', version: '0.8.21-alpha.244', protocolVersion: '16.0.0'};
 } else if (channel === 'inf:converse') {
   assert.equal(args.length, 2);
   assert.equal(args[0], '--input');

@@ -6,7 +6,7 @@ The optional Linux text adapter runs beside a fresh stock home and uses public c
 
 ## Start a fresh home on Linux
 
-1. Install the stock [Linux `v0.8.20-alpha.208` release](https://github.com/infinitary-labs/infinitary-apps/releases/tag/v0.8.20-alpha.208) for your machine and verify the published checksum. Use the `infinitary-axi` executable from that same build. The worker checks for Linux release `0.8.20-alpha.208` and captain protocol `16.0.0` at startup and before each AXI conversation read. The Manolo worker is Linux-only. Native Windows desktop operation is assumed, not verified here.
+1. Install the stock [Linux `v0.8.21-alpha.244` release](https://github.com/infinitary-labs/infinitary-apps/releases/tag/v0.8.21-alpha.244) for your machine and verify the published checksum. Use the `infinitary-axi` executable from that same build. The worker requires healthy Linux release `0.8.21-alpha.244` and captain protocol `16.0.0` at startup and before each AXI conversation send or read. The Manolo worker is Linux-only. Native Windows desktop operation is assumed, not verified here.
 2. Use an unprivileged OS account with a working Chromium sandbox and Git. Create two fresh, separate, private directories on persistent storage, for example:
 
    ```sh
