@@ -64,6 +64,7 @@ See [Deferred](tasks/README.md#deferred) for legacy proposals that were not impl
 
 ## Pilots
 
+- [Two private Roam homes, one shopping list](../pilots/roam/README.md) — #222 offline browser pilot, service failures and isolation limits; not a deployment.
 - [Blueprint shadow evaluation](../pilots/shadow/README.md) — #105, offline scripted choices only; no routing consumer.
 - [Device API](../pilots/DEVICE.md) and [paired Linux runtimes](../pilots/RUNTIME.md)
 - [Telegram over XMPP](../pilots/slidge/TELEGRAM.md) and [Slidge-WhatsApp](../pilots/slidge/README.md)
