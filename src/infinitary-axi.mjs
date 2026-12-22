@@ -5,7 +5,7 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
-const RELEASE = '0.8.20-alpha.208';
+const RELEASE = '0.8.21-alpha.244';
 const PROTOCOL = '16.0.0';
 const HEALTH = 'inf:app:healthcheck';
 const CONVERSE = 'inf:converse';
