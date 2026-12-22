@@ -1,0 +1,7 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "manolo.updates",
+  "version": "1.0.0",
+  "title": "Manolo Updates",
+  "description": "Owner-only release cards, approval, update and rollback for one canary home."
+}

@@ -1,0 +1,7 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "owner.probe",
+  "version": "1.0.0",
+  "title": "Owner Probe",
+  "description": "Owner-folder fixture that the scoped device policy must not load."
+}

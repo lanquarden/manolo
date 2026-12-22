@@ -16,6 +16,12 @@ not resolve, when a documented page is reachable from nowhere, when a shipped ro
 - [Kubernetes deployment and maintainer runbook](deployment.md) — pinned stock home, native devices, and cutover checks.
 - [Architecture](architecture.md) — stock device and trust boundaries, followed by the legacy source map.
 
+## Manolo on Roam candidate
+
+- [Try it, results and decisions](roam-results.md) — runnable candidate, evidence, remaining gates and adoption recommendation.
+- [Architecture](roam-architecture.md) — one personal home across family and engineering work, ownership and failure boundaries.
+- [Implementation plan](roam-plan.md) — ordered experiments, acceptance criteria and adoption decision after the first offline pilot.
+
 ## Legacy Pi: use and offline development
 
 - [Local demo and tests](local-development.md) — run the Pi stack offline with fixture workers.
@@ -64,6 +70,7 @@ See [Deferred](tasks/README.md#deferred) for legacy proposals that were not impl
 
 ## Pilots
 
+- [Two private Roam homes, one shopping list](../pilots/roam/README.md) — #222 offline browser pilot, service failures and isolation limits; not a deployment.
 - [Blueprint shadow evaluation](../pilots/shadow/README.md) — #105, offline scripted choices only; no routing consumer.
 - [Device API](../pilots/DEVICE.md) and [paired Linux runtimes](../pilots/RUNTIME.md)
 - [Telegram over XMPP](../pilots/slidge/TELEGRAM.md) and [Slidge-WhatsApp](../pilots/slidge/README.md)

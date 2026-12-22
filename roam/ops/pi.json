@@ -1,0 +1,18 @@
+{
+  "plugins": {
+    "ownFolder": false,
+    "allowSources": [],
+    "deny": [
+      "pi.agent-to-agent",
+      "pi.radius"
+    ]
+  },
+  "kinds": {
+    "pi.providers.model-provider": {
+      "make": "none"
+    },
+    "pi.mcp.server": {
+      "allow": []
+    }
+  }
+}

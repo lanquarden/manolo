@@ -9,6 +9,20 @@ describes the target and what to verify before calling the cutover complete.
 The former Pi Durable relay, workers, web workspace, and Helm chart remain in
 this repo as legacy reference. They are not part of the stock deployment.
 
+## Try Manolo on Roam
+
+The [Roam candidate](docs/roam-results.md) runs independently of the legacy
+stack. On Linux x64 with bubblewrap, the repository's mise tools and OpenSSH:
+
+```sh
+mise exec -- npm --prefix roam ci --ignore-scripts
+mise exec -- npm run roam -- family engineering
+```
+
+For hands-on shopping and scheduling, run `mise exec -- npm --prefix roam run demo`
+on Wayland with system Chromium. Open **Household** in both windows. The homes,
+calendars and booking destination are disposable. No model or account is required.
+
 ## Try the legacy demo offline
 
 ```sh

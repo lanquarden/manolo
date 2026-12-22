@@ -1,0 +1,9 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "manolo.identity.household",
+  "version": "1.0.0",
+  "title": "Identity household",
+  "description": "A minimal household list whose access comes from stock Roam roles, not the owner flag.",
+  "icon": "shopping_cart",
+  "default": "on"
+}
