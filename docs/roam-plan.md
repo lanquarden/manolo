@@ -2,9 +2,10 @@
 
 **Proposed · [Architecture](roam-architecture.md) · [Feasibility issue #222](https://github.com/lanquarden/manolo/issues/222)**
 
-The first release candidate must do two things well: finish real engineering work without a workstation, and let
-another person use household apps without learning how to operate agents. Neither a nice dashboard nor a passing
-shopping-list demo is sufficient. Keep [Infinitary](deployment.md) available while deciding.
+The first release candidate must let a person control Manolo from a workstation or phone, finish cluster work with
+the PC off, and direct agents to the PC when needed. Another person must be able to use household apps without
+learning how to operate agents. Compose stock Roam, independently updatable plugins and small services rather than
+shipping a custom Roam image for each change. Keep [Infinitary](deployment.md) available while deciding.
 
 ## Starting point
 
@@ -21,13 +22,35 @@ The household track can proceed independently using synthetic homes. This reorde
 | Work | Prerequisite | What it unlocks |
 | --- | --- | --- |
 | E1 continuous engineering → E2 durable decisions | Pilot 1 | E3 review and C1 cost controls, independently |
+| W1 workstation access and non-Git Projects | E1 | Mobile control of work on either target; optional NFS trial later |
+| U1 plugin updates | Pilot 1 and a reviewed plugin candidate | Test an update without changing the home deployment |
 | H1 scheduling | Pilot 1 | A household workflow beyond shared lists |
 | I1 isolation and memory | Start locally after Pilot 1; complete recovery checks with E2 and H1 | An approved, isolated cluster trial with actual state to recover |
-| R1 integrated trial → R2 adoption decision | E3, H1, I1 and C1 pass | Evidence for or against migration |
+| R1 integrated trial → R2 adoption decision | E3, W1, U1, H1, I1 and C1 pass | Evidence for or against migration |
 
 Each package should land as an independently reviewable change with a runnable failure case, a positive control,
 version pins and a short result. Use synthetic data, loopback and disposable repositories by default. Cluster access,
 real inference spend, connecting accounts, sending messages, pushing work and deploying require separate approval.
+
+## Reuse before building
+
+Start each package by checking the [stock plugins](https://github.com/earendil-works/pi/tree/v1.11.0/apps/roam/plugins),
+then search GitHub for `pi-roam` plus the capability, the [community directory](https://github.com/exomoon0/pi-roam-directory)
+and npm. Verify a Roam manifest and facets, not just a Pi CLI extension. The initial survey found these candidates;
+the links pin the source reviewed, **not installed or approved dependencies**.
+
+| Candidate | Decision for the experiment |
+| --- | --- |
+| [wt Worktrees](https://github.com/thurstonsand/wt/tree/896e7ed116e9e663881c82eb40fc0e56e498c7ed/plugins/pi/roam) | Try after the stock E1 baseline, before building worktree controls. Requires `wt` on each target. Distinguish moving a session from starting a fresh conversation. |
+| [Remote Sessions](https://github.com/rolandkakonyi/pi-roam-remote-sessions/tree/84fbec38acd15c81b42d3a5c9d20f0a5637679ba) | Pairs two Roam servers and manages remote sessions. Compare only if W1 needs an existing second installation; prefer SSH for one home driving a PC. Not household data sharing. |
+| [Tuist sandboxes](https://github.com/tuist/tuist/tree/196083cc0601c9653873dfc59b7eef176ce0c139/pi-sandbox/roam) | Reference for adding a machine type, not a requirement for a paid execution service. |
+| [GitHub tools](https://github.com/PriNova/pi-github-tools/tree/46b482b0d16317961b802aa767e928de2da7ac8e) | Read/search tools, not PR approval. Its server environment credential is inherited by workers; skip unless isolation is demonstrated. |
+| [Voice mode](https://github.com/badlogic/pi-roam-voice/tree/c30cd7be0c14628c98866987191f87b5c036eb22) | Evaluate phone speech and interruption later; establish licensing and where audio is processed first. |
+| [Pi Memory](https://github.com/forge-z/pi-roam-apps/tree/9c4eae2ed73977b76f552db2d1041494fcd0751c/plugins/memory) | Reference for workspace notebook UX; do not introduce a second memory authority beside Memini. |
+
+No ready-made household service or managed rollback solution was verified. Before adopting a plugin, record its
+license, maintenance status, compatibility, dependencies, data access, update path and removal test. Exercise it on a
+disposable home before trusting server code. Prefer a small adapter to a fork.
 
 ## E1 · Prove one continuous engineering session
 
@@ -36,7 +59,7 @@ second device without another agent or a second submission?
 
 1. Reuse the [bubblewrap runner](../pilots/roam/run.sh) and [browser proof](../pilots/roam/proof.mjs) patterns in a
    separate engineering scenario. Pin stock Roam and keep the household proof unchanged as a regression test.
-   Create a disposable Git repository with one failing behavior test, a fixed base and a local-only remote.
+   Start with the **Git-tracked** Project type: one failing behavior test, a fixed base and a local-only remote.
 2. Give the home one **Project** backed by a Roam workspace and a separate, restricted execution target. Try a
    disposable local Linux SSH target first; do not use a real workstation or Kubernetes credentials. Use a
    scripted local provider to drive actual tool calls, not a script that edits the file in place of the agent.
@@ -52,6 +75,44 @@ second device without another agent or a second submission?
 which pieces stock Roam already supplied. If live adoption of a run is impossible, test an explicit checkpoint
 handoff and surface that UX trade-off. Stop if both require private table writes, core patches or unsafe local execution.
 Do not build the task scheduler around an assumed API.
+
+## W1 · Control from either device and work on the workstation
+
+Treat the workstation as two independent things: a browser controlling the home and a machine where an agent can
+work. Use [stock SSH machines](https://github.com/earendil-works/pi/blob/v1.11.0/apps/roam/plugins/ssh/README.md)
+first. Rehearse on a disposable second machine before asking to enroll a real PC. Show the execution target before
+starting. A phone login must not enroll a new machine or broaden a Project grant.
+
+Exercise a **non-Git** Project: open a folder of sample documents, ask the agent to edit a file on the selected
+workstation, inspect the change from mobile and verify the result from the PC. Record the input and output hashes,
+not an invented branch or commit. Stop a command from the phone and verify the machine reports it stopped.
+
+**Exit:** a desktop session and phone session can each steer the same work. Only the chosen machine changes.
+Taking the workstation offline leaves cluster work running and workstation work visibly waiting for reconciliation.
+An ungranted family account cannot select the machine, see its files or control its terminals.
+
+**Optional after continuity works:** mount one scoped NFS folder on a test PC and Project pod. Prove a sequential
+handoff, conflict detection on concurrent edits, and refusal on missing or stale mounts. No concurrent writers to a
+Git worktree, no shared personal home volume and no dependency on NFS for E1 or R1.
+
+## U1 · Let Manolo prepare and apply a plugin update
+
+Start with two versions of the pilot shopping plugin. Keep the household service and stock Roam binary unchanged.
+Use the [stock plugin controls](https://github.com/earendil-works/pi/blob/v1.11.0/apps/roam/plugins/control/README.md)
+for source inventory, update checks, validation and apply. Test what actually reloads on the pinned version.
+
+1. Manolo finds or builds a candidate, checks API and storage compatibility, and tests it in a disposable home.
+   Pin the full dependency closure: [pinning a source does not lock its dependencies](https://github.com/earendil-works/pi/blob/v1.11.0/apps/roam/docs/writing-plugins.md#L125-L130).
+2. Show the owner a release card on desktop and phone: diff, capabilities, tests, required restart, target home and
+   rollback version. Approval binds the exact artifact and target. No general shell on the home for the assistant.
+3. A restricted updater stages the approved bundle, applies it to one canary home and verifies an already-open page,
+   a new session and list state. Other homes stay pinned. Record the running version, not just the requested one.
+4. Break a build and separately introduce a runtime regression. Confirm last-good code survives the first and an
+   out-of-band rollback recovers the second. Refuse an incompatible migration or changed artifact before activation.
+
+**Exit:** the owner can initiate an update and rollback from either device without a manual pod edit or base image
+rebuild. No lost decision, duplicate task or new authority. Record when restart is unavoidable. Unattended activation
+is a separate policy decision, not an implied right for Manolo to approve its own code.
 
 ## E2 · Attach durable work and decisions
 
@@ -98,7 +159,7 @@ Start locally; request an isolated cluster trial only once the local gates pass.
   strict inheritance and contained home/default. Reject unsafe config at enrollment. With synthetic markers, verify
   direct get/list/search, recall, briefing, parent/link inheritance, personal writes and revoked-key behavior. Include
   a positive same-person cross-device read. Block rollout if a private marker crosses homes.
-- **Operations:** prove non-root boot with immutable plugin policy, private proxy and WebSockets, no shared mounts,
+- **Operations:** prove non-root boot with immutable plugin policy, private proxy and WebSockets, no shared home mounts,
   denied peer traffic, replacement on the same PVC, restoration to fresh storage and a rehearsed rollback. Test a
   running task and a pending decision, not just an idle UI. Restore the household store separately; reconcile stale
   cursors and revocations before accepting traffic. A backup must not resurrect old grants or repeat external actions.
@@ -108,8 +169,9 @@ and any residual administrator visibility. A local pass alone does not close the
 
 ## C1 · Make cost attributable and bounded
 
-Map Fast, Standard and Deep to operator-configured models and reasoning settings. Keep tools and permissions independent
-of tier. Use a fake metered provider first. Persist routing reasons, request IDs, cache usage, unpriced calls and spend
+Map **On demand, Hard, Normal and Simple** to operator-configured models. Keep reasoning effort, tools and permissions
+independent of tier. Only an explicit human request selects On demand; test that no automatic retry, review or
+escalation can select it. Use a fake metered provider first. Persist routing reasons, request IDs, cache usage, unpriced calls and spend
 by person, Project and task including child work. Keep content out of the cost report.
 
 **Exit:** two simultaneous starts cannot reserve the same remaining budget. Test exhausted budget, an unavailable
@@ -129,6 +191,8 @@ such, not as zero-cost successes.
 | Simple question and shopping | Correct answer; another person updates the list without operator help or model calls for clicks |
 | Family scheduling | Correct shortlist with no private detail disclosed; no effect without the right approval |
 | Small fix | Targeted change, passing checks, no unnecessary planning or review fan-out |
+| Workstation and mobile | Control a non-Git folder on the PC from the phone; inspect the same result at the workstation |
+| Plugin maintenance | Approve a canary update on one device, verify it on the other and recover the last good release |
 | Longer engineering assignment | Work continues unattended; exact review, evidence, local draft and phone intervention all work |
 | Recovery | Home restart and lost acknowledgement cause neither a duplicate effect nor a lost pending decision |
 

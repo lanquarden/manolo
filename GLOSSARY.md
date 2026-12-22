@@ -11,11 +11,11 @@ One person's private Manolo, across devices, conversations and kinds of work. A 
 A group of people and the resources they explicitly share. Membership does not confer access to personal homes.
 
 **Project** (proposed):
-A continuing area of work with its own context, resources and defaults. A Project can contain many conversations and tasks; it is neither an assistant nor a grant of authority.
+A continuing area of work with its own context, resources and defaults, either Git-tracked or non-Git. A Project can contain many conversations and tasks; it is neither an assistant nor a grant of authority.
 _Avoid_: Blueprint for a Project; the legacy recipe is narrower.
 
 **Model tier** (proposed):
-A named level of reasoning and cost appropriate for a step. It is not a particular model, a permission or a budget increase.
+A category of work used for model selection: On demand, Hard, Normal or Simple. Only the person can request On demand; a tier is not a model, reasoning effort, permission or budget increase.
 
 ## Legacy Pi terminology
 

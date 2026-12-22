@@ -4,8 +4,8 @@
 
 One person should be able to check off groceries, ask a private question, work interactively on a repository and leave
 an implementation running overnight without changing assistants. **Keep the person and their work continuous. Change
-the context, tools and execution environment to suit the job.** A workstation can contribute resources; closing it
-must not end work placed in the cluster.
+the context, tools and execution environment to suit the job.** Both the workstation and phone control the same home.
+Agents can also work on the workstation when selected. Closing it must not end work placed in the cluster.
 
 [Stock Infinitary](deployment.md) remains the deployment target. The [first offline pilot](../pilots/roam/README.md)
 proved two stock Roam servers using one shared list through an owner-only plugin. It did not prove production identity,
@@ -87,14 +87,40 @@ endpoint, always-running model supervisor or new message broker is required for 
 
 Prefer supported [Roam plugin APIs](https://github.com/earendil-works/pi/blob/v1.11.0/apps/roam/docs/plugins.md).
 Use a web facet for views, a server facet for policy, storage and integrations, and a worker facet only for tools and
-harness hooks. Do not write Roam's private tables. Start with one personal plugin package and one household service;
-split processes only for a trust, placement or lifecycle reason. Legacy code is reference material, not another runtime.
+harness hooks. Do not write Roam's private tables. Legacy code is reference material, not another runtime.
+
+## Ship plugins independently of the deployment
+
+Keep the stock Roam image stable. Start with independently versioned **Home/Work** (Projects, tasks and decisions)
+and **Household** (shared apps) plugins. Reuse stock Coding, SSH, Git and control plugins. Keep household state,
+memory, inference and execution behind separate service contracts. A shopping UI fix should not roll every home,
+upgrade Roam or restart the household service. Prefer compatible upstream or community plugins over local copies.
+
+Manolo should check for updates, prepare a pinned release, test it on a disposable home and offer **Update** and
+**Roll back** from either device. Separate proposing a change from activating trusted code. A narrow, operator-owned
+updater accepts only an approved release for the named home; it cannot run arbitrary commands or add sources. Do not
+give everyday agents Work on the home machine to use [Roam's control tools](https://github.com/earendil-works/pi/blob/v1.11.0/apps/roam/plugins/control/README.md).
+The operator controls the trust policy and recovery path outside the plugin being changed.
+
+Record the last good bundle, dependency hashes, compatible Roam/service versions and schema range. Prefer a live
+apply when safe. Confirm the effective version on the server, workers and open pages before reporting success.
+Defer updates incompatible with active runs. A failed build retaining old code is not rollback after a successful
+but faulty migration. Treat base upgrades, policy changes and incompatible schema changes as planned deployments.
 
 ## Projects and execution
 
 A [Project](../GLOSSARY.md#proposed-manolo-on-roam) groups continuing work. Link it to a Roam workspace by stable ID,
-not its display name. Example: the **Memini** Project knows which repository to use, what checks matter and what
-context to recall. Implementation and review are roles within it, not separate assistants or Projects.
+not its display name. Implementation and review are roles within it, not separate assistants or Projects.
+
+| Kind | Continuity | Completion evidence |
+| --- | --- | --- |
+| Git-tracked, e.g. Memini | Repository, base and isolated worktree on the selected machine | Commit, comparison base, checks and review |
+| Non-Git, e.g. a folder of household documents | Named storage root and relative path; no implicit `git init` | File versions or before/after hashes and validation results |
+
+Project kind, storage and execution target are independent. If the PC and a Project pod need the same files, test
+an explicitly scoped NFS export mounted at each end. Map the logical root to each machine's path. Start with one
+writer, detect intervening changes and refuse stale overwrites. Never share Roam state, SQLite stores, credentials or
+an active Git checkout this way. An absent mount must not turn into a new empty local Project.
 
 | Record | Capture |
 | --- | --- |
@@ -130,8 +156,11 @@ Start with a pre-provisioned, unprivileged Linux execution pod for a person's Pr
 The home needs a scoped connection, not permission to create pods. Give the worker its own workspace, no personal
 PVC or cluster administration identity, and only the repository access needed. A worktree separates changes, not
 privileges. Keep merge, deploy and other privileged effects behind separately authorized adapters, out of the
-interactive shell. If someone explicitly selects an offline workstation, show the dependency rather than silently
-moving work. A terminal surviving a browser disconnect is not proof of recovery after pod loss.
+interactive shell. A workstation is both a **controller** and an optional **execution target**. Pairing a browser
+does not grant command access. Enroll the target separately with a restricted account, explicit Project grants
+and a visible machine label. From mobile, the owner can inspect, steer and stop workstation work. If the PC goes
+offline, reconcile the original run on reconnect; never silently rerun it in the cluster. Desktop GUI automation is
+not implied by terminal and file access. A terminal surviving a browser disconnect is not proof of pod recovery.
 
 ## Household collaboration
 
@@ -162,14 +191,15 @@ save; test capture, deletion and revocation before automatic ingestion. Do not s
 or private traces into a shared memory namespace. If the deployed version cannot enforce isolation, keep integration
 off or test separate stores.
 
-Proposed routing defaults, not provider commitments:
+Use [Infinitary's four categories](https://github.com/infinitary-labs/infinitary-apps/blob/v0.8.21-alpha.247/docs/routing.md#L184-L187).
+Direct operations such as toggling an item, running checks or advancing a known dependency bypass tier selection.
 
 | Path | Example | Rule |
 | --- | --- | --- |
-| Direct (no model) | Toggle an item, run checks, advance a known edge | Code only; not a cheap inference tier |
-| Fast | Interpret a short request or extract dates | Smallest adequate context and bounded response |
-| Standard | Interactive coding, investigation, normal implementation | Default for substantive work |
-| Deep | Difficult design or a justified escalation | Explicit policy and remaining budget required |
+| On demand | A person requests a premium model for a specific step | Explicit human request only; never automatic fallback |
+| Hard | Difficult design or multi-system diagnosis | Within Project policy and budget |
+| Normal | Interactive coding, investigation, routine implementation | Default for substantive work |
+| Simple | Interpret a short request or extract dates | Smallest adequate context and bounded response |
 
 Review is a role, not a tier. Resolve a tier to a versioned model policy and record the actual selection for each step.
 Do not silently substitute on failure. Reserve spend before inference and account for the original conversation,
