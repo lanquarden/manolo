@@ -16,8 +16,9 @@ not resolve, when a documented page is reachable from nowhere, when a shipped ro
 - [Kubernetes deployment and maintainer runbook](deployment.md) — pinned stock home, native devices, and cutover checks.
 - [Architecture](architecture.md) — stock device and trust boundaries, followed by the legacy source map.
 
-## Proposed Manolo on Roam
+## Manolo on Roam candidate
 
+- [Try it, results and decisions](roam-results.md) — runnable candidate, evidence, remaining gates and adoption recommendation.
 - [Architecture](roam-architecture.md) — one personal home across family and engineering work, ownership and failure boundaries.
 - [Implementation plan](roam-plan.md) — ordered experiments, acceptance criteria and adoption decision after the first offline pilot.
 

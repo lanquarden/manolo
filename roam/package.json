@@ -3,6 +3,13 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "trial": "./node_modules/node-linux-x64/bin/node trial.mjs",
+    "demo": "bash run.sh --demo",
+    "household": "bash run.sh",
+    "engineering": "bash engineering/run.sh",
+    "pilot": "bash ../pilots/roam/run.sh"
+  },
   "engines": {
     "node": ">=26"
   },

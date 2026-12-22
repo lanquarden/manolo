@@ -1,6 +1,6 @@
 # Manolo on Roam: one personal home, many kinds of work
 
-**Proposed architecture · [#222](https://github.com/lanquarden/manolo/issues/222) · [Implementation plan](roam-plan.md)**
+**Proposed architecture · [#222](https://github.com/lanquarden/manolo/issues/222) · [Implementation plan](roam-plan.md) · [Implemented subset and decisions](roam-results.md)**
 
 One person should be able to check off groceries, ask a private question, work interactively on a repository and leave
 an implementation running overnight without changing assistants. **Keep the person and their work continuous. Change

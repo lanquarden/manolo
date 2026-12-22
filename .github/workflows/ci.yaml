@@ -12,6 +12,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  roam:
+    name: Roam controls (synthetic)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm --prefix roam ci --ignore-scripts --no-audit --no-fund
+      # Use the pinned Node 26 binary, independent of the legacy Node 24 tree.
+      - run: npm --prefix roam run trial -- controls question
+
   test:
     name: Tests (${{ matrix.suite }})
     if: github.event_name == 'pull_request'

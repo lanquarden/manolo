@@ -1,6 +1,8 @@
 # Manolo on Roam: implementation plan
 
-**Proposed · [Architecture](roam-architecture.md) · [Feasibility issue #222](https://github.com/lanquarden/manolo/issues/222)**
+**Adoption gates · [Architecture](roam-architecture.md) · [Feasibility issue #222](https://github.com/lanquarden/manolo/issues/222)**
+
+The [trial results and decision log](roam-results.md) track what now runs and which gates remain open. The criteria below are targets, not claims about the deployed system.
 
 The first release candidate must let a person control Manolo from a workstation or phone, finish cluster work with
 the PC off, and direct agents to the PC when needed. Another person must be able to use household apps without
@@ -15,7 +17,7 @@ shipping a custom Roam image for each change. Keep [Infinitary](deployment.md) a
 | [Infinitary scheduling pilot](../pilots/infinitary/scheduling.md) | Synthetic private contributions and an owner-bound preference can be tested | Production scheduling, consent to book, cost of real inference |
 | [Legacy plan tests](../test/plan-runtime.test.mjs) | Known dependencies and review gates can advance without supervisory turns | Whether we can bind those guarantees to supported Roam APIs |
 
-**Next work: E1, not a platform rewrite.** The engineering track addresses the biggest unproven requirement.
+**First experiment: E1, not a platform rewrite.** The engineering track addresses the biggest unproven requirement.
 The household track can proceed independently using synthetic homes. This reorders the remaining experiments from
 #222; it does not skip scheduling. IDs below are work packages, not existing GitHub issues.
 

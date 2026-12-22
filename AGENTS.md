@@ -4,6 +4,9 @@ Manolo's primary deployment target is [stock Infinitary on Kubernetes](docs/depl
 no Manolo relay in the path. Do not infer a completed cutover from the target or the pilots.
 [README.md](README.md) is the overview; [docs/README.md](docs/README.md) is the documentation index.
 
+For the [Roam candidate](docs/roam-results.md), use `roam/` and its own pinned Node 26 dependencies.
+Run `npm run roam -- controls` and the affected journey. Keep live identities and data out of the trials.
+
 This repo retains the Pi Durable relay, workers, web workspace and [offline demo](docs/local-development.md) as legacy
 reference. For legacy terminology use [GLOSSARY.md](GLOSSARY.md). Before composing legacy primitives, read the
 [primitives catalog](primitives/README.md); before moving shared authority, read the [Board gates](docs/board-migration.md).

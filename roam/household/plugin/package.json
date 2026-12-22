@@ -1,0 +1,19 @@
+{
+  "name": "@manolo/roam-household-plugin",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Manolo household app for stock Pi Roam 1.11.0: shared shopping and private weekend scheduling.",
+  "exports": {
+    "./contract": "./contract.ts"
+  },
+  "engines": {
+    "node": ">=26.15.1"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-roam": "^1.11.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-roam": "1.11.0"
+  }
+}

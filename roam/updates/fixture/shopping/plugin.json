@@ -1,0 +1,7 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "manolo.household",
+  "version": "1.0.0",
+  "title": "Household",
+  "description": "A small shared shopping list for the household."
+}

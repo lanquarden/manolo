@@ -13,7 +13,7 @@ the root project uses Node 24, while the sandbox runs the pinned Linux Node 26.1
 Only dependency installation needs the network. The host npm may warn about the higher runtime engine requirement.
 
 ```bash
-mise exec -- npm --prefix pilots/roam ci --ignore-scripts --no-audit --no-fund
+mise exec -- npm --prefix roam ci --ignore-scripts --no-audit --no-fund
 mise exec -- node --test test/roam-household.test.mjs
 mise exec -- bash pilots/roam/run.sh
 ```
