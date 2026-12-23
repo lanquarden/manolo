@@ -106,6 +106,24 @@ const server = http.createServer(async (req, res) => {
     const id = "chatcmpl-provider-check";
     if (parsed.stream) {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+      if (!parsed.messages.some(message => message.role === "tool")) {
+        // Make the actual stock agent shell prove what survives both launchers.
+        const command = `set -eu
+          test -z "\${MANOLO_HOME_KEY-}\${GH_TOKEN-}\${GIT_CONFIG_GLOBAL-}"
+          gh --version >/dev/null
+          mise --version >/dev/null
+          test "$(shims-check)" = available
+          cd "$(mktemp -d)"
+          git init -q
+          git commit -qm test --allow-empty
+          git log -1 --format='%an <%ae>%n%cn <%ce>' >/out/git-ident`;
+        const tool = { index: 0, id: "call_git", type: "function", function: { name: "bash", arguments: JSON.stringify({ command }) } };
+        for (const [delta, finish_reason] of [[{ role: "assistant", tool_calls: [tool] }, null], [{}, "tool_calls"]]) {
+          res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: 1, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+        }
+        res.end("data: [DONE]\n\n");
+        return;
+      }
       res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: 1, model, choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }] })}\n\n`);
       res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: 1, model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
       res.write("data: [DONE]\n\n");
@@ -140,6 +158,9 @@ for dir in "$TMP/etc-pi" "$TMP/model"; do
     ln -s "..data/${file##*/}" "$file"
   done
 done
+mkdir -p "$TMP/home/.local/share/mise/shims"
+printf '%s\n' '#!/bin/sh' 'echo available' >"$TMP/home/.local/share/mise/shims/shims-check"
+chmod +x "$TMP/home/.local/share/mise/shims/shims-check"
 podman unshare chown -R 10001:10001 "$TMP/home" "$TMP/out"
 
 podman run -d --name "$container" \
@@ -151,6 +172,9 @@ podman run -d --name "$container" \
   --security-opt=no-new-privileges \
   --add-host model-proxy.ai.svc.cluster.local:127.0.0.1 \
   -e MANOLO_HOME_KEY \
+  -e GIT_AUTHOR_NAME='Example Author' -e GIT_AUTHOR_EMAIL=author@example.test \
+  -e GIT_COMMITTER_NAME='Example Committer' -e GIT_COMMITTER_EMAIL=committer@example.test \
+  -e GH_TOKEN=not-a-credential -e GIT_CONFIG_GLOBAL=/dev/null \
   -v "$TMP/home:/home/roam:rw" \
   -v "$TMP/etc-pi/..revision/models.json:/etc/pi/models.json:ro" \
   -v "$TMP/etc-pi/..revision/pi.json:/etc/pi/pi.json:ro" \
@@ -292,6 +316,12 @@ for (let i = 0; i < 120 && matched === undefined; i++) {
   if (matched === undefined) await delay(250);
 }
 assert.ok(matched, "no chat completion reached the local mock with the mounted api-key and default model");
+for (let i = 0; i < 80; i++) {
+  if (await readFile("/out/git-ident", "utf8").catch(() => "")) break;
+  await delay(250);
+}
+assert.equal(await readFile("/out/git-ident", "utf8"), "Example Author <author@example.test>\nExample Committer <committer@example.test>\n");
+console.log("PASS agent bash used gh, mise, PVC shims and both Git identities without inheriting launcher credentials");
 await client.close(ctx);
 console.log("PASS real provider resolved !cat /etc/manolo-model/api-key and called the mock proxy");
 JS

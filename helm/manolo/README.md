@@ -2,7 +2,7 @@
 
 Minimal production packaging for Manolo on Roam: one authenticated gateway and
 one private, single-writer stock Roam home per person. The chart is version
-`0.3.1` and is intended to be installed as release `manolo` in namespace `ai`.
+`0.4.0` and is intended to be installed as release `manolo` in namespace `ai`.
 
 The chart renders no live route, no Envoy `SecurityPolicy`, no `HTTPRoute`, no
 `Ingress` and no `Secret` objects. `home-ops` owns the internal gateway route
@@ -141,6 +141,19 @@ Changing a home's channel, digest or grants updates only its ConfigMap; the
 home Deployment and pod template stay unchanged because the whole folder is
 mounted rather than a `subPath` file. The gateway never receives update
 environment variables, volumes or ConfigMaps.
+
+## Git identity and personal tools
+
+Set `gitIdentity: {name: Alice Example, email: alice@example.test}` on an individual
+`homes[]` entry to supply both author and committer via `GIT_AUTHOR_NAME`,
+`GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL`. Omit it to
+leave attribution to that home. The launcher passes only those four Git variables
+to Roam, not a token or arbitrary Git configuration. Names and addresses are
+visible in commits and the Deployment. They do not authenticate GitHub access.
+
+The home image includes pinned `gh` and `mise` binaries. See the
+[operator guide](../../docs/deployment.md#github-and-extra-tools) for the private
+login and installing tools on the home PVC. Neither binary is added to the gateway.
 
 ## Per-home model proxy (optional)
 
