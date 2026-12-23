@@ -127,6 +127,14 @@ spec:
               readOnly: true
             {{- end }}
             {{- end }}
+            {{- if hasKey $home "modelProxy" }}
+            - name: pi-config
+              mountPath: /etc/pi
+              readOnly: true
+            - name: model-proxy
+              mountPath: /etc/manolo-model
+              readOnly: true
+            {{- end }}
       volumes:
         - name: home
           persistentVolumeClaim:
@@ -159,6 +167,22 @@ spec:
                 path: password
         {{- end }}
         {{- end }}
+        {{- if hasKey $home "modelProxy" }}
+        - name: pi-config
+          configMap:
+            name: manolo-{{ $id }}-pi
+            items:
+              - key: models.json
+                path: models.json
+              - key: pi.json
+                path: pi.json
+        - name: model-proxy
+          secret:
+            secretName: {{ $home.modelProxy.secret | quote }}
+            items:
+              - key: api-key
+                path: api-key
+        {{- end }}
 ---
 {{- if $root.Values.updates.enabled }}
 apiVersion: v1
@@ -171,6 +195,21 @@ metadata:
 data:
   policy.json: |
     {{ include "manolo.updatePolicy" $home }}
+---
+{{- end }}
+{{- if hasKey $home "modelProxy" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: manolo-{{ $id }}-pi
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "manolo.labels" (dict "name" (printf "manolo-%s-pi" $id) "component" "home" "root" $root) | nindent 4 }}
+data:
+  models.json: |
+    {{ include "manolo.modelsJson" $home }}
+  pi.json: |
+    {{ include "manolo.piJson" $home }}
 ---
 {{- end }}
 apiVersion: v1
