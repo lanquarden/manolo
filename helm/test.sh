@@ -54,6 +54,10 @@ render_enabled() {
   render -f "$TMP/two-homes.yaml" --set updates.enabled=true "$@"
 }
 
+render_model_proxy() {
+  render -f "$TMP/model-proxy.yaml" "$@"
+}
+
 extract_resource() {
   local file=$1 kind=$2 name=$3
   awk -v kind="$kind" -v name="$name" '
@@ -119,6 +123,8 @@ assert_not_contains "$OUT" "MANOLO_DEMO"
 assert_not_contains "$OUT" "fixture"
 assert_not_contains "$OUT" "MANOLO_UPDATE"
 assert_not_contains "$OUT" "/etc/manolo"
+assert_not_contains "$OUT" "/etc/pi"
+assert_not_contains "$OUT" "manolo-model-proxy"
 
 # Independent immutable images: one gateway image, one per home.
 assert_count 1 "$OUT" "$GW_REPO@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -296,6 +302,117 @@ done
 [ "$(extract_resource "$UP" ConfigMap manolo-bob-updates)" != "$(extract_resource "$CH" ConfigMap manolo-bob-updates)" ] \
   || fail "pinned channel did not update the per-home policy ConfigMap"
 
+# Optional per-home model proxy: provider config and default model only on that home.
+MP_MODELS_JSON='{"providers":{"manolo-model-proxy":{"api":"openai-completions","apiKey":"!cat /etc/manolo-model/api-key","baseUrl":"http://model-proxy.ai.svc.cluster.local:8317/v1","models":[{"id":"z-first-model"},{"id":"a-second-model"},{"id":"opencode-go/deepseek-v4.1-flash"}]}}}'
+MP_PI_JSON='{"kinds":{"pi.sessions.defaults":{"value":{"model":{"model":"z-first-model","provider":{"thing":"pi.providers.compatible:manolo-model-proxy"},"thinking":"medium"}}}}}'
+cat >"$TMP/model-proxy.yaml" <<EOF
+images:
+  gateway:
+    repository: $GW_REPO
+    digest: "$GW_DIGEST"
+    pullPolicy: IfNotPresent
+  home:
+    repository: $HOME_REPO
+    digest: "$HOME_DIGEST"
+    pullPolicy: IfNotPresent
+homes:
+  - id: alice
+    secret: manolo-alice
+    modelProxy:
+      secret: manolo-alice-model
+      models:
+        - z-first-model
+        - a-second-model
+        - opencode-go/deepseek-v4.1-flash
+  - id: bob
+    secret: manolo-bob
+EOF
+render_model_proxy >"$TMP/modelproxy.out"
+MP="$TMP/modelproxy.out"
+assert_count 1 "$MP" "kind: ConfigMap"
+assert_count 3 "$MP" "kind: Deployment"
+assert_count 3 "$MP" "kind: Service"
+assert_contains "$MP" "name: manolo-alice-pi"
+extract_resource "$MP" Deployment manolo-gateway >"$TMP/mp-gw.yaml"
+extract_resource "$MP" Deployment manolo-alice >"$TMP/mp-alice.yaml"
+extract_resource "$MP" Deployment manolo-bob >"$TMP/mp-bob.yaml"
+extract_resource "$MP" ConfigMap manolo-alice-pi >"$TMP/mp-config.yaml"
+assert_not_contains "$TMP/mp-gw.yaml" "/etc/pi"
+assert_not_contains "$TMP/mp-gw.yaml" "/etc/manolo-model"
+assert_not_contains "$TMP/mp-gw.yaml" "manolo-alice-model"
+assert_not_contains "$TMP/mp-bob.yaml" "/etc/pi"
+assert_not_contains "$TMP/mp-bob.yaml" "/etc/manolo-model"
+assert_not_contains "$TMP/mp-bob.yaml" "manolo-alice-model"
+assert_contains "$TMP/mp-alice.yaml" "name: pi-config"
+assert_contains "$TMP/mp-alice.yaml" "mountPath: /etc/pi"
+assert_contains "$TMP/mp-alice.yaml" "name: manolo-alice-pi"
+assert_contains "$TMP/mp-alice.yaml" "key: models.json"
+assert_contains "$TMP/mp-alice.yaml" "path: models.json"
+assert_contains "$TMP/mp-alice.yaml" "key: pi.json"
+assert_contains "$TMP/mp-alice.yaml" "path: pi.json"
+assert_contains "$TMP/mp-alice.yaml" "name: model-proxy"
+assert_contains "$TMP/mp-alice.yaml" "mountPath: /etc/manolo-model"
+assert_contains "$TMP/mp-alice.yaml" 'secretName: "manolo-alice-model"'
+assert_contains "$TMP/mp-alice.yaml" "key: api-key"
+assert_contains "$TMP/mp-alice.yaml" "path: api-key"
+assert_count 2 "$TMP/mp-alice.yaml" "readOnly: true"
+assert_not_contains "$TMP/mp-alice.yaml" "MANOLO_MODEL"
+assert_contains "$TMP/mp-config.yaml" "$MP_MODELS_JSON"
+assert_contains "$TMP/mp-config.yaml" "$MP_PI_JSON"
+assert_not_contains "$TMP/mp-config.yaml" '"plugins"'
+assert_not_contains "$TMP/mp-config.yaml" '"deny"'
+assert_not_contains "$TMP/mp-config.yaml" '"allow"'
+assert_not_contains "$TMP/mp-config.yaml" '"make":"none"'
+assert_not_contains "$TMP/mp-config.yaml" '"pi.providers.model-provider"'
+assert_not_contains "$TMP/mp-config.yaml" "ops/pi.json"
+assert_not_contains "$MP" "kind: Secret"
+
+# Model list changes alter only the projected ConfigMap; pod templates stay put.
+cat >"$TMP/model-proxy-changed.yaml" <<EOF
+images:
+  gateway:
+    repository: $GW_REPO
+    digest: "$GW_DIGEST"
+    pullPolicy: IfNotPresent
+  home:
+    repository: $HOME_REPO
+    digest: "$HOME_DIGEST"
+    pullPolicy: IfNotPresent
+homes:
+  - id: alice
+    secret: manolo-alice
+    modelProxy:
+      secret: manolo-alice-model
+      models:
+        - changed-first-model
+        - a-second-model
+  - id: bob
+    secret: manolo-bob
+EOF
+render -f "$TMP/model-proxy-changed.yaml" >"$TMP/modelproxy-changed.out"
+MPC="$TMP/modelproxy-changed.out"
+for name in manolo-gateway manolo-alice manolo-bob; do
+  [ "$(extract_resource "$MP" Deployment "$name")" = "$(extract_resource "$MPC" Deployment "$name")" ] \
+    || fail "modelProxy model change mutated $name Deployment/PodTemplate"
+done
+[ "$(extract_resource "$MP" ConfigMap manolo-alice-pi)" != "$(extract_resource "$MPC" ConfigMap manolo-alice-pi)" ] \
+  || fail "modelProxy model change did not update the per-home ConfigMap"
+assert_contains "$MPC" '"model":"changed-first-model"'
+assert_contains "$MPC" '"models":[{"id":"changed-first-model"},{"id":"a-second-model"}]'
+
+# Changing the model Secret name changes the home pod template only.
+render_model_proxy --set homes[0].modelProxy.secret=manolo-alice-model-rotated >"$TMP/modelproxy-secret.out"
+MPS="$TMP/modelproxy-secret.out"
+[ "$(extract_resource "$MP" Deployment manolo-alice)" != "$(extract_resource "$MPS" Deployment manolo-alice)" ] \
+  || fail "modelProxy secret change did not update alice Deployment"
+[ "$(extract_resource "$MP" Deployment manolo-gateway)" = "$(extract_resource "$MPS" Deployment manolo-gateway)" ] \
+  || fail "modelProxy secret change mutated gateway Deployment"
+[ "$(extract_resource "$MP" Deployment manolo-bob)" = "$(extract_resource "$MPS" Deployment manolo-bob)" ] \
+  || fail "modelProxy secret change mutated bob Deployment"
+[ "$(extract_resource "$MP" ConfigMap manolo-alice-pi)" = "$(extract_resource "$MPS" ConfigMap manolo-alice-pi)" ] \
+  || fail "modelProxy secret change mutated the projected config"
+assert_contains "$MPS" 'secretName: "manolo-alice-model-rotated"'
+
 # Rejection paths: fail closed on unsafe or incomplete values.
 cat >"$TMP/empty-homes.yaml" <<EOF
 homes: []
@@ -354,4 +471,56 @@ expect_fail excessive-interval "intervalSeconds" \
 expect_fail invalid-grants "grants" \
   -f "$TMP/two-homes.yaml" --set homes[0].updates.grants.manolo.home=checkpoints
 
-echo "PASS: helm/manolo renders split images, independent pod templates, home-only updates, exact policies and rejections"
+expect_fail model-proxy-not-map "modelProxy must be a mapping" \
+  -f "$TMP/two-homes.yaml" --set homes[0].modelProxy=alice
+cat >"$TMP/model-proxy-missing-secret.yaml" <<EOF
+homes:
+  - id: alice
+    secret: manolo-alice
+    modelProxy:
+      models: [m]
+EOF
+expect_fail model-proxy-missing-secret "modelProxy\\.secret" \
+  -f "$TMP/two-homes.yaml" -f "$TMP/model-proxy-missing-secret.yaml"
+expect_fail model-proxy-bad-secret "modelProxy\\.secret" \
+  -f "$TMP/model-proxy.yaml" --set homes[0].modelProxy.secret=../bad
+expect_fail model-proxy-gateway-secret "separate Secret from the gateway" \
+  -f "$TMP/model-proxy.yaml" --set homes[0].modelProxy.secret=manolo-gateway
+expect_fail model-proxy-home-secret "separate Secret from its home Secret" \
+  -f "$TMP/model-proxy.yaml" --set homes[0].modelProxy.secret=manolo-alice
+expect_fail model-proxy-other-home-secret "separate Secret from every modelProxy Secret" \
+  -f "$TMP/model-proxy.yaml" --set homes[0].modelProxy.secret=manolo-bob
+cat >"$TMP/model-proxy-duplicate-secret.yaml" <<EOF
+homes:
+  - id: alice
+    secret: manolo-alice
+    modelProxy:
+      secret: shared-model
+      models: [m]
+  - id: bob
+    secret: manolo-bob
+    modelProxy:
+      secret: shared-model
+      models: [m]
+EOF
+expect_fail model-proxy-duplicate-secret "duplicate secret" \
+  -f "$TMP/two-homes.yaml" -f "$TMP/model-proxy-duplicate-secret.yaml"
+cat >"$TMP/model-proxy-missing-models.yaml" <<EOF
+homes:
+  - id: alice
+    secret: manolo-alice
+    modelProxy:
+      secret: manolo-alice-model
+EOF
+expect_fail model-proxy-missing-models "modelProxy\\.models" \
+  -f "$TMP/two-homes.yaml" -f "$TMP/model-proxy-missing-models.yaml"
+expect_fail model-proxy-empty-models "modelProxy\\.models" \
+  -f "$TMP/model-proxy.yaml" --set 'homes[0].modelProxy.models={}'
+expect_fail model-proxy-bad-model-type "modelProxy\\.models\\[0\\]" \
+  -f "$TMP/model-proxy.yaml" --set homes[0].modelProxy.models[0]=123
+expect_fail model-proxy-bad-model-space "modelProxy\\.models\\[0\\]" \
+  -f "$TMP/model-proxy.yaml" --set 'homes[0].modelProxy.models[0]=bad model'
+expect_fail model-proxy-duplicate-model "duplicate model" \
+  -f "$TMP/model-proxy.yaml" --set 'homes[0].modelProxy.models={same,same}'
+
+echo "PASS: helm/manolo renders split images, independent pod templates, home-only updates, per-home model proxy config and rejections"

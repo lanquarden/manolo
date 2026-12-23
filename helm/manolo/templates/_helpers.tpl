@@ -57,6 +57,7 @@
 {{- if eq (len $homes) 0 -}}{{ fail "homes is empty: at least one private home is required (fail closed)" }}{{- end -}}
 {{- $ids := dict -}}
 {{- $secrets := dict -}}
+{{- $modelSecrets := dict -}}
 {{- range $index, $home := $homes -}}
 {{- if not (kindIs "map" $home) -}}{{ fail (printf "homes[%d] must be a mapping" $index) }}{{- end -}}
 {{- $id := $home.id -}}
@@ -69,6 +70,7 @@
 {{- if not (kindIs "string" $secret) -}}{{ fail (printf "homes[%d].secret is required" $index) }}{{- end -}}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $secret) -}}{{ fail (printf "homes[%d].secret must be a Kubernetes Secret name" $index) }}{{- end -}}
 {{- if eq $secret $gatewaySecret -}}{{ fail (printf "home %q must use a separate Secret from the gateway" $id) }}{{- end -}}
+{{- if hasKey $modelSecrets $secret -}}{{ fail (printf "home %q must use a separate Secret from every modelProxy Secret" $id) }}{{- end -}}
 {{- if hasKey $secrets $secret -}}{{ fail (printf "home %q must use an independent Secret; duplicate secret %q" $id $secret) }}{{- end -}}
 {{- $_ := set $secrets $secret true -}}
 {{- if hasKey $home "storage" -}}
@@ -80,6 +82,28 @@
 {{- $homeClass := $home.storageClassName -}}
 {{- if not (kindIs "string" $homeClass) -}}{{ fail (printf "homes[%d].storageClassName must be a string" $index) }}{{- end -}}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $homeClass) -}}{{ fail (printf "homes[%d].storageClassName must be a StorageClass name" $index) }}{{- end -}}
+{{- end -}}
+{{- if hasKey $home "modelProxy" -}}
+{{- $modelProxy := $home.modelProxy -}}
+{{- if not (kindIs "map" $modelProxy) -}}{{ fail (printf "homes[%d].modelProxy must be a mapping" $index) }}{{- end -}}
+{{- $modelSecret := $modelProxy.secret -}}
+{{- if not (kindIs "string" $modelSecret) -}}{{ fail (printf "homes[%d].modelProxy.secret is required" $index) }}{{- end -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $modelSecret) -}}{{ fail (printf "homes[%d].modelProxy.secret must be a Kubernetes Secret name" $index) }}{{- end -}}
+{{- if eq $modelSecret $gatewaySecret -}}{{ fail (printf "home %q modelProxy must use a separate Secret from the gateway" $id) }}{{- end -}}
+{{- if eq $modelSecret $secret -}}{{ fail (printf "home %q modelProxy must use a separate Secret from its home Secret" $id) }}{{- end -}}
+{{- if hasKey $secrets $modelSecret -}}{{ fail (printf "home %q modelProxy must use a separate Secret from every home Secret" $id) }}{{- end -}}
+{{- if hasKey $modelSecrets $modelSecret -}}{{ fail (printf "home %q modelProxy must use an independent Secret; duplicate secret %q" $id $modelSecret) }}{{- end -}}
+{{- $_ := set $modelSecrets $modelSecret true -}}
+{{- $models := $modelProxy.models -}}
+{{- if not (kindIs "slice" $models) -}}{{ fail (printf "homes[%d].modelProxy.models must be a non-empty list of model IDs" $index) }}{{- end -}}
+{{- if eq (len $models) 0 -}}{{ fail (printf "homes[%d].modelProxy.models must be a non-empty list of model IDs" $index) }}{{- end -}}
+{{- $seenModels := dict -}}
+{{- range $modelIndex, $modelId := $models -}}
+{{- if not (kindIs "string" $modelId) -}}{{ fail (printf "homes[%d].modelProxy.models[%d] must be a model ID string" $index $modelIndex) }}{{- end -}}
+{{- if not (regexMatch "^[^[:space:][:cntrl:]]{1,200}$" $modelId) -}}{{ fail (printf "homes[%d].modelProxy.models[%d] must be a non-empty model ID without whitespace or control characters" $index $modelIndex) }}{{- end -}}
+{{- if hasKey $seenModels $modelId -}}{{ fail (printf "homes[%d].modelProxy.models has duplicate model %q" $index $modelId) }}{{- end -}}
+{{- $_ := set $seenModels $modelId true -}}
+{{- end -}}
 {{- end -}}
 {{- $homeUpdates := dict -}}
 {{- if hasKey $home "updates" -}}
@@ -150,6 +174,29 @@
 {{- end -}}
 {{- $_ := set $policy "grants" $grants -}}
 {{- toJson $policy -}}
+{{- end -}}
+
+{{- define "manolo.modelsJson" -}}
+{{- $proxy := .modelProxy -}}
+{{- $models := list -}}
+{{- range $id := $proxy.models -}}
+{{- $models = append $models (dict "id" $id) -}}
+{{- end -}}
+{{- $provider := dict
+  "baseUrl" "http://model-proxy.ai.svc.cluster.local:8317/v1"
+  "api" "openai-completions"
+  "apiKey" "!cat /etc/manolo-model/api-key"
+  "models" $models -}}
+{{- toJson (dict "providers" (dict "manolo-model-proxy" $provider)) -}}
+{{- end -}}
+
+{{- define "manolo.piJson" -}}
+{{- $first := index .modelProxy.models 0 -}}
+{{- $choice := dict
+  "provider" (dict "thing" "pi.providers.compatible:manolo-model-proxy")
+  "model" $first
+  "thinking" "medium" -}}
+{{- toJson (dict "kinds" (dict "pi.sessions.defaults" (dict "value" (dict "model" $choice)))) -}}
 {{- end -}}
 
 {{- define "manolo.podLabels" -}}

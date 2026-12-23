@@ -12,6 +12,7 @@ podman build --target gateway -t localhost/manolo-gateway:check .
 podman build --target home -t localhost/manolo-home:check .
 CONTAINER_ENGINE=podman bash scripts/check-image.sh localhost/manolo-home:check localhost/manolo-gateway:check
 CONTAINER_ENGINE=podman mise exec -- bash scripts/check-release.sh localhost/manolo-home:check
+mise exec -- bash scripts/check-provider.sh localhost/manolo-home:check
 mise exec -- helm package helm/manolo --destination .check
 ```
 
@@ -19,7 +20,7 @@ The [smoke test](../scripts/check-image.sh) starts both entry points without a n
 
 The [release smoke test](../scripts/check-release.sh) pulls a pinned Distribution image and uses only a disposable local registry, signing keys and home. See [signed capability updates](capabilities.md) for the separate release process. The staged values leave it disabled.
 
-After review, [CI](../.github/workflows/ci.yaml) publishes commit-tagged Linux amd64 images on `main` for changed runtime inputs. Use workflow dispatch `images=both` for initial publication or `gateway` or `home` individually. Dispatch `publishChart` for a **new** chart version. Verify each pushed digest against the reviewed commit before updating `home-ops`. A local image ID is not a registry digest. Supply pull credentials for private packages. Change only `images.gateway.digest` for a gateway rollout; a home image change replaces the single writer for each personal PVC.
+After review, [CI](../.github/workflows/ci.yaml) publishes commit-tagged Linux amd64 images on `main` for changed runtime inputs. Use workflow dispatch `images=both` for initial publication or `gateway` or `home` individually. Dispatch `publishChart` for a **new** chart version in `oci://ghcr.io/lanquarden/manolo-roam-charts/manolo`. Verify each pushed digest against the reviewed commit before updating `home-ops`. A local image ID is not a registry digest. Supply pull credentials for private packages. Change only `images.gateway.digest` for a gateway rollout; a home image change replaces the single writer for each personal PVC.
 
 ## Operator handoff
 
@@ -28,7 +29,7 @@ To obtain the Google `sub` without copying a token, open `https://manolo.lanquar
 1. Keep `kubernetes/apps/ai/manolo/ks.yaml` suspended while preparing the release. Replace both placeholder digests and the example home, then follow that directory's README for the ExternalSecrets and HelmRelease. Keep the existing deployments and retained storage separate.
 2. Use a dedicated Google OAuth web client with callback `https://manolo.lanquarden.com/oauth2/callback`. Configure the same client ID for Envoy and the Manolo gateway. Only Envoy needs the Google client secret. Require HTTPS, preserve Host, Origin, native Authorization and WebSocket subprotocols, and forward the raw Google ID token as `x-envoy-oidc-id-token`. Keep tokens, query strings, cookies and subprotocols out of logs. Envoy handles `/oauth2/logout`.
 3. For each person choose a stable, opaque home ID and a fresh random home key (e.g. 32 random bytes encoded as hex). Follow the [Secret contract](../helm/manolo/README.md#secret-contract-provisioned-outside-this-chart). Use the verified Google `sub` as a string, not an email address. Check the Service and key match that person's home and no one else's. No entry means no access. Each admitted person is the **owner** of that home.
-4. Check the hostname is free on `envoy-internal`, DNS and certificate cover it, the Gateway permits routes from `ai`, and the CNI enforces the rendered NetworkPolicies. Confirm the storage class, backup plan and capacity. Retain one writer per PVC. Owners configure model providers in Roam. The chart leaves agent egress unrestricted, including LAN and internet access. Destination controls still apply: the shared model proxy must admit these pods and requires per-user credentials.
+4. Check the hostname is free on `envoy-internal`, DNS and certificate cover it, the Gateway permits routes from `ai`, and the CNI enforces the rendered NetworkPolicies. Confirm the storage class, backup plan and capacity. Retain one writer per PVC. For automatic model setup, configure each home's `modelProxy` with its own inference Secret and ordered model IDs. The [provider check](../scripts/check-provider.sh) verifies a stock session uses the first model and the projected key against a mock endpoint. Owners can still add providers. The chart leaves agent egress unrestricted, including LAN and internet access. Destination controls still apply: the shared model proxy must admit these pods and requires per-user credentials.
 5. Render both Kustomizations from `home-ops` with `kustomize build kubernetes/apps/ai` and `kustomize build kubernetes/apps/ai/manolo/app`. Render the **published** chart with the reviewed HelmRelease values. Unsuspend only by an approved GitOps change. Never point a raw Roam Service at the ingress.
 
 ## Acceptance and rollback

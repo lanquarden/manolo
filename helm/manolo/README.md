@@ -51,6 +51,11 @@ updates:
 homes:
   - id: alice
     secret: manolo-alice
+    modelProxy:
+      secret: manolo-alice-model
+      models:
+        - opencode-go/deepseek-v4.1-flash
+        - gpt-6.3-astra
     updates:
       channel: stable
       grants:
@@ -85,7 +90,10 @@ Each home Secret must be separate from the gateway Secret and from other homes.
 | `updates.publicKeysSecret` | `manolo-release-keys` | Existing Secret with public keys `canary.pem` and `stable.pem`. |
 | `updates.registrySecret` | `""` | Optional existing Secret with `username` and `password`; empty disables credential mounting. |
 | `updates.intervalSeconds` | `300` | Update check interval, 30–86400 whole seconds. |
-| `homes` | `[]` (must be non-empty) | List of `{id, secret}`, optionally `storage`, `storageClassName` and `updates` per home. |
+| `homes` | `[]` (must be non-empty) | List of `{id, secret}`, optionally `storage`, `storageClassName`, `updates` and `modelProxy` per home. |
+| `homes[].modelProxy` | omitted | Optional `{secret, models}` for a per-home in-cluster OpenAI-compatible model proxy. |
+| `homes[].modelProxy.secret` | omitted | Existing Secret with key `api-key`, mounted read-only at `/etc/manolo-model/api-key`. Required when `modelProxy` is set. |
+| `homes[].modelProxy.models` | omitted | Non-empty ordered list of unique model IDs; the first is the default session model. Required when `modelProxy` is set. |
 | `homes[].updates.channel` | `stable` | `stable`, `canary` or `pinned`. |
 | `homes[].updates.digest` | omitted | `sha256:<64 lowercase hex>`; required only for `pinned` and rejected on other channels. |
 | `homes[].updates.grants` | `manolo.home: [checkpoints]`, `manolo-updates: [update-request]` | Capability grants object for the home. |
@@ -133,6 +141,39 @@ Changing a home's channel, digest or grants updates only its ConfigMap; the
 home Deployment and pod template stay unchanged because the whole folder is
 mounted rather than a `subPath` file. The gateway never receives update
 environment variables, volumes or ConfigMaps.
+
+## Per-home model proxy (optional)
+
+When `homes[].modelProxy` is set, the chart projects `/etc/pi` and mounts the
+home's model proxy Secret without changing the home command or adding
+environment variables:
+
+- a per-home ConfigMap `manolo-<id>-pi`, mounted read-only at `/etc/pi`, with
+  `models.json` and `pi.json`
+- a read-only Secret volume at `/etc/manolo-model` projecting only key `api-key`
+  from `homes[].modelProxy.secret`
+
+`models.json` declares one stock Pi Roam compatible provider named
+`manolo-model-proxy` at the in-cluster endpoint
+`http://model-proxy.ai.svc.cluster.local:8317/v1`, with
+`api: openai-completions`, `apiKey: "!cat /etc/manolo-model/api-key"` and the
+configured `models` in order as `{ "id": "<id>" }` entries. The key is resolved
+per request by Pi Roam from the read-only file and is never placed in an
+environment variable, values or logs.
+
+`pi.json` contains only the session-defaults seed model: the first configured
+model ID, with provider key
+`{ "thing": "pi.providers.compatible:manolo-model-proxy" }` and thinking
+`medium`. It contains no `plugins`, `deny` or `allow` restrictions, so owners
+remain free to make and configure other providers, including built-ins and
+additional compatible endpoints. This is not the restrictive legacy
+`ops/pi.json` trial policy.
+
+Changing `homes[].modelProxy.models` updates only the projected ConfigMap and
+its default model; the home Deployment and pod template stay unchanged.
+Changing `homes[].modelProxy.secret` changes that home's pod template only.
+Omitting `modelProxy` renders no `/etc/pi` or `/etc/manolo-model` mounts, no
+`models.json` or `pi.json`, and no model proxy Secret reference.
 
 ## Secret contract (provisioned outside this chart)
 
@@ -183,6 +224,19 @@ chart mounts only its `username` and `password` keys at `/etc/manolo-registry`
 as read-only files and sets `MANOLO_UPDATE_CREDENTIALS=/etc/manolo-registry`.
 Leave `registrySecret: ""` for anonymous registry access.
 
+### Model proxy Secret: `homes[].modelProxy.secret` (optional)
+
+When a home sets `modelProxy`, provision this independent Secret in namespace
+`ai` out of band. It must contain:
+
+| Secret key | Purpose |
+| --- | --- |
+| `api-key` | Per-home inference credential resolved by Pi Roam from `/etc/manolo-model/api-key`. |
+
+Use one independent model proxy Secret per home. Do not reuse the gateway
+Secret, a home Secret, another home's Secret or another home's model proxy
+Secret. The chart never creates or reads this Secret.
+
 ## Rendered workloads
 
 - **Gateway:** Deployment and Service `manolo-gateway`, port `8080`, using
@@ -193,7 +247,9 @@ Leave `registrySecret: ""` for anonymous registry access.
   writer. Probes use `/__roam_proxy/healthz` (liveness) and
   `/__roam_proxy/readyz` (readiness). Environment: `HOME=/home/roam`,
   `MANOLO_HOME_KEY` from that home's Secret, and the update variables when
-  `updates.enabled` is true.
+  `updates.enabled` is true. When `modelProxy` is set, it also mounts
+  `manolo-<id>-pi` at `/etc/pi` and the model proxy Secret at
+  `/etc/manolo-model` read-only.
 - **Storage:** independent PVC `manolo-<id>-home` (`ReadWriteOnce`, Longhorn by
   default) mounted at `/home/roam` and annotated
   `helm.sh/resource-policy: keep`. Uninstalling the chart retains the PVC; back
@@ -242,4 +298,26 @@ registry credential mounting, unrestricted home egress, existing security
 protections, real render comparisons proving gateway/home image independence
 and channel/grant ConfigMap-only changes, and rejection of empty/invalid homes,
 missing/invalid image digests, invalid origins, malformed pinned update
-configuration and invalid update settings.
+configuration, invalid update settings and invalid modelProxy settings. It
+also checks per-home `models.json` and unrestricted-owner default `pi.json`,
+read-only `/etc/pi` and `/etc/manolo-model` mounts, ConfigMap-only model list
+changes, Secret-name pod-template changes and Secret isolation rejections.
+
+## Offline provider check
+
+With the built home image, prove the rendered config in stock Pi Roam offline:
+
+```sh
+podman build --target home -t localhost/manolo-home:check .
+bash scripts/check-provider.sh localhost/manolo-home:check
+```
+
+Dependencies: `podman`, `helm` and coreutils. The script uses rootless Podman
+with `--network none`, mounts the chart-rendered `/etc/pi/models.json`,
+`/etc/pi/pi.json` and a disposable `/etc/manolo-model/api-key`, and runs a
+local mock HTTP endpoint at `127.0.0.1:8317` via `--add-host` for
+`model-proxy.ai.svc.cluster.local`. It checks that owners remain unrestricted,
+the compatible provider and all configured models load, the first model is the
+session default, and a new session calls the mock with `Authorization: Bearer`
+from the mounted `api-key`. It does not build images, pull anything, call a real
+model endpoint or touch a cluster.
