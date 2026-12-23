@@ -85,6 +85,10 @@ spec:
             - name: GIT_COMMITTER_EMAIL
               value: {{ .email | quote }}
             {{- end }}
+            {{- with $home.ownerName }}
+            - name: MANOLO_OWNER_NAME
+              value: {{ . | quote }}
+            {{- end }}
             - name: MANOLO_HOME_KEY
               valueFrom:
                 secretKeyRef:

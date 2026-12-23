@@ -100,7 +100,7 @@ EOF
 render -f "$TMP/two-homes.yaml" >"$TMP/base.out"
 OUT="$TMP/base.out"
 
-assert_contains "$OUT" "helm.sh/chart: manolo-0.4.0"
+assert_contains "$OUT" "helm.sh/chart: manolo-0.5.0"
 assert_contains "$OUT" "name: manolo-gateway"
 assert_contains "$OUT" "name: manolo-alice"
 assert_contains "$OUT" "name: manolo-bob"
@@ -112,7 +112,7 @@ assert_count 2 "$OUT" "kind: NetworkPolicy"
 assert_count 0 "$OUT" "kind: ConfigMap"
 assert_count 10 "$OUT" "  namespace: ai"
 # Chart labels stay on resource metadata, never on pod templates.
-assert_count 10 "$OUT" "helm.sh/chart: manolo-0.4.0"
+assert_count 10 "$OUT" "helm.sh/chart: manolo-0.5.0"
 
 assert_not_contains "$OUT" 'GIT_'
 awk '/^    secret: manolo-alice$/ { print; print "    gitIdentity: {name: Alice Example, email: alice@example.test}"; next } 1' \
@@ -132,6 +132,25 @@ for invalid in 'name: Alice' 'email: alice@example.test' 'name: Alice, email: wr
   awk -v fields="$invalid" '/^    gitIdentity:/ {print "    gitIdentity: {" fields "}"; next} 1' "$TMP/git.yaml" >"$TMP/bad-git.yaml"
   expect_fail bad-git 'gitIdentity' -f "$TMP/bad-git.yaml"
 done
+
+# Optional per-home owner display name, validated and scoped to one Deployment.
+awk '/^    secret: manolo-alice$/ { print; print "    ownerName: \"Alice Example\""; next } 1' \
+  "$TMP/two-homes.yaml" >"$TMP/owner.yaml"
+render -f "$TMP/owner.yaml" >"$TMP/owner.out"
+extract_resource "$TMP/owner.out" Deployment manolo-alice >"$TMP/owner-alice.out"
+extract_resource "$TMP/owner.out" Deployment manolo-bob >"$TMP/owner-bob.out"
+assert_count 1 "$TMP/owner.out" "- name: MANOLO_OWNER_NAME"
+assert_count 1 "$TMP/owner-alice.out" 'value: "Alice Example"'
+assert_not_contains "$TMP/owner-bob.out" "MANOLO_OWNER_NAME"
+assert_not_contains "$OUT" "MANOLO_OWNER_NAME"
+expect_fail bad-owner-empty ownerName -f "$TMP/owner.yaml" --set-string 'homes[0].ownerName='
+expect_fail bad-owner-leading ownerName -f "$TMP/owner.yaml" --set-string 'homes[0].ownerName= Alice'
+expect_fail bad-owner-trailing ownerName -f "$TMP/owner.yaml" --set-string 'homes[0].ownerName=Alice '
+expect_fail bad-owner-long ownerName -f "$TMP/owner.yaml" --set-string "homes[0].ownerName=$(printf 'a%.0s' {1..201})"
+expect_fail bad-owner-type ownerName -f "$TMP/owner.yaml" --set 'homes[0].ownerName=42'
+awk '/^    ownerName: "Alice Example"$/ { print "    ownerName: \"Alice\\nExample\""; next } 1' \
+  "$TMP/owner.yaml" >"$TMP/bad-owner-control.yaml"
+expect_fail bad-owner-control ownerName -f "$TMP/bad-owner-control.yaml"
 
 # No routes, OIDC policies, ingress, Secret objects or disabled update mounts.
 assert_not_contains "$OUT" "kind: HTTPRoute"

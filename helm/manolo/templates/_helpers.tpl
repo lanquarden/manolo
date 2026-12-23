@@ -84,6 +84,12 @@
 {{- end -}}
 {{- if not (regexMatch "^[^@[:space:]]+@[^@[:space:]]+$" $git.email) -}}{{ fail (printf "homes[%d].gitIdentity.email must be an email address" $index) }}{{- end -}}
 {{- end -}}
+{{- if hasKey $home "ownerName" -}}
+{{- $ownerName := $home.ownerName -}}
+{{- if or (not (kindIs "string" $ownerName)) (ne (trim $ownerName) $ownerName) (eq (trim $ownerName) "") (not (regexMatch "^[^[:cntrl:]]{1,200}$" $ownerName)) -}}
+{{- fail (printf "homes[%d].ownerName must be 1 to 200 trimmed literal characters without control characters" $index) -}}
+{{- end -}}
+{{- end -}}
 {{- if hasKey $home "storage" -}}
 {{- $homeStorage := $home.storage -}}
 {{- if not (kindIs "string" $homeStorage) -}}{{ fail (printf "homes[%d].storage must be a string quantity" $index) }}{{- end -}}

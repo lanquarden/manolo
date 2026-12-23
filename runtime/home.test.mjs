@@ -4,9 +4,11 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { applyOwnerName, defaultOwnerName } from "./owner-name.mjs";
 
 const host = "127.0.0.1";
 const key = randomBytes(32).toString("hex");
@@ -22,7 +24,7 @@ async function bind(server) {
 }
 
 async function launch(t, script, env) {
-  const home = await mkdtemp("/tmp/home-test-");
+  const home = await mkdtemp(join(tmpdir(), "home-test-"));
   const reservation = http.createServer();
   const port = await bind(reservation);
   const local = http.createServer();
@@ -92,6 +94,39 @@ test("ROAM_PORT cannot redirect loopback redemption", async (t) => {
     assert.equal((await child.closed)[0], 1);
     assert.ok(child.output().includes("invalid ROAM_PORT"));
   }
+});
+
+test("home refuses invalid owner display names before starting Roam", { timeout: 15000 }, async (t) => {
+  for (const name of ["", " Pepijn", "Pepijn ", "a".repeat(201), "Pepijn\nMistalibio"]) {
+    const child = await launch(t, "home.mjs", { MANOLO_HOME_KEY: key, MANOLO_OWNER_NAME: name });
+    assert.equal((await child.closed)[0], 1);
+    assert.ok(child.output().includes("MANOLO_OWNER_NAME"));
+  }
+});
+
+test("home seeds the owner display name once without overriding later renames", { timeout: 120000 }, async (t) => {
+  const desired = "Pepijn";
+  const home = await launch(t, "home.mjs", { MANOLO_HOME_KEY: key, MANOLO_OWNER_NAME: desired });
+  await home.ready();
+  // Session issuance waits for the startup seed, so the owner already has the configured name.
+  const minted = await home.request(session, admitted, "POST");
+  assert.equal(minted.status, 200);
+  const token = JSON.parse(minted.body).token;
+  assert.deepEqual(await applyOwnerName({ port: home.roamPort, token, name: desired }), { changed: false, name: desired });
+  assert.deepEqual(
+    await applyOwnerName({ port: home.roamPort, token, name: "Pepijn de Boer", defaultName: desired }),
+    { changed: true, name: "Pepijn de Boer" },
+  );
+  assert.deepEqual(await applyOwnerName({ port: home.roamPort, token, name: desired }), { changed: false, name: "Pepijn de Boer" });
+  assert.equal(await home.stop(), 0);
+  assert.ok(!home.output().includes(token));
+
+  const plain = await launch(t, "home.mjs", { MANOLO_HOME_KEY: key });
+  await plain.ready();
+  const plainToken = JSON.parse((await plain.request(session, admitted, "POST")).body).token;
+  assert.deepEqual(await applyOwnerName({ port: plain.roamPort, token: plainToken, name: defaultOwnerName() }), {
+    changed: false, name: defaultOwnerName(),
+  });
 });
 
 test("private home admits the gateway, mints independent native sessions and closes Roam", { timeout: 60000 }, async (t) => {
