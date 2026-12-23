@@ -2,7 +2,7 @@
 
 Minimal production packaging for Manolo on Roam: one authenticated gateway and
 one private, single-writer stock Roam home per person. The chart is version
-`0.5.0` and is intended to be installed as release `manolo` in namespace `ai`.
+`0.5.1` and is intended to be installed as release `manolo` in namespace `ai`.
 
 The chart renders no live route, no Envoy `SecurityPolicy`, no `HTTPRoute`, no
 `Ingress` and no `Secret` objects. `home-ops` owns the internal gateway route
@@ -185,14 +185,31 @@ environment variables:
 `manolo-model-proxy` at the in-cluster endpoint
 `http://model-proxy.ai.svc.cluster.local:8317/v1`, with
 `api: openai-completions`, `apiKey: "!cat /etc/manolo-model/api-key"` and the
-configured `models` in order as `{ "id": "<id>" }` entries. The key is resolved
+configured `models` in order. Exact matches in the [model catalog](templates/_models.tpl)
+include the display name, context window, maximum output, text/image input and
+reasoning levels. Other IDs remain `{ "id": "<id>" }` and use Pi defaults.
+Refresh the catalog and render tests together from [models.dev](https://models.dev/api.json):
+use the indicated provider's `limit.context` (not `limit.input`), `limit.output`,
+`modalities.input` and reasoning options. Rendering never contacts models.dev.
+For GPT-6.3 Astra, GPT-6.2 Sol and GPT-6 Luna, use the standard pricing
+threshold (`cost.tiers[].tier.size`, 272,000 tokens) as Pi's context window
+instead of the full 1,050,000. Keep the 128,000 output limit. The price tier
+is based on input tokens; Pi's context window covers input and output together.
+
+Costs estimate standard API usage in USD per million tokens, not subscription
+charges. Copy `cost` from OpenAI, OpenCode Go (DeepSeek) and Z.ai (GLM),
+including cache rates (zero for unlisted cache writes) and OpenAI's higher
+rates for requests above 272,000 input tokens. This does not change routing,
+billing or enforce a proxy-side cap.
+
+The key is resolved
 per request by Pi Roam from the read-only file and is never placed in an
 environment variable, values or logs.
 
 `pi.json` contains only the session-defaults seed model: the first configured
 model ID, with provider key
 `{ "thing": "pi.providers.compatible:manolo-model-proxy" }` and thinking
-`medium`. It contains no `plugins`, `deny` or `allow` restrictions, so owners
+`medium` (`high` for DeepSeek V4.1 Flash and GLM-5.4, which lack `medium`). It contains no `plugins`, `deny` or `allow` restrictions, so owners
 remain free to make and configure other providers, including built-ins and
 additional compatible endpoints. This is not the restrictive legacy
 `ops/pi.json` trial policy.

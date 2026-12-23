@@ -100,7 +100,7 @@ EOF
 render -f "$TMP/two-homes.yaml" >"$TMP/base.out"
 OUT="$TMP/base.out"
 
-assert_contains "$OUT" "helm.sh/chart: manolo-0.5.0"
+assert_contains "$OUT" "helm.sh/chart: manolo-0.5.1"
 assert_contains "$OUT" "name: manolo-gateway"
 assert_contains "$OUT" "name: manolo-alice"
 assert_contains "$OUT" "name: manolo-bob"
@@ -112,7 +112,7 @@ assert_count 2 "$OUT" "kind: NetworkPolicy"
 assert_count 0 "$OUT" "kind: ConfigMap"
 assert_count 10 "$OUT" "  namespace: ai"
 # Chart labels stay on resource metadata, never on pod templates.
-assert_count 10 "$OUT" "helm.sh/chart: manolo-0.5.0"
+assert_count 10 "$OUT" "helm.sh/chart: manolo-0.5.1"
 
 assert_not_contains "$OUT" 'GIT_'
 awk '/^    secret: manolo-alice$/ { print; print "    gitIdentity: {name: Alice Example, email: alice@example.test}"; next } 1' \
@@ -341,7 +341,7 @@ done
   || fail "pinned channel did not update the per-home policy ConfigMap"
 
 # Optional per-home model proxy: provider config and default model only on that home.
-MP_MODELS_JSON='{"providers":{"manolo-model-proxy":{"api":"openai-completions","apiKey":"!cat /etc/manolo-model/api-key","baseUrl":"http://model-proxy.ai.svc.cluster.local:8317/v1","models":[{"id":"z-first-model"},{"id":"a-second-model"},{"id":"opencode-go/deepseek-v4.1-flash"}]}}}'
+MP_MODELS_PREFIX='{"providers":{"manolo-model-proxy":{"api":"openai-completions","apiKey":"!cat /etc/manolo-model/api-key","baseUrl":"http://model-proxy.ai.svc.cluster.local:8317/v1","models":[{"id":"z-first-model"},{"id":"a-second-model"},'
 MP_PI_JSON='{"kinds":{"pi.sessions.defaults":{"value":{"model":{"model":"z-first-model","provider":{"thing":"pi.providers.compatible:manolo-model-proxy"},"thinking":"medium"}}}}}'
 cat >"$TMP/model-proxy.yaml" <<EOF
 images:
@@ -362,6 +362,10 @@ homes:
         - z-first-model
         - a-second-model
         - opencode-go/deepseek-v4.1-flash
+        - gpt-6.3-astra
+        - gpt-6.2-sol
+        - gpt-6-luna
+        - glm-5.4
   - id: bob
     secret: manolo-bob
 EOF
@@ -401,7 +405,16 @@ assert_contains "$TMP/mp-alice.yaml" "key: api-key"
 assert_contains "$TMP/mp-alice.yaml" "path: api-key"
 assert_count 3 "$TMP/mp-alice.yaml" "readOnly: true"
 assert_not_contains "$TMP/mp-alice.yaml" "MANOLO_MODEL"
-assert_contains "$TMP/mp-config.yaml" "$MP_MODELS_JSON"
+assert_contains "$TMP/mp-config.yaml" "$MP_MODELS_PREFIX"
+assert_contains "$TMP/mp-config.yaml" '"off":"none"'
+assert_contains "$TMP/mp-config.yaml" '"off":null'
+assert_contains "$TMP/mp-config.yaml" '"contextWindow":1000000,"cost":{"cacheRead":0.003,"cacheWrite":0,"input":0.15,"output":0.6},"id":"opencode-go/deepseek-v4.1-flash","input":["text","image"],"maxTokens":384000,"name":"DeepSeek V4.1 Flash 1214","reasoning":true'
+assert_contains "$TMP/mp-config.yaml" '"contextWindow":272000,"cost":{"cacheRead":0.4,"cacheWrite":10,"input":8,"output":40,"tiers":[{"cacheRead":0.8,"cacheWrite":20,"input":16,"inputTokensAbove":272000,"output":60}]},"id":"gpt-6.3-astra","input":["text","image"],"maxTokens":128000,"name":"GPT-6.3 Astra","reasoning":true'
+assert_contains "$TMP/mp-config.yaml" '"contextWindow":272000,"cost":{"cacheRead":0.1,"cacheWrite":2.5,"input":2,"output":10,"tiers":[{"cacheRead":0.2,"cacheWrite":5,"input":4,"inputTokensAbove":272000,"output":15}]},"id":"gpt-6.2-sol","input":["text","image"],"maxTokens":128000,"name":"GPT-6.2 Sol","reasoning":true'
+assert_contains "$TMP/mp-config.yaml" '"contextWindow":272000,"cost":{"cacheRead":0.01,"cacheWrite":0.125,"input":0.1,"output":0.5,"tiers":[{"cacheRead":0.02,"cacheWrite":0.25,"input":0.2,"inputTokensAbove":272000,"output":0.75}]},"id":"gpt-6-luna","input":["text","image"],"maxTokens":128000,"name":"GPT-6 Luna","reasoning":true'
+assert_contains "$TMP/mp-config.yaml" '"contextWindow":1000000,"cost":{"cacheRead":0.26,"cacheWrite":0,"input":1.4,"output":4.4},"id":"glm-5.4","input":["text","image"],"maxTokens":131072,"name":"GLM-5.4","reasoning":true'
+render_model_proxy --set 'homes[0].modelProxy.models={glm-5.4}' >"$TMP/glm.out"
+assert_contains "$TMP/glm.out" '"thinking":"high"'
 assert_contains "$TMP/mp-config.yaml" "$MP_PI_JSON"
 assert_not_contains "$TMP/mp-config.yaml" '"plugins"'
 assert_not_contains "$TMP/mp-config.yaml" '"deny"'

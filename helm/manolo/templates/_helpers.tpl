@@ -195,9 +195,10 @@
 
 {{- define "manolo.modelsJson" -}}
 {{- $proxy := .modelProxy -}}
+{{- $catalog := include "manolo.modelCatalog" . | fromYaml -}}
 {{- $models := list -}}
 {{- range $id := $proxy.models -}}
-{{- $models = append $models (dict "id" $id) -}}
+{{- $models = append $models (merge (dict "id" $id) (get $catalog $id | default dict)) -}}
 {{- end -}}
 {{- $provider := dict
   "baseUrl" "http://model-proxy.ai.svc.cluster.local:8317/v1"
@@ -209,10 +210,13 @@
 
 {{- define "manolo.piJson" -}}
 {{- $first := index .modelProxy.models 0 -}}
+{{- $catalog := include "manolo.modelCatalog" . | fromYaml -}}
+{{- $model := get $catalog $first | default dict -}}
+{{- $thinking := dig "thinkingLevelMap" "medium" "medium" $model | default "high" -}}
 {{- $choice := dict
   "provider" (dict "thing" "pi.providers.compatible:manolo-model-proxy")
   "model" $first
-  "thinking" "medium" -}}
+  "thinking" $thinking -}}
 {{- toJson (dict "kinds" (dict "pi.sessions.defaults" (dict "value" (dict "model" $choice)))) -}}
 {{- end -}}
 
