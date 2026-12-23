@@ -1,0 +1,44 @@
+# Container image shared by the gateway and every home process.
+# Both repository and digest are required. The digest must be an immutable
+# sha256 digest; the chart renders repository@sha256:<64 lowercase hex>.
+image:
+  repository: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# Optional image pull secrets for a private registry.
+imagePullSecrets: []
+
+# Public HTTPS origin of the gateway (no trailing slash, path, query or fragment).
+origin: https://manolo.lanquarden.com
+
+# Existing Secret with client-id and homes.json. The chart never creates it.
+gatewaySecret: manolo-gateway
+
+# Persistent storage defaults for each independent home claim.
+storage:
+  className: longhorn
+  size: 10Gi
+
+# At least one home is required. Leaving this list empty fails closed.
+# Each entry needs a DNS-label id and the name of its own dedicated Secret,
+# which must contain key home-key. Optional per-home storage overrides:
+#   - id: alice
+#     secret: manolo-alice
+#     storage: 10Gi
+#     storageClassName: longhorn
+homes: []
+
+resources:
+  gateway:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  home:
+    requests:
+      cpu: 50m
+      memory: 256Mi
+    limits:
+      memory: 1Gi

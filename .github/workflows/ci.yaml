@@ -1,159 +1,60 @@
-name: ci
-
-"on":
+name: Manolo
+on:
   pull_request:
-    branches: ["main"]
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publishChart:
+        description: Publish a new, previously unused chart version
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.number }}
-  cancel-in-progress: true
-
 jobs:
-  roam:
-    name: Roam controls (synthetic)
+  check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: npm --prefix roam ci --ignore-scripts --no-audit --no-fund
-      # Use the pinned Node 26 binary, independent of the legacy Node 24 tree.
-      - run: npm --prefix roam run trial -- controls question
+      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run check -- --ci
+      - run: docker build -t manolo:check .
+      - run: bash scripts/check-image.sh manolo:check
 
-  test:
-    name: Tests (${{ matrix.suite }})
-    if: github.event_name == 'pull_request'
+  publish:
+    needs: check
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [strict, workspace, freshness, evidence]
-    timeout-minutes: 12
-    env:
-      NEXT_TELEMETRY_DISABLED: '1'
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - name: Install the toolchain
-        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
-        with:
-          cache: true
-      - name: Install
-        run: npm ci
-      - name: Install the Next.js workspace dependencies
-        run: npm --prefix web ci
-      # Keep the canonical strict checks, including the Chromium prerequisite and skip guards.
-      - name: Run the check list
-        if: matrix.suite == 'strict'
-        run: npm run check -- --strict
-
-      # Independent runners keep the real-time measurements isolated. Each builds the demo namespace
-      # from the same checkout; none consumes untrusted build output from a different job.
-      - name: Build the demo export for browser tests
-        if: matrix.suite != 'strict'
-        run: npm run check -- --strict --only web-export
-      - name: Generate the plan report for the Inbox browser proof
-        if: matrix.suite == 'workspace'
+      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+      - name: Publish commit image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          npm --prefix pilots/board ci
-          npm --prefix pilots/board run plans -- --evidence "$RUNNER_TEMP/plans.md"
-      - name: Verify claim expiry against a live Pi submission and parked owner question
-        if: matrix.suite == 'workspace'
-        run: timeout -k 5s 120s npm --prefix pilots/board run admission
-      - name: Run an explicitly approved assignment through the relay, worker and isolated Board
-        if: matrix.suite == 'workspace'
-        run: MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" npm --prefix pilots/board run dispatch
-      - name: Verify joined dispatch across two Boards with one worker slot
-        if: matrix.suite == 'workspace'
-        run: npm --prefix pilots/board run dispatch:joined
-      - name: Verify a parked Pi question and joined Board reacquisition across worker restart
-        if: matrix.suite == 'workspace'
-        run: npm --prefix pilots/board run dispatch:hold
-      - name: Verify shared plan filing, claim recovery, reassignment and completion
-        if: matrix.suite == 'workspace'
-        run: MANOLO_TEST_SHARED_BATCH=1 node --test --test-name-pattern='shared filing' test/relay-worker-plan-offers.test.mjs
-      - name: Verify read-only inspection against the pinned Board
-        if: matrix.suite == 'workspace'
-        run: MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" npm --prefix pilots/board run inspection
-      - name: Verify signed worker outcomes through the isolated Board and built workspace
-        if: matrix.suite == 'workspace'
-        run: MANOLO_NEXT_WORKSPACE_DIR="$PWD/web/out" npm --prefix pilots/board run e2e
-      - name: Test the Next.js static export through the relay
-        if: matrix.suite != 'strict'
+          image="ghcr.io/lanquarden/manolo:$GITHUB_SHA"
+          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$image" .
+          bash scripts/check-image.sh "$image"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"
+          docker inspect --format '{{index .RepoDigests 0}}' "$image" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish chart
+        if: inputs.publishChart
         env:
-          MANOLO_PLAN_EVIDENCE_FILE: ${{ runner.temp }}/plans.md
-        run: node scripts/check-workspace.mjs "${{ matrix.suite }}"
-
-      # A packaged build, not the demo one: the assets are named by this commit. `npm run build` also runs
-      # `scripts/check-static-export.mjs`, which fails the build if the page addresses anything outside
-      # `/workspace-next/<sha>/` or carries the demo namespace.
-      - name: Build the packaged Next.js export
-        if: matrix.suite == 'workspace'
-        env:
-          NEXT_WORKSPACE_REVISION: ${{ github.sha }}
-          CI: '1'
-        run: npm --prefix web run build
-      # The export has to pack into a signed-format artifact with no rewriting and no stray paths: the tool reads only
-      # `index.html` and the typed chunks, refuses another revision's namespace and enforces the wire budget.
-      - name: Pack the packaged export into a next-v2 artifact
-        if: matrix.suite == 'workspace'
-        run: node tools/workspace-artifact.mjs build "$GITHUB_SHA" --next web/out > "$RUNNER_TEMP/workspace-next.json"
-      - name: Test the image-bundled Next workspace at the root
-        if: matrix.suite == 'workspace'
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          node tools/build-bundled-next.mjs pack web/out "$RUNNER_TEMP/bundled-next.json" "$GITHUB_SHA"
-          MANOLO_TEST_BUNDLED_NEXT="$RUNNER_TEMP/bundled-next.json" node --test --test-timeout=120000 test/signed-next-relay.test.mjs test/infinitary-chat-browser.test.mjs
-      # Activation, not just packing: the artifacts the tests build and sign below are served by a relay that is not
-      # restarted, and rollback is exercised on the same processes. No signing key exists on a pull request.
-      - name: Test the signed Next.js workspace through the relay
-        if: matrix.suite == 'workspace'
-        env:
-          MANOLO_SIGNED_NEXT_WORKSPACE_DIR: ${{ github.workspace }}/web/out
-          MANOLO_SIGNED_NEXT_WORKSPACE_REVISION: ${{ github.sha }}
-        run: node --test --test-timeout=120000 test/worker-update.test.mjs
-
-  workspace-preview:
-    name: Workspace preview (unsigned)
-    needs: test
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "24"
-          package-manager-cache: false
-      # Treat PR output as untrusted: use an isolated preview harness, never the live owner origin.
-      - name: Install the Next.js workspace dependencies
-        run: npm --prefix web ci
-      - name: Build the packaged Next.js export
-        env:
-          NEXT_WORKSPACE_REVISION: ${{ github.sha }}
-          CI: '1'
-          NEXT_TELEMETRY_DISABLED: '1'
-        run: npm --prefix web run build
-      # Unsigned on purpose: a pull request has no signing key, and this artifact is only for loading the exact bytes the
-      # PR would ship in a disposable local preview. It cannot be installed on a worker.
-      - name: Build the unsigned Next workspace artifact
-        run: |
-          mkdir -p "$RUNNER_TEMP/next"
-          node tools/workspace-artifact.mjs build "$GITHUB_SHA" --next web/out > "$RUNNER_TEMP/next/workspace.json"
-      - name: Upload the Next preview
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: workspace-next-preview-${{ github.sha }}
-          path: ${{ runner.temp }}/next/workspace.json
-          if-no-files-found: error
-          retention-days: 7
+          echo "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          helm package helm/manolo --destination "$RUNNER_TEMP"
+          helm push "$RUNNER_TEMP"/manolo-*.tgz oci://ghcr.io/lanquarden/charts

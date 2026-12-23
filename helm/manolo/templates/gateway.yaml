@@ -1,0 +1,100 @@
+{{- include "manolo.validate" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: manolo-gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "manolo.labels" (dict "name" "manolo-gateway" "component" "gateway" "root" .) | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: manolo-gateway
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        {{- include "manolo.labels" (dict "name" "manolo-gateway" "component" "gateway" "root" .) | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: {{ include "manolo.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy | default "IfNotPresent" | quote }}
+          workingDir: /opt/manolo
+          command:
+            - node
+            - gateway/server.mjs
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: HOME
+              value: /home/roam
+            - name: MANOLO_ORIGIN
+              value: {{ .Values.origin | quote }}
+            - name: GOOGLE_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gatewaySecret | quote }}
+                  key: client-id
+            - name: MANOLO_HOMES
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gatewaySecret | quote }}
+                  key: homes.json
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          {{- with .Values.resources.gateway }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: manolo-gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "manolo.labels" (dict "name" "manolo-gateway" "component" "gateway" "root" .) | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: manolo-gateway
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

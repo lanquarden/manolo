@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import http from "node:http";
+import { resolve } from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+
+const host = "127.0.0.1";
+const key = randomBytes(32).toString("hex");
+const publicHeaders = { host: "home.example.test", origin: "https://home.example.test", "x-forwarded-proto": "https" };
+const admitted = { ...publicHeaders, "x-manolo-key": key, cookie: "private=value", forwarded: "for=unknown" };
+const session = "/__manolo/session";
+const owner = "/_pi-roam/sign-in/owner/";
+
+async function bind(server) {
+  server.listen(0, host);
+  await once(server, "listening");
+  return server.address().port;
+}
+
+async function launch(t, script, env) {
+  const home = await mkdtemp("/tmp/home-test-");
+  const reservation = http.createServer();
+  const port = await bind(reservation);
+  const local = http.createServer();
+  const roamPort = await bind(local);
+  await new Promise((done) => local.close(done));
+  await new Promise((done) => reservation.close(done));
+  const proc = spawn(process.execPath, [resolve(import.meta.dirname, script)], {
+    cwd: home,
+    env: { HOME: home, PATH: process.env.PATH, PROXY_HOST: host, PROXY_PORT: String(port), ROAM_PORT: String(roamPort), ...env },
+  });
+  let output = "";
+  for (const stream of [proc.stdout, proc.stderr]) stream.on("data", (data) => { output += data; });
+  const closed = once(proc, "close");
+  async function stop() {
+    if (proc.exitCode === null) proc.kill();
+    const [code] = await closed;
+    assert.ok(!output.includes(key) && !output.includes(owner) && !output.includes("pi.token."));
+    return code;
+  }
+  t.after(async () => {
+    await stop();
+    await rm(home, { recursive: true, force: true });
+  });
+  const request = (path, headers = {}, method = "GET") => new Promise((accept, reject) => {
+    const req = http.request({ host, port, path, headers, method, agent: false, signal: AbortSignal.timeout(15000) });
+    req.on("error", reject);
+    req.on("response", (res) => {
+      let body = "";
+      res.on("data", (part) => { body += part; });
+      res.on("end", () => accept({ status: res.statusCode, headers: res.headers, body }));
+      res.on("error", reject);
+    });
+    req.on("upgrade", (res, socket) => {
+      socket.destroy();
+      accept({ status: res.statusCode, headers: res.headers });
+    });
+    req.end();
+  });
+  async function ready() {
+    for (let i = 0; i < 300 && proc.exitCode === null; i++) {
+      if ((await request("/__roam_proxy/readyz").catch(() => null))?.status === 200) return;
+      await delay(100);
+    }
+    assert.fail("proxy failed to start");
+  }
+  return { request, ready, closed, stop, roamPort, output: () => output };
+}
+
+function wsHeaders(token) {
+  return {
+    connection: "Upgrade", upgrade: "websocket", "sec-websocket-version": "13",
+    "sec-websocket-key": randomBytes(16).toString("base64"), "sec-websocket-protocol": `pi-roam, pi.token.${token}`,
+  };
+}
+
+test("home refuses missing and short secrets before starting Roam", { timeout: 5000 }, async (t) => {
+  for (const env of [{}, { MANOLO_HOME_KEY: "a".repeat(31) }]) {
+    const child = await launch(t, "home.mjs", env);
+    assert.equal((await child.closed)[0], 1);
+    assert.ok(child.output().includes("MANOLO_HOME_KEY"));
+  }
+});
+
+test("ROAM_PORT cannot redirect loopback redemption", async (t) => {
+  for (const ROAM_PORT of ["0", "65536", "1234@elsewhere.test"]) {
+    const child = await launch(t, "home.mjs", { ROAM_PORT, MANOLO_HOME_KEY: key });
+    assert.equal((await child.closed)[0], 1);
+    assert.ok(child.output().includes("invalid ROAM_PORT"));
+  }
+});
+
+test("private home admits the gateway, mints independent native sessions and closes Roam", { timeout: 60000 }, async (t) => {
+  const home = await launch(t, "home.mjs", { MANOLO_HOME_KEY: key });
+  const { request } = home;
+  await home.ready();
+  assert.equal((await request("/__roam_proxy/healthz")).status, 200);
+  assert.equal((await request("/__roam_proxy/healthz", {}, "POST")).status, 403);
+  assert.equal((await request("/")).status, 403);
+  assert.equal((await request(session, {}, "POST")).status, 403);
+  assert.equal((await request(session, { "x-manolo-key": "b".repeat(64) }, "POST")).status, 403);
+  assert.equal((await request(session, admitted)).status, 404);
+  for (const path of [owner, "/_p4/sign-in/owner/?q", "/x/../_pi-roam/sign-in/own%65r/"]) {
+    assert.equal((await request(path, admitted, "POST")).status, 404);
+  }
+  assert.equal((await request("/", { ...admitted, origin: "http://home.example.test" })).status, 403);
+  const page = await request("/", admitted);
+  assert.equal(page.status, 200);
+  assert.ok(!page.headers["content-security-policy"]?.includes(`127.0.0.1:${home.roamPort}`), page.headers["content-security-policy"]);
+  const tokens = await Promise.all([1, 2, 3].map(async () => {
+    const res = await request(session, admitted, "POST");
+    assert.equal(res.status, 200);
+    assert.equal(res.headers["cache-control"], "no-store");
+    const data = JSON.parse(res.body);
+    assert.deepEqual(Object.keys(data), ["token"]);
+    assert.ok(typeof data.token === "string" && data.token.length > 0);
+    const status = await request("/_pi-roam/signed-in", { ...admitted, authorization: `Bearer ${data.token}` });
+    assert.equal(status.status, 200);
+    return data.token;
+  }));
+  assert.equal(new Set(tokens).size, tokens.length);
+  const ws = wsHeaders(tokens[0]);
+  assert.equal((await request("/chord", { ...publicHeaders, ...ws })).status, 403);
+  const upgrade = await request("/chord", { ...admitted, ...ws });
+  assert.equal(upgrade.status, 101);
+  assert.equal(upgrade.headers["sec-websocket-protocol"], "pi-roam");
+  assert.equal(await home.stop(), 0);
+  assert.ok(tokens.every((token) => !home.output().includes(token)));
+  await assert.rejects(fetch(`http://127.0.0.1:${home.roamPort}/`), (error) => error.cause?.code === "ECONNREFUSED");
+});
+
+test("offline proxy cannot issue sessions; shared transport strips private headers", async (t) => {
+  const upstream = http.createServer((req, res) => res.end(JSON.stringify(req.headers)));
+  const port = await bind(upstream);
+  t.after(() => upstream.close());
+  const proxy = await launch(t, "../ops/proxy.mjs", { ROAM_UPSTREAM: `http://${host}:${port}` });
+  await proxy.ready();
+  assert.equal((await proxy.request(session, admitted, "POST")).status, 403);
+  const res = await proxy.request(owner, admitted, "POST");
+  assert.equal(res.status, 200);
+  const headers = JSON.parse(res.body);
+  for (const name of ["cookie", "forwarded", "x-forwarded-proto", "x-manolo-key"]) assert.ok(!(name in headers));
+  assert.equal(headers.origin, `http://${host}:${port}`);
+});

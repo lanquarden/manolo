@@ -1,13 +1,11 @@
-# The Node the image runs and the browser the workspace tests drive. `mise install` provides both, and CHROMIUM_BIN is
-# the name the tests look for, so they run here instead of skipping.
 [tools]
-node = "24.16.0"
-# The Chrome for Testing archive is flat, so the binary sits at its root rather than under bin/.
+node = "26.15.1"
+helm = "4.3.0"
 "http:chrome-headless-shell" = { version = "158.0.8127.88", url = "https://storage.googleapis.com/chrome-for-testing-public/{{version}}/linux64/chrome-headless-shell-linux64.zip", strip_components = 1, bin_path = "." }
 
 [env]
 CHROMIUM_BIN = "chrome-headless-shell"
 
 [tasks.test]
-description = "Run the whole suite, with a browser for the workspace tests"
-run = "node --test"
+description = "Check the docs, Roam, personal sign-in and Kubernetes packaging"
+run = "npm run check"

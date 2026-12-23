@@ -1,7 +1,6 @@
 # Brand assets
 
-The Manolo icon. `icon.svg` is what everything else derives from — the browser favicon, the app-icon
-tile, and the in-app brand mark.
+The Manolo mark and its source artwork. Stock Pi Roam supplies its own browser UI.
 
 ## Files
 
@@ -13,9 +12,8 @@ tile, and the in-app brand mark.
 | `icon-transparent.png` | The face alone on a transparent field, for compositing over a dark or light surface. |
 | `icon-wire.svg` | First hand trace of the line art, kept as an intermediate. |
 | `icon-wire-ears.svg` | The same trace with the ear interiors added. `icon.svg` derives from this. |
-| `icon-wire-2048.png` | A 2048 px render of the trace, for comparison against the artwork. |
 | `icon.svg` | The icon: one filled path, `currentColor`, 24-unit viewBox. |
-| `icon-tile.svg` | `icon.svg` on the teal app-icon tile, fixed brand colours. Used for the favicon and app icon. |
+| `icon-tile.svg` | `icon.svg` on the teal app-icon tile, fixed brand colours. For favicon and app icon use. |
 
 `icon.svg` carries `fill="currentColor"` so in-app use recolours with the theme; `icon-tile.svg` has
 fixed colours because a favicon cannot inherit the page's palette.
@@ -49,22 +47,11 @@ and Inkscape:
 The result is one path of 11 subpaths, ~6.8 KB, with `fill-rule="nonzero"` — the subpath directions
 carry the holes (the face interior, the eye glints, the lens, the ear interiors).
 
-## The favicon
-
-`web/assets/manolo-icon.png` is a 64 px render of `icon-tile.svg`; regenerate it with
-`rsvg-convert -w 64 -h 64 assets/brand/icon-tile.svg -o web/assets/manolo-icon.png` whenever the mark
-changes. `web/app/layout.tsx` imports it so the bundler emits it under `_next/static/media/`, which is
-the only place it can live: a packaged workspace ships `index.html` and `_next/static/**` and nothing
-else, so an icon at the export root would be unreachable. Serving it that way is why the artifact's
-typed table (`src/workspace-release.mjs`) admits raster images at all — deliberately not SVG, which
-is an image format that can carry script.
-
 ## Known limitation
 
 A mark at this level of detail does not resolve below about 32 px: at 16 px the internal contours
 close up and it reads as a silhouette. A simplified small-size mark (moustache plus monocle) was
-explored and dropped for now; the favicon simply uses this mark and is accepted as a smudge at the
-smallest sizes. That work can be picked up later without touching anything above.
+explored and dropped for now.
 
 ## Provenance
 

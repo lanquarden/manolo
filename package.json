@@ -3,30 +3,22 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": {
-    "node": ">=24 <25"
-  },
   "scripts": {
-    "roam": "npm --prefix roam run trial --",
-    "test": "node --test",
-    "check": "node scripts/check.mjs",
-    "relay": "node src/relay.mjs",
-    "worker": "node src/worker.mjs",
-    "demo": "node scripts/demo.mjs"
+    "check": "./node_modules/node-linux-x64/bin/node scripts/check.mjs",
+    "roam": "./node_modules/node-linux-x64/bin/node trial.mjs",
+    "demo": "bash run.sh --demo",
+    "start": "node runtime/home.mjs",
+    "gateway": "node gateway/server.mjs"
+  },
+  "engines": {
+    "node": ">=26.15.1"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.6.1",
-    "@earendil-works/pi-ai": "1.6.1",
-    "@earendil-works/pi-codemode": "1.6.1",
-    "@earendil-works/pi-durable": "1.6.1",
-    "@earendil-works/pi-env": "1.6.1",
-    "@earendil-works/pi-mcp": "1.6.1",
-    "@xmpp/client": "0.14.0",
-    "discord.js": "14.28.1",
-    "markdown-it": "14.1.0",
-    "pele": "1.13.0"
+    "@earendil-works/pi-roam": "1.11.0",
+    "jose": "6.3.1"
   },
   "devDependencies": {
-    "acorn": "8.19.0"
+    "node-linux-x64": "26.15.1",
+    "playwright-core": "1.57.0"
   }
 }
