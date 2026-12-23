@@ -83,7 +83,8 @@ printf '%s' "$api_key" >"$TMP/model/api-key"
 
 cat >"$TMP/scripts/mock.mjs" <<'JS'
 import http from "node:http";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+const key = readFileSync('/etc/manolo-model/api-key', 'utf8').trim();
 
 const log = "/out/requests.jsonl";
 const server = http.createServer(async (req, res) => {
@@ -92,9 +93,17 @@ const server = http.createServer(async (req, res) => {
   appendFileSync(log, JSON.stringify({
     method: req.method,
     url: req.url,
-    authorization: req.headers.authorization ?? null,
-    body,
+    authenticated: req.headers.authorization === `Bearer ${key}`,
+    model: body && JSON.parse(body).model,
   }) + "\n");
+  if (req.method === "POST" && req.url === "/v1/decisions") {
+    const parsed = JSON.parse(body);
+    if (parsed.model !== 'opencode-go/jev-1.16' || parsed.input !== '{"n":1}' || parsed.questions[0]?.type !== 'predicate' ||
+        req.headers.authorization !== `Bearer ${key}`) return res.writeHead(400).end();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ answers: [{ name: 'positive', type: 'predicate', probability: 0.875 }] }));
+    return;
+  }
   if (req.method === "GET" && req.url.endsWith("/models")) {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ object: "list", data: [{ id: "z-first-model" }, { id: "a-second-model" }] }));
@@ -106,7 +115,9 @@ const server = http.createServer(async (req, res) => {
     const id = "chatcmpl-provider-check";
     if (parsed.stream) {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
-      if (!parsed.messages.some(message => message.role === "tool")) {
+      const results = parsed.messages.filter(message => message.role === "tool");
+      if (results.some(m => m.tool_call_id === 'call_jev' && JSON.stringify(m.content).includes('0.875'))) writeFileSync('/out/classified', 'ok');
+      if (!results.length || (results.length === 1 && !process.env.DECISIONS_ONLY)) {
         // Make the actual stock agent shell prove what survives both launchers.
         const command = `set -eu
           test -z "\${MANOLO_HOME_KEY-}\${GH_TOKEN-}\${GIT_CONFIG_GLOBAL-}"
@@ -117,7 +128,14 @@ const server = http.createServer(async (req, res) => {
           git init -q
           git commit -qm test --allow-empty
           git log -1 --format='%an <%ae>%n%cn <%ce>' >/out/git-ident`;
-        const tool = { index: 0, id: "call_git", type: "function", function: { name: "bash", arguments: JSON.stringify({ command }) } };
+        const code = `const providers = await tools.pi__providers__model_provider__models({});
+          const ids = providers.flatMap(p => p.models.map(m => m.model)).sort();
+          if (ids.join(',') !== 'a-second-model,z-first-model') throw Error('Unexpected chat catalog');
+          return await tools.manolo__decisions__classify({state:{n:1},questions:{
+            positive:{type:'bool',instructions:'Positive?',criteria:{true:'Yes',false:'No'}}}})`;
+        const tool = !results.length
+          ? { index: 0, id: 'call_jev', type: 'function', function: { name: 'codemode', arguments: JSON.stringify({ code }) } }
+          : { index: 0, id: 'call_git', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command }) } };
         for (const [delta, finish_reason] of [[{ role: "assistant", tool_calls: [tool] }, null], [{}, "tool_calls"]]) {
           res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: 1, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
         }
@@ -161,6 +179,8 @@ done
 mkdir -p "$TMP/home/.local/share/mise/shims"
 printf '%s\n' '#!/bin/sh' 'echo available' >"$TMP/home/.local/share/mise/shims/shims-check"
 chmod +x "$TMP/home/.local/share/mise/shims/shims-check"
+mkdir -p "$TMP/home/.config/pi/server/default/plugins"
+cp -R "$repo_root/decisions/plugin" "$TMP/home/.config/pi/server/default/plugins/manolo.decisions"
 podman unshare chown -R 10001:10001 "$TMP/home" "$TMP/out"
 
 podman run -d --name "$container" \
@@ -171,7 +191,7 @@ podman run -d --name "$container" \
   --cap-drop=ALL \
   --security-opt=no-new-privileges \
   --add-host model-proxy.ai.svc.cluster.local:127.0.0.1 \
-  -e MANOLO_HOME_KEY \
+  -e MANOLO_HOME_KEY -e DECISIONS_ONLY="${DECISIONS_ONLY:-}" \
   -e GIT_AUTHOR_NAME='Example Author' -e GIT_AUTHOR_EMAIL=author@example.test \
   -e GIT_COMMITTER_NAME='Example Committer' -e GIT_COMMITTER_EMAIL=committer@example.test \
   -e GH_TOKEN=not-a-credential -e GIT_CONFIG_GLOBAL=/dev/null \
@@ -301,14 +321,7 @@ for (let i = 0; i < 120 && matched === undefined; i++) {
       continue;
     }
     if (request.method !== "POST" || !request.url.endsWith("/v1/chat/completions")) continue;
-    if (request.authorization !== `Bearer ${apiKey}`) continue;
-    let body;
-    try {
-      body = JSON.parse(request.body);
-    } catch {
-      continue;
-    }
-    if (body.model === "z-first-model") {
+    if (request.authenticated && request.model === "z-first-model") {
       matched = request;
       break;
     }
@@ -317,11 +330,19 @@ for (let i = 0; i < 120 && matched === undefined; i++) {
 }
 assert.ok(matched, "no chat completion reached the local mock with the mounted api-key and default model");
 for (let i = 0; i < 80; i++) {
-  if (await readFile("/out/git-ident", "utf8").catch(() => "")) break;
+  if (await readFile('/out/classified', 'utf8').catch(() => '')) break;
   await delay(250);
 }
-assert.equal(await readFile("/out/git-ident", "utf8"), "Example Author <author@example.test>\nExample Committer <committer@example.test>\n");
-console.log("PASS agent bash used gh, mise, PVC shims and both Git identities without inheriting launcher credentials");
+assert.equal(await readFile('/out/classified', 'utf8'), 'ok');
+console.log('PASS stock worker called Jev via codemode and received the mock Decisions answer');
+if (!process.env.DECISIONS_ONLY) {
+  for (let i = 0; i < 80; i++) {
+    if (await readFile("/out/git-ident", "utf8").catch(() => "")) break;
+    await delay(250);
+  }
+  assert.equal(await readFile("/out/git-ident", "utf8"), "Example Author <author@example.test>\nExample Committer <committer@example.test>\n");
+  console.log("PASS agent bash used gh, mise, PVC shims and both Git identities without inheriting launcher credentials");
+}
 await client.close(ctx);
 console.log("PASS real provider resolved !cat /etc/manolo-model/api-key and called the mock proxy");
 JS

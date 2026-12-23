@@ -73,6 +73,10 @@ test('promotion signs the exact tested combination, never the moving canary tag'
   assert.throws(() => verifyRelease(release, { stable: keys.canary }, 'stable'), /Untrusted/);
   await assert.rejects(stable('canary', 4), /immutable/);
   await assert.rejects(stable(pinned, 4), /Wrong channel/);
+  const defaults = { 'manolo.home': ['checkpoints'], 'manolo-updates': ['update-request'] };
+  assert.deepEqual(select(release.manifest, defaults).map(item => item.name), Object.keys(defaults));
+  assert.throws(() => select(release.manifest, { 'manolo.decisions': ['checkpoints'] }), /approval/);
+  assert.equal(select(release.manifest, { 'manolo.decisions': ['classify'] })[0].name, 'manolo.decisions');
   release.manifest.sequence++;
   assert.throws(() => verifyRelease(release, keys, 'stable'), /Untrusted/);
   await assert.rejects(publish(4, change(artifacts, '1.2.0', true)), /Bump/);
