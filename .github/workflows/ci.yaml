@@ -86,7 +86,7 @@ jobs:
             flag="${target^^}_CHANGED"
             if [[ ${!flag} != true ]]; then continue; fi
             image="ghcr.io/lanquarden/manolo-$target:$GITHUB_SHA"
-            docker build --target "$target" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$image" .
+            docker build --provenance=false --target "$target" --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t "$image" .
             docker push "$image"
             docker inspect --format '{{index .RepoDigests 0}}' "$image" >> "$GITHUB_STEP_SUMMARY"
           done
@@ -97,7 +97,7 @@ jobs:
         run: |
           echo "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           helm package helm/manolo --destination "$RUNNER_TEMP"
-          helm push "$RUNNER_TEMP"/manolo-*.tgz oci://ghcr.io/lanquarden/charts
+          helm push "$RUNNER_TEMP"/manolo-*.tgz oci://ghcr.io/lanquarden/manolo-roam-charts
 
   capabilities:
     needs: check
