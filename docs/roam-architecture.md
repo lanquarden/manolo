@@ -31,4 +31,6 @@ The personal pod and its writable volume are one trust domain. Treat anyone with
 
 ## Extensions are separate from sign-in
 
+The gateway and home runtime have independent images. An optional [signed capability updater](capabilities.md) runs alongside stock Roam in the home supervisor. It pulls only for that home, uses stock live apply and keeps its recovery journal on the private PVC.
+
 Stock Roam owns sessions, tools and transcripts. The [Home plugin](../home/interface.md) experiments with task checkpoints, not browser authentication. The [Household service](../household/interface.md) experiments with explicit sharing between installations, not a common filesystem or a shared administrator. Neither the synthetic household nor its booking adapter is installed by the chart. See [remaining work](roam-plan.md) before enabling real side effects.

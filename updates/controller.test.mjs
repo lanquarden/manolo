@@ -1,0 +1,198 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import { chromium } from 'playwright-core';
+import { startHousehold } from '../household/service.mjs';
+import { build, canary, promote } from './scripts/publish.mjs';
+import { createRegistry } from './oci.mjs';
+import { sha256, verifyRelease, verifyArtifact, select } from './release.mjs';
+import { request } from './request.mjs';
+import { testRegistry } from './test-registry.mjs';
+
+const pair = () => generateKeyPairSync('ed25519', {
+  publicKeyEncoding: { format: 'pem', type: 'spki' }, privateKeyEncoding: { format: 'pem', type: 'pkcs8' },
+});
+async function releases(t) {
+  let offline = false;
+  const repository = await testRegistry(t, (_req, res) => {
+    if (!offline) return false;
+    res.writeHead(503).end();
+    return true;
+  });
+  const registry = createRegistry({ repository });
+  const dev = pair(), ops = pair();
+  const keys = { canary: dev.publicKey, stable: ops.publicKey };
+  const artifacts = await build();
+  const publish = (sequence, items = artifacts) => canary({ registry, sequence, artifacts: items,
+    key: dev.privateKey, commit: sequence.toString(16).padStart(40, '0') });
+  const stable = (digest, sequence) => promote({ registry, digest, sequence, key: ops.privateKey, canaryKey: keys.canary });
+  return { registry, repository, keys, artifacts, publish, stable, network: enabled => { offline = !enabled; } };
+}
+
+function change(items, version, unhealthy = false) {
+  const next = structuredClone(items);
+  const plugin = next.find(item => item.name === 'manolo.home');
+  plugin.version = version;
+  for (const file of plugin.files) {
+    let source = Buffer.from(file.content, 'base64').toString();
+    if (file.path === 'plugin.json') source = JSON.stringify({ ...JSON.parse(source), version });
+    if (file.path === 'web.tsx') source = source.replace('>Home</h1>', `>Home ${version}</h1>`);
+    if (unhealthy && file.path === 'server.ts') {
+      const modified = source.replace('ok: view.status', 'ok: false && view.status');
+      assert.notEqual(modified, source);
+      source = modified;
+    }
+    file.content = Buffer.from(source).toString('base64');
+    file.sha256 = sha256(source);
+  }
+  return next;
+}
+
+test('promotion signs the exact tested combination, never the moving canary tag', async t => {
+  const { registry, keys, artifacts, publish, stable } = await releases(t);
+  const first = await publish(1);
+  const second = await publish(2, change(artifacts, '1.2.0'));
+  assert.notEqual(first, second);
+  const pinned = await stable(first, 3);
+  await assert.rejects(stable(second, 2), /rewind/);
+  assert.equal((await registry.get('stable', 'release')).digest, pinned);
+  const get = async ref => (await registry.get(ref, 'release')).value;
+  const release = await get('stable');
+  assert.equal(verifyRelease(release, keys, 'stable').promotedFrom, first);
+  assert.deepEqual(release.manifest.artifacts, (await get(first)).manifest.artifacts);
+  assert.equal((await get(second)).manifest.artifacts[1].digest, release.manifest.artifacts[1].digest);
+  assert.throws(() => verifyRelease(release, keys, 'canary'), /Wrong channel/);
+  assert.throws(() => verifyRelease(release, { stable: keys.canary }, 'stable'), /Untrusted/);
+  await assert.rejects(stable('canary', 4), /immutable/);
+  await assert.rejects(stable(pinned, 4), /Wrong channel/);
+  release.manifest.sequence++;
+  assert.throws(() => verifyRelease(release, keys, 'stable'), /Untrusted/);
+  await assert.rejects(publish(4, change(artifacts, '1.2.0', true)), /Bump/);
+  assert.throws(() => select(release.manifest, { 'manolo.home': [] }), /approval/);
+  for (const bad of [{ apiVersion: 2 }, { storageVersion: 2 }, { requiresRoam: 'other' }]) {
+    assert.throws(() => verifyArtifact({ ...artifacts[0], ...bad }), /Incompatible/);
+  }
+});
+
+async function port() {
+  const server = createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address();
+  await new Promise(resolve => server.close(resolve));
+  return String(port);
+}
+
+test('real home pulls signed OCI, reloads without restart, gates grants, pins and rolls back offline', { timeout: 150000 }, async t => {
+  const { repository, registry, keys, artifacts, publish, stable, network } = await releases(t);
+  const first = await publish(1);
+  const approved = await stable(first, 2);
+  const dir = await mkdtemp(join(tmpdir(), 'home-oci-'));
+  const home = join(dir, 'home');
+  const policy = join(dir, 'policy.json');
+  const token = randomBytes(32).toString('hex');
+  const service = await startHousehold({ file: join(dir, 'list.db'), members: { alice: token, bob: randomBytes(32).toString('hex') } });
+  const member = join(home, 'manolo/household.json');
+  await mkdir(join(home, 'manolo'), { recursive: true });
+  await writeFile(member, JSON.stringify({ url: service.url, token }));
+  for (const [channel, pem] of Object.entries(keys)) await writeFile(join(dir, `${channel}.pem`), pem);
+  const grants = Object.fromEntries(artifacts.map(item => [item.name, item.capabilities]));
+  const configure = (channel, digest, scopes = grants) => writeFile(policy, JSON.stringify({ channel, digest, grants: scopes }));
+  await configure('stable');
+  const env = { HOME: home, PATH: process.env.PATH, MANOLO_UPDATE_REPOSITORY: repository,
+    MANOLO_UPDATE_POLICY: policy, MANOLO_UPDATE_KEYS: dir, MANOLO_UPDATE_INTERVAL: '30', MANOLO_HOME_KEY: randomBytes(32).toString('hex'),
+    ROAM_PORT: await port(), PROXY_PORT: await port(), PROXY_HOST: '127.0.0.1' };
+  const start = () => spawn(process.execPath, ['runtime/home.mjs'], { env, stdio: ['ignore', 'ignore', 'inherit'] });
+  let proc = start();
+  const stop = async () => { if (proc.exitCode === null) { proc.kill(); await once(proc, 'close'); } };
+  t.after(async () => { await stop(); await service.close(); await rm(dir, { recursive: true, force: true }); });
+  const status = () => request(home, 'status');
+  async function ready() {
+    for (let i = 0; i < 400 && proc.exitCode === null; i++) {
+      const data = await status().catch(() => null);
+      if (data && !data.busy) return data;
+      await delay(100);
+    }
+    assert.fail('home updater unavailable');
+  }
+  const initial = await ready();
+  assert.equal(initial.active?.digest, approved, JSON.stringify(initial));
+  const pid = proc.pid;
+  const cli = async cmd => JSON.parse((await promisify(execFile)(process.execPath, ['updates/request.mjs', cmd], {
+    env: { HOME: home }, timeout: 60000,
+  })).stdout);
+  assert.equal((await cli('status')).active.versions['manolo.household'], artifacts.find(a => a.name === 'manolo.household').version);
+  const { 'manolo-updates': _skill, ...plugins } = grants;
+  await configure('stable', undefined, plugins);
+  assert.equal((await cli('apply')).active.versions['manolo-updates'], undefined);
+  assert.match((await request(home, 'rollback')).reason, /No permitted rollback/);
+  await configure('stable');
+  assert.equal((await cli('apply')).active.digest, approved);
+  assert.match(await readFile(join(home, '.config/pi/skills/manolo-updates/SKILL.md'), 'utf8'), /manolo-update check/);
+  const origin = `http://127.0.0.1:${env.ROAM_PORT}`;
+  const { token: session } = await (await fetch(`http://127.0.0.1:${env.PROXY_PORT}/__manolo/session`, {
+    method: 'POST', headers: { 'x-manolo-key': env.MANOLO_HOME_KEY },
+  })).json();
+  const { stdout } = await promisify(execFile)('which', [process.env.CHROMIUM_BIN ?? 'chrome-headless-shell']);
+  const browser = await chromium.launch({ executablePath: stdout.trim() });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ storageState: { cookies: [], origins: [
+    { origin, localStorage: [{ name: 'pi.sign-in', value: session }] },
+  ] } });
+  await page.goto(`${origin}/?app=manolo.home.start`);
+  await page.locator('[data-home-setup]').waitFor();
+  const newer = await publish(3, change(artifacts, '1.4.0'));
+  assert.equal((await cli('check')).candidate.digest, approved, 'stable does not follow canary');
+  await configure('pinned', first);
+  assert.equal((await cli('check')).candidate.digest, first);
+  assert.equal((await request(home, 'rollback')).ok, false);
+  await configure('canary', undefined, { ...grants, 'manolo.home': ['other'] });
+  assert.match((await request(home, 'apply')).reason, /approval/);
+  await configure('pinned', newer);
+  assert.equal((await cli('check')).candidate.digest, newer);
+  assert.equal((await status()).active.digest, approved, 'check does not install');
+  assert.equal((await cli('apply')).active.digest, newer);
+  await page.getByRole('heading', { name: 'Home 1.4.0' }).waitFor();
+  await configure('canary');
+  assert.equal((await cli('apply')).unchanged, true);
+  await registry.put('canary', 'release', (await registry.get(first, 'release')).value);
+  assert.match((await request(home, 'apply')).reason, /Stale/);
+  const good = await publish(4, change(artifacts, '1.5.0'));
+  // No command or browser refresh: the real timer should update the open app.
+  await page.getByRole('heading', { name: 'Home 1.5.0' }).waitFor({ timeout: 50000 });
+  for (let i = 0; i < 100 && (await status()).busy; i++) await delay(100);
+  assert.equal((await status()).active.digest, good);
+  assert.equal(proc.pid, pid);
+  await registry.put('canary', 'release', (await registry.get(newer, 'release')).value);
+  assert.match((await request(home, 'apply')).reason, /Stale/);
+  await publish(5, change(artifacts, '1.6.0', true));
+  assert.match((await request(home, 'apply')).reason, /health/);
+  assert.equal((await status()).active.digest, good);
+  const health = await fetch(`http://127.0.0.1:${env.ROAM_PORT}/__manolo/health/manolo.home`);
+  assert.equal((await health.json()).ok, true, 'live server was restored');
+  await page.getByRole('heading', { name: 'Home 1.5.0' }).waitFor();
+  network(false);
+  assert.equal((await cli('rollback')).active.digest, newer);
+  await page.getByRole('heading', { name: 'Home 1.4.0' }).waitFor();
+  await page.close();
+  assert.equal((await request(home, 'rollback')).ok, false, 'rollback cannot toggle the failed release back on');
+  network(true);
+  await configure('pinned', good);
+  for (const command of ['check', 'apply']) assert.match((await request(home, command)).reason, /Quarantined/);
+  const receipt = JSON.parse(await readFile(join(home, 'manolo/install/state.json'), 'utf8'));
+  assert.equal(receipt.receipt.active.digest, newer);
+  assert.equal(receipt.good[0].version, '1.4.0');
+  network(false);
+  await stop();
+  proc = start();
+  assert.equal((await ready()).active.digest, newer);
+  const recovered = await fetch(`http://127.0.0.1:${env.ROAM_PORT}/__manolo/health/manolo.home`);
+  assert.equal((await recovered.json()).ok, true, 'installed plugin survived offline restart');
+});

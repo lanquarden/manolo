@@ -3,5 +3,11 @@
 !gateway/*.mjs
 !runtime/*.mjs
 !ops/proxy.mjs
+!updates/*.mjs
+
 **/*.test.mjs
 **/*.spec.mjs
+**/test-*
+**/test_*
+updates/*publish*
+updates/*sign*

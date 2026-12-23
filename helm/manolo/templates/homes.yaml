@@ -41,7 +41,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "manolo.labels" (dict "name" (printf "manolo-%s" $id) "component" "home" "root" $root) | nindent 8 }}
+        {{- include "manolo.podLabels" (dict "name" (printf "manolo-%s" $id) "component" "home" "root" $root) | nindent 8 }}
     spec:
       automountServiceAccountToken: false
       {{- with $root.Values.imagePullSecrets }}
@@ -58,8 +58,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: home
-          image: {{ include "manolo.image" $root | quote }}
-          imagePullPolicy: {{ $root.Values.image.pullPolicy | default "IfNotPresent" | quote }}
+          image: {{ include "manolo.image" $root.Values.images.home | quote }}
+          imagePullPolicy: {{ $root.Values.images.home.pullPolicy | default "IfNotPresent" | quote }}
           workingDir: /opt/manolo
           command:
             - node
@@ -76,6 +76,20 @@ spec:
                 secretKeyRef:
                   name: {{ $home.secret | quote }}
                   key: home-key
+            {{- if $root.Values.updates.enabled }}
+            - name: MANOLO_UPDATE_REPOSITORY
+              value: {{ $root.Values.updates.repository | quote }}
+            - name: MANOLO_UPDATE_INTERVAL
+              value: {{ printf "%d" (int64 $root.Values.updates.intervalSeconds) | quote }}
+            - name: MANOLO_UPDATE_POLICY
+              value: /etc/manolo-updates/policy.json
+            - name: MANOLO_UPDATE_KEYS
+              value: /etc/manolo-keys
+            {{- if $root.Values.updates.registrySecret }}
+            - name: MANOLO_UPDATE_CREDENTIALS
+              value: /etc/manolo-registry
+            {{- end }}
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /__roam_proxy/readyz
@@ -100,13 +114,65 @@ spec:
               mountPath: /home/roam
             - name: tmp
               mountPath: /tmp
+            {{- if $root.Values.updates.enabled }}
+            - name: updates-policy
+              mountPath: /etc/manolo-updates
+              readOnly: true
+            - name: updates-keys
+              mountPath: /etc/manolo-keys
+              readOnly: true
+            {{- if $root.Values.updates.registrySecret }}
+            - name: updates-registry
+              mountPath: /etc/manolo-registry
+              readOnly: true
+            {{- end }}
+            {{- end }}
       volumes:
         - name: home
           persistentVolumeClaim:
             claimName: {{ $pvcName }}
         - name: tmp
           emptyDir: {}
+        {{- if $root.Values.updates.enabled }}
+        - name: updates-policy
+          configMap:
+            name: manolo-{{ $id }}-updates
+            items:
+              - key: policy.json
+                path: policy.json
+        - name: updates-keys
+          secret:
+            secretName: {{ $root.Values.updates.publicKeysSecret | quote }}
+            items:
+              - key: canary.pem
+                path: canary.pem
+              - key: stable.pem
+                path: stable.pem
+        {{- if $root.Values.updates.registrySecret }}
+        - name: updates-registry
+          secret:
+            secretName: {{ $root.Values.updates.registrySecret | quote }}
+            items:
+              - key: username
+                path: username
+              - key: password
+                path: password
+        {{- end }}
+        {{- end }}
 ---
+{{- if $root.Values.updates.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: manolo-{{ $id }}-updates
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "manolo.labels" (dict "name" (printf "manolo-%s-updates" $id) "component" "home" "root" $root) | nindent 4 }}
+data:
+  policy.json: |
+    {{ include "manolo.updatePolicy" $home }}
+---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:

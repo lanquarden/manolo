@@ -1,10 +1,15 @@
-# Container image shared by the gateway and every home process.
-# Both repository and digest are required. The digest must be an immutable
-# sha256 digest; the chart renders repository@sha256:<64 lowercase hex>.
-image:
-  repository: ""
-  digest: ""
-  pullPolicy: IfNotPresent
+# Separate immutable images for the gateway and every home process.
+# Both entries require repository and an immutable sha256 digest; the chart
+# renders repository@sha256:<64 lowercase hex> for each component independently.
+images:
+  gateway:
+    repository: ghcr.io/lanquarden/manolo-gateway
+    digest: ""
+    pullPolicy: IfNotPresent
+  home:
+    repository: ghcr.io/lanquarden/manolo-home
+    digest: ""
+    pullPolicy: IfNotPresent
 
 # Optional image pull secrets for a private registry.
 imagePullSecrets: []
@@ -20,6 +25,17 @@ storage:
   className: longhorn
   size: 10Gi
 
+# Optional capability updates, applied only to home pods and never to the gateway.
+# When enabled, the chart mounts a per-home ConfigMap policy.json folder, the
+# public keys Secret (canary.pem and stable.pem), and optionally registry
+# credentials (username and password). Secrets are provisioned outside the chart.
+updates:
+  enabled: false
+  repository: ghcr.io/lanquarden/manolo-capabilities
+  publicKeysSecret: manolo-release-keys
+  registrySecret: ""
+  intervalSeconds: 300
+
 # At least one home is required. Leaving this list empty fails closed.
 # Each entry needs a DNS-label id and the name of its own dedicated Secret,
 # which must contain key home-key. Optional per-home storage overrides:
@@ -27,6 +43,15 @@ storage:
 #     secret: manolo-alice
 #     storage: 10Gi
 #     storageClassName: longhorn
+# Per-home updates default to channel stable with the grants manolo.home:
+# [checkpoints] and manolo-updates: [update-request]. A pinned channel requires
+# a sha256:<64 lowercase hex> digest:
+#     updates:
+#       channel: pinned
+#       digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+#       grants:
+#         manolo.home: [checkpoints]
+#         manolo-updates: [update-request]
 homes: []
 
 resources:

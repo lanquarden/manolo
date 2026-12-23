@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { checkValue } from '@earendil-works/pi-roam/v1';
-import { admitOwner } from '@earendil-works/pi-roam/v1/server';
+import { admitOwner, Http } from '@earendil-works/pi-roam/v1/server';
 import { Home, HomeApp, HomeView } from './plugin/contract.ts';
 import server from './plugin/server.ts';
 import { home } from './plugin/work.ts';
@@ -38,12 +38,16 @@ const offline = { observe: async () => { throw Error('unreachable'); } };
 
 test('stock facet registers owner-only, rejects unsigned requests; household needs no engineering files', async t => {
   assert.equal(HomeApp, 'manolo.home.start');
-  let registered;
+  let registered, probe;
   server.setup({ serve: (contract, factory, options) => {
     assert.equal(contract, Home);
     assert.equal(options.admit, admitOwner);
     registered = factory({}, {}, {}, { registry: () => ({}) });
+  } }, { contribute: (contract, { routes }) => {
+    assert.equal(contract, Http);
+    probe = routes['GET /__manolo/health/manolo.home'];
   } });
+  assert.deepEqual(await probe.handler(), { kind: 'json', value: { ok: true } });
   assert.throws(() => registered.read({ principal: { kind: 'person' } }), /Sign in/);
   const { call, configure, keep } = fixture(t);
   assert.equal((await call()).status, 'unconfigured');

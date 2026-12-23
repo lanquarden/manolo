@@ -6,10 +6,23 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      images:
+        description: Publish runtime images
+        type: choice
+        options: [none, home, gateway, both]
+        default: none
       publishChart:
         description: Publish a new, previously unused chart version
         type: boolean
         default: false
+      release:
+        description: Publish a signed capability set
+        type: choice
+        options: [none, canary, stable]
+        default: none
+      canaryDigest:
+        description: Exact tested canary manifest digest (required for stable)
+        type: string
 
 permissions:
   contents: read
@@ -18,19 +31,41 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      canary: ${{ steps.changes.outputs.canary }}
+      home: ${{ steps.changes.outputs.home }}
+      gateway: ${{ steps.changes.outputs.gateway }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run check -- --ci
-      - run: docker build -t manolo:check .
-      - run: bash scripts/check-image.sh manolo:check
+      - name: Check both independent runtime images
+        run: |
+          docker build --target home -t manolo-home:check .
+          docker build --target gateway -t manolo-gateway:check .
+          bash scripts/check-image.sh
+          bash scripts/check-release.sh
+      - id: changes
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          git diff --name-only "$BEFORE" "$GITHUB_SHA" > "$RUNNER_TEMP/changed"
+          changed() {
+            if grep -Eq "$2" "$RUNNER_TEMP/changed"; then echo "$1=true" >> "$GITHUB_OUTPUT"; fi
+          }
+          common='^(Dockerfile|\.dockerignore|package(-lock)?\.json)$'
+          changed home "$common|^(runtime/home|ops/proxy|updates/(controller|install|oci|release|request))\.mjs$"
+          changed gateway "$common|^gateway/(browser|server)\.mjs$"
+          changed canary '^(home/plugin/|household/plugin/|updates/skills/|updates/scripts/publish\.mjs$)'
 
   publish:
     needs: check
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && (needs.check.outputs.home || needs.check.outputs.gateway || inputs.publishChart || inputs.images == 'home' || inputs.images == 'gateway' || inputs.images == 'both')
     permissions:
       contents: read
       packages: write
@@ -40,16 +75,21 @@ jobs:
         with:
           persist-credentials: false
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
-      - name: Publish commit image
+      - name: Publish only selected images
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOME_CHANGED: ${{ needs.check.outputs.home || inputs.images == 'home' || inputs.images == 'both' }}
+          GATEWAY_CHANGED: ${{ needs.check.outputs.gateway || inputs.images == 'gateway' || inputs.images == 'both' }}
         run: |
-          image="ghcr.io/lanquarden/manolo:$GITHUB_SHA"
-          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$image" .
-          bash scripts/check-image.sh "$image"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$image"
-          docker inspect --format '{{index .RepoDigests 0}}' "$image" >> "$GITHUB_STEP_SUMMARY"
+          for target in home gateway; do
+            flag="${target^^}_CHANGED"
+            if [[ ${!flag} != true ]]; then continue; fi
+            image="ghcr.io/lanquarden/manolo-$target:$GITHUB_SHA"
+            docker build --target "$target" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$image" .
+            docker push "$image"
+            docker inspect --format '{{index .RepoDigests 0}}' "$image" >> "$GITHUB_STEP_SUMMARY"
+          done
       - name: Publish chart
         if: inputs.publishChart
         env:
@@ -58,3 +98,30 @@ jobs:
           echo "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           helm package helm/manolo --destination "$RUNNER_TEMP"
           helm push "$RUNNER_TEMP"/manolo-*.tgz oci://ghcr.io/lanquarden/charts
+
+  capabilities:
+    needs: check
+    if: github.ref == 'refs/heads/main' && vars.MANOLO_RELEASES_ENABLED == 'true' && ((github.event_name == 'push' && needs.check.outputs.canary) || inputs.release == 'canary' || inputs.release == 'stable')
+    environment: ${{ inputs.release == 'stable' && 'manolo-stable' || 'manolo-canary' }}
+    concurrency: manolo-capabilities-${{ inputs.release == 'stable' && 'stable' || 'canary' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Sign immutable set or promote exact canary
+        env:
+          CHANNEL: ${{ inputs.release == 'stable' && 'stable' || 'canary' }}
+          MANOLO_UPDATE_REPOSITORY: ghcr.io/lanquarden/manolo-capabilities
+          CANARY_DIGEST: ${{ inputs.canaryDigest }}
+          CANARY_PUBLIC_KEY: ${{ vars.MANOLO_CANARY_PUBLIC_KEY }}
+          MANOLO_SIGNING_KEY: ${{ secrets.MANOLO_SIGNING_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          digest=$(node updates/scripts/publish.mjs "$CHANNEL")
+          echo "$CHANNEL: $digest" >> "$GITHUB_STEP_SUMMARY"

@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { defineFacet } from "@earendil-works/pi-roam/v1";
-import { admitOwner, checkValue } from "@earendil-works/pi-roam/v1/server";
+import { admitOwner, checkValue, Http } from "@earendil-works/pi-roam/v1/server";
 import {
 	Scheduling,
 	type ScheduleCreate,
@@ -39,7 +39,7 @@ function loadConfig(): LocalConfig {
 	return parsed;
 }
 
-export default defineFacet((host) => {
+export default defineFacet((host, facet) => {
 	const config = loadConfig();
 	const { url, token } = config;
 	const calendar = config.calendar ?? { events: [] };
@@ -167,6 +167,12 @@ export default defineFacet((host) => {
 		});
 	}
 
+	// Check a real, authorized read without disclosing any household data.
+	facet.contribute(Http, { routes: {
+		"GET /__manolo/health/manolo.household": { public: true, handler: async () => ({
+			kind: "json", value: { ok: (await shoppingRequest()).kind === "ok" },
+		}) },
+	} });
 	host.serve(ShoppingList, () => ({ read: () => shoppingRequest(), mutate: shoppingRequest }), { admit: admitOwner });
 	host.serve(
 		Scheduling,

@@ -1,19 +1,27 @@
 // One stock Pi per PVC. Only the proxy receives the gateway credential.
 import { execFile, spawn } from "node:child_process";
+import { mkdir } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
 import { homeProxy, roamOrigin, roamPort } from "../ops/proxy.mjs";
+import { recover } from "../updates/install.mjs";
+import { startUpdates } from "../updates/controller.mjs";
 
 const listen = homeProxy(process.env.MANOLO_HOME_KEY, session);
 const home = process.env.HOME;
 if (!home || !isAbsolute(home) || resolve(home) === "/") throw new Error("a private HOME is required");
 process.umask(0o077);
+// Restore an interrupted directory swap before stock discovery can load partial state.
+await recover(home);
+const project = resolve(home, "manolo/project");
+await mkdir(resolve(project, "state"), { recursive: true });
 const cli = resolve(import.meta.dirname, "../node_modules/@earendil-works/pi-roam/dist/pi-roam.js");
 // Default XDG paths under HOME. Do not inherit provider keys, user config
 // overrides or the offline trial's restrictions on making model providers.
 const options = {
   cwd: home,
-  env: { HOME: home, PATH: process.env.PATH, LANG: "C.UTF-8", TMPDIR: "/tmp", NODE_ENV: "production" },
+  env: { HOME: home, PATH: process.env.PATH, LANG: "C.UTF-8", TMPDIR: "/tmp", NODE_ENV: "production",
+    MANOLO_PROJECT_DIR: project, PI_HOUSEHOLD_MEMBER_FILE: resolve(home, "manolo/household.json") },
 };
 const stop = new AbortController();
 const run = promisify(execFile);
@@ -54,11 +62,18 @@ const roam = spawn(process.execPath, [cli, "server", "--pi", "default", "--port"
   ...options, stdio: ["ignore", "ignore", "ignore", "ipc"],
 });
 let proxy;
+let stopUpdates;
 roam.on("message", (msg) => {
   if (msg.kind !== "listening" || proxy || stop.signal.aborted) return;
   if (msg.port !== Number(roamPort)) return shutdown(1);
   proxy = listen();
   proxy.once("error", () => shutdown(1));
+  if (process.env.MANOLO_UPDATE_REPOSITORY) {
+    startUpdates({ home, origin: roamOrigin }).then(close => {
+      if (stop.signal.aborted) close();
+      else stopUpdates = close;
+    }).catch(() => shutdown(1));
+  }
 });
 
 function shutdown(code) {
@@ -66,6 +81,7 @@ function shutdown(code) {
   if (code) console.error("home server unavailable");
   process.exitCode = code;
   stop.abort();
+  stopUpdates?.();
   proxy?.close();
   roam.kill("SIGTERM");
   setTimeout(() => roam.kill("SIGKILL"), 10000).unref();

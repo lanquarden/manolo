@@ -1,5 +1,7 @@
 # U1 plugin updates: integration interface
 
+This is the offline trial. For the home supervisor, CLI and signed OCI artifacts, use [Capability releases](../docs/capabilities.md).
+
 This directory is a standalone, offline-verifiable implementation of U1. It uses one base shopping fixture plus
 version deltas, generates release bundles and a registry in a temporary directory, and applies updates only through
 stock Roam 1.11.0 plugin controls.

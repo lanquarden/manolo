@@ -15,7 +15,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "manolo.labels" (dict "name" "manolo-gateway" "component" "gateway" "root" .) | nindent 8 }}
+        {{- include "manolo.podLabels" (dict "name" "manolo-gateway" "component" "gateway" "root" .) | nindent 8 }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.imagePullSecrets }}
@@ -32,8 +32,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: gateway
-          image: {{ include "manolo.image" . | quote }}
-          imagePullPolicy: {{ .Values.image.pullPolicy | default "IfNotPresent" | quote }}
+          image: {{ include "manolo.image" .Values.images.gateway | quote }}
+          imagePullPolicy: {{ .Values.images.gateway.pullPolicy | default "IfNotPresent" | quote }}
           workingDir: /opt/manolo
           command:
             - node

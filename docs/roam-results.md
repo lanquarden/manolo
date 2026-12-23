@@ -9,13 +9,13 @@ Use Linux x86-64, a merged `/usr` layout like Arch's, unprivileged nested user n
 ```sh
 mise install
 mise exec -- npm ci --ignore-scripts
-mise exec -- npm run check                 # docs, sign-in, Helm and all nine journeys
+mise exec -- npm run check                 # docs, sign-in, capabilities, Helm and all nine journeys
 mise exec -- npm run check -- --ci         # same, but only controls and question from the journeys
 mise exec -- npm run roam -- family engineering  # run selected journeys
 mise exec -- npm run demo                  # optional: Wayland and /usr/lib/chromium/chromium
 ```
 
-The [test runner](../trial.mjs) records outcomes and synthetic usage in `.check/roam/latest.json`. Missing usage is unknown, not free. Some journeys require a sandbox layout that hosted CI runners do not provide. CI also builds the [container](../Dockerfile). Podman, kind, Memini and real cluster checks are separate.
+The [test runner](../trial.mjs) records outcomes and synthetic usage in `.check/roam/latest.json`. Missing usage is unknown, not free. Some journeys require a sandbox layout that hosted CI runners do not provide. CI also builds and tests both [runtime images](../Dockerfile) and a [local OCI release](capabilities.md). Podman, kind, Memini and real cluster checks are separate.
 
 **Interactive demo:** open Household in both windows. Add Milk in one, then check it off in the other. Enter `2031-02-01, 2031-02-08, 2031-02-15` on the desktop and share availability in each window. Choose the only common date, February 8, then approve the **fake** booking separately. Closing the windows discards these homes.
 

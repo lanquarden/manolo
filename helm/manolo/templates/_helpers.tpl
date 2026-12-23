@@ -1,15 +1,20 @@
 {{- define "manolo.validate" -}}
 {{- $root := . -}}
-{{- $image := $root.Values.image -}}
-{{- if not (kindIs "map" $image) -}}{{ fail "image must be a mapping" }}{{- end -}}
+{{- $images := $root.Values.images -}}
+{{- if not (kindIs "map" $images) -}}{{ fail "images must be a mapping with gateway and home entries" }}{{- end -}}
+{{- range $component := list "gateway" "home" -}}
+{{- if not (hasKey $images $component) -}}{{ fail (printf "images.%s is required" $component) }}{{- end -}}
+{{- $image := index $images $component -}}
+{{- if not (kindIs "map" $image) -}}{{ fail (printf "images.%s must be a mapping" $component) }}{{- end -}}
 {{- $repository := $image.repository -}}
-{{- if not (kindIs "string" $repository) -}}{{ fail "image.repository is required" }}{{- end -}}
-{{- if not (regexMatch "^[^[:space:]@]+$" $repository) -}}{{ fail "image.repository must be a non-empty repository without whitespace or an @ digest" }}{{- end -}}
+{{- if not (kindIs "string" $repository) -}}{{ fail (printf "images.%s.repository is required" $component) }}{{- end -}}
+{{- if not (regexMatch "^[^[:space:]@]+$" $repository) -}}{{ fail (printf "images.%s.repository must be a non-empty repository without whitespace or an @ digest" $component) }}{{- end -}}
 {{- $digest := $image.digest -}}
-{{- if not (kindIs "string" $digest) -}}{{ fail "image.digest is required" }}{{- end -}}
-{{- if not (regexMatch "^@?sha256:[0-9a-f]{64}$" $digest) -}}{{ fail "image.digest must be an immutable @sha256:<64 lowercase hex> digest" }}{{- end -}}
+{{- if not (kindIs "string" $digest) -}}{{ fail (printf "images.%s.digest is required" $component) }}{{- end -}}
+{{- if not (regexMatch "^@?sha256:[0-9a-f]{64}$" $digest) -}}{{ fail (printf "images.%s.digest must be an immutable @sha256:<64 lowercase hex> digest" $component) }}{{- end -}}
 {{- $pullPolicy := $image.pullPolicy | default "IfNotPresent" -}}
-{{- if not (has $pullPolicy (list "Always" "IfNotPresent" "Never")) -}}{{ fail "image.pullPolicy must be Always, IfNotPresent or Never" }}{{- end -}}
+{{- if not (has $pullPolicy (list "Always" "IfNotPresent" "Never")) -}}{{ fail (printf "images.%s.pullPolicy must be Always, IfNotPresent or Never" $component) }}{{- end -}}
+{{- end -}}
 
 {{- $origin := $root.Values.origin -}}
 {{- if not (kindIs "string" $origin) -}}{{ fail "origin is required" }}{{- end -}}
@@ -27,6 +32,25 @@
 {{- $storageClass := $storage.className | default "longhorn" -}}
 {{- if not (kindIs "string" $storageClass) -}}{{ fail "storage.className must be a string" }}{{- end -}}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $storageClass) -}}{{ fail "storage.className must be a StorageClass name" }}{{- end -}}
+
+{{- $updates := $root.Values.updates -}}
+{{- if not (kindIs "map" $updates) -}}{{ fail "updates must be a mapping" }}{{- end -}}
+{{- $updatesEnabled := $updates.enabled | default false -}}
+{{- if not (kindIs "bool" $updatesEnabled) -}}{{ fail "updates.enabled must be a boolean" }}{{- end -}}
+{{- $updatesRepository := $updates.repository -}}
+{{- if not (kindIs "string" $updatesRepository) -}}{{ fail "updates.repository is required" }}{{- end -}}
+{{- if not (regexMatch "^[^[:space:]@]+$" $updatesRepository) -}}{{ fail "updates.repository must be a non-empty repository without whitespace or an @ digest" }}{{- end -}}
+{{- $publicKeysSecret := $updates.publicKeysSecret -}}
+{{- if not (kindIs "string" $publicKeysSecret) -}}{{ fail "updates.publicKeysSecret is required" }}{{- end -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $publicKeysSecret) -}}{{ fail "updates.publicKeysSecret must be a Kubernetes Secret name" }}{{- end -}}
+{{- $registrySecret := $updates.registrySecret -}}
+{{- if not (kindIs "string" $registrySecret) -}}{{ fail "updates.registrySecret must be a string (empty for no credentials)" }}{{- end -}}
+{{- if ne $registrySecret "" -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $registrySecret) -}}{{ fail "updates.registrySecret must be empty or a Kubernetes Secret name" }}{{- end -}}
+{{- end -}}
+{{- $interval := $updates.intervalSeconds -}}
+{{- if not (or (kindIs "float64" $interval) (kindIs "int64" $interval) (kindIs "int" $interval)) -}}{{ fail "updates.intervalSeconds must be a positive integer number of seconds" }}{{- end -}}
+{{- if or (lt (float64 $interval) 30.0) (gt (float64 $interval) 86400.0) (ne (float64 $interval) (float64 (int64 $interval))) -}}{{ fail "updates.intervalSeconds must be an integer from 30 to 86400" }}{{- end -}}
 
 {{- $homes := $root.Values.homes -}}
 {{- if not (kindIs "slice" $homes) -}}{{ fail "homes must be a list" }}{{- end -}}
@@ -57,6 +81,40 @@
 {{- if not (kindIs "string" $homeClass) -}}{{ fail (printf "homes[%d].storageClassName must be a string" $index) }}{{- end -}}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $homeClass) -}}{{ fail (printf "homes[%d].storageClassName must be a StorageClass name" $index) }}{{- end -}}
 {{- end -}}
+{{- $homeUpdates := dict -}}
+{{- if hasKey $home "updates" -}}
+{{- if not (kindIs "map" $home.updates) -}}{{ fail (printf "homes[%d].updates must be a mapping" $index) }}{{- end -}}
+{{- $homeUpdates = $home.updates -}}
+{{- end -}}
+{{- $channel := "stable" -}}
+{{- if hasKey $homeUpdates "channel" -}}
+{{- $channel = $homeUpdates.channel -}}
+{{- if not (kindIs "string" $channel) -}}{{ fail (printf "homes[%d].updates.channel must be stable, canary or pinned" $index) }}{{- end -}}
+{{- if not (has $channel (list "stable" "canary" "pinned")) -}}{{ fail (printf "homes[%d].updates.channel must be stable, canary or pinned" $index) }}{{- end -}}
+{{- end -}}
+{{- $digest := $homeUpdates.digest -}}
+{{- if eq $channel "pinned" -}}
+{{- if not (kindIs "string" $digest) -}}{{ fail (printf "homes[%d].updates.digest is required when channel is pinned" $index) }}{{- end -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $digest) -}}{{ fail (printf "homes[%d].updates.digest must be sha256:<64 lowercase hex> when channel is pinned" $index) }}{{- end -}}
+{{- else -}}
+{{- if hasKey $homeUpdates "digest" -}}
+{{- if not (kindIs "string" $digest) -}}{{ fail (printf "homes[%d].updates.digest must be a string" $index) }}{{- end -}}
+{{- if ne $digest "" -}}{{ fail (printf "homes[%d].updates.digest is only allowed when channel is pinned" $index) }}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $homeUpdates "grants" -}}
+{{- $grants := $homeUpdates.grants -}}
+{{- if not (kindIs "map" $grants) -}}{{ fail (printf "homes[%d].updates.grants must be a mapping" $index) }}{{- end -}}
+{{- range $target, $actions := $grants -}}
+{{- if not (kindIs "string" $target) -}}{{ fail (printf "homes[%d].updates.grants keys must be strings" $index) }}{{- end -}}
+{{- if not (regexMatch "^manolo[.-][a-z][a-z0-9-]{0,62}$" $target) -}}{{ fail (printf "homes[%d].updates.grants keys must name Manolo components" $index) }}{{- end -}}
+{{- if or (not (kindIs "slice" $actions)) (empty $actions) -}}{{ fail (printf "homes[%d].updates.grants.%s must be a non-empty list of capability strings" $index $target) }}{{- end -}}
+{{- range $action := $actions -}}
+{{- if not (kindIs "string" $action) -}}{{ fail (printf "homes[%d].updates.grants.%s entries must be strings" $index $target) }}{{- end -}}
+{{- if not (regexMatch "^[a-z][a-z0-9-]{0,62}$" $action) -}}{{ fail (printf "homes[%d].updates.grants.%s entries must name capabilities" $index $target) }}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- $pullSecrets := $root.Values.imagePullSecrets -}}
@@ -64,19 +122,45 @@
 {{- end -}}
 
 {{- define "manolo.image" -}}
-{{- $raw := .Values.image.digest -}}
+{{- $raw := .digest -}}
 {{- if hasPrefix "@" $raw -}}
-{{- printf "%s%s" .Values.image.repository $raw -}}
+{{- printf "%s%s" .repository $raw -}}
 {{- else -}}
-{{- printf "%s@%s" .Values.image.repository $raw -}}
+{{- printf "%s@%s" .repository $raw -}}
 {{- end -}}
 {{- end -}}
 
-{{- define "manolo.labels" -}}
+{{- define "manolo.updatePolicy" -}}
+{{- $home := . -}}
+{{- $updates := dict -}}
+{{- if hasKey $home "updates" -}}
+{{- $updates = $home.updates -}}
+{{- end -}}
+{{- $channel := "stable" -}}
+{{- if hasKey $updates "channel" -}}
+{{- $channel = $updates.channel -}}
+{{- end -}}
+{{- $grants := dict "manolo.home" (list "checkpoints") "manolo-updates" (list "update-request") -}}
+{{- if hasKey $updates "grants" -}}
+{{- $grants = $updates.grants -}}
+{{- end -}}
+{{- $policy := dict "channel" $channel -}}
+{{- if eq $channel "pinned" -}}
+{{- $_ := set $policy "digest" $updates.digest -}}
+{{- end -}}
+{{- $_ := set $policy "grants" $grants -}}
+{{- toJson $policy -}}
+{{- end -}}
+
+{{- define "manolo.podLabels" -}}
 app.kubernetes.io/name: {{ .name }}
 app.kubernetes.io/instance: {{ .root.Release.Name }}
 app.kubernetes.io/part-of: manolo
 app.kubernetes.io/component: {{ .component }}
 app.kubernetes.io/managed-by: {{ .root.Release.Service }}
+{{- end -}}
+
+{{- define "manolo.labels" -}}
+{{ include "manolo.podLabels" . }}
 helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace "+" "_" }}
 {{- end -}}
