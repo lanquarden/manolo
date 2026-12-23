@@ -100,7 +100,7 @@ EOF
 render -f "$TMP/two-homes.yaml" >"$TMP/base.out"
 OUT="$TMP/base.out"
 
-assert_contains "$OUT" "helm.sh/chart: manolo-0.3.0"
+assert_contains "$OUT" "helm.sh/chart: manolo-0.3.1"
 assert_contains "$OUT" "name: manolo-gateway"
 assert_contains "$OUT" "name: manolo-alice"
 assert_contains "$OUT" "name: manolo-bob"
@@ -112,7 +112,7 @@ assert_count 2 "$OUT" "kind: NetworkPolicy"
 assert_count 0 "$OUT" "kind: ConfigMap"
 assert_count 10 "$OUT" "  namespace: ai"
 # Chart labels stay on resource metadata, never on pod templates.
-assert_count 10 "$OUT" "helm.sh/chart: manolo-0.3.0"
+assert_count 10 "$OUT" "helm.sh/chart: manolo-0.3.1"
 
 # No routes, OIDC policies, ingress, Secret objects or disabled update mounts.
 assert_not_contains "$OUT" "kind: HTTPRoute"
@@ -344,7 +344,13 @@ assert_not_contains "$TMP/mp-bob.yaml" "/etc/pi"
 assert_not_contains "$TMP/mp-bob.yaml" "/etc/manolo-model"
 assert_not_contains "$TMP/mp-bob.yaml" "manolo-alice-model"
 assert_contains "$TMP/mp-alice.yaml" "name: pi-config"
-assert_contains "$TMP/mp-alice.yaml" "mountPath: /etc/pi"
+assert_contains "$TMP/mp-alice.yaml" "mountPath: /etc/pi/pi.json"
+assert_contains "$TMP/mp-alice.yaml" "mountPath: /etc/pi/models.json"
+assert_contains "$TMP/mp-alice.yaml" "subPath: pi.json"
+assert_contains "$TMP/mp-alice.yaml" "subPath: models.json"
+assert_contains "$TMP/mp-alice.yaml" "memory: 4Gi"
+assert_contains "$TMP/mp-alice.yaml" "memory: 1Gi"
+assert_contains "$TMP/mp-alice.yaml" "manolo.lanquarden.com/pi-config:"
 assert_contains "$TMP/mp-alice.yaml" "name: manolo-alice-pi"
 assert_contains "$TMP/mp-alice.yaml" "key: models.json"
 assert_contains "$TMP/mp-alice.yaml" "path: models.json"
@@ -355,7 +361,7 @@ assert_contains "$TMP/mp-alice.yaml" "mountPath: /etc/manolo-model"
 assert_contains "$TMP/mp-alice.yaml" 'secretName: "manolo-alice-model"'
 assert_contains "$TMP/mp-alice.yaml" "key: api-key"
 assert_contains "$TMP/mp-alice.yaml" "path: api-key"
-assert_count 2 "$TMP/mp-alice.yaml" "readOnly: true"
+assert_count 3 "$TMP/mp-alice.yaml" "readOnly: true"
 assert_not_contains "$TMP/mp-alice.yaml" "MANOLO_MODEL"
 assert_contains "$TMP/mp-config.yaml" "$MP_MODELS_JSON"
 assert_contains "$TMP/mp-config.yaml" "$MP_PI_JSON"
@@ -367,7 +373,7 @@ assert_not_contains "$TMP/mp-config.yaml" '"pi.providers.model-provider"'
 assert_not_contains "$TMP/mp-config.yaml" "ops/pi.json"
 assert_not_contains "$MP" "kind: Secret"
 
-# Model list changes alter only the projected ConfigMap; pod templates stay put.
+# Model files are subPath mounts, so roll only the affected home.
 cat >"$TMP/model-proxy-changed.yaml" <<EOF
 images:
   gateway:
@@ -391,7 +397,9 @@ homes:
 EOF
 render -f "$TMP/model-proxy-changed.yaml" >"$TMP/modelproxy-changed.out"
 MPC="$TMP/modelproxy-changed.out"
-for name in manolo-gateway manolo-alice manolo-bob; do
+[ "$(extract_resource "$MP" Deployment manolo-alice)" != "$(extract_resource "$MPC" Deployment manolo-alice)" ] \
+  || fail "model list change did not refresh the affected home"
+for name in manolo-gateway manolo-bob; do
   [ "$(extract_resource "$MP" Deployment "$name")" = "$(extract_resource "$MPC" Deployment "$name")" ] \
     || fail "modelProxy model change mutated $name Deployment/PodTemplate"
 done

@@ -1,6 +1,6 @@
 # Signed capability updates
 
-**Implemented and tested locally; not enabled in the staged deployment.** Once a home runs the updater-enabled image and has its mounts, changing a plugin or skill does not require a new container, Helm change or pod replacement. The gateway, Roam, updater and external services still need ordinary runtime releases. The [offline updater trial](../updates/interface.md) is a different fixture, not the production control plane.
+The first home in `ai` follows the signed canary channel. Once a home runs the updater-enabled image and has its mounts, changing a plugin or skill does not require a new container, Helm change or pod replacement. The gateway, Roam, updater and external services still need ordinary runtime releases. The [offline updater trial](../updates/interface.md) is a different fixture, not the production control plane.
 
 ## What ships together
 

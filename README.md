@@ -2,7 +2,7 @@
 
 One private [Pi Roam](https://pi.dev/roam) installation per person. Open **manolo.lanquarden.com**, sign in with Google and get your own assistant. No user picker, shared Roam administrator or second pairing step.
 
-**Deployment status:** this is the target experience. The Kubernetes release for `ai` is staged, not live. It uses fresh storage. The retired implementations remain in [Git history](https://github.com/lanquarden/manolo/tree/a944e72).
+**Deployment status:** the gateway and first home run in Kubernetes namespace `ai` on fresh storage. Browser access requires [Google subject enrollment](docs/deployment.md#operator-handoff). The retired implementations remain in [Git history](https://github.com/lanquarden/manolo/tree/a944e72).
 
 ## Try it locally
 
