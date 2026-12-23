@@ -104,6 +104,22 @@ test('refuses ambiguous configuration, invalid identity and forged bootstrap; he
   assert.equal(requests.length, 0);
 });
 
+test('enrollment reveals only the signed-in subject without granting access to a home', async t => {
+  const { call, requests } = await fixture(t);
+  const path = '/__manolo/identity';
+  const unlisted = await sign('unlisted', { email: 'one' });
+  const result = await call(path, unlisted);
+  assert.equal(result.status, 200);
+  assert.deepEqual(JSON.parse(result.body), { subject: 'unlisted' });
+  assert.equal(result.headers['cache-control'], 'no-store');
+  assert.equal(result.headers['set-cookie'], undefined);
+  assert.equal((await call(path, '')).status, 401);
+  assert.equal((await call(path, await sign('one', { aud: 'wrong' }))).status, 401);
+  assert.equal((await call(path + '?user=one', unlisted)).status, 403);
+  assert.equal((await call('/__manolo/bootstrap', unlisted, { origin, 'x-manolo-bootstrap': '1' }, 'POST')).status, 403);
+  assert.equal(requests.length, 0);
+});
+
 test('landing, reload, distinct homes, private headers and logout', async t => {
   const { call, requests, homes, login } = await fixture(t);
   assert.match((await call('/')).body, /__manolo\/bootstrap/);

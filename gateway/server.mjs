@@ -105,6 +105,9 @@ export function createGateway({ origin, clientId, homes, jwks = createRemoteJWKS
     }).catch(() => fail(401));
     if (payload.email_verified !== true || (payload.azp !== undefined && payload.azp !== clientId) ||
         (Array.isArray(payload.aud) && payload.aud.length > 1 && payload.azp !== clientId)) fail(401);
+    // Let a person obtain their own verified subject for operator enrollment.
+    // No home lookup, account roster, forwarded token or native session here.
+    if (!ws && req.method === 'GET' && req.url === '/__manolo/identity') return { identity: payload.sub };
     const home = configured.get(payload.sub);
     const cookie = (h.cookie ?? '').split(/;\s*/).find(value => value.startsWith(COOKIE + '='))?.slice(COOKIE.length + 1);
     const [binding] = cookie?.split('.') ?? [];
@@ -121,7 +124,12 @@ export function createGateway({ origin, clientId, homes, jwks = createRemoteJWKS
     res.setHeader('x-frame-options', 'DENY');
     res.setHeader('cross-origin-resource-policy', 'same-origin');
     if (req.method === 'GET' && req.url === '/healthz') return res.end('ok\n');
-    const { home, cookie, binding, accepts, expires } = await authenticate(req);
+    const { identity, home, cookie, binding, accepts, expires } = await authenticate(req);
+    if (identity !== undefined) {
+      res.writeHead(200, { 'content-type': 'application/json', 'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; frame-ancestors 'none'" });
+      return res.end(JSON.stringify({ subject: identity }));
+    }
     const path = pathOf(req.url);
     // Let Roam finish reading the sign-out response before clearing storage.
     // Otherwise Chromium can terminate the page before it follows `leave`.

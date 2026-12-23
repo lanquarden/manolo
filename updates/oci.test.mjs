@@ -32,6 +32,24 @@ for (const kind of ['artifact', 'release']) {
   });
 }
 
+test('GHCR starts uploads at the plural endpoint and returns a singular upload location', async t => {
+  let uploads = 0;
+  const repository = await testRegistry(t, (req, res, url) => {
+    if (req.method === 'POST' && url.pathname === '/v2/test/capabilities/blobs/uploads/') {
+      res.writeHead(202, { Location: '/v2/test/capabilities/blobs/upload/opaque' }).end();
+    } else if (req.method === 'PUT' && url.pathname === '/v2/test/capabilities/blobs/upload/opaque') {
+      assert.match(url.searchParams.get('digest'), /^sha256:[a-f0-9]{64}$/);
+      uploads++;
+      res.writeHead(201).end();
+    } else if (req.method === 'PUT' && url.pathname === '/v2/test/capabilities/manifests/canary') {
+      res.writeHead(201).end();
+    } else return;
+    return true;
+  });
+  await createRegistry({ repository }).put('canary', 'artifact', value);
+  assert.equal(uploads, 2);
+});
+
 test('rejects substituted manifests, corrupted blobs, incorrect sizes and malformed descriptors', async t => {
   let store;
   const repository = await testRegistry(t, (_req, _res, _url, data) => { store = data; });

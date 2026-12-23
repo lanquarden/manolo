@@ -23,6 +23,8 @@ After review, [CI](../.github/workflows/ci.yaml) publishes commit-tagged Linux a
 
 ## Operator handoff
 
+To obtain the Google `sub` without copying a token, open `https://manolo.lanquarden.com/__manolo/identity` after the OIDC route is ready. This endpoint verifies the Google token and returns only the caller's own subject, even before enrollment. It cannot issue a home session. Confirm the person's identity privately before adding the subject; keep it out of public issues and Git.
+
 1. Keep `kubernetes/apps/ai/manolo/ks.yaml` suspended while preparing the release. Replace both placeholder digests and the example home, then follow that directory's README for the ExternalSecrets and HelmRelease. Keep the existing deployments and retained storage separate.
 2. Use a dedicated Google OAuth web client with callback `https://manolo.lanquarden.com/oauth2/callback`. Configure the same client ID for Envoy and the Manolo gateway. Only Envoy needs the Google client secret. Require HTTPS, preserve Host, Origin, native Authorization and WebSocket subprotocols, and forward the raw Google ID token as `x-envoy-oidc-id-token`. Keep tokens, query strings, cookies and subprotocols out of logs. Envoy handles `/oauth2/logout`.
 3. For each person choose a stable, opaque home ID and a fresh random home key (e.g. 32 random bytes encoded as hex). Follow the [Secret contract](../helm/manolo/README.md#secret-contract-provisioned-outside-this-chart). Use the verified Google `sub` as a string, not an email address. Check the Service and key match that person's home and no one else's. No entry means no access. Each admitted person is the **owner** of that home.

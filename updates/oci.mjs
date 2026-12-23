@@ -134,7 +134,9 @@ export function createRegistry({ repository, username, password }) {
     const response = await send(start, { method: 'POST' });
     expect(response, 202);
     const url = location(response, start);
-    if (url.origin !== origin || !url.pathname.startsWith(`${root}blobs/uploads/`) || url.searchParams.has('digest')) {
+    // GHCR returns /blobs/upload/<id> even though the POST uses /uploads/.
+    const uploadPath = ['uploads', 'upload'].some(part => url.pathname.startsWith(`${root}blobs/${part}/`));
+    if (url.origin !== origin || !uploadPath || url.searchParams.has('digest')) {
       throw new Error('Unsafe OCI upload location');
     }
     // Preserve the registry's opaque upload state byte for byte.
