@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import {
+	ManagedThingsList,
 	ThingsList,
 	idOf,
 	type Ctx,
@@ -13,6 +14,7 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import { admitOwner, ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { SessionSummary } from "@earendil-works/pi-roam/v1/sessions";
+import { Coordinator } from "./coordinator.ts";
 import { Feedback } from "./requests.ts";
 import { Ledger } from "./ledger.ts";
 import { Queue } from "./queue.ts";
@@ -46,9 +48,29 @@ export function registerSupervision(host: FacetHost<PiRoamPrincipal>) {
 			}
 			function detail(ledger: Ledger, owner: string, id: string, before: number) {
 				const page = ledger.detail(owner, id, { before, limit: 40 });
-				return { ...page, task: projectTask(page.task) };
+				return { ...page, wake: ledger.wakeState(owner, id), task: projectTask(page.task) };
 			}
 			return {
+				wake: async ({ id, revision, op }, ctx) => {
+					let coordinator: string | null = null;
+					if (op === "enable") {
+						const workspace = read(ctx, (ledger, owner) => ledger.mainSession(owner)) as WorkspaceId;
+						if (!workspace) throw forbidden("Set up Manolo first");
+						const list = await ctx.get(ManagedThingsList, { workspace, kind: Coordinator.name, from: "here" });
+						const watch = await list.list.watch(ctx);
+						try {
+							const row = watch.value.rows.find((r) => !r.hidden);
+							coordinator = (row && idOf(Coordinator, row)) || null;
+						} finally {
+							await watch.stop();
+						}
+						if (!coordinator) throw forbidden("Missing coordinator");
+					}
+					return read(ctx, (ledger, owner) => {
+						ledger.configureWake(owner, id, revision, coordinator);
+						return detail(ledger, owner, id, 0);
+					});
+				},
 				inbox: async (ctx) =>
 					read(ctx, (ledger, owner) => {
 						const { cards, counts } = ledger.supervisor(owner);

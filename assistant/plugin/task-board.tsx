@@ -16,6 +16,7 @@ type Props = {
 	hasMore: boolean;
 	busy: boolean;
 	goToday: () => void;
+	wake: (op: "enable" | "cancel", revision: number) => void;
 };
 
 const lanes = [
@@ -71,6 +72,7 @@ export function TaskBoard({
 	hasMore,
 	busy,
 	goToday,
+	wake,
 }: Props) {
 	const [query, search] = useState("");
 	const [project, setProject] = useState("");
@@ -157,6 +159,7 @@ export function TaskBoard({
 					older={older}
 					busy={busy}
 					goToday={goToday}
+					wake={wake}
 				/>
 			)}
 			<div className={s.lanes}>
@@ -254,6 +257,7 @@ function TaskRecord({
 	older,
 	busy,
 	goToday,
+	wake,
 }: {
 	detail: TaskDetail;
 	titleRef: React.RefObject<HTMLHeadingElement | null>;
@@ -264,8 +268,11 @@ function TaskRecord({
 	older: Props["older"];
 	busy: boolean;
 	goToday: () => void;
+	wake: (op: "enable" | "cancel", revision: number) => void;
 }) {
 	const { task, initial, events, next } = detail;
+	const armed = ["armed", "queued"].includes(detail.wake.state);
+	const [arming, setArming] = useState<number>();
 	const [confirm, setConfirm] = useState<{ op: Review; revision: number }>();
 	const [note, setNote] = useState("");
 	const closeButton = useRef<HTMLButtonElement>(null);
@@ -381,6 +388,54 @@ function TaskRecord({
 					<p className={s.hint}>No initial brief or model recorded for this task.</p>
 				)}
 			</details>
+			{task.status === "sent" && task.review === "open" && (
+				<section className={s.review} aria-label="Background update">
+					<h4>Background update · {detail.wake.state}</h4>
+					{armed ? (
+						<>
+							<p>
+								Until {when(detail.wake.expires)}. Waiting for a report and a private, idle Manolo conversation with a
+								model. Cancelling won't stop an already claimed update.
+							</p>
+							<button className={s.subtle} disabled={busy} onClick={() => wake("cancel", task.revision)}>
+								Cancel background update
+							</button>
+						</>
+					) : arming === task.revision ? (
+						<>
+							<p>
+								Allow one automatic turn in your main Manolo conversation on this task’s next blocker or completion
+								report within 24 hours. It uses your main model and its usual tools, may cost money, and can run while
+								you’re away. At most three background turns per rolling day, at least 15 minutes apart.
+							</p>
+							<button
+								className={s.primary}
+								disabled={busy}
+								onClick={() => {
+									setArming(undefined);
+									wake("enable", task.revision);
+								}}
+							>
+								Allow one background turn
+							</button>
+							<button className={s.subtle} onClick={() => setArming(undefined)}>
+								Not now
+							</button>
+						</>
+					) : (
+						<>
+							{["claimed", "uncertain", "submitted"].includes(detail.wake.state) && (
+								<p>
+									Check the main conversation in Coding. Submission is not a result; uncertain sends are never retried.
+								</p>
+							)}
+							<button className={s.subtle} disabled={busy} onClick={() => setArming(task.revision)}>
+								Set up background update
+							</button>
+						</>
+					)}
+				</section>
+			)}
 			<section className={s.review} aria-label="Owner review">
 				<h4>Owner review</h4>
 				<p className={s.hint}>

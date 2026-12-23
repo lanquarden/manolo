@@ -2,7 +2,11 @@
 
 A separate, optional app for stock Pi Roam 1.11.0. Choose **Manolo** in the app switcher (`?app=manolo.assistant.overview`). **Open Coding** stays available; session and project links open the original workspaces. This is a local candidate, not an installed capability or a change to the stock Home screen.
 
-## Supervisor loop (0.4.0)
+## Background updates (0.5.0)
+
+[Allow a single background turn](background.md) from a task’s details. Off by default. A future blocker or completion report can notify the private coordinator while the dashboard is closed. This can cost money and uses normal session tools.
+
+## Supervisor loop
 
 **Schedule** answers “what is due?”; **Tasks** answers “whose turn is it?”; **Coding** shows the actual conversation. Each confirmed dispatch is one task keyed by its durable run ID. See the [board](task-board.md), [task record and timeline](ledger.md) and [agent reporting protocol](reports.md). New tasks keep their original approved brief and chosen model in the personal database. Treat task summaries, details, notes and backups as private data.
 
@@ -40,7 +44,7 @@ The central portrait uses the [Manolo mark](../assets/brand/README.md). Amber sp
 
 One app, three owner-only remotes and three session thing kinds share a version and ship together. Tabs are views, not independent runtimes. `channels.ts` delegates to Coding, Sessions and Prompt for their existing records. `planner.ts` keeps private reminders and recent choices in `manolo-planner.sqlite` in the Pi's private data directory. Session feedback lives in Roam instead, with its own permission checks; the worker gets no planner access. Stock Coding and the earlier [checkpoint trial](../home/interface.md) are unchanged.
 
-External messaging bridges and autonomous task execution would have different credentials, delivery and approval boundaries. They are **not** part of this plugin. Channel names are labels, not chat bindings. There is no background notification service, message ingestion, automatic prompt submission or replay.
+External messaging bridges and autonomous task execution would have different credentials, delivery and approval boundaries. They are **not** part of this plugin. Channel names are labels, not chat bindings. Only the explicitly armed background update may submit a coordinator notice. No external message ingestion or automatic task replay.
 
 ## Verify without installing
 

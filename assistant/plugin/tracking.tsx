@@ -90,6 +90,14 @@ export function TaskTracking({ tab, projects, coding, focusTask, setAttention, g
 			epoch.current++;
 		};
 	}, [held, active, tab, selected, pages, eventPages, refreshKey]);
+	async function wake(op: "enable" | "cancel", revision: number) {
+		if (!held || !selected || write.pending || error) return;
+		const n = ++epoch.current;
+		const answer = await write.run((ctx) => held.plain.wake({ id: selected, revision, op }, ctx));
+		if (n !== epoch.current) return;
+		if (answer.kind === "done") setDetail(answer.value);
+		bump((v) => v + 1);
+	}
 	async function review(op: "close" | "reopen", revision: number, note: string) {
 		if (!held || !selected || write.pending || error) return;
 		const n = ++epoch.current;
@@ -145,6 +153,7 @@ export function TaskTracking({ tab, projects, coding, focusTask, setAttention, g
 					coding={coding}
 					select={openTask}
 					review={review}
+					wake={wake}
 					more={() => setPages((n) => n + 1)}
 					older={() => setEventPages((n) => n + 1)}
 					hasMore={!!page.next}

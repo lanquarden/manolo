@@ -15,6 +15,7 @@ import {
   testModelProvider,
 } from '@earendil-works/pi-roam/v1/testing';
 
+import { TaskReports } from './plugin/reports.ts';
 import { Supervision } from './plugin/supervision.ts';
 import { Dashboard, Orchestration } from './plugin/contract.ts';
 
@@ -186,14 +187,63 @@ try {
     }
     await click('Remind in 1 hour');
     await app.getByRole('button', { name: 'Inspect task' }).waitFor({ state: 'hidden' });
+    await click('Tasks');
+    await tracking.getByRole('button', { name: /Compare transport/ }).click();
+    await click('Set up background update');
+    await click('Allow one background turn');
+    await tracking.getByText(/Background update · armed/).waitFor();
     await click('Conversations');
     await link.click();
     await page.waitForURL(/pi.coding.app/);
+    await page.close();
+    const background = await server.client(await owner(server, context), context);
+    try {
+      const snapshot = await (await background.get(Orchestration, {}, context)).read(context);
+      const run = snapshot.runs[0];
+      const target = (await (await thingsStore(server.host, context)).placesIn(run.session, context)).find(
+        (row) => row.kind === TaskReports.name,
+      );
+      await server.host.root(
+        async (ctx) => {
+          const ref = await ctx.get(TaskReports.contract, { workspace: run.session, thing: target.thing });
+          await withTicks(ref, 'reportTask').report(
+            { requestId: 'final', kind: 'completed', summary: 'Synthetic result', detail: 'Not in prompt' },
+            ctx,
+          );
+        },
+        context,
+        { principal: { kind: 'worker', session: run.session } },
+      );
+      const supervision = await background.get(Supervision, {}, context);
+      let state;
+      for (let n = 0; n < 24; n++) {
+        await new Promise((resolve) => setTimeout(resolve, 750));
+        state = (await supervision.detail({ id: run.id, before: 0 }, context)).wake.state;
+        if (state === 'submitted' || state === 'uncertain') break;
+      }
+      assert.equal(state, 'submitted');
+      const feed = withTicks(
+        await background.get(
+          AgentConversation,
+          { session: snapshot.main.session, conversation: ROOT_MAIN },
+          context,
+        ),
+        'read',
+      );
+      const notices = (await feed.entries({ limit: 100 }, context)).items.filter(
+        (e) => e.kind === 'pi.harness.input' && e.data.author.kind === 'plugin',
+      );
+      assert.equal(notices.length, 1);
+      assert.equal(notices[0].data.author.plugin, 'manolo.assistant');
+      assert.ok(!JSON.stringify(notices).includes('Not in prompt'));
+    } finally {
+      await background.close(context);
+    }
     console.log(
-      'PASS owner gate, motion preferences, phone decision and history, private session, feedback round trip, main chat continuity, schedule review, task tracking and Coding handoff',
+      'PASS owner gate, motion preferences, phone decision and history, private session, feedback round trip, main chat continuity, schedule review, task tracking, Coding handoff and a browser-closed supervisor wake',
     );
   } catch (error) {
-    if (await app.count()) console.error((await app.innerText()).slice(0, 500));
+    if (!page.isClosed() && (await app.count())) console.error((await app.innerText()).slice(0, 500));
     throw error;
   }
 } finally {
