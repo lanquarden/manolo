@@ -152,7 +152,8 @@ podman run -d --name "$container" \
   --add-host model-proxy.ai.svc.cluster.local:127.0.0.1 \
   -e MANOLO_HOME_KEY \
   -v "$TMP/home:/home/roam:rw" \
-  -v "$TMP/etc-pi:/etc/pi:ro" \
+  -v "$TMP/etc-pi/..revision/models.json:/etc/pi/models.json:ro" \
+  -v "$TMP/etc-pi/..revision/pi.json:/etc/pi/pi.json:ro" \
   -v "$TMP/model:/etc/manolo-model:ro" \
   -v "$TMP/scripts:/scripts:ro" \
   -v "$TMP/out:/out:rw" \

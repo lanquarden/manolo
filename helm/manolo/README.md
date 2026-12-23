@@ -2,7 +2,7 @@
 
 Minimal production packaging for Manolo on Roam: one authenticated gateway and
 one private, single-writer stock Roam home per person. The chart is version
-`0.3.0` and is intended to be installed as release `manolo` in namespace `ai`.
+`0.3.1` and is intended to be installed as release `manolo` in namespace `ai`.
 
 The chart renders no live route, no Envoy `SecurityPolicy`, no `HTTPRoute`, no
 `Ingress` and no `Secret` objects. `home-ops` owns the internal gateway route
@@ -100,7 +100,7 @@ Each home Secret must be separate from the gateway Secret and from other homes.
 | `storage.className` | `longhorn` | Default StorageClass for each home PVC. |
 | `storage.size` | `10Gi` | Default requested size for each home PVC. |
 | `resources.gateway` | requests `25m`/`64Mi`, limit `256Mi` | Gateway container resources. |
-| `resources.home` | requests `50m`/`256Mi`, limit `1Gi` | Home container resources. |
+| `resources.home` | requests `200m`/`1Gi`, limit `4Gi` | Home resources. A 1 GiB limit caused an OOM kill during initial startup in `ai`. |
 
 All pods run as non-root UID/GID `10001`, drop all capabilities, have a
 read-only root filesystem, `HOME=/home/roam`, an `emptyDir` at `/tmp`, and
@@ -148,8 +148,9 @@ When `homes[].modelProxy` is set, the chart projects `/etc/pi` and mounts the
 home's model proxy Secret without changing the home command or adding
 environment variables:
 
-- a per-home ConfigMap `manolo-<id>-pi`, mounted read-only at `/etc/pi`, with
-  `models.json` and `pi.json`
+- a per-home ConfigMap `manolo-<id>-pi`, mounted as two read-only files
+  `/etc/pi/models.json` and `/etc/pi/pi.json`. Do not mount the ConfigMap root
+  over `/etc/pi`: kubelet can give that root mode `2777`, which Roam rejects.
 - a read-only Secret volume at `/etc/manolo-model` projecting only key `api-key`
   from `homes[].modelProxy.secret`
 
@@ -169,8 +170,9 @@ remain free to make and configure other providers, including built-ins and
 additional compatible endpoints. This is not the restrictive legacy
 `ops/pi.json` trial policy.
 
-Changing `homes[].modelProxy.models` updates only the projected ConfigMap and
-its default model; the home Deployment and pod template stay unchanged.
+Changing `homes[].modelProxy.models` changes the config checksum and rolls
+only that home because `subPath` files do not update in place. This does not
+affect the separately projected live capability policy or model API key.
 Changing `homes[].modelProxy.secret` changes that home's pod template only.
 Omitting `modelProxy` renders no `/etc/pi` or `/etc/manolo-model` mounts, no
 `models.json` or `pi.json`, and no model proxy Secret reference.
@@ -300,7 +302,7 @@ and channel/grant ConfigMap-only changes, and rejection of empty/invalid homes,
 missing/invalid image digests, invalid origins, malformed pinned update
 configuration, invalid update settings and invalid modelProxy settings. It
 also checks per-home `models.json` and unrestricted-owner default `pi.json`,
-read-only `/etc/pi` and `/etc/manolo-model` mounts, ConfigMap-only model list
+read-only `/etc/pi` files and `/etc/manolo-model` mounts, home-only model list
 changes, Secret-name pod-template changes and Secret isolation rejections.
 
 ## Offline provider check

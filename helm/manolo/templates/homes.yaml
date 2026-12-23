@@ -40,6 +40,10 @@ spec:
       app.kubernetes.io/instance: {{ $root.Release.Name }}
   template:
     metadata:
+      {{- if hasKey $home "modelProxy" }}
+      annotations:
+        manolo.lanquarden.com/pi-config: {{ printf "%s\n%s" (include "manolo.modelsJson" $home) (include "manolo.piJson" $home) | sha256sum | quote }}
+      {{- end }}
       labels:
         {{- include "manolo.podLabels" (dict "name" (printf "manolo-%s" $id) "component" "home" "root" $root) | nindent 8 }}
     spec:
@@ -128,8 +132,14 @@ spec:
             {{- end }}
             {{- end }}
             {{- if hasKey $home "modelProxy" }}
+            {{- /* Roam rejects a kubelet-created mode 2777 ConfigMap root as an administrator directory. */}}
             - name: pi-config
-              mountPath: /etc/pi
+              mountPath: /etc/pi/pi.json
+              subPath: pi.json
+              readOnly: true
+            - name: pi-config
+              mountPath: /etc/pi/models.json
+              subPath: models.json
               readOnly: true
             - name: model-proxy
               mountPath: /etc/manolo-model
