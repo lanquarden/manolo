@@ -1,0 +1,191 @@
+{{- include "manolo.validate" . -}}
+{{- $root := . -}}
+{{- range $home := .Values.homes }}
+{{- $id := $home.id }}
+{{- $pvcName := printf "manolo-%s-home" $id }}
+{{- $size := $home.storage | default $root.Values.storage.size }}
+{{- $storageClass := $home.storageClassName | default $root.Values.storage.className }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $pvcName }}
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "manolo.labels" (dict "name" (printf "manolo-%s" $id) "component" "home" "root" $root) | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: {{ $storageClass | quote }}
+  resources:
+    requests:
+      storage: {{ $size | quote }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: manolo-{{ $id }}
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "manolo.labels" (dict "name" (printf "manolo-%s" $id) "component" "home" "root" $root) | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: manolo-{{ $id }}
+      app.kubernetes.io/instance: {{ $root.Release.Name }}
+  template:
+    metadata:
+      labels:
+        {{- include "manolo.podLabels" (dict "name" (printf "manolo-%s" $id) "component" "home" "root" $root) | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with $root.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: home
+          image: {{ include "manolo.image" $root.Values.images.home | quote }}
+          imagePullPolicy: {{ $root.Values.images.home.pullPolicy | default "IfNotPresent" | quote }}
+          workingDir: /opt/manolo
+          command:
+            - node
+            - runtime/home.mjs
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: HOME
+              value: /home/roam
+            - name: MANOLO_HOME_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $home.secret | quote }}
+                  key: home-key
+            {{- if $root.Values.updates.enabled }}
+            - name: MANOLO_UPDATE_REPOSITORY
+              value: {{ $root.Values.updates.repository | quote }}
+            - name: MANOLO_UPDATE_INTERVAL
+              value: {{ printf "%d" (int64 $root.Values.updates.intervalSeconds) | quote }}
+            - name: MANOLO_UPDATE_POLICY
+              value: /etc/manolo-updates/policy.json
+            - name: MANOLO_UPDATE_KEYS
+              value: /etc/manolo-keys
+            {{- if $root.Values.updates.registrySecret }}
+            - name: MANOLO_UPDATE_CREDENTIALS
+              value: /etc/manolo-registry
+            {{- end }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /__roam_proxy/readyz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /__roam_proxy/healthz
+              port: http
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          {{- with $root.Values.resources.home }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: home
+              mountPath: /home/roam
+            - name: tmp
+              mountPath: /tmp
+            {{- if $root.Values.updates.enabled }}
+            - name: updates-policy
+              mountPath: /etc/manolo-updates
+              readOnly: true
+            - name: updates-keys
+              mountPath: /etc/manolo-keys
+              readOnly: true
+            {{- if $root.Values.updates.registrySecret }}
+            - name: updates-registry
+              mountPath: /etc/manolo-registry
+              readOnly: true
+            {{- end }}
+            {{- end }}
+      volumes:
+        - name: home
+          persistentVolumeClaim:
+            claimName: {{ $pvcName }}
+        - name: tmp
+          emptyDir: {}
+        {{- if $root.Values.updates.enabled }}
+        - name: updates-policy
+          configMap:
+            name: manolo-{{ $id }}-updates
+            items:
+              - key: policy.json
+                path: policy.json
+        - name: updates-keys
+          secret:
+            secretName: {{ $root.Values.updates.publicKeysSecret | quote }}
+            items:
+              - key: canary.pem
+                path: canary.pem
+              - key: stable.pem
+                path: stable.pem
+        {{- if $root.Values.updates.registrySecret }}
+        - name: updates-registry
+          secret:
+            secretName: {{ $root.Values.updates.registrySecret | quote }}
+            items:
+              - key: username
+                path: username
+              - key: password
+                path: password
+        {{- end }}
+        {{- end }}
+---
+{{- if $root.Values.updates.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: manolo-{{ $id }}-updates
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "manolo.labels" (dict "name" (printf "manolo-%s-updates" $id) "component" "home" "root" $root) | nindent 4 }}
+data:
+  policy.json: |
+    {{ include "manolo.updatePolicy" $home }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: manolo-{{ $id }}
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "manolo.labels" (dict "name" (printf "manolo-%s" $id) "component" "home" "root" $root) | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: manolo-{{ $id }}
+    app.kubernetes.io/instance: {{ $root.Release.Name }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+{{- end }}

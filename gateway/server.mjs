@@ -1,0 +1,281 @@
+import http from 'node:http';
+import { createHmac, randomBytes } from 'node:crypto';
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { bootstrap, guard } from './browser.mjs';
+
+const COOKIE = '__Host-manolo';
+const flags = '; Path=/; Secure; HttpOnly; SameSite=Lax';
+const signOut = /^\/(?:_pi-roam|_p4)\/sign-out$/;
+const tokenFormat = /^[\w.-]{1,2048}$/;
+const fail = status => { throw Object.assign(new Error(), { status }); };
+const mac = (home, ...parts) => createHmac('sha256', home.secret)
+  .update(JSON.stringify([home.subject, home.upstream, ...parts])).digest('base64url');
+
+function configure(homes) {
+  const map = new Map(), upstreams = new Set(), keys = new Set();
+  if (!Array.isArray(homes) || !homes.length) throw Error('Expected homes');
+  for (const { subject, upstream, secret } of homes) {
+    const url = new URL(upstream);
+    if (typeof subject !== 'string' || !/^[!-~]{1,255}$/.test(subject) ||
+        typeof secret !== 'string' || !/^[!-~]{32,}$/.test(secret) ||
+        url.protocol !== 'http:' || ![url.origin, url.origin + '/'].includes(upstream) ||
+        map.has(subject) || upstreams.has(url.origin) || keys.has(secret)) throw Error('Invalid or ambiguous home');
+    map.set(subject, { subject, secret, upstream: url.origin });
+    upstreams.add(url.origin);
+    keys.add(secret);
+  }
+  return map;
+}
+
+function pathOf(target) {
+  const raw = target.split('?')[0];
+  let path;
+  try { path = decodeURIComponent(raw); } catch { fail(400); }
+  if (!path.startsWith('/') || /[\\%?#\x00-\x1f]|\/\/|(?:^|\/)\.{1,2}(?:\/|$)/.test(path)) fail(400);
+  return path;
+}
+
+function headersFor(req, home, host) {
+  const headers = { host, 'x-forwarded-proto': 'https', 'x-manolo-key': home.secret };
+  for (const key of ['origin', 'accept', 'content-type', 'content-length', 'range', 'authorization']) {
+    if (req.headers[key] !== undefined) headers[key] = req.headers[key];
+  }
+  return headers;
+}
+
+function copyHeaders(up, res) {
+  for (const key of ['content-type', 'content-disposition', 'content-range', 'accept-ranges',
+    'content-security-policy', 'x-content-type-options', 'permissions-policy']) {
+    if (up.headers[key]) res.setHeader(key, up.headers[key]);
+  }
+  const location = up.headers.location;
+  if (/^\/(?![\\/])/.test(location)) res.setHeader('location', location);
+}
+
+function landing(res) {
+  const nonce = randomBytes(18).toString('base64');
+  res.writeHead(200, {
+    'content-type': 'text/html; charset=utf-8',
+    'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`,
+  });
+  res.end(`<!doctype html><title>Manolo</title><body>Signing in…<script nonce="${nonce}">(${bootstrap})();</script>`);
+}
+
+async function mint(home, host) {
+  const response = await new Promise((resolve, reject) => {
+    http.request(home.upstream + '/__manolo/session', {
+      method: 'POST', signal: AbortSignal.timeout(15000),
+      headers: { host, 'x-forwarded-proto': 'https', 'x-manolo-key': home.secret },
+    }, resolve).on('error', reject).end();
+  });
+  let body = '';
+  for await (const chunk of response) {
+    body += chunk;
+    if (body.length > 8192) fail(502);
+  }
+  if (response.statusCode !== 200) fail(502);
+  const { token } = JSON.parse(body);
+  if (typeof token !== 'string' || !tokenFormat.test(token)) fail(502);
+  return token;
+}
+
+export function createGateway({ origin, clientId, homes, jwks = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs')) }) {
+  const { host, protocol, origin: canonical } = new URL(origin);
+  if (protocol !== 'https:' || canonical !== origin || typeof clientId !== 'string' || !clientId.trim()) throw Error('Invalid origin or client ID');
+  const configured = configure(homes);
+  const links = new Set();
+  const signingOut = new Set();
+  function disconnect(match) {
+    for (const link of links) if (match(link)) link.socket.destroy();
+  }
+
+  async function authenticate(req, ws = false) {
+    const h = req.headers;
+    if (req.headersDistinct.host?.length !== 1 || h.host !== host) fail(403);
+    if (['GET', 'HEAD'].includes(req.method) && (h['transfer-encoding'] || Number(h['content-length'] ?? 0))) fail(400);
+    if ((ws || !['GET', 'HEAD'].includes(req.method) || h.origin !== undefined) && h.origin !== origin) fail(403);
+    if (h['sec-fetch-dest'] === 'serviceworker' || h['service-worker'] !== undefined) fail(403);
+    if (h['sec-fetch-site'] && !['same-origin', 'none'].includes(h['sec-fetch-site']) &&
+        !(req.method === 'GET' && h['sec-fetch-dest'] === 'document')) fail(403);
+    const tokens = req.headersDistinct['x-envoy-oidc-id-token'];
+    if (tokens?.length !== 1) fail(401);
+    const { payload } = await jwtVerify(tokens[0], jwks, {
+      issuer: ['https://accounts.google.com', 'accounts.google.com'], audience: clientId,
+      algorithms: ['RS256'], requiredClaims: ['sub', 'exp'],
+    }).catch(() => fail(401));
+    if (payload.email_verified !== true || (payload.azp !== undefined && payload.azp !== clientId) ||
+        (Array.isArray(payload.aud) && payload.aud.length > 1 && payload.azp !== clientId)) fail(401);
+    const home = configured.get(payload.sub);
+    const cookie = (h.cookie ?? '').split(/;\s*/).find(value => value.startsWith(COOKIE + '='))?.slice(COOKIE.length + 1);
+    const [binding] = cookie?.split('.') ?? [];
+    const valid = home && binding && cookie === `${binding}.${mac(home, 'cookie', binding)}`;
+    if (cookie && !valid) disconnect(link => link.cookie === cookie);
+    if (!home) fail(403);
+    const accepts = token => valid && tokenFormat.test(token) && mac(home, 'token', token) === binding;
+    return { home, cookie, binding: valid ? binding : null, accepts, expires: payload.exp * 1000 };
+  }
+
+  async function serve(req, res) {
+    res.setHeader('cache-control', 'no-store');
+    res.setHeader('referrer-policy', 'no-referrer');
+    res.setHeader('x-frame-options', 'DENY');
+    res.setHeader('cross-origin-resource-policy', 'same-origin');
+    if (req.method === 'GET' && req.url === '/healthz') return res.end('ok\n');
+    const { home, cookie, binding, accepts, expires } = await authenticate(req);
+    const path = pathOf(req.url);
+    // Let Roam finish reading the sign-out response before clearing storage.
+    // Otherwise Chromium can terminate the page before it follows `leave`.
+    if (req.url === '/__manolo/logout' && req.method === 'GET') {
+      const nonce = randomBytes(18).toString('base64');
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'`,
+      });
+      return res.end(`<!doctype html><title>Signing out</title><script nonce="${nonce}">
+        try { sessionStorage.clear(); localStorage.clear(); } finally { location.replace('/oauth2/logout'); }
+      </script>`);
+    }
+    if (req.url === '/__manolo/bootstrap' && req.method === 'POST' && req.headers['x-manolo-bootstrap'] === '1') {
+      const token = await mint(home, host);
+      if (!configured.has(home.subject) || expires <= Date.now()) fail(403);
+      const id = mac(home, 'token', token);
+      disconnect(link => link.cookie === cookie);
+      res.writeHead(200, { 'content-type': 'application/json',
+        'set-cookie': `${COOKIE}=${id}.${mac(home, 'cookie', id)}${flags}` });
+      return res.end(JSON.stringify({ token, binding: id }));
+    }
+    if (req.url === '/__manolo/check' && req.method === 'POST') {
+      if (!binding || req.headers['x-manolo-binding'] !== binding) fail(401);
+      return res.writeHead(204).end();
+    }
+    if (req.url === '/__manolo/start' && req.method === 'GET') return landing(res);
+    if (/^\/(?:__manolo|oauth2|sw\.js|_(?:pi-roam|p4)\/sign-in)(?:\/|$)/i.test(path)) fail(404);
+    const document = req.method === 'GET' && (path === '/' || req.headers['sec-fetch-dest'] === 'document');
+    if (document && (!binding || path === '/' && !req.url.includes('?'))) {
+      if (!binding) return landing(res);
+      return res.writeHead(302, { location: '/?app=pi.coding.app' }).end();
+    }
+    const auth = req.headers.authorization;
+    // Chord reconnects as soon as the server ends the native session. A 401
+    // makes Roam reload over its own logout navigation. Reject the probe
+    // without initiating a reload until the sign-out response has landed.
+    const probe = /^\/(?:_pi-roam|_p4)\/signed-in$/.test(path);
+    if (probe && (!binding || signingOut.has(binding))) fail(403);
+    if (auth !== undefined && (!auth.startsWith('Bearer ') || !accepts(auth.slice(7)))) fail(401);
+    if (!binding) fail(401);
+    const logout = signOut.test(path) && req.method === 'POST';
+    if (logout && !auth) fail(401);
+    if (logout) {
+      signingOut.add(binding);
+      res.once('close', () => {
+        // Cover requests already on the wire with the old cookie.
+        setTimeout(() => signingOut.delete(binding), 5000).unref();
+      });
+    }
+    const proxy = http.request(home.upstream + req.url, { method: req.method, headers: headersFor(req, home, host) });
+    res.on('close', () => proxy.destroy());
+    const up = await new Promise((resolve, reject) => {
+      proxy.on('response', resolve).on('error', reject).setTimeout(60000, () => proxy.destroy(new Error()));
+      req.pipe(proxy);
+    });
+    up.on('error', () => res.destroy());
+    if (probe && signingOut.has(binding)) {
+      up.resume();
+      fail(403);
+    }
+    if (logout && (up.statusCode === 401 || up.statusCode < 300)) {
+      up.resume();
+      disconnect(link => link.cookie === cookie);
+      res.writeHead(200, { 'content-type': 'application/json',
+        'set-cookie': `${COOKIE}=; Max-Age=0${flags}` });
+      return res.end(JSON.stringify({ leave: '/__manolo/logout' }));
+    }
+    copyHeaders(up, res);
+    if (document && up.statusCode === 200 && up.headers['content-type']?.startsWith('text/html')) {
+      let html = '';
+      up.setEncoding('utf8');
+      for await (const chunk of up) {
+        html += chunk;
+        if (html.length > 2_000_000) fail(502);
+      }
+      const first = /<script nonce="[^"]+">/;
+      if (!html.includes('<title>Pi Roam</title>') || !first.test(html)) fail(502);
+      return res.end(html.replace(first, tag => `${tag}(${guard})(${JSON.stringify(binding)});\n`));
+    }
+    res.writeHead(up.statusCode);
+    up.pipe(res);
+  }
+
+  async function upgrade(req, socket, head) {
+    if (req.method !== 'GET' || req.url !== '/chord' || req.headers.upgrade?.toLowerCase() !== 'websocket' ||
+        req.headers['content-length'] || req.headers['transfer-encoding']) fail(400);
+    const { home, cookie, accepts, expires } = await authenticate(req, true);
+    const protocols = req.headers['sec-websocket-protocol'];
+    const token = /^pi-roam,\s*pi\.token\.([\w.-]+)$/.exec(protocols)?.[1];
+    if (!token || !accepts(token)) fail(401);
+    const headers = headersFor(req, home, host);
+    Object.assign(headers, { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-protocol': protocols,
+      'sec-websocket-key': req.headers['sec-websocket-key'], 'sec-websocket-version': '13' });
+    if (socket.destroyed || !configured.has(home.subject) || expires <= Date.now()) fail(403);
+    const proxy = http.request(home.upstream + '/chord', { headers });
+    const link = { cookie, home, socket };
+    links.add(link);
+    const timer = setTimeout(() => socket.destroy(), Math.min(2147483647, expires - Date.now()));
+    socket.on('close', () => { clearTimeout(timer); links.delete(link); proxy.destroy(); });
+    proxy.on('error', () => socket.destroy());
+    proxy.on('response', up => { up.destroy(); socket.destroy(); });
+    proxy.on('upgrade', (up, peer, bytes) => {
+      if (socket.destroyed || up.statusCode !== 101 || up.headers['sec-websocket-protocol'] !== 'pi-roam') {
+        peer.destroy(); socket.destroy(); return;
+      }
+      peer.on('error', () => socket.destroy()).on('close', () => socket.destroy());
+      socket.on('close', () => peer.destroy());
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n' +
+        `Sec-WebSocket-Accept: ${up.headers['sec-websocket-accept']}\r\nSec-WebSocket-Protocol: pi-roam\r\n\r\n`);
+      if (head.length) peer.write(head);
+      if (bytes.length) socket.write(bytes);
+      socket.pipe(peer).pipe(socket);
+    });
+    proxy.end();
+  }
+
+  const server = http.createServer((req, res) => {
+    serve(req, res).catch(error => {
+      if (res.headersSent) res.destroy();
+      else {
+        if ([401, 403].includes(error.status) && req.headers['sec-fetch-dest'] === 'document') {
+          res.setHeader('clear-site-data', '"storage", "cache"');
+        }
+        res.writeHead(error.status ?? 502).end();
+      }
+    });
+  });
+  server.on('upgrade', (req, socket, head) => {
+    socket.on('error', () => socket.destroy());
+    upgrade(req, socket, head).catch(error => socket.end(`HTTP/1.1 ${error.status ?? 502} Refused\r\nConnection: close\r\n\r\n`));
+  });
+  server.revoke = subject => {
+    configured.delete(subject);
+    disconnect(link => link.home.subject === subject);
+  };
+  server.shutdown = () => {
+    configured.clear();
+    server.close();
+    disconnect(() => true);
+  };
+  return server;
+}
+
+if (import.meta.main) {
+  const { MANOLO_ORIGIN, GOOGLE_CLIENT_ID, MANOLO_HOMES } = process.env;
+  try {
+    const server = createGateway({ origin: MANOLO_ORIGIN, clientId: GOOGLE_CLIENT_ID, homes: JSON.parse(MANOLO_HOMES) });
+    server.listen(8080, '0.0.0.0');
+    process.once('SIGTERM', server.shutdown);
+    process.once('SIGINT', server.shutdown);
+  } catch {
+    // JSON and URL parser messages can quote parts of the routing Secret.
+    console.error('Invalid Manolo gateway configuration');
+    process.exitCode = 1;
+  }
+}

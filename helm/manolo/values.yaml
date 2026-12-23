@@ -1,0 +1,69 @@
+# Separate immutable images for the gateway and every home process.
+# Both entries require repository and an immutable sha256 digest; the chart
+# renders repository@sha256:<64 lowercase hex> for each component independently.
+images:
+  gateway:
+    repository: ghcr.io/lanquarden/manolo-gateway
+    digest: ""
+    pullPolicy: IfNotPresent
+  home:
+    repository: ghcr.io/lanquarden/manolo-home
+    digest: ""
+    pullPolicy: IfNotPresent
+
+# Optional image pull secrets for a private registry.
+imagePullSecrets: []
+
+# Public HTTPS origin of the gateway (no trailing slash, path, query or fragment).
+origin: https://manolo.lanquarden.com
+
+# Existing Secret with client-id and homes.json. The chart never creates it.
+gatewaySecret: manolo-gateway
+
+# Persistent storage defaults for each independent home claim.
+storage:
+  className: longhorn
+  size: 10Gi
+
+# Optional capability updates, applied only to home pods and never to the gateway.
+# When enabled, the chart mounts a per-home ConfigMap policy.json folder, the
+# public keys Secret (canary.pem and stable.pem), and optionally registry
+# credentials (username and password). Secrets are provisioned outside the chart.
+updates:
+  enabled: false
+  repository: ghcr.io/lanquarden/manolo-capabilities
+  publicKeysSecret: manolo-release-keys
+  registrySecret: ""
+  intervalSeconds: 300
+
+# At least one home is required. Leaving this list empty fails closed.
+# Each entry needs a DNS-label id and the name of its own dedicated Secret,
+# which must contain key home-key. Optional per-home storage overrides:
+#   - id: alice
+#     secret: manolo-alice
+#     storage: 10Gi
+#     storageClassName: longhorn
+# Per-home updates default to channel stable with the grants manolo.home:
+# [checkpoints] and manolo-updates: [update-request]. A pinned channel requires
+# a sha256:<64 lowercase hex> digest:
+#     updates:
+#       channel: pinned
+#       digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+#       grants:
+#         manolo.home: [checkpoints]
+#         manolo-updates: [update-request]
+homes: []
+
+resources:
+  gateway:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  home:
+    requests:
+      cpu: 50m
+      memory: 256Mi
+    limits:
+      memory: 1Gi

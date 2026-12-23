@@ -1,0 +1,164 @@
+// One serialized pull loop for one home. No cluster API, cross-home requests or writable registry credentials.
+import { once } from 'node:events';
+import { mkdir, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+import { install, readReceipt, saveReceipt, verifyInstalled } from './install.mjs';
+import { createRegistry, manifestDigest } from './oci.mjs';
+import { checkPolicy, select, verifyArtifact, verifyRelease } from './release.mjs';
+import { commands, socketPath } from './request.mjs';
+
+const read = file => readFile(file, 'utf8');
+async function settings(env) {
+  const policy = checkPolicy(JSON.parse(await read(env.MANOLO_UPDATE_POLICY)));
+  const keys = {};
+  for (const name of ['stable', 'canary']) keys[name] = await read(join(env.MANOLO_UPDATE_KEYS, `${name}.pem`));
+  const dir = env.MANOLO_UPDATE_CREDENTIALS;
+  const registry = createRegistry({ repository: env.MANOLO_UPDATE_REPOSITORY,
+    username: dir && (await read(join(dir, 'username'))).trim(), password: dir && (await read(join(dir, 'password'))).trim() });
+  return { policy, keys, registry };
+}
+
+// Probe the actual loaded server facets. Neither endpoint returns personal data.
+export async function healthCheck(origin, artifacts) {
+  for (const item of artifacts) {
+    if (item.kind !== 'plugin') continue;
+    const result = await fetch(`${origin}/__manolo/health/${item.name}`, {
+      headers: { origin }, redirect: 'error', signal: AbortSignal.timeout(6000),
+    });
+    if (!result.ok || (await result.json()).ok !== true) throw Error('Plugin health check failed');
+  }
+}
+
+function summarize(entry) {
+  if (!entry) return null;
+  const { commit, sequence, channel } = entry.envelope.manifest;
+  return { digest: entry.digest, commit, sequence, channel,
+    versions: Object.fromEntries(entry.artifacts.map(item => [item.name, item.version])) };
+}
+
+async function candidate({ registry, keys, policy }, state, rollback) {
+  const ref = policy.digest ?? policy.channel;
+  const saved = rollback ? state.previous : undefined;
+  if (rollback && (!saved || policy.channel === 'pinned')) throw Error('No permitted rollback');
+  const { digest, value: envelope } = saved ? { digest: saved.digest, value: saved.envelope } : await registry.get(ref, 'release');
+  const manifest = verifyRelease(envelope, keys, policy.channel);
+  if (manifestDigest('release', envelope) !== digest) throw Error('Release digest mismatch');
+  const seen = state.seen[policy.channel];
+  if (!rollback && !policy.digest && seen && (manifest.sequence < seen.sequence ||
+      (manifest.sequence === seen.sequence && digest !== seen.digest))) throw Error('Stale channel release');
+  const selected = select(manifest, policy.grants);
+  const artifacts = [];
+  for (const descriptor of selected) {
+    const cached = saved ? saved.artifacts : state.active?.artifacts;
+    const copy = cached?.find(item => manifestDigest('artifact', item) === descriptor.digest);
+    if (saved && !copy) throw Error('Rollback does not match current grants');
+    const value = copy ?? (await registry.get(descriptor.digest, 'artifact')).value;
+    if (manifestDigest('artifact', value) !== descriptor.digest) throw Error('Artifact digest mismatch');
+    artifacts.push(verifyArtifact(value, descriptor));
+  }
+  return { digest, envelope, artifacts };
+}
+
+export async function startUpdates({ home, origin, env = process.env }) {
+  const interval = Number(env.MANOLO_UPDATE_INTERVAL ?? 300);
+  if (!Number.isInteger(interval) || interval < 30 || interval > 86400) throw Error('Invalid update interval');
+  const dir = join(home, 'manolo/updates');
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  let state = await readReceipt(home) ?? { seen: {} };
+  async function save(next) {
+    await saveReceipt(home, next);
+    state = next;
+  }
+  let busy = false;
+  let stopped = false;
+  let channel;
+  const status = () => ({ ok: true, channel, busy, active: summarize(state.active),
+    previous: summarize(state.previous), blocked: state.blocked, last: state.last });
+
+  async function run(command, automatic = false) {
+    if (command === 'status') return status();
+    if (busy || stopped) return { ok: false, reason: 'Updater busy' };
+    busy = true;
+    let reason = 'Invalid updater configuration';
+    let next;
+    const rollback = command === 'rollback';
+    try {
+      const config = await settings(env);
+      channel = config.policy.channel;
+      reason = 'Release unavailable or verification failed';
+      next = await candidate(config, state, rollback);
+      if (state.blocked === next.digest) throw Error('Quarantined release');
+      if (command === 'check') return { ok: true, candidate: summarize(next) };
+      const { digest, artifacts } = next;
+      // Do not repeatedly hot-load broken code on every timer tick. A new
+      // digest, changed selection or explicit local apply permits a retry.
+      const selection = JSON.stringify([digest, artifacts.map(item => item.name)]);
+      if (automatic && state.rejected === selection) return { ok: false, reason: 'Failed installation awaiting retry' };
+      const seen = { ...state.seen };
+      if (!rollback && channel !== 'pinned') seen[channel] = { sequence: next.envelope.manifest.sequence, digest };
+      const same = state.active && JSON.stringify(state.active.artifacts) === JSON.stringify(artifacts);
+      // Changing grants on a fixed digest isn't a new release. Don't let a
+      // rollback to the same selection quarantine the one currently in use.
+      if (rollback && (same || state.active.digest === digest)) throw Error('No permitted rollback');
+      const unchanged = same && await verifyInstalled({ home, artifacts }).catch(() => false);
+      reason = 'Apply or health check failed; inspect the home before retrying';
+      // Do not race a grant, key or channel change while images are being downloaded.
+      const latest = await settings(env);
+      if (stopped || JSON.stringify([config.policy, config.keys]) !== JSON.stringify([latest.policy, latest.keys])) {
+        throw Error('Policy changed during download');
+      }
+      const last = { command, digest, ok: true, at: new Date().toISOString() };
+      if (unchanged && state.active.digest === digest) {
+        if (state.seen[channel]?.digest !== seen[channel]?.digest || !state.last?.ok) await save({ ...state, last, seen });
+        return { ok: true, unchanged: true, active: summarize(next) };
+      }
+      const previous = same || state.active?.digest === digest ? state.previous : state.active;
+      const receipt = { active: next, previous: rollback ? undefined : previous, seen, last,
+        blocked: rollback ? state.active.digest : state.active?.digest === digest ? state.blocked : undefined };
+      if (unchanged) {
+        // A release of an unselected component must not reload this home's plugins.
+        await save(receipt);
+      } else {
+        try { await install({ home, artifacts, receipt, health: () => healthCheck(origin, artifacts) }); }
+        catch (error) {
+          if (!rollback) state = { ...state, rejected: selection };
+          throw error;
+        }
+        state = receipt;
+      }
+      return { ok: true, active: summarize(next) };
+    } catch (error) {
+      // Never expose registry responses, source, paths or credentials in logs or CLI responses.
+      if (['Wrong channel', 'Untrusted release', 'Incompatible Roam, API or storage version', 'Stale channel release',
+        'Configured component missing from release', 'Additional capability approval required', 'Policy changed during download',
+        'No permitted rollback', 'Rollback does not match current grants', 'Quarantined release'].includes(error.message)) reason = error.message;
+      const last = { command, ok: false, reason, digest: next?.digest, at: new Date().toISOString() };
+      if (command !== 'check') await save({ ...state, last });
+      return last;
+    } finally { busy = false; }
+  }
+
+  const socket = socketPath(home);
+  await rm(socket, { force: true });
+  const server = createServer({ allowHalfOpen: true }, client => {
+    client.on('error', () => client.destroy());
+    client.setTimeout(5000, () => client.destroy());
+    let command = '';
+    client.on('data', chunk => { command += chunk; if (command.length > 16) client.destroy(); });
+    client.on('end', async () => {
+      client.setTimeout(0);
+      if (!commands.includes(command)) return client.end('{"ok":false}');
+      try { client.end(JSON.stringify(await run(command))); }
+      catch { client.end('{"ok":false,"reason":"Updater storage error"}'); }
+    });
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  const refresh = () => run('apply', true).then(result => {
+    if (!result.ok) console.error(`Capability update: ${result.reason}`);
+  }).catch(() => console.error('Capability updater storage error'));
+  const timer = setInterval(refresh, interval * 1000);
+  void refresh();
+  return () => { stopped = true; clearInterval(timer); server.close(); };
+}

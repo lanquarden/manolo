@@ -2,18 +2,17 @@
 
 [Pilot 1 of #222](https://github.com/lanquarden/manolo/issues/222) · [Documentation index](../../docs/README.md)
 
-**Local feasibility result: the shared list works without a Roam fork or an agent turn.** This does not change the
-[Infinitary deployment target](../../docs/deployment.md). It is not a Kubernetes or multi-tenant security test.
+**Local feasibility result: the shared list works without a Roam fork or an agent turn.** It is a regression fixture,
+not a [Kubernetes deployment](../../docs/deployment.md) or multi-tenant security test.
 
 ## Reproduce
 
 Use a non-root account on Linux x86-64 with unprivileged nested user namespaces, `bwrap`, a merged `/usr` layout like
-Arch's, and the repository's [mise tools](../../docs/local-development.md). Install the pilot dependencies separately:
-the root project uses Node 24, while the sandbox runs the pinned Linux Node 26.15.1 binary and npm Roam 1.11.0.
-Only dependency installation needs the network. The host npm may warn about the higher runtime engine requirement.
+Arch's, and the repository's mise tools. Install the root dependencies with the pinned Linux Node 26.15.1 binary
+and npm Roam 1.11.0. Only dependency installation needs the network.
 
 ```bash
-mise exec -- npm --prefix roam ci --ignore-scripts --no-audit --no-fund
+mise exec -- npm ci --ignore-scripts
 mise exec -- node --test test/roam-household.test.mjs
 mise exec -- bash pilots/roam/run.sh
 ```

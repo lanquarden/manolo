@@ -1,0 +1,52 @@
+# Signed capability updates
+
+**Implemented and tested locally; not enabled in the staged deployment.** Once a home runs the updater-enabled image and has its mounts, changing a plugin or skill does not require a new container, Helm change or pod replacement. The gateway, Roam, updater and external services still need ordinary runtime releases. The [offline updater trial](../updates/interface.md) is a different fixture, not the production control plane.
+
+## What ships together
+
+The [catalog and publisher](../updates/scripts/publish.mjs) build one OCI artifact per component. Change a plugin's `plugin.json` version, or a skill's catalog version, whenever its bytes or metadata change. Existing version tags may only be reused for identical content. The publisher reads back the artifacts and signs an ordered list of their immutable digests, versions, permissions, compatibility and source commit. A home follows **one signed combination**, not independent floating plugin tags.
+
+| Component | Required grants | Purpose |
+| --- | --- | --- |
+| `manolo.home` | `checkpoints` | Home app and checkpoint actions. Starts unconfigured; project files live under `~/manolo/project`. |
+| `manolo-updates` | `update-request` | [Agent instructions](../updates/skills/manolo-updates/SKILL.md) for the local update CLI. |
+| `manolo.household` | `household`, `calendar` | Opt-in trial only. Needs a separately running [Household service](../household/interface.md) and a private `~/manolo/household.json` membership. No service or membership is provisioned here. |
+
+Plugin artifacts can include UI, tools and workflow logic. Only plugin and skill formats are supported, not arbitrary package installers. The [verifier](../updates/release.mjs) requires an exact stock Roam version, API 1 and storage 1. Treat a host upgrade or migration as a managed rollout with backups and compatibility checks. A successful code rollback cannot undo a booking or migrate data back.
+
+## Set up release authority
+
+1. Protect `main` and review changes to the workflow, catalog, publisher and plugin code. Create separate Ed25519 pairs outside the cluster. In GitHub Environments `manolo-canary` and `manolo-stable` restrict deployments to `main` and store a **different** PKCS#8 PEM `MANOLO_SIGNING_KEY` secret in each. Require human reviewers for `manolo-stable`. Do not define a repository-wide signing secret. Give the workflow package access to `ghcr.io/lanquarden/manolo-capabilities`.
+2. Set `MANOLO_CANARY_PUBLIC_KEY` to the canary SPKI PEM in the stable environment. Provision the two public PEMs as `canary.pem` and `stable.pem` in the `ai` Secret `manolo-release-keys`. Never mount a signing or publishing credential. Prefer anonymous pulls. If private, use a dedicated **pull-only** account limited to this package, with `username` and `password` in `updates.registrySecret`. Every home owner can read that mount.
+3. Set repository variable `MANOLO_RELEASES_ENABLED=true` only when ready. Dispatch [Manolo CI](../.github/workflows/ci.yaml) on `main` with `release=canary` for the first release. Subsequent reviewed catalog, plugin or skill changes on `main` trigger canary publication after checks. Each channel uses the workflow run number as a monotonically increasing sequence. Keep one publishing workflow and retain numbered release tags and their artifacts for pins and recovery.
+4. Exercise a disposable canary home. Record the **release digest** from the workflow summary and `manolo-update status`, not an image digest, plugin digest or tag. Test the actual changed behavior, including open browser sessions and existing data. To promote, dispatch `release=stable` with `canaryDigest=sha256:…` and review the exact digest before approval. Promotion verifies the canary signature and each artifact, then signs the same combination with the stable key. It never follows the moving canary tag or rebuilds those artifacts.
+5. For key rotation, pause publication and use a newly provisioned capability repository for the new keys: the publisher verifies the existing head with its signing key and will refuse an in-place key switch. Update the reviewed workflow repository, retain increasing sequences, publish and test both channels, then coordinate the new public keys, repository and replacement pins in a managed rollout. Keep old material for recovery unless compromised. Cached releases signed with retired keys cannot be selected for rollback under new keys.
+
+## Configure a home
+
+See the [chart example and Secret mounts](../helm/manolo/README.md#capability-updates-home-pods-only). Enabling `updates.enabled` or changing the repository, interval or mount names changes the home pod template. After that, changing `homes[].updates` updates only the projected policy ConfigMap. Allow time for projection and the next poll (300 seconds by default). Each home can follow `canary`, `stable` (default), or `pinned` with an exact signed release digest from either channel.
+
+Omitting `grants` selects Home and the update skill. An explicit mapping replaces those defaults. New components are opt-in. Extra permissions for an enabled component or a missing component block the whole selection. Use `grants: {}` with a reachable, trusted release to remove managed components, verify removal and only then disable polling if desired. Neither disabling the updater nor withdrawing a grant instantly revokes running code.
+
+These grants constrain **managed installations**, not execution inside a fully owned Roam home. The owner and their agent share the PVC, local socket and process trust boundary. A skill is guidance, not an access control. Owners can modify their own files. They have no signing credentials, other owners' volumes or ability through this interface to promote releases.
+
+## Operate and recover
+
+Run in the personal home, not on a connected workstation:
+
+```sh
+manolo-update status     # current receipt, versions, previous release and last outcome
+manolo-update check      # verify the configured candidate, without installing
+manolo-update apply      # request an immediate update on this home only
+manolo-update rollback   # restore the previous permitted local set, even offline
+```
+
+The CLI accepts no registry, channel, path or home argument. The [controller](../updates/controller.mjs) serializes requests on `~/manolo/updates/control.sock` and runs at startup and on a timer. It verifies signatures, channel sequence, OCI and file digests, and grants. Unselected artifacts are not downloaded. If the registry is down the installed files remain available. A pin allows an intentional older release without resetting the normal channel's watermark.
+
+The [installer](../updates/install.mjs) stages under `~/manolo/install`, rejects unmanaged destination collisions, swaps managed trees, runs stock `apply` and checks installed bytes, loaded plugin versions and loopback functional probes. Home exercises the empty-project response; Household requires a successful authorized read. Skill files use stock home discovery; existing conversations need not refresh their prompt immediately. Probes do not certify every UI path or external side effect.
+
+- A failed activation restores the prior trees and reapplies them. Automatic retries of the same failed selection stop; after investigating, request `apply` or publish a fix. If restoration itself fails, stop and investigate the home. A pending journal is restored before Roam starts on the next boot.
+- Active release identity, files, previous set and channel watermarks share one atomic receipt at `~/manolo/install/state.json`. Protect and back up the entire PVC. Do not edit the journal by hand.
+- Explicit rollback requires a previous selection signed for the current channel and permitted by current grants. It is unavailable when pinned. It quarantines the displaced digest and consumes the rollback slot. Publish a new signed release to resume normal advancement; to revert a whole channel, promote a known-good canary digest with a **newer** sequence.
+
+Run the [offline checks](deployment.md#build-and-verify-offline) before handoff. The [controller test](../updates/controller.test.mjs) uses disposable keys, a real Roam process and Chromium; the [image test](../scripts/check-release.sh) uses a local Distribution registry. Neither exercises live GHCR permissions, GitHub Environment protections, kubelet projection or a production identity.

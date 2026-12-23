@@ -1,3 +1,0 @@
-# Deliberately empty: Containerfile.offline copies the already-installed pinned
-# dependency tree from this checkout. Pass with:
-#   podman build --ignorefile roam/ops/containerignore -f roam/ops/Containerfile.offline -t localhost/roam-pilot:local .

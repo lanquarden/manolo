@@ -1,0 +1,96 @@
+// One stock Pi per PVC. Only the proxy receives the gateway credential.
+import { execFile, spawn } from "node:child_process";
+import { mkdir } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
+import { promisify } from "node:util";
+import { homeProxy, roamOrigin, roamPort } from "../ops/proxy.mjs";
+import { recover } from "../updates/install.mjs";
+import { startUpdates } from "../updates/controller.mjs";
+
+const listen = homeProxy(process.env.MANOLO_HOME_KEY, session);
+const home = process.env.HOME;
+if (!home || !isAbsolute(home) || resolve(home) === "/") throw new Error("a private HOME is required");
+process.umask(0o077);
+// Restore an interrupted directory swap before stock discovery can load partial state.
+await recover(home);
+const project = resolve(home, "manolo/project");
+await mkdir(resolve(project, "state"), { recursive: true });
+const cli = resolve(import.meta.dirname, "../node_modules/@earendil-works/pi-roam/dist/pi-roam.js");
+// Default XDG paths under HOME. Do not inherit provider keys, user config
+// overrides or the offline trial's restrictions on making model providers.
+const options = {
+  cwd: home,
+  env: { HOME: home, PATH: process.env.PATH, LANG: "C.UTF-8", TMPDIR: "/tmp", NODE_ENV: "production",
+    MANOLO_PROJECT_DIR: project, PI_HOUSEHOLD_MEMBER_FILE: resolve(home, "manolo/household.json") },
+};
+const stop = new AbortController();
+const run = promisify(execFile);
+let pending = Promise.resolve();
+
+// The native CLI replaces the previous single-use link. Serialize the entire
+// issue/redeem pair, including across requests from different browser tabs.
+function session() {
+  const result = pending.then(redeem);
+  pending = result.catch(() => {});
+  return result;
+}
+
+async function redeem() {
+  stop.signal.throwIfAborted();
+  const { stdout } = await run(process.execPath, [cli, "--pi", "default"], {
+    ...options, signal: stop.signal, timeout: 10000,
+  });
+  const endpoint = `${roamOrigin}/_pi-roam/sign-in/owner/`;
+  const fragment = stdout.split(`${endpoint}#`)[1]?.match(/^([\w-]+)(?:\s|$)/)?.[1];
+  if (!fragment) throw new Error("owner link unavailable");
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: { origin: roamOrigin, "content-type": "application/json" },
+    body: JSON.stringify({ token: fragment }),
+    redirect: "error",
+    signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5000)]),
+  });
+  if (response.status !== 200) throw new Error("owner link refused");
+  const { token } = await response.json();
+  if (typeof token !== "string" || !token) throw new Error("session unavailable");
+  return token;
+}
+
+// Roam 1.11's foreground server uses IPC to report readiness when supervised
+// and skips printing an initial owner link. Never pipe CLI output to pod logs.
+const roam = spawn(process.execPath, [cli, "server", "--pi", "default", "--port", roamPort], {
+  ...options, stdio: ["ignore", "ignore", "ignore", "ipc"],
+});
+let proxy;
+let stopUpdates;
+roam.on("message", (msg) => {
+  if (msg.kind !== "listening" || proxy || stop.signal.aborted) return;
+  if (msg.port !== Number(roamPort)) return shutdown(1);
+  proxy = listen();
+  proxy.once("error", () => shutdown(1));
+  if (process.env.MANOLO_UPDATE_REPOSITORY) {
+    startUpdates({ home, origin: roamOrigin }).then(close => {
+      if (stop.signal.aborted) close();
+      else stopUpdates = close;
+    }).catch(() => shutdown(1));
+  }
+});
+
+function shutdown(code) {
+  if (stop.signal.aborted) return;
+  if (code) console.error("home server unavailable");
+  process.exitCode = code;
+  stop.abort();
+  stopUpdates?.();
+  proxy?.close();
+  roam.kill("SIGTERM");
+  setTimeout(() => roam.kill("SIGKILL"), 10000).unref();
+}
+process.once("SIGINT", () => shutdown(0));
+process.once("SIGTERM", () => shutdown(0));
+roam.once("error", () => shutdown(1));
+roam.once("close", () => {
+  if (!stop.signal.aborted) shutdown(1);
+  // Upgraded sockets are not covered by http.Server.close().
+  process.exit(process.exitCode);
+});

@@ -1,0 +1,94 @@
+// CI only. No signing material, registry write credential or release source tree goes into the home image.
+import { createPrivateKey, sign } from 'node:crypto';
+import { readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRegistry } from '../oci.mjs';
+import { describe, digestPattern, hostVersion, sha256, signedBytes, verifyArtifact, verifyRelease } from '../release.mjs';
+
+const catalog = [
+  { dir: 'home/plugin', capabilities: ['checkpoints'], changes: 'Personal work and checkpoint decisions.' },
+  { dir: 'household/plugin', capabilities: ['household', 'calendar'], changes: 'Shared shopping and weekend availability.' },
+  { dir: 'updates/skills/manolo-updates', name: 'manolo-updates', version: '1.0.0',
+    capabilities: ['update-request'], changes: 'Inspect and request updates on this home.' },
+];
+
+export async function build(root = fileURLToPath(new URL('../../', import.meta.url))) {
+  return Promise.all(catalog.map(async entry => {
+    const dir = join(root, entry.dir);
+    const kind = entry.name ? 'skill' : 'plugin';
+    const { name, version } = kind === 'plugin' ? JSON.parse(await readFile(join(dir, 'plugin.json'), 'utf8')) : entry;
+    const files = [];
+    // Closed source trees only. Stock Roam supplies the host modules; no package installation hooks.
+    for (const file of (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name < b.name ? -1 : 1)) {
+      if (['package.json', 'tsconfig.json', 'README.md'].includes(file.name)) continue;
+      if (!file.isFile() || !/^(?:plugin\.json|SKILL\.md|[\w.-]+\.(?:tsx?|css))$/.test(file.name)) {
+        throw Error(`Unapproved build input: ${entry.dir}/${file.name}`);
+      }
+      const bytes = await readFile(join(dir, file.name));
+      files.push({ path: file.name, sha256: sha256(bytes), content: bytes.toString('base64') });
+    }
+    return verifyArtifact({ name, kind, version, files, capabilities: entry.capabilities, changes: entry.changes,
+      requiresRoam: hostVersion, apiVersion: 1, storageVersion: 1 });
+  }));
+}
+
+async function store(registry, artifact) {
+  verifyArtifact(artifact);
+  const tag = `${artifact.name}-${artifact.version}`;
+  let existing;
+  try { existing = await registry.get(tag, 'artifact'); }
+  catch (error) { if (error.status !== 404) throw error; }
+  if (existing && JSON.stringify(existing.value) !== JSON.stringify(artifact)) {
+    throw Error(`Bump the independently published version of ${artifact.name}`);
+  }
+  const digest = existing?.digest ?? await registry.put(tag, 'artifact', artifact);
+  const roundTrip = await registry.get(digest, 'artifact');
+  if (JSON.stringify(roundTrip.value) !== JSON.stringify(artifact)) throw Error('Registry read-back mismatch');
+  return { ...describe(artifact), digest };
+}
+
+async function publish(registry, manifest, pem) {
+  const key = createPrivateKey(pem);
+  if (key.asymmetricKeyType !== 'ed25519') throw Error('Expected an Ed25519 signing key');
+  const signature = sign(null, signedBytes(manifest), key).toString('base64');
+  const envelope = { manifest, signature };
+  verifyRelease(envelope, { [manifest.channel]: key }, manifest.channel);
+  let prior;
+  try { prior = await registry.get(manifest.channel, 'release'); }
+  catch (error) { if (error.status !== 404) throw error; }
+  if (prior) {
+    const last = verifyRelease(prior.value, { [manifest.channel]: key }, manifest.channel);
+    if (JSON.stringify(last) === JSON.stringify(manifest)) return prior.digest;
+    if (last.sequence >= manifest.sequence) throw Error('Refusing to rewind a channel');
+  }
+  // Retain a unique tag so past pinned manifests survive registry garbage collection.
+  const digest = await registry.put(`${manifest.channel}-${manifest.sequence}`, 'release', envelope);
+  const current = await registry.put(manifest.channel, 'release', envelope);
+  if (digest !== current) throw Error('Unexpected non-deterministic release digest');
+  return digest;
+}
+
+export async function canary({ registry, artifacts, sequence, commit, key }) {
+  const members = [];
+  for (const artifact of artifacts) members.push(await store(registry, artifact));
+  return publish(registry, { schema: 1, commit, sequence, channel: 'canary', artifacts: members }, key);
+}
+
+export async function promote({ registry, digest, canaryKey, key, sequence }) {
+  if (!digestPattern.test(digest)) throw Error('Promotion requires an immutable canary digest');
+  const source = await registry.get(digest, 'release');
+  const canary = verifyRelease(source.value, { canary: canaryKey }, 'canary');
+  for (const member of canary.artifacts) verifyArtifact((await registry.get(member.digest, 'artifact')).value, member);
+  return publish(registry, { ...canary, channel: 'stable', sequence, promotedFrom: digest }, key);
+}
+
+if (import.meta.main) {
+  const env = process.env;
+  const registry = createRegistry({ repository: env.MANOLO_UPDATE_REPOSITORY, username: env.GITHUB_ACTOR, password: env.GITHUB_TOKEN });
+  const config = { registry, key: env.MANOLO_SIGNING_KEY, sequence: Number(env.GITHUB_RUN_NUMBER) };
+  const action = process.argv[2];
+  if (action === 'canary') console.log(await canary({ ...config, commit: env.GITHUB_SHA, artifacts: await build() }));
+  else if (action === 'stable') console.log(await promote({ ...config, digest: env.CANARY_DIGEST, canaryKey: env.CANARY_PUBLIC_KEY }));
+  else throw Error('Use canary or stable');
+}

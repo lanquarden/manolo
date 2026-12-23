@@ -1,6 +1,0 @@
-apiVersion: v2
-name: manolo
-description: Private relay and isolated Pi Durable household agents
-type: application
-version: 0.1.15
-appVersion: "0.1.8"
