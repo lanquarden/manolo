@@ -10,6 +10,7 @@ The [catalog and publisher](../updates/scripts/publish.mjs) build one OCI artifa
 | --- | --- | --- |
 | `manolo.home` | `checkpoints` | Home app and checkpoint actions. Starts unconfigured; project files live under `~/manolo/project`. |
 | `manolo-updates` | `update-request` | [Agent instructions](../updates/skills/manolo-updates/SKILL.md) for the local update CLI. |
+| `manolo.decisions` | `classify` | [Jev classifier](#jev-classifier), opt-in per home. |
 | `manolo.household` | `household`, `calendar` | Opt-in trial only. Needs a separately running [Household service](../household/interface.md) and a private `~/manolo/household.json` membership. No service or membership is provisioned here. |
 
 Plugin artifacts can include UI, tools and workflow logic. Only plugin and skill formats are supported, not arbitrary package installers. The [verifier](../updates/release.mjs) requires an exact stock Roam version, API 1 and storage 1. Treat a host upgrade or migration as a managed rollout with backups and compatibility checks. A successful code rollback cannot undo a booking or migrate data back.
@@ -29,6 +30,39 @@ See the [chart example and Secret mounts](../helm/manolo/README.md#capability-up
 Omitting `grants` selects Home and the update skill. An explicit mapping replaces those defaults. New components are opt-in. Extra permissions for an enabled component or a missing component block the whole selection. Use `grants: {}` with a reachable, trusted release to remove managed components, verify removal and only then disable polling if desired. Neither disabling the updater nor withdrawing a grant instantly revokes running code.
 
 These grants constrain **managed installations**, not execution inside a fully owned Roam home. The owner and their agent share the PVC, local socket and process trust boundary. A skill is guidance, not an access control. Owners can modify their own files. They have no signing credentials, other owners' volumes or ability through this interface to promote releases.
+
+## Jev classifier
+
+`opencode-go/jev-1.16` is a classifier, **not a chat model**. Keep it out of `modelProxy.models`, including the default slot. In pinned Roam 1.11.0 the compatible provider has no typed catalog or classifier transport; `models.json` only describes chat models. [Decisions](../decisions/plugin/worker.ts) contributes a separate code-mode tool without replacing a provider or expanding its catalog. It does not appear in the stock model picker or `pi.model-tools` list. Its calls do not use Roam's chat usage accounting.
+
+1. Configure the [per-home model proxy](../helm/manolo/README.md) with at least one chat model. Independently allow **only the intended home's key** to call Jev through `POST /v1/decisions` at the proxy. The proxy enforces authorization and billing limits; plugin selection alone is not a security boundary.
+2. Wait until the home's selected signed release includes `manolo.decisions`. Earlier releases cannot satisfy its grant and would block the update. Add it to the home's `updates.grants`, keeping all other desired components. For the default selection plus Decisions:
+
+   ```yaml
+   grants:
+     manolo.home: [checkpoints]
+     manolo-updates: [update-request]
+     manolo.decisions: [classify]
+   ```
+
+3. Verify `manolo-update status` and open a session with code mode and Use of the administrator's `manolo-model-proxy`. The worker checks this grant at call time, rereads `/etc/manolo-model/api-key` and sends only the supplied JSON state and questions to the fixed in-cluster endpoint. No redirects, retries or automatic replay. To revoke access, deny the model at the proxy and remove the component grant.
+
+Example code-mode call (sends data for inference; use non-sensitive inputs):
+
+```js
+return await tools.manolo__decisions__classify({
+  state: { subject: 'Meeting moved to Tuesday' },
+  questions: {
+    topic: { type: 'choice', instructions: 'Pick the topic', criteria: { calendar: 'Scheduling', other: 'Anything else' } },
+    urgency: { type: 'score', instructions: 'Rate urgency', criteria: ['Low', 'Medium', 'High'] },
+    changed: { type: 'bool', instructions: 'Schedule changed?', criteria: { true: 'Rescheduled', false: 'Unchanged' } }
+  }
+});
+```
+
+The result maps question IDs to a choice with probabilities and confidence, an expected zero-based level with confidence, or the probability of true. A refusal, incomplete response or provider failure rejects the call. Classification is advisory, never approval for an action. JSON objects only; no image input.
+
+The [offline provider check](../scripts/check-provider.sh) loads the plugin in a disposable home and exercises the stock catalog and classifier together against a mock. Run `DECISIONS_ONLY=1 mise exec -- bash scripts/check-provider.sh localhost/manolo-home:check` to skip the unrelated shell and Git identity exercise. The updater health probe checks only the codec, without reading a key or calling a model.
 
 ## Operate and recover
 
