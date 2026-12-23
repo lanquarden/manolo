@@ -23,6 +23,10 @@ const options = {
   env: { HOME: home, PATH: process.env.PATH, LANG: "C.UTF-8", TMPDIR: "/tmp", NODE_ENV: "production",
     MANOLO_PROJECT_DIR: project, PI_HOUSEHOLD_MEMBER_FILE: resolve(home, "manolo/household.json") },
 };
+// Per-home commit attribution only. GitHub login lives on the private PVC.
+for (const name of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"]) {
+  if (process.env[name]) options.env[name] = process.env[name];
+}
 const stop = new AbortController();
 const run = promisify(execFile);
 let pending = Promise.resolve();

@@ -73,6 +73,17 @@
 {{- if hasKey $modelSecrets $secret -}}{{ fail (printf "home %q must use a separate Secret from every modelProxy Secret" $id) }}{{- end -}}
 {{- if hasKey $secrets $secret -}}{{ fail (printf "home %q must use an independent Secret; duplicate secret %q" $id $secret) }}{{- end -}}
 {{- $_ := set $secrets $secret true -}}
+{{- if hasKey $home "gitIdentity" -}}
+{{- $git := $home.gitIdentity -}}
+{{- if not (kindIs "map" $git) -}}{{ fail (printf "homes[%d].gitIdentity must be a mapping" $index) }}{{- end -}}
+{{- range $field := list "name" "email" -}}
+{{- $value := index $git $field -}}
+{{- if or (not (kindIs "string" $value)) (eq (trim $value) "") (regexMatch "[[:cntrl:]<>]" $value) (contains "$" $value) -}}
+{{- fail (printf "homes[%d].gitIdentity.%s must be non-empty literal Git identity text" $index $field) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (regexMatch "^[^@[:space:]]+@[^@[:space:]]+$" $git.email) -}}{{ fail (printf "homes[%d].gitIdentity.email must be an email address" $index) }}{{- end -}}
+{{- end -}}
 {{- if hasKey $home "storage" -}}
 {{- $homeStorage := $home.storage -}}
 {{- if not (kindIs "string" $homeStorage) -}}{{ fail (printf "homes[%d].storage must be a string quantity" $index) }}{{- end -}}

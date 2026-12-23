@@ -30,6 +30,7 @@ start() {
 }
 
 check_home() {
+  "$engine" exec "$id" bash -lc 'set -eu; gh --version; mise --version; [[ :$PATH: == *":$HOME/.local/share/mise/shims:"* ]]'
   "$engine" exec -i "$id" node --input-type=module - <<'JS'
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -106,6 +107,8 @@ assert.deepEqual((await readdir('/opt/manolo/node_modules')).sort(), ['jose']);
 await assert.rejects(access('/opt/manolo/node_modules/@earendil-works/pi-roam'));
 await assert.rejects(import('@earendil-works/pi-roam'), error => error.code === 'ERR_MODULE_NOT_FOUND');
 for (const path of [
+  '/usr/local/bin/gh',
+  '/usr/local/bin/mise',
   '/opt/manolo/runtime/home.mjs',
   '/opt/manolo/ops/proxy.mjs',
   '/opt/manolo/updates',

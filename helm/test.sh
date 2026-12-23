@@ -100,7 +100,7 @@ EOF
 render -f "$TMP/two-homes.yaml" >"$TMP/base.out"
 OUT="$TMP/base.out"
 
-assert_contains "$OUT" "helm.sh/chart: manolo-0.3.1"
+assert_contains "$OUT" "helm.sh/chart: manolo-0.4.0"
 assert_contains "$OUT" "name: manolo-gateway"
 assert_contains "$OUT" "name: manolo-alice"
 assert_contains "$OUT" "name: manolo-bob"
@@ -112,7 +112,26 @@ assert_count 2 "$OUT" "kind: NetworkPolicy"
 assert_count 0 "$OUT" "kind: ConfigMap"
 assert_count 10 "$OUT" "  namespace: ai"
 # Chart labels stay on resource metadata, never on pod templates.
-assert_count 10 "$OUT" "helm.sh/chart: manolo-0.3.1"
+assert_count 10 "$OUT" "helm.sh/chart: manolo-0.4.0"
+
+assert_not_contains "$OUT" 'GIT_'
+awk '/^    secret: manolo-alice$/ { print; print "    gitIdentity: {name: Alice Example, email: alice@example.test}"; next } 1' \
+  "$TMP/two-homes.yaml" >"$TMP/git.yaml"
+render -f "$TMP/git.yaml" >"$TMP/git.out"
+extract_resource "$TMP/git.out" Deployment manolo-alice >"$TMP/git-alice.out"
+for role in AUTHOR COMMITTER; do
+  for field in NAME EMAIL; do
+    assert_count 1 "$TMP/git.out" "- name: GIT_${role}_${field}"
+    assert_contains "$TMP/git-alice.out" "- name: GIT_${role}_${field}"
+  done
+done
+assert_count 2 "$TMP/git-alice.out" 'value: "Alice Example"'
+assert_count 2 "$TMP/git-alice.out" 'value: "alice@example.test"'
+assert_not_contains "$TMP/git.out" 'GH_TOKEN'
+for invalid in 'name: Alice' 'email: alice@example.test' 'name: Alice, email: wrong' 'name: $(HOME), email: alice@example.test'; do
+  awk -v fields="$invalid" '/^    gitIdentity:/ {print "    gitIdentity: {" fields "}"; next} 1' "$TMP/git.yaml" >"$TMP/bad-git.yaml"
+  expect_fail bad-git 'gitIdentity' -f "$TMP/bad-git.yaml"
+done
 
 # No routes, OIDC policies, ingress, Secret objects or disabled update mounts.
 assert_not_contains "$OUT" "kind: HTTPRoute"

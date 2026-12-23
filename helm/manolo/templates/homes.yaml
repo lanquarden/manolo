@@ -75,6 +75,16 @@ spec:
           env:
             - name: HOME
               value: /home/roam
+            {{- with $home.gitIdentity }}
+            - name: GIT_AUTHOR_NAME
+              value: {{ .name | quote }}
+            - name: GIT_AUTHOR_EMAIL
+              value: {{ .email | quote }}
+            - name: GIT_COMMITTER_NAME
+              value: {{ .name | quote }}
+            - name: GIT_COMMITTER_EMAIL
+              value: {{ .email | quote }}
+            {{- end }}
             - name: MANOLO_HOME_KEY
               valueFrom:
                 secretKeyRef:

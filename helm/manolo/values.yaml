@@ -43,6 +43,9 @@ updates:
 #     secret: manolo-alice
 #     storage: 10Gi
 #     storageClassName: longhorn
+#     gitIdentity:
+#       name: Alice Example
+#       email: alice@example.test
 # Optional per-home model proxy. The Secret must contain key api-key and is
 # mounted read-only at /etc/manolo-model; the chart projects /etc/pi/models.json
 # and /etc/pi/pi.json, with the first listed model as the default while leaving

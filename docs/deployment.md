@@ -32,6 +32,19 @@ To obtain the Google `sub` without copying a token, open `https://manolo.lanquar
 4. Check the hostname is free on `envoy-internal`, DNS and certificate cover it, the Gateway permits routes from `ai`, and the CNI enforces the rendered NetworkPolicies. Confirm the storage class, backup plan and capacity. Retain one writer per PVC. For automatic model setup, configure each home's `modelProxy` with its own inference Secret and ordered model IDs. The [provider check](../scripts/check-provider.sh) verifies a stock session uses the first model and the projected key against a mock endpoint. Owners can still add providers. The chart leaves agent egress unrestricted, including LAN and internet access. Destination controls still apply: the shared model proxy must admit these pods and requires per-user credentials.
 5. Render both Kustomizations from `home-ops` with `kustomize build kubernetes/apps/ai` and `kustomize build kubernetes/apps/ai/manolo/app`. Render the **published** chart with the reviewed HelmRelease values. Unsuspend only by an approved GitOps change. Never point a raw Roam Service at the ingress.
 
+## GitHub and extra tools
+
+Set the [per-home Git identity](../helm/manolo/README.md#git-identity-and-personal-tools) in private deployment values. In that home's **private terminal**, not a model prompt, run:
+
+```sh
+gh auth login --hostname github.com --git-protocol https --web
+gh api user --jq .login
+```
+
+Approve only the dedicated agent account and check the returned login before running `gh auth setup-git --hostname github.com`. Verify repository access separately before the first push. Never paste device codes or tokens into chat. On a headless pod without a keyring, `gh` stores credentials in the home PVC under `~/.config/gh`. Code running as that owner can use them. Do not copy an operator login, use a registry pull secret or expose signing credentials. Revoke the grant at GitHub when retiring the account.
+
+For example, `mise use -g jq@1.8.1` installs a tool into this home only. Configuration, tools and shims under `~/.config/mise` and `~/.local/share/mise` survive pod replacement. Shims follow system tools on `PATH`; use `mise exec -- <command>` to override an existing binary in a trusted project. Review tool sources and project configuration before trusting them.
+
 ## Acceptance and rollback
 
 - Verify ExternalSecret sync, the digest actually running, healthy Deployment replicas and bound claims, HTTPRoute acceptance and SecurityPolicy status. Verify gateway access to Google JWKS, home-to-home denial and no direct home access except from the gateway.

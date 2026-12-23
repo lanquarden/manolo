@@ -18,8 +18,22 @@ COPY gateway/*.mjs ./gateway/
 USER 10001:10001
 CMD ["node", "gateway/server.mjs"]
 
+# Pinned Linux amd64 tools. Verify both releases before extracting anything.
+FROM base AS tools
+ADD https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_linux_amd64.tar.gz /tmp/gh.tar.gz
+ADD https://github.com/jdx/mise/releases/download/v2026.12.15/mise-v2026.12.15-linux-x64 /tmp/mise
+RUN echo '09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e  /tmp/gh.tar.gz' | sha256sum -c - \
+    && echo '4c77424757584f22625ded67881298f1a7131da2284ad60aab6b765f24c96b2d  /tmp/mise' | sha256sum -c - \
+    && mkdir /tools \
+    && tar -xzf /tmp/gh.tar.gz -C /tools --strip-components=2 gh_2.108.0_linux_amd64/bin/gh \
+    && install -m 0755 /tmp/mise /tools/mise
+
 # Home (default): one pinned stock Roam home, its proxy and local update CLI.
 FROM base AS home
+COPY --from=tools /tools/ /usr/local/bin/
+# Login shells reset PATH on Debian. Keep the image's pinned tools first in both paths.
+ENV PATH="${PATH}:/home/roam/.local/share/mise/shims"
+RUN printf '%s\n' 'export PATH="$PATH:$HOME/.local/share/mise/shims"' > /etc/profile.d/manolo-mise.sh
 COPY --from=deps /opt/manolo/node_modules ./node_modules
 COPY runtime/*.mjs ./runtime/
 COPY ops/proxy.mjs ./ops/
