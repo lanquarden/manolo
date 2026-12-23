@@ -1,0 +1,11 @@
+# Supervise tasks in Manolo
+
+Open **Tasks** for the session-based work you have dispatched from [Manolo](README.md). **Waiting on you** brings pending feedback, blocked work and reported results needing review to the top. **Working** means the session was observed working; **Other open tasks** includes idle and uncertain sessions. Closed work is shown separately. Upcoming schedules and draft handoffs remain in Schedule and Today, respectively.
+
+Search by title or task ID or choose a project. Search and lane counts cover **loaded** rows only; choose **Load more tasks** to include older records. Each lane is separately paged, so even a long history does not render hundreds of tiles at once. On a narrow window the lanes stack without hiding controls.
+
+Select a tile with a click or Enter to inspect its latest report, recorded submission, initial brief and model when available, observed session activity and timeline. Events are ordered newest first; **Load older events** extends the timeline. A submitted brief is not proof of completion; idle means only that no work was observed at the latest reading. A completion report is the agent’s report, not independent evidence. **Open task in Coding** opens the underlying session. If its feedback is pending, **Open feedback in Today** takes you to the card surface.
+
+**Close task** or **Reopen task** asks for explicit confirmation and allows an optional owner note of up to 500 characters. Closure is unavailable while the session is working or has pending feedback. If the task changes during confirmation, cancel and inspect it again. Closing records your review; it doesn’t delete the task, stop work, or run anything. Reopening does not wake a worker or resend the brief. Use Coding to inspect or stop the session itself.
+
+The board is a presentation of Manolo’s supervision records, not another scheduler or transcript. It borrows Infinitary’s [attention-first lanes and bounded pages](https://github.com/lanquarden/infinitary-apps/blob/7cda696b8416f941f04e4d441ae8d9f23ab142ea/docs/task-board.md) and [separate task records](https://github.com/lanquarden/infinitary-apps/blob/7cda696b8416f941f04e4d441ae8d9f23ab142ea/docs/task-record.md), without drag-to-start, independent completion inference or autonomous moves.

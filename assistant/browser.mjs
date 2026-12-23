@@ -1,0 +1,202 @@
+// A real app and owner sign-in, entirely inside stock Roam's disposable test server.
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright-core';
+import { withTicks } from '@earendil-works/pi-roam/v1';
+import { AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
+import { ask } from './feedback-fixture.mjs';
+import { BACKGROUND_CONTEXT as context, SIGN_IN_STORAGE } from '@earendil-works/pi-roam/v1';
+import { SignIns } from '@earendil-works/pi-roam/v1/server/sign-in';
+import {
+  owner,
+  person as makePerson,
+  testServer,
+  thingsStore,
+  TEST_MODEL_PROVIDER,
+  testModelProvider,
+} from '@earendil-works/pi-roam/v1/testing';
+
+import { Supervision } from './plugin/supervision.ts';
+import { Dashboard, Orchestration } from './plugin/contract.ts';
+
+const server = await testServer({ plugins: ['assistant/plugin', TEST_MODEL_PROVIDER] }, context);
+let browser;
+try {
+  const guest = await makePerson(server, { name: 'Guest' }, context);
+  const client = await server.client(guest, context);
+  try {
+    await assert.rejects(client.get(Dashboard, {}, context));
+    await assert.rejects(client.get(Orchestration, {}, context));
+    await assert.rejects(client.get(Supervision, {}, context));
+  } finally {
+    await client.close(context);
+  }
+  const { person, name } = await owner(server, context);
+  await testModelProvider(
+    server,
+    {
+      workspace: (await thingsStore(server.host, context)).pi,
+      by: { kind: 'person', person, name },
+      script: ['A local test answer.', 'Task result.'],
+    },
+    context,
+  );
+  const { token } = await server.host.root(
+    async (ctx) =>
+      (await ctx.get(SignIns, {})).issue(
+        {
+          person,
+          name,
+          provider: 'test',
+          subject: person,
+          label: 'test',
+          kind: 'browser',
+        },
+        ctx,
+      ),
+    context,
+  );
+  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN });
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(20000);
+  const origin = `http://127.0.0.1:${server.port}`;
+  await page.goto(`${origin}/_pi-roam/signed-in`);
+  await page.evaluate(([key, value]) => localStorage.setItem(key, value), [SIGN_IN_STORAGE, token]);
+  await page.goto(`${origin}/?app=manolo.assistant.overview`);
+  const app = page.locator('[data-manolo]');
+  const click = (name) => app.getByRole('button', { name, exact: true }).click();
+  const fill = (name, value) => app.locator(`[name="${name}"]`).fill(value);
+  try {
+    await click('New reminder');
+    await fill('title', 'Choose a destination');
+    await fill('choices', 'Lisbon\nGhent');
+    await click('Save');
+    await app.getByText('1 thing needs you').waitFor();
+    const portrait = app.locator('svg').first();
+    assert.ok(await portrait.evaluate((el) => el.getAnimations({ subtree: true }).length > 0));
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    assert.equal(await portrait.evaluate((el) => el.getAnimations({ subtree: true }).length), 0);
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    if (process.env.MANOLO_SHOT) await page.screenshot({ path: process.env.MANOLO_SHOT });
+    await page.reload();
+    await click('Ghent');
+    await app.getByText('All caught up').waitFor();
+    await click('Schedule');
+    await app.getByText('Choose a destination · answered: Ghent').waitFor();
+    assert.ok(await app.evaluate((el) => el.scrollWidth <= el.clientWidth));
+    await click('Conversations');
+    await click('New project');
+    await fill('name', 'Telegram');
+    await click('Save');
+    await click('New conversation');
+    await fill('name', 'Weekend');
+    await fill('instructions', 'Ask before responding.');
+    await click('Save');
+    await app.getByText('Session created with instructions.').waitFor();
+    const link = app.getByRole('link', { name: /Telegram · Weekend/ });
+    await link.waitFor();
+    const session = (await link.getAttribute('href'))
+      .match(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/g)
+      ?.at(-1);
+    assert.ok(session);
+    const read = await ask(server, session);
+    await click('Today');
+    await click('Reply: Detailed');
+    await app.getByText('All caught up').waitFor();
+    assert.deepEqual(await read(), { status: 'answered', choice: 'Detailed' });
+    await click('Conversations');
+    assert.deepEqual(Object.keys(await server.workers(context)), []);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await click('Today');
+    await click('Start my conversation');
+    const chat = app.locator('[data-manolo-chat]');
+    const textbox = chat.getByRole('textbox', { name: 'Message' });
+    await chat.getByRole('button', { name: 'Choose model', exact: true }).click();
+    await page.getByRole('option', { name: 'faux-1 Faux', exact: true }).click();
+    await chat.getByText('No model is chosen', { exact: true }).waitFor({ state: 'hidden' });
+    await textbox.fill('Synthetic request');
+    await textbox.press('Enter');
+    await chat.getByText('A local test answer.', { exact: true }).waitFor();
+    await click('Hide chat');
+    const main = await chat.getByRole('link').getAttribute('href');
+    await click('Schedule');
+    assert.equal(await chat.getByRole('link').getAttribute('href'), main);
+    await click('New task');
+    await app.getByLabel('Task title').fill('Review the schedule');
+    await app.getByLabel('Brief to send').fill('Read the test itinerary');
+    await app.locator('select[name=start]').selectOption('later');
+    await app.getByLabel('First review').fill('2025-01-02T13:00');
+    await click('Schedule task');
+    await click('Review run');
+    await app.getByText('Run now', { exact: true }).waitFor();
+    await click('Close');
+    await click('Postpone 1 hour');
+    await app.getByText('Review run', { exact: true }).waitFor({ state: 'hidden' });
+    await click('Cancel schedule');
+    await click('Today');
+    await click('Show chat');
+    await click('Hide chat');
+    await page.reload();
+    await click('Message Manolo');
+    await click('Show chat');
+    await chat.getByText('A local test answer.', { exact: true }).waitFor();
+    assert.equal(await chat.getByText('Synthetic request', { exact: true }).count(), 1);
+    assert.equal(await chat.getByRole('link').getAttribute('href'), main);
+    await click('Conversations');
+    await click('Tasks');
+    await click('New task');
+    await app.getByLabel('Task title').fill('Compare transport');
+    await app.getByLabel('Brief to send').fill('Compare the scripted trains');
+    const picker = app.locator('select').filter({ hasText: 'Project default' });
+    await picker.locator('option').filter({ hasText: 'faux-1' }).waitFor({ state: 'attached' });
+    const choice = await picker.locator('option').filter({ hasText: 'faux-1' }).first().getAttribute('value');
+    await picker.selectOption(choice);
+    await click('Run now');
+    const tracking = app.locator('[data-task-board]');
+    await tracking.getByRole('button', { name: /Compare transport/ }).click();
+    await tracking.getByText('Initial brief and model', { exact: true }).click();
+    await tracking.getByText('Compare the scripted trains', { exact: true }).waitFor();
+    await tracking.getByText('Session activity observed').first().waitFor();
+    if (process.env.MANOLO_TASK_SHOT) await page.screenshot({ path: process.env.MANOLO_TASK_SHOT });
+    await click('Close task');
+    await click('Confirm close');
+    await click('Reopen task');
+    await click('Confirm reopen');
+    await tracking.getByText('Reopened by owner', { exact: true }).waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.ok(await app.evaluate((el) => el.scrollWidth <= el.clientWidth));
+    await click('Today');
+    await app.getByRole('button', { name: 'Inspect task' }).waitFor();
+    await textbox.fill('Any updates?');
+    await textbox.press('Enter');
+    await chat.getByText('Task result.', { exact: true }).waitFor();
+    const inspect = await server.client(await owner(server, context), context);
+    try {
+      const session = (await (await inspect.get(Orchestration, {}, context)).read(context)).main.session;
+      const feed = withTicks(
+        await inspect.get(AgentConversation, { session, conversation: ROOT_MAIN }, context),
+        'read',
+      );
+      const entries = await feed.entries({ limit: 80 }, context);
+      assert.ok(
+        JSON.stringify(entries.items).includes('1 results to review'),
+        'missing coordinator supervisor prompt',
+      );
+    } finally {
+      await inspect.close(context);
+    }
+    await click('Remind in 1 hour');
+    await app.getByRole('button', { name: 'Inspect task' }).waitFor({ state: 'hidden' });
+    await click('Conversations');
+    await link.click();
+    await page.waitForURL(/pi.coding.app/);
+    console.log(
+      'PASS owner gate, motion preferences, phone decision and history, private session, feedback round trip, main chat continuity, schedule review, task tracking and Coding handoff',
+    );
+  } catch (error) {
+    if (await app.count()) console.error((await app.innerText()).slice(0, 500));
+    throw error;
+  }
+} finally {
+  await browser?.close();
+  await server.close(context);
+}

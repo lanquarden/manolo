@@ -1,0 +1,21 @@
+# Task queue
+
+In [Manolo](README.md), a scheduled task is a named brief, a Coding project and a due time. It is not a reminder card or a timer-driven job. A due brief waits for an explicit **Run**; it is never submitted merely because a clock passed, a browser reconnected or a process restarted. **Run now** records an immediate task against the same run ledger without creating a schedule.
+
+This borrows Infinitary's separation of a visible schedule, saved prompt and project, and distinct run receipts. It deliberately omits its autonomous scheduler, integration events, and approval signals. A scheduled brief does not grant authorization for external actions.
+
+## Schedule and dispatch rules
+
+- **Postpone** moves just this occurrence to a time strictly later than both now and its current due time. **Skip** consumes just a due occurrence, without creating a run. **Cancel** removes a schedule; it does not stop or change an existing run. Run controls live in Coding.
+- Running or skipping a due one-off removes it from the queue. For a recurring schedule the next due time moves to the first regular occurrence strictly after the claim or skip. Missed intervals do not accumulate. Daily and weekly are fixed 24-hour and 168-hour intervals anchored to the initial due time; local display times can change at daylight-saving boundaries. If the next time would exceed the timestamp range, the schedule ends.
+- Consuming an occurrence and claiming a run happen in one SQLite transaction. Claims use the last visible revision, and concurrent clients cannot claim the same occurrence twice even with different request IDs. Schedule creation and dispatch also take a distinct idempotency key (a client-generated UUID). Retrying with the same key and payload returns the existing result; using the key for a different action or payload is refused.
+- A run's claim commits **before** creating its Coding session. The caller must bind the run to that new session **before** submitting the prompt. A run can be bound only once, and the same session cannot be bound to two runs for the owner. Successful submission is recorded as `sent`, not as completed work. Read session activity separately from the native Coding session; the ledger does not monitor workers.
+- An interrupted operation can leave a `claimed` run, a `bound` run, or a `failed` record. These states do not prove that no prompt reached Coding. Inspect the bound session (if any) and do not automatically redispatch. Reusing the same key never yields the brief again; a new explicit action with a new key is required to start different work. Do not recover a lost request by generating a new key and silently retrying.
+
+## Storage and integration
+
+The [Queue module](plugin/queue.ts) is a synchronous SQLite state machine. It makes no network calls, creates no sessions, wakes no workers and has no access to the planner. The server must get the owner from the signed-in principal and must check project/model permissions separately at dispatch. Only a fresh claim returns the brief for the caller's explicit submission. Never return `fresh: true` or the fresh brief to browser code as dispatch authority. Record `failed` on an interrupted or rejected path when possible; never treat `failed` as a safe retry. The claim ledger is durable but does not make the external session submission atomic or exactly-once.
+
+Limits: 100 active schedules per owner, most recent 100 runs in the view, title up to 160 UTF-16 code units, brief up to 8,000 and project, session and request IDs up to 128. Required fields must be nonblank. Times are integer epoch milliseconds, at most 253402300799999. Briefs are preserved verbatim. Open the database in an existing writable private directory and close each opened connection. Deduplication receipts outlive the 100-run display window; do not prune them without a migration that prevents obsolete request keys from acquiring dispatch authority. The database and backups contain personal data, including queued briefs and past run metadata.
+
+Run `mise exec -- node --test assistant/queue.spec.mjs` for disposable database tests covering reopen, competing connections, owner isolation, recurrence, binding, transaction rollback, limits and non-replay. These tests do not create sessions, submit prompts, or start a model.

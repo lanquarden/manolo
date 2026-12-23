@@ -1,0 +1,503 @@
+import { defineFacet, type WorkspaceId } from "@earendil-works/pi-roam/v1";
+import { CodingApp } from "@earendil-works/pi-roam/v1/coding";
+import { appView, homePath, useAction, useHeld, useLinkHref, useLinks } from "@earendil-works/pi-roam/v1/web";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { type Action, Dashboard, Overview, type Plan, type Project } from "./contract.ts";
+import { Pulse, ManoloIcon } from "./pulse.tsx";
+import { registerRequestViews, RequestCard } from "./requests-web.tsx";
+import { TaskReports } from "./reports.ts";
+import { TaskTracking } from "./tracking.tsx";
+import { Tasks } from "./tasks.tsx";
+import { Coordinator } from "./coordinator.ts";
+import { ForumIcon, thingPage } from "@earendil-works/pi-roam/v1/web";
+import { labels } from "./requests.ts";
+import s from "./web.module.css";
+
+export default defineFacet((_host, self) => {
+	registerRequestViews(self);
+	thingPage(self, TaskReports, { title: labels.message("report"), icon: ForumIcon, views: [], configuration: true });
+	thingPage(self, Coordinator, {
+		title: labels.message("coordinate"),
+		icon: ForumIcon,
+		views: [],
+		configuration: true,
+	});
+	appView(self, { id: Overview, title: labels.message("app"), component: Manolo, icon: ManoloIcon });
+});
+
+const noRead = [] as const;
+const tabs = ["Today", "Tasks", "Conversations", "Schedule"] as const;
+const date = (ms: number) => new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+const field = (form: FormData, key: string) => String(form.get(key) ?? "").trim();
+const status = { idle: "Idle", busy: "Working", failed: "Failed", stopped: "Stopped", unknown: "Unknown" };
+
+function Manolo() {
+	const hold = useHeld(Dashboard, {}, noRead);
+	const held = hold.kind === "ready" ? hold.held : undefined;
+	const read = useAction(held);
+	const write = useAction(held);
+	const href = useLinkHref();
+	const links = useLinks();
+	const coding = (id: string) =>
+		links.href({ kind: "workspace", workspace: id as WorkspaceId }, { kind: "app", app: CodingApp });
+	const [tab, show] = useState<(typeof tabs)[number]>("Today");
+	const [projects, setProjects] = useState<Project[]>([]);
+	const [plan, setPlan] = useState<Plan>();
+	const [notice, setNotice] = useState("");
+	const [offline, setOffline] = useState(false);
+	const [editor, edit] = useState<"reminder" | "conversation" | "project" | null>(null);
+	const [selected, select] = useState("");
+	const [filter, search] = useState("");
+	const epoch = useRef(0);
+	const [requests, setRequests] = useState<Set<string>>(new Set());
+	const pending = useCallback(
+		(session: string, value: boolean) =>
+			setRequests((previous) => {
+				if (previous.has(session) === value) return previous;
+				const next = new Set(previous);
+				if (value) next.add(session);
+				else next.delete(session);
+				return next;
+			}),
+		[],
+	);
+
+	const refresh = useEffectEvent(async () => {
+		if (!held || write.pending || document.hidden) return;
+		const revision = ++epoch.current;
+		const result = await read.overlap((ctx) => Promise.all([held.plain.read(ctx), held.plain.projects(ctx)]));
+		if (revision !== epoch.current) return;
+		if (result.kind === "done") {
+			setPlan(result.value[0]);
+			setProjects(result.value[1]);
+			setOffline(false);
+		} else if (result.kind === "failed") setOffline(true);
+	});
+	useEffect(() => {
+		if (!held) return;
+		let closed = false;
+		let timer: ReturnType<typeof setTimeout>;
+		async function tick() {
+			await refresh();
+			if (!closed) timer = setTimeout(tick, 5000);
+		}
+		void tick();
+		return () => {
+			closed = true;
+			clearTimeout(timer);
+			epoch.current++;
+		};
+	}, [held]);
+
+	async function submit(input: Action | { op: "project"; name: string } | { op: "conversation"; form: FormData }) {
+		if (!held || write.pending) return;
+		const revision = ++epoch.current;
+		setNotice("");
+		const result = await write.run(async (ctx) => {
+			if (input.op === "project") return held.plain.createProject({ name: input.name }, ctx);
+			if (input.op === "conversation") {
+				const { form } = input;
+				return held.plain.createChannel(
+					{
+						name: field(form, "name"),
+						workspace: field(form, "workspace"),
+						channel: field(form, "channel") as "Telegram" | "WhatsApp" | "Other",
+						instructions: field(form, "instructions"),
+					},
+					ctx,
+				);
+			}
+			return held.plain.mutate(input, ctx);
+		});
+		if (revision !== epoch.current || result.kind !== "done") return;
+		const value = result.value;
+		if ("items" in value) {
+			setPlan(value);
+			if (input.op === "create") show(input.due > Date.now() ? "Schedule" : "Today");
+		} else {
+			if ("workspace" in value) select(value.workspace);
+			setNotice(
+				"configured" in value
+					? value.configured
+						? "Session created with instructions."
+						: "Could not confirm instructions. Inspect the new session in Coding before use."
+					: "Project created. You can now add a conversation.",
+			);
+			search("");
+			edit(null);
+			const updated = await read.overlap((ctx) => held.plain.projects(ctx));
+			if (revision === epoch.current && updated.kind === "done") setProjects(updated.value);
+			return;
+		}
+		edit(null);
+	}
+
+	const sessions = projects.flatMap((p) => p.sessions);
+	const isBusy = (row: (typeof sessions)[number]) => row.run === "busy" || (row.busy > 0 && row.run !== "failed");
+	const working = sessions.filter(isBusy);
+	const failed = sessions.filter((row) => row.run === "failed");
+	const due = plan?.items.filter((item) => item.state === "due") ?? [];
+	const [taskCounts, counts] = useState({ waiting: 0, scheduled: 0 });
+	const updateCounts = useCallback(
+		(waiting: number, scheduled: number) =>
+			counts((prev) => (prev.waiting === waiting && prev.scheduled === scheduled ? prev : { waiting, scheduled })),
+		[],
+	);
+	const [attention, setAttention] = useState(0);
+	const [focusTask, focus] = useState("");
+	const waiting =
+		attention + taskCounts.waiting + due.length + sessions.filter((row) => requests.has(row.session)).length;
+	const disabled = write.pending || !held || offline;
+	const channelTab = tab === "Conversations";
+	const create = (form: FormData) => {
+		const when = field(form, "when");
+		const choices = field(form, "choices")
+			.split("\n")
+			.map((v) => v.trim())
+			.filter(Boolean);
+		if (choices.length > 6 || new Set(choices).size !== choices.length || choices.some((v) => v.length > 80)) {
+			setNotice("Use up to six different choices of 80 characters or less.");
+			return;
+		}
+		void submit({
+			op: "create",
+			title: field(form, "title"),
+			detail: field(form, "detail"),
+			choices,
+			sourceSession: field(form, "source"),
+			due: when ? new Date(when).getTime() : Date.now(),
+			repeat: field(form, "repeat") as "once" | "daily" | "weekly",
+		});
+	};
+	if (hold.kind === "unavailable" || hold.kind === "failed")
+		return <main className={s.page}>Manolo is available to the signed-in owner only.</main>;
+	const rows = (items: typeof sessions) =>
+		items.map((row) => (
+			<a className={s.row} href={coding(row.session)} key={row.session}>
+				<span>{row.name || "Untitled session"}</span>
+				<small data-state={isBusy(row) ? "busy" : row.run}>{isBusy(row) ? "Working" : status[row.run]} ↗</small>
+			</a>
+		));
+	return (
+		<main className={s.page} data-manolo="">
+			<div className={s.shell} data-wide={tab === "Tasks" ? "yes" : undefined}>
+				<header>
+					<strong>Manolo</strong>
+					<a href={href(homePath([], CodingApp))}>Open Coding ↗</a>
+				</header>
+				<nav aria-label="Manolo">
+					{tabs.map((name) => (
+						<button
+							key={name}
+							aria-current={tab === name ? "page" : undefined}
+							onClick={() => {
+								show(name);
+								focus("");
+								edit(null);
+								setNotice("");
+							}}
+						>
+							{name}
+						</button>
+					))}
+				</nav>
+				{offline && <p role="alert">Couldn’t refresh. The last snapshot may be outdated. Retrying…</p>}
+				{!plan || !held ? (
+					<p role="status">Connecting…</p>
+				) : (
+					<>
+						{tab === "Today" && (
+							<section className={s.hero}>
+								<button
+									className={s.pulse}
+									aria-label="Inspect activity"
+									onClick={() => {
+										search("");
+										show("Conversations");
+										edit(null);
+									}}
+								>
+									<Pulse working={working.length} waiting={waiting} blocked={failed.length} />
+								</button>
+								<h1>
+									{waiting
+										? `${waiting} ${waiting === 1 ? "thing needs" : "things need"} you`
+										: working.length
+											? "Work in progress"
+											: failed.length
+												? "Check your sessions"
+												: "All caught up"}
+								</h1>
+								<p>
+									{working.length} working · {taskCounts.scheduled + plan.items.length - due.length} scheduled ·{" "}
+									{failed.length} failed
+								</p>
+							</section>
+						)}
+						<Tasks
+							tab={tab}
+							projects={projects}
+							coding={coding}
+							onCounts={updateCounts}
+							context={`${working.length} working, ${failed.length} failed, ${due.length} reminders due`}
+						/>
+						<TaskTracking
+							tab={tab}
+							projects={projects}
+							coding={coding}
+							focusTask={focusTask}
+							setAttention={setAttention}
+							goToday={() => show("Today")}
+							openTask={(id) => {
+								focus(id);
+								show("Tasks");
+							}}
+						/>
+						{tab !== "Tasks" && (
+							<>
+								<div className={s.bar}>
+									<h2>{tab === "Today" ? "For you" : tab === "Schedule" ? "Reminders" : tab}</h2>
+									<div className={s.actions}>
+										{channelTab && <button onClick={() => edit("project")}>New project</button>}
+										<button
+											className={s.primary}
+											disabled={disabled || (channelTab && !projects.length)}
+											onClick={() => edit(channelTab ? "conversation" : "reminder")}
+										>
+											{channelTab ? "New conversation" : "New reminder"}
+										</button>
+									</div>
+								</div>
+								{notice && <p role="status">{notice}</p>}
+								{write.error && <p role="alert">{write.error}</p>}
+								{editor && (
+									<form
+										key={editor}
+										className={s.card}
+										onSubmit={(event) => {
+											event.preventDefault();
+											const form = new FormData(event.currentTarget);
+											if (editor === "reminder") create(form);
+											else if (editor === "project") void submit({ op: editor, name: field(form, "name") });
+											else void submit({ op: editor, form });
+										}}
+									>
+										{editor === "reminder" ? (
+											<>
+												<label>
+													Reminder or question
+													<input required maxLength={160} name="title" placeholder="What needs a decision?" />
+												</label>
+												<label>
+													Details
+													<textarea name="detail" maxLength={2000} />
+												</label>
+												<label>
+													Choices · one per line
+													<textarea name="choices" placeholder="Leave blank for a Done button" />
+												</label>
+												<div className={s.actions}>
+													<label>
+														When · blank for now
+														<input type="datetime-local" name="when" max="9999-12-30T23:59" />
+													</label>
+													<label>
+														Repeat
+														<select name="repeat">
+															<option value="once">Once</option>
+															<option value="daily">Every 24 hours</option>
+															<option value="weekly">Every 7 days</option>
+														</select>
+													</label>
+												</div>
+												{sessions.length > 0 && (
+													<label>
+														Related session
+														<select name="source">
+															<option value="">None</option>
+															{sessions.map((row) => (
+																<option key={row.session} value={row.session}>
+																	{row.name}
+																</option>
+															))}
+														</select>
+													</label>
+												)}
+												<small>Answers are saved here. They don’t send messages or run tasks.</small>
+											</>
+										) : editor === "project" ? (
+											<>
+												<label>
+													Project name
+													<input name="name" required maxLength={100} placeholder="Telegram" />
+												</label>
+												<small>Creates a private Coding project in a new folder on This device.</small>
+											</>
+										) : (
+											<>
+												<label>
+													Project
+													<select name="workspace" defaultValue={selected}>
+														{projects.map((p) => (
+															<option value={p.workspace} key={p.workspace}>
+																{p.name}
+															</option>
+														))}
+													</select>
+												</label>
+												<label>
+													Channel
+													<select name="channel">
+														<option>Telegram</option>
+														<option>WhatsApp</option>
+														<option>Other</option>
+													</select>
+												</label>
+												<label>
+													Conversation name
+													<input required name="name" maxLength={100} />
+												</label>
+												<label>
+													Session instructions
+													<textarea
+														required
+														name="instructions"
+														maxLength={4000}
+														placeholder="Who is here? What may be shared? When should I ask you first?"
+													/>
+												</label>
+												<small>
+													Creates a private session with the project’s defaults. Instructions guide the agent; set
+													actual permissions in Coding. No messaging account is connected.
+												</small>
+											</>
+										)}
+										<div className={s.actions}>
+											<button className={s.primary} disabled={disabled}>
+												Save
+											</button>
+											<button type="button" onClick={() => edit(null)}>
+												Cancel
+											</button>
+										</div>
+									</form>
+								)}
+								{channelTab ? (
+									<>
+										{projects.length ? (
+											<input
+												type="search"
+												aria-label="Find a conversation"
+												placeholder="Search projects and sessions"
+												value={filter}
+												onChange={(event) => search(event.target.value)}
+											/>
+										) : (
+											<p>Create a project for each channel, then add a session for each conversation.</p>
+										)}
+										{projects.map((project) => {
+											const matches = (name: string) => name.toLowerCase().includes(filter.trim().toLowerCase());
+											const visible = project.sessions.filter((row) => matches(project.name) || matches(row.name));
+											return visible.length || matches(project.name) ? (
+												<section key={project.workspace} className={s.card}>
+													<h3>
+														<a href={coding(project.workspace)}>{project.name} ↗</a>
+													</h3>
+													{visible.length ? rows(visible) : <small>No conversations yet</small>}
+												</section>
+											) : null;
+										})}
+									</>
+								) : (
+									<>
+										{tab === "Today" &&
+											sessions.map((row) => (
+												<RequestCard
+													key={row.session}
+													session={row.session}
+													sessionName={row.name}
+													href={coding(row.session)}
+													onPending={pending}
+												/>
+											))}
+										{tab === "Today" && !waiting && !editor && (
+											<p>No decisions due. Add a reminder or a question for later.</p>
+										)}
+										{(tab === "Today" ? due : plan.items).map((item) => {
+											const { id, revision } = item;
+											const source = sessions.find((row) => row.session === item.sourceSession);
+											return (
+												<article key={id} className={s.card}>
+													<small>
+														{item.state === "due" ? "Due · " : ""}
+														{date(item.due)}
+														{item.repeat === "once" ? "" : ` · ${item.repeat}`}
+													</small>
+													<h3>{item.title}</h3>
+													{item.detail && <p>{item.detail}</p>}
+													{source && <a href={coding(source.session)}>{source.name} ↗</a>}
+													<div className={s.actions}>
+														{item.state === "due" && (
+															<>
+																{item.choices.map((choice, index) => (
+																	<button
+																		key={choice}
+																		disabled={disabled}
+																		className={index === 0 ? s.primary : undefined}
+																		onClick={() => void submit({ op: "answer", id, revision, choice })}
+																	>
+																		{choice}
+																	</button>
+																))}
+																<button
+																	disabled={disabled}
+																	onClick={() =>
+																		void submit({ op: "snooze", id, revision, until: Date.now() + 3600000 })
+																	}
+																>
+																	In 1 hour
+																</button>
+															</>
+														)}
+														<button disabled={disabled} onClick={() => void submit({ op: "dismiss", id, revision })}>
+															{item.repeat === "once" ? "Dismiss" : "End series"}
+														</button>
+													</div>
+												</article>
+											);
+										})}
+										{tab === "Today" && (working.length || failed.length) ? (
+											<section className={s.card}>
+												<h3>Activity</h3>
+												{rows([...working, ...failed])}
+											</section>
+										) : null}
+										{tab === "Schedule" && (
+											<>
+												{!plan.items.length && <p>Nothing scheduled.</p>}
+												{plan.history.length > 0 && (
+													<section className={s.card}>
+														<h3>Recent activity</h3>
+														{plan.history.map((event, index) => (
+															<div key={index} className={s.row}>
+																<span>
+																	{event.title} · {event.action}
+																	{event.choice && `: ${event.choice}`}
+																</span>
+																<small>{date(event.at)}</small>
+															</div>
+														))}
+													</section>
+												)}
+											</>
+										)}
+									</>
+								)}
+							</>
+						)}
+					</>
+				)}
+			</div>
+		</main>
+	);
+}

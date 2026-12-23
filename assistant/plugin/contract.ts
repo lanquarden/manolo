@@ -1,0 +1,118 @@
+import { arr, bool, int, lit, method, obj, oneOf, Server, type Static, str, union } from "@earendil-works/pi-roam/v1";
+import { assistant } from "./plugin.ts";
+
+export const Overview = assistant.app("overview");
+const Project = obj({
+	workspace: str(),
+	name: str(),
+	sessions: arr(
+		obj({
+			session: str(),
+			name: str(),
+			run: oneOf("idle", "busy", "failed", "stopped", "unknown"),
+			busy: int(),
+			answeredAt: int(),
+		}),
+	),
+});
+export type Project = Static<typeof Project>;
+const Channel = obj({
+	workspace: str(),
+	channel: oneOf("Telegram", "WhatsApp", "Other"),
+	name: str(),
+	instructions: str(),
+});
+const reminder = {
+	title: str(),
+	detail: str(),
+	choices: arr(str()),
+	sourceSession: str(),
+	due: int(),
+	repeat: oneOf("once", "daily", "weekly"),
+};
+const target = { id: str(), revision: int() };
+const Plan = obj({
+	items: arr(obj({ ...target, ...reminder, state: oneOf("scheduled", "due") })),
+	history: arr(
+		obj({
+			id: str(),
+			title: str(),
+			at: int(),
+			action: oneOf("created", "answered", "snoozed", "dismissed"),
+			choice: str(),
+		}),
+	),
+});
+export type Plan = Static<typeof Plan>;
+const Action = union([
+	obj({ op: lit("create"), ...reminder }),
+	obj({ op: lit("answer"), ...target, choice: str() }),
+	obj({ op: lit("dismiss"), ...target }),
+	obj({ op: lit("snooze"), ...target, until: int() }),
+]);
+export type Action = Static<typeof Action>;
+export const Dashboard = assistant.remote("dashboard", {
+	version: 1,
+	params: {},
+	hostAddress: () => Server(),
+	admission: obj({}),
+	methods: {
+		projects: method(undefined, arr(Project)),
+		createProject: method(obj({ name: str() }), obj({ workspace: str() })),
+		createChannel: method(Channel, obj({ session: str(), configured: bool() })),
+		read: method(undefined, Plan),
+		mutate: method(Action, Plan),
+	},
+});
+
+import { cadence, Proposal } from "./coordinator.ts";
+const task = {
+	title: str({ min: 1, max: 100 }),
+	brief: str({ min: 1, max: 8000 }),
+	workspace: str({ min: 1, max: 128 }),
+};
+const timing = { due: int(), repeat: cadence };
+const request = { requestId: str({ min: 1, max: 128 }) };
+const pick = { provider: str(), model: str() };
+const approval = { ...request, proposal: str() };
+const item = obj({ ...target, ...task, ...timing, state: oneOf("scheduled", "due") });
+const run = obj({
+	id: str(),
+	itemId: str(),
+	title: str(),
+	workspace: str(),
+	session: str(),
+	at: int(),
+	status: oneOf("claimed", "bound", "sent", "failed"),
+});
+const BoardView = obj({
+	main: obj({ state: oneOf("new", "ready", "incomplete"), workspace: str(), session: str() }),
+	proposals: arr(Proposal),
+	items: arr(item),
+	runs: arr(run),
+});
+export type BoardView = Static<typeof BoardView>;
+const Model = obj({ ...pick, providerName: str(), name: str(), reasoning: bool() });
+export type Model = Static<typeof Model>;
+const Command = union([
+	obj({ op: lit("setup") }),
+	obj({ op: lit("decline"), id: str() }),
+	obj({ op: lit("now"), ...approval, ...task, ...pick }),
+	obj({ op: lit("schedule"), ...approval, ...task, ...timing }),
+	obj({ op: lit("run"), ...target, ...pick, ...request }),
+	obj({ op: lit("skip"), ...target }),
+	obj({ op: lit("cancel"), ...target }),
+	obj({ op: lit("postpone"), ...target, until: int() }),
+]);
+export type Command = Static<typeof Command>;
+export const Orchestration = assistant.remote("orchestration", {
+	version: 1,
+	params: {},
+	hostAddress: () => Server(),
+	admission: obj({}),
+	methods: {
+		read: method(undefined, BoardView),
+		models: method(obj({ workspace: str() }), arr(Model)),
+		act: method(Command, BoardView),
+	},
+});

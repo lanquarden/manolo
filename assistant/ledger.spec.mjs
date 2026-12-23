@@ -1,0 +1,297 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { Ledger } from './plugin/ledger.ts';
+import { Queue } from './plugin/queue.ts';
+
+const owner = 'owner';
+const first = {
+  brief: 'Keep exact bytes.\nReview the local fixture only.',
+  provider: 'p',
+  model: 'test',
+  thinking: 'medium',
+};
+const report = { id: 'report-1', kind: 'progress', summary: 'Read the fixture', detail: 'No outside changes.' };
+const page = { before: 0, limit: 50 };
+const signal = { run: 'busy', busy: 1, answeredAt: 12 };
+
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'task-ledger-'));
+  const path = join(dir, 'tasks.sqlite');
+  let now = 100;
+  let index = 0;
+  const queue = new Queue(path, () => now);
+  const ledger = new Ledger(path, () => now);
+  t.after(() => {
+    ledger.close();
+    queue.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  function claim(as = owner) {
+    const n = ++index;
+    return queue.claim(as, {
+      op: 'now',
+      requestId: `create-${n}`,
+      title: `Task ${n}`,
+      workspace: 'private-project',
+      brief: first.brief,
+    }).run.id;
+  }
+  function dispatch(as = owner, session = `session-${index + 1}`) {
+    const run = claim(as);
+    queue.bind(as, run, session);
+    queue.mark(as, run, 'sent');
+    return { run, session };
+  }
+  return {
+    path,
+    queue,
+    ledger,
+    claim,
+    dispatch,
+    now(value) {
+      now = value;
+    },
+  };
+}
+
+test('joins native receipts, snapshots immutable input, journals only stages actually seen, and reopens from disk', (t) => {
+  const { queue, ledger, claim, path, now } = fixture(t);
+  const run = claim();
+  ledger.init(owner, run, first);
+  ledger.recordDispatch(owner, run);
+  ledger.recordDispatch(owner, run);
+  queue.bind(owner, run, 'session');
+  now(101);
+  ledger.recordDispatch(owner, run);
+  queue.mark(owner, run, 'sent');
+  now(102);
+  ledger.recordDispatch(owner, run);
+  ledger.init(owner, run, first);
+  assert.throws(() => ledger.init(owner, run, { ...first, model: 'other' }), /immutable/);
+  const reader = new Ledger(path);
+  t.after(() => reader.close());
+  const { task, initial, events, next } = reader.detail(owner, run, page);
+  assert.equal(next, 0);
+  assert.deepEqual(initial, first);
+  assert.equal(task.session, 'session');
+  assert.equal(task.status, 'sent');
+  assert.equal(task.review, 'open');
+  assert.deepEqual(task.lastReport, null);
+  assert.equal(task.activity, 'unknown');
+  assert.deepEqual(
+    events.map((e) => [e.kind, e.dispatch, e.at]),
+    [
+      ['dispatch', 'sent', 102],
+      ['dispatch', 'bound', 101],
+      ['dispatch', 'claimed', 100],
+    ],
+  );
+  assert.deepEqual(reader.find(owner, 'session'), task);
+  assert.throws(() => reader.detail('another', run, page), /unavailable/);
+  assert.equal(reader.find('another', 'session'), null);
+});
+
+test('pages past Queue retention without migrating or guessing legacy metadata: older open tasks stay visible', (t) => {
+  const { ledger, queue, dispatch } = fixture(t);
+  const { run } = dispatch();
+  for (let i = 0; i < 104; i++) dispatch();
+  dispatch('another');
+  assert.equal(queue.read(owner).runs.length, 100);
+  assert.throws(() => ledger.init(owner, run, first), /fresh claim/);
+  const old = ledger.detail(owner, run, page);
+  assert.equal(old.initial, null);
+  assert.deepEqual(old.events, []);
+  const result = [];
+  let before = 0;
+  do {
+    const { tasks, next } = ledger.list(owner, { ...page, before, state: 'open' });
+    result.push(...tasks.map((task) => task.id));
+    before = next;
+  } while (before);
+  assert.equal(new Set(result).size, 105);
+  assert.equal(result.at(-1), run);
+  assert.equal(ledger.list('another', { ...page, state: 'all' }).tasks.length, 1);
+  ledger.review(owner, run, { op: 'close', revision: old.task.revision, note: 'Reviewed existing task' });
+  assert.equal(ledger.list(owner, { ...page, state: 'closed' }).tasks[0].id, run);
+});
+
+test('observations are stable, deduplicated and atomic; unknown or obsolete signals do not hide current state', (t) => {
+  const { dispatch, ledger } = fixture(t);
+  const { run, session } = dispatch();
+  const read = () => ledger.detail(owner, run, page);
+  ledger.sync(owner, [
+    { ...signal, session },
+    { ...signal, session: 'unbound' },
+    { ...signal, session },
+  ]);
+  const busy = read();
+  assert.equal(busy.task.busy, 1);
+  assert.equal(busy.events.length, 1);
+  assert.equal(busy.events[0].kind, 'observed');
+  assert.throws(
+    () =>
+      ledger.sync(owner, [
+        { session, run: 'idle', busy: 0, answeredAt: 13 },
+        { ...signal, session, busy: -1 },
+      ]),
+    /busy count/,
+  );
+  ledger.observe(owner, session, { run: 'unknown', busy: 0, answeredAt: 999 });
+  ledger.observe(owner, session, { run: 'idle', busy: 0, answeredAt: 11 });
+  ledger.observe('another', session, { run: 'idle', busy: 0, answeredAt: 13 });
+  assert.deepEqual(read(), busy);
+  ledger.observe(owner, session, { run: 'idle', busy: 0, answeredAt: 12 });
+  assert.equal(read().task.activity, 'idle');
+  assert.equal(read().events.length, 2);
+});
+
+test('feedback fence and revisioned close/reopen preserve signals without implying completion', (t) => {
+  const { dispatch, ledger, path } = fixture(t);
+  const { run, session } = dispatch();
+  const reader = new Ledger(path);
+  t.after(() => reader.close());
+  const review = (op, revision, note = '') => reader.review(owner, run, { op, revision, note });
+  const start = reader.find(owner, session);
+  ledger.feedback(owner, session, { generation: 1, pending: true });
+  ledger.feedback(owner, session, { generation: 1, pending: false });
+  ledger.feedback(owner, session, { generation: 0, pending: false });
+  ledger.feedback('another', session, { generation: 5, pending: false });
+  const waiting = reader.find(owner, session);
+  assert.equal(waiting.feedback, 'pending');
+  assert.throws(() => review('close', start.revision), /changed/);
+  assert.throws(() => review('close', waiting.revision), /feedback/);
+  ledger.feedback(owner, session, { generation: 2, pending: false });
+  ledger.observe(owner, session, { ...signal, run: 'idle' });
+  assert.throws(() => review('close', reader.find(owner, session).revision), /work to stop/);
+  ledger.observe(owner, session, { ...signal, run: 'idle', busy: 0 });
+  const closed = review('close', reader.find(owner, session).revision, 'Acknowledged without a result');
+  assert.equal(closed.review, 'closed');
+  assert.equal(closed.lastReport, null);
+  assert.throws(() => ledger.report(owner, session, report), /closed/);
+  const open = review('reopen', closed.revision, 'Needs a human follow-up');
+  assert.equal(open.review, 'open');
+  assert.equal(open.status, 'sent');
+  assert.deepEqual(
+    reader.detail(owner, run, { ...page, limit: 2 }).events.map((e) => [e.kind, e.note]),
+    [
+      ['reopened', 'Needs a human follow-up'],
+      ['closed', 'Acknowledged without a result'],
+    ],
+  );
+});
+
+test('idempotent reports match on original payload, are scoped to one bound owner session, and page newest first', (t) => {
+  const { dispatch, ledger, now } = fixture(t);
+  const { run, session } = dispatch();
+  assert.throws(() => ledger.report(owner, 'not-a-task', report), /not bound/);
+  assert.throws(() => ledger.report('another', session, report), /not bound/);
+  assert.throws(() => ledger.report(owner, session, { ...report, summary: '' }), /ledger text/);
+  const completed = { ...report, id: 'result', kind: 'completed', summary: 'Local check complete' };
+  const one = ledger.report(owner, session, report);
+  assert.deepEqual(one.lastReport, { ...report, at: 100 });
+  now(101);
+  const two = ledger.report(owner, session, completed);
+  assert.deepEqual(ledger.report(owner, session, report), two);
+  assert.throws(() => ledger.report(owner, session, { ...report, detail: 'Changed' }), /different/);
+  assert.equal(two.review, 'open');
+  const recent = ledger.detail(owner, run, { ...page, limit: 1 });
+  assert.deepEqual(
+    recent.events.map((e) => e.report),
+    [{ ...completed, at: 101 }],
+  );
+  assert.equal(recent.next, recent.events[0].seq);
+  now(101);
+  ledger.report(owner, session, { ...report, id: 'newer' });
+  const older = ledger.detail(owner, run, { before: recent.next, limit: 1 });
+  assert.deepEqual(
+    older.events.map((e) => e.report),
+    [{ ...report, at: 100 }],
+  );
+  assert.equal(older.next, 0);
+  const second = dispatch();
+  assert.deepEqual(ledger.report(owner, second.session, report).lastReport, { ...report, at: 101 });
+});
+
+test('dispatch revision fences a stale review even if recording was interrupted; event and projection commit together', (t) => {
+  const { ledger, queue, claim, path } = fixture(t);
+  const run = claim();
+  const revision = ledger.detail(owner, run, page).task.revision;
+  queue.bind(owner, run, 'session');
+  assert.throws(() => ledger.review(owner, run, { op: 'close', revision, note: '' }), /changed/);
+  const raw = new DatabaseSync(path);
+  t.after(() => raw.close());
+  raw.exec(
+    `CREATE TRIGGER reject_update BEFORE UPDATE ON supervision_tasks BEGIN SELECT RAISE(FAIL,'test rollback'); END;`,
+  );
+  assert.throws(() => ledger.recordDispatch(owner, run), /test rollback/);
+  assert.equal(ledger.detail(owner, run, page).events.length, 0);
+  raw.exec('DROP TRIGGER reject_update');
+  ledger.recordDispatch(owner, run);
+  assert.equal(ledger.detail(owner, run, page).events[0].dispatch, 'bound');
+});
+
+test('supervisor finds older blockers across all receipts, coalesces, and never duplicates feedback', (t) => {
+  const { ledger, dispatch } = fixture(t);
+  const { session, run } = dispatch();
+  ledger.report(owner, session, { ...report, kind: 'blocked' });
+  for (let i = 0; i < 110; i++) dispatch();
+  dispatch('other');
+  const inbox = ledger.supervisor(owner);
+  assert.equal(inbox.runs.length, 20);
+  assert.equal(inbox.runs[0].id, run);
+  assert.equal(inbox.cards.length, 1);
+  assert.equal(ledger.supervisor('other').counts.blocked, 0);
+  ledger.feedback(owner, session, { pending: true, generation: 1 });
+  const pending = ledger.supervisor(owner);
+  assert.equal(pending.cards.length, 0);
+  assert.equal(pending.counts.waiting, 1);
+  assert.throws(() => ledger.pause(owner, run, pending.runs[0].revision));
+});
+
+test('one hour snooze persists, expires, and yields immediately to changed evidence', (t) => {
+  const { ledger, dispatch, path, now } = fixture(t);
+  const { session, run } = dispatch();
+  const check = () => ledger.supervisor(owner);
+  now(300099);
+  assert.equal(check().counts.followUp, 0);
+  now(300100);
+  assert.equal(check().counts.followUp, 1);
+  const rev = check().cards[0].revision;
+  ledger.pause(owner, run, rev);
+  const restarted = new Ledger(path, () => 300101);
+  try {
+    assert.deepEqual(restarted.supervisor(owner).cards, []);
+  } finally {
+    restarted.close();
+  }
+  now(3900100);
+  assert.equal(check().counts.followUp, 1);
+  ledger.pause(owner, run, rev);
+  ledger.report(owner, session, { ...report, kind: 'completed' });
+  assert.equal(check().counts.review, 1);
+  assert.throws(() => ledger.pause(owner, run, rev));
+  assert.throws(() => ledger.pause('other', run, rev));
+  ledger.review(owner, run, { op: 'close', revision: check().cards[0].revision, note: '' });
+  assert.equal(check().runs.length, 0);
+});
+
+test('progress and active workers stay quiet; idle check-in uses last real change', (t) => {
+  const { ledger, dispatch, now } = fixture(t);
+  const { session } = dispatch();
+  ledger.observe(owner, session, signal);
+  now(9999999);
+  assert.equal(ledger.supervisor(owner).cards.length, 0);
+  const idle = { ...signal, run: 'idle', busy: 0 };
+  ledger.observe(owner, session, idle);
+  now(10000000);
+  ledger.report(owner, session, report);
+  now(11799999);
+  ledger.observe(owner, session, idle);
+  assert.equal(ledger.supervisor(owner).cards.length, 0);
+  now(11800000);
+  assert.equal(ledger.supervisor(owner).counts.followUp, 1);
+});

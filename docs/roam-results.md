@@ -30,7 +30,7 @@ The [test runner](../trial.mjs) records outcomes and synthetic usage in `.check/
 
 | Command | Evidence and limits |
 | --- | --- |
-| `controls` | [Home checkpoint](../home/work.spec.mjs), household, [cost](../cost/interface.md), [memory](../memory/README.md) and updater tests. Fake inputs and process-exit controls, not adoption of a lost worker. |
+| `controls` | [Assistant orchestration and scripted task dispatch](../assistant/README.md), [Home checkpoint](../home/work.spec.mjs), household, [cost](../cost/interface.md), [memory](../memory/README.md) and updater tests. Fake inputs and process-exit controls, not adoption of a lost worker. |
 | `pilot` | [Original two-home list](../pilots/roam/README.md): independent sign-ins, catch-up, service restart and a revoked queued edit. Retained as a regression fixture. |
 | `family` | [Home](../home/ui.md) and [Household plugin](../household/plugin/README.md) show cross-device list changes, bounded sharing of free dates and one reconciled fake receipt after a lost reply. Not live calendar access. |
 | `question` | [Pi AI client](../cost/question.mjs) answers a simple question through a metered synthetic provider. Not an installation-wide cap or cost comparison. |

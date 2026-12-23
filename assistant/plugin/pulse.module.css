@@ -1,0 +1,189 @@
+.pulse {
+	--jade: #128e8a;
+	--copper: #db8123;
+	--cream: #fff3a7;
+	--foam: #73e5ce;
+	--coral: #c24d36;
+	display: block;
+	width: 100%;
+	height: 100%;
+	pointer-events: none;
+}
+
+:root[data-color-scheme="dark"] .pulse {
+	--jade: #42d4c2;
+	--copper: #ffaf4f;
+	--coral: #ff8565;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root:not([data-color-scheme]) .pulse {
+		--jade: #42d4c2;
+		--copper: #ffaf4f;
+		--coral: #ff8565;
+	}
+}
+
+.teal,
+.waiting {
+	color: var(--jade);
+}
+.gold {
+	color: var(--copper);
+}
+.teal .shine {
+	stop-color: var(--foam);
+}
+.gold .shine {
+	stop-color: var(--cream);
+}
+.spark,
+.dust {
+	fill: var(--copper);
+}
+.dust circle:nth-child(even) {
+	fill: var(--jade);
+}
+.interrupted {
+	color: var(--coral);
+	fill: currentColor;
+}
+.haze {
+	stroke-width: 10;
+	filter: blur(5px);
+	opacity: 0.44;
+}
+.flare {
+	stroke: var(--cream);
+	stroke-width: 2.2;
+	stroke-linecap: round;
+	stroke-dasharray: 8 37 1 54;
+}
+.teal .flare {
+	stroke: var(--foam);
+}
+
+/* The resting pose above is also the entire reduced-motion experience. */
+@media (prefers-reduced-motion: no-preference) {
+	.portrait,
+	.aura,
+	.dust,
+	.currents {
+		transform-origin: center;
+	}
+	.portrait {
+		animation: float 6s ease-in-out infinite;
+	}
+	.aura {
+		animation: breathe 6s ease-in-out infinite;
+	}
+	.dust {
+		animation: drift 12s ease-in-out infinite alternate;
+	}
+	.eyes,
+	.glint,
+	.spark,
+	.waiting {
+		transform-box: fill-box;
+		transform-origin: center;
+	}
+	.eyes {
+		animation: blink 7s ease-in-out infinite;
+	}
+	.glint {
+		animation: twinkle 6s ease-in-out infinite;
+	}
+	.pulse[data-running] .glint {
+		animation-duration: 3.5s;
+	}
+	.pulse[data-running] .currents {
+		animation: sway 8s ease-in-out infinite alternate;
+	}
+	.flare {
+		animation: flow 4.5s linear infinite;
+	}
+	.teal .flare {
+		animation-delay: -1.6s;
+	}
+	.spark {
+		animation: light 2.8s ease-in-out infinite alternate;
+	}
+	.waiting {
+		animation: light 4s ease-in-out infinite alternate;
+	}
+}
+
+@keyframes float {
+	50% {
+		transform: translateY(-3px) rotate(-1.5deg);
+	}
+}
+
+@keyframes breathe {
+	50% {
+		transform: scale(0.94);
+		opacity: 0.76;
+	}
+}
+
+@keyframes drift {
+	from {
+		transform: rotate(-6deg);
+		opacity: 0.52;
+	}
+	to {
+		transform: rotate(9deg);
+		opacity: 1;
+	}
+}
+
+@keyframes blink {
+	0%,
+	46%,
+	49%,
+	100% {
+		transform: scaleY(1);
+	}
+	47.5% {
+		transform: scaleY(0.09);
+	}
+}
+
+@keyframes twinkle {
+	0%,
+	40%,
+	68%,
+	100% {
+		transform: scale(0.42);
+		opacity: 0.4;
+	}
+	52% {
+		transform: scale(1.05);
+		opacity: 1;
+	}
+}
+
+@keyframes sway {
+	from {
+		transform: rotate(-7deg);
+	}
+	to {
+		transform: rotate(6deg);
+	}
+}
+
+@keyframes flow {
+	to {
+		stroke-dashoffset: -100;
+	}
+}
+
+@keyframes light {
+	from {
+		transform: scale(0.85);
+		opacity: 0.72;
+	}
+	to {
+		transform: scale(1.24);
+	}
+}
