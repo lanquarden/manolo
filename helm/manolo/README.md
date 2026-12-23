@@ -2,7 +2,7 @@
 
 Minimal production packaging for Manolo on Roam: one authenticated gateway and
 one private, single-writer stock Roam home per person. The chart is version
-`0.4.0` and is intended to be installed as release `manolo` in namespace `ai`.
+`0.5.0` and is intended to be installed as release `manolo` in namespace `ai`.
 
 The chart renders no live route, no Envoy `SecurityPolicy`, no `HTTPRoute`, no
 `Ingress` and no `Secret` objects. `home-ops` owns the internal gateway route
@@ -90,7 +90,8 @@ Each home Secret must be separate from the gateway Secret and from other homes.
 | `updates.publicKeysSecret` | `manolo-release-keys` | Existing Secret with public keys `canary.pem` and `stable.pem`. |
 | `updates.registrySecret` | `""` | Optional existing Secret with `username` and `password`; empty disables credential mounting. |
 | `updates.intervalSeconds` | `300` | Update check interval, 30–86400 whole seconds. |
-| `homes` | `[]` (must be non-empty) | List of `{id, secret}`, optionally `storage`, `storageClassName`, `updates` and `modelProxy` per home. |
+| `homes` | `[]` (must be non-empty) | List of `{id, secret}`, optionally `ownerName`, `gitIdentity`, `storage`, `storageClassName`, `updates` and `modelProxy` per home. |
+| `homes[].ownerName` | omitted | Optional 1 to 200 character trimmed owner display name without control characters, seeded at startup only while the owner has Pi's default machine-derived name. |
 | `homes[].modelProxy` | omitted | Optional `{secret, models}` for a per-home in-cluster OpenAI-compatible model proxy. |
 | `homes[].modelProxy.secret` | omitted | Existing Secret with key `api-key`, mounted read-only at `/etc/manolo-model/api-key`. Required when `modelProxy` is set. |
 | `homes[].modelProxy.models` | omitted | Non-empty ordered list of unique model IDs; the first is the default session model. Required when `modelProxy` is set. |
@@ -154,6 +155,19 @@ visible in commits and the Deployment. They do not authenticate GitHub access.
 The home image includes pinned `gh` and `mise` binaries. See the
 [operator guide](../../docs/deployment.md#github-and-extra-tools) for the private
 login and installing tools on the home PVC. Neither binary is added to the gateway.
+
+## Owner display name (optional)
+
+Set `ownerName: Pepijn` on an individual `homes[]` entry to seed that home's
+owner display name in Pi. The launcher passes it as `MANOLO_OWNER_NAME` and,
+when Roam is ready, uses the owner's own `Person.renamePerson` through a
+serialized native session if the current name still equals stock Roam's
+default for the container OS user (`Roam`). It never overwrites a name the
+owner later chose in their profile, and changing the value rolls only that
+home's Deployment pod template. It is a display name, not an authentication
+identity or secret, and omitting it keeps stock Roam's default. The runtime
+rejects empty, untrimmed, control-character or over-200-character values
+before starting Roam.
 
 ## Per-home model proxy (optional)
 

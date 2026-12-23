@@ -59,7 +59,7 @@ jobs:
             if grep -Eq "$2" "$RUNNER_TEMP/changed"; then echo "$1=true" >> "$GITHUB_OUTPUT"; fi
           }
           common='^(Dockerfile|\.dockerignore|package(-lock)?\.json)$'
-          changed home "$common|^(runtime/home|ops/proxy|updates/(controller|install|oci|release|request))\.mjs$"
+          changed home "$common|^(runtime/(home|owner-name)|ops/proxy|updates/(controller|install|oci|release|request))\.mjs$"
           changed gateway "$common|^gateway/(browser|server)\.mjs$"
           changed canary '^(home/plugin/|household/plugin/|updates/skills/|updates/scripts/publish\.mjs$)'
 

@@ -6,10 +6,13 @@ import { promisify } from "node:util";
 import { homeProxy, roamOrigin, roamPort } from "../ops/proxy.mjs";
 import { recover } from "../updates/install.mjs";
 import { startUpdates } from "../updates/controller.mjs";
+import { applyOwnerName, validOwnerName } from "./owner-name.mjs";
 
 const listen = homeProxy(process.env.MANOLO_HOME_KEY, session);
 const home = process.env.HOME;
 if (!home || !isAbsolute(home) || resolve(home) === "/") throw new Error("a private HOME is required");
+const ownerName = process.env.MANOLO_OWNER_NAME;
+if (ownerName !== undefined && !validOwnerName(ownerName)) throw new Error("invalid MANOLO_OWNER_NAME");
 process.umask(0o077);
 // Restore an interrupted directory swap before stock discovery can load partial state.
 await recover(home);
@@ -70,6 +73,16 @@ let stopUpdates;
 roam.on("message", (msg) => {
   if (msg.kind !== "listening" || proxy || stop.signal.aborted) return;
   if (msg.port !== Number(roamPort)) return shutdown(1);
+  if (ownerName !== undefined) {
+    // Serialize the startup seed before browser session issuance, so a new
+    // browser session cannot arrive ahead of the owner's display name.
+    const applied = session()
+      .then(token => applyOwnerName({ port: Number(roamPort), token, name: ownerName }))
+      .catch(() => {
+        if (!stop.signal.aborted) console.error("owner display name not applied");
+      });
+    pending = applied;
+  }
   proxy = listen();
   proxy.once("error", () => shutdown(1));
   if (process.env.MANOLO_UPDATE_REPOSITORY) {
