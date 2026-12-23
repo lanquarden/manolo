@@ -82,9 +82,8 @@ spec:
       app.kubernetes.io/instance: {{ .Release.Name }}
   policyTypes:
     - Ingress
-    - Egress
   ingress:
-    # Homes accept traffic only from the Manolo gateway, never peers.
+    # Restrict inbound traffic only. Agents can initiate LAN and internet connections.
     - from:
         - podSelector:
             matchLabels:
@@ -93,45 +92,3 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
-  egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
-    # Homes may call the shared inference proxy in ai; they cannot reach other
-    # namespaced services or peer homes through this rule.
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: ai
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: model-proxy
-      ports:
-        - protocol: TCP
-          port: 8317
-    # External HTTPS for normal provider, repository and integration traffic.
-    - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            except:
-              - 0.0.0.0/8
-              - 10.0.0.0/8
-              - 100.64.0.0/10
-              - 127.0.0.0/8
-              - 169.254.0.0/16
-              - 172.16.0.0/12
-              - 192.168.0.0/16
-              - 224.0.0.0/4
-              - 240.0.0.0/4
-      ports:
-        - protocol: TCP
-          port: 443

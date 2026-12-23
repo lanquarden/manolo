@@ -113,8 +113,8 @@ one home's key into another home.
 
 ## Network boundaries
 
-The chart creates default-deny ingress and egress policies for the gateway and
-all homes, with explicit exceptions:
+The gateway has ingress and egress restrictions. Personal agent pods have an
+ingress-only policy:
 
 - **Gateway ingress:** only pods in the `network` namespace labelled
   `gateway.envoyproxy.io/owning-gateway-name: envoy-internal` and
@@ -127,11 +127,9 @@ all homes, with explicit exceptions:
   verification.
 - **Home ingress:** only the same-release `manolo-gateway` pod port `8080`.
   Homes cannot connect to peer homes.
-- **Home egress:** DNS, the shared model proxy in namespace `ai` labelled
-  `app.kubernetes.io/name: model-proxy` on port `8317`, and external HTTPS
-  (`443`) excluding private and cluster ranges. No other in-cluster service or
-  home peer is reachable. The model-proxy's own ingress policy is owned by
-  `home-ops` and must admit these home pods for model traffic.
+- **Home egress:** the chart places no restrictions on destinations, ports or
+  protocols. Agents can initiate connections to the LAN, internet and cluster
+  services, subject to other policies, firewalls and destination access controls.
 
 `home-ops` must separately add the `HTTPRoute` for `manolo.lanquarden.com` to
 `manolo-gateway:8080` and the Envoy OIDC `SecurityPolicy` that injects
