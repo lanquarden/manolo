@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { Board } from './plugin/board.ts';
 import { Ledger } from './plugin/ledger.ts';
 import { Queue } from './plugin/queue.ts';
 
@@ -294,4 +295,93 @@ test('progress and active workers stay quiet; idle check-in uses last real chang
   assert.equal(ledger.supervisor(owner).cards.length, 0);
   now(11800000);
   assert.equal(ledger.supervisor(owner).counts.followUp, 1);
+});
+
+function wakes(t) {
+  const f = fixture(t),
+    b = new Board(f.path);
+  b.reserve(owner);
+  b.finish(owner, { workspace: 'project', session: 'main', configured: true });
+  b.close();
+  const { ledger } = f;
+  function arm() {
+    const { run, session } = f.dispatch();
+    const revision = () => ledger.find(owner, session).revision;
+    ledger.configureWake(owner, run, revision(), 'coordinator');
+    const send = (kind = 'completed', id = 'result') => ledger.report(owner, session, { ...report, kind, id });
+    return { run, session, revision, send };
+  }
+  return { ...f, arm };
+}
+test('one-shot wake: explicit opt in, only future signal, deduplicated and never replayed after lost acknowledgement', (t) => {
+  const { ledger, arm, path, dispatch } = wakes(t);
+  const other = dispatch();
+  ledger.report(owner, other.session, { ...report, kind: 'blocked' });
+  assert.deepEqual(ledger.candidates(), []);
+  const { run, send, revision } = arm();
+  send('progress', 'progress');
+  assert.deepEqual(ledger.candidates(), []);
+  send();
+  send();
+  const [{ token }] = ledger.candidates();
+  assert.equal(ledger.candidates().length, 1);
+  assert.throws(() => ledger.configureWake('stranger', run, revision(), null));
+  assert.equal(ledger.claimWake('stranger', token), undefined);
+  const second = new Ledger(path, () => 101);
+  try {
+    assert.deepEqual(second.claimWake(owner, token), { run, kind: 'completed' });
+    assert.equal(ledger.claimWake(owner, token), undefined);
+    send('blocked', 'late');
+    assert.deepEqual(ledger.candidates(), []);
+    ledger.configureWake(owner, run, revision(), 'coordinator');
+    send();
+    assert.deepEqual(ledger.candidates(), []);
+  } finally {
+    second.close();
+  }
+});
+test('cancellation, closure, pending feedback, snooze, stale revisions and expiry fence background work', (t) => {
+  const { ledger, arm, now } = wakes(t);
+  for (const action of ['cancel', 'close', 'wait', 'pause']) {
+    const { run, session, send, revision } = arm();
+    const old = revision();
+    send();
+    const { token } = ledger.candidates().find((c) => c.runId === run);
+    assert.throws(() => ledger.configureWake(owner, run, old, 'coordinator'));
+    if (action === 'cancel') ledger.configureWake(owner, run, revision(), null);
+    if (action === 'close') ledger.review(owner, run, { revision: revision(), op: 'close', note: '' });
+    if (action === 'wait') ledger.feedback(owner, session, { generation: 1, pending: true });
+    if (action === 'pause') ledger.pause(owner, run, revision());
+    assert.equal(ledger.claimWake(owner, token), undefined);
+  }
+  now(86400100);
+  assert.deepEqual(ledger.candidates(), []);
+});
+test('claims consume the rolling budget even if submission is uncertain', (t) => {
+  const { ledger, arm, now } = wakes(t);
+  for (let i = 0; i < 4; i++) {
+    const { send, run } = arm();
+    send();
+    const [{ token }] = ledger.candidates();
+    if (i) assert.equal(ledger.claimWake(owner, token), undefined);
+    now(100 + i * 900000);
+    assert.equal(Boolean(ledger.claimWake(owner, token)), i < 3);
+    if (i < 3) {
+      ledger.finishWake(token, false);
+      assert.equal(ledger.wakeState(owner, run).state, 'uncertain');
+    }
+  }
+});
+
+test('changes between claim and send suppress stale notices, without refunding or replaying the claim', (t) => {
+  const { ledger, arm } = wakes(t);
+  const { run, send, revision } = arm();
+  send();
+  const [{ token }] = ledger.candidates();
+  ledger.claimWake(owner, token);
+  assert.equal(ledger.currentClaim(owner, token), true);
+  assert.throws(() => ledger.configureWake(owner, run, revision(), null));
+  send('progress', 'resumed');
+  assert.equal(ledger.currentClaim(owner, token), false);
+  assert.deepEqual(ledger.candidates(), []);
 });

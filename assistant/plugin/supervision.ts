@@ -36,6 +36,7 @@ const Event = obj({
 	note: str(),
 });
 const Detail = obj({
+	wake: obj({ state: str(), expires: int() }),
 	task: Task,
 	initial: union([obj({ brief: str(), provider: str(), model: str(), thinking: str() }), nul()]),
 	events: arr(Event),
@@ -56,6 +57,7 @@ export const Supervision = assistant.remote("supervision", {
 	admission: obj({}),
 	methods: {
 		inbox: method(undefined, Inbox),
+		wake: method(obj({ id, revision: int(), op: oneOf("enable", "cancel") }), Detail),
 		pause: method(obj({ id, revision: int() }), nul()),
 		list: method(obj({ before: cursor, state: oneOf("all", "open", "closed") }), Page),
 		detail: method(obj({ id, before: cursor }), Detail),

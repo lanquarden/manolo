@@ -1,6 +1,6 @@
 # Durable task supervision ledger
 
-A Manolo task is a [dispatch receipt](queue.md) backed by its Coding session. Supervision is a projection over those receipts, not a second scheduler or an agent runtime. It borrows Infinitary's separation of the authored [task record](https://github.com/lanquarden/infinitary-apps/blob/7cda696b8416f941f04e4d441ae8d9f23ab142ea/docs/task-record.md) from live activity, and its [typed supervision facts](https://github.com/lanquarden/infinitary-apps/blob/7cda696b8416f941f04e4d441ae8d9f23ab142ea/docs/report-sort.md). It neither classifies report prose nor wakes a coordinator from a report.
+A Manolo task is a [dispatch receipt](queue.md) backed by its Coding session. Supervision is a projection over those receipts, not a second scheduler or an agent runtime. It borrows Infinitary's separation of the authored [task record](https://github.com/lanquarden/infinitary-apps/blob/7cda696b8416f941f04e4d441ae8d9f23ab142ea/docs/task-record.md) from live activity, and its [typed supervision facts](https://github.com/lanquarden/infinitary-apps/blob/7cda696b8416f941f04e4d441ae8d9f23ab142ea/docs/report-sort.md). It neither classifies report prose nor sends prompts itself; the [background service](background.md) consumes separately authorized triggers.
 
 ## What the ledger keeps
 

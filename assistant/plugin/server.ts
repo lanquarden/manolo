@@ -1,3 +1,4 @@
+import { registerBackground } from "./background.ts";
 import { join } from "node:path";
 import { type Ctx, defineFacet, forbidden, type PiRoamPrincipal } from "@earendil-works/pi-roam/v1";
 import { admitOwner, ServerRuntime, serveSelections } from "@earendil-works/pi-roam/v1/server";
@@ -15,6 +16,7 @@ function owner(ctx: Ctx<PiRoamPrincipal>) {
 
 export default defineFacet((host) => {
 	registerSupervision(host);
+	registerBackground(host);
 	registerRequests(host, ({ dataDir, owner, session, generation, pending }) =>
 		withLedger(dataDir, (ledger) => ledger.feedback(owner, session, { generation, pending })),
 	);

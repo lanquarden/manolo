@@ -15,7 +15,7 @@ The `kind` is `progress`, `blocked` or `completed`. The server validates a nonbl
 
 ## What the receipt does not do
 
-[Infinitary’s whose-turn rule](https://github.com/lanquarden/infinitary-apps/blob/7cda696b8416f941f04e4d441ae8d9f23ab142ea/docs/report-sort.md) uses typed host facts and explicit worker declarations, not classification of report prose. Manolo borrows that distinction: the report's kind is what the agent **declares**, not proof of completion. The session's activity, pending feedback and the owner's close/reopen decision are separate facts. Nothing in report intake sends a message, starts another turn, changes the schedule, wakes an agent, executes an action or closes a task.
+[Infinitary’s whose-turn rule](https://github.com/lanquarden/infinitary-apps/blob/7cda696b8416f941f04e4d441ae8d9f23ab142ea/docs/report-sort.md) uses typed host facts and explicit worker declarations, not classification of report prose. Manolo borrows that distinction: the report's kind is what the agent **declares**, not proof of completion. The session's activity, pending feedback and the owner's close/reopen decision are separate facts. Only an [explicitly armed update](background.md) can queue a separate coordinator wake. Report intake never changes the schedule, executes work or closes the task.
 
 ## Boundary and verification
 
