@@ -1,0 +1,182 @@
+.page {
+	--ink: var(--semantic-color-text-primary);
+	--muted: var(--semantic-color-text-secondary);
+	--line: color-mix(in srgb, var(--ink) 14%, transparent);
+	--tint: color-mix(in srgb, #7abac6 12%, transparent);
+	--accent: color-mix(in srgb, var(--ink) 45%, #279298);
+	width: 100%;
+	height: 100%;
+	overflow: auto;
+	color: var(--ink);
+	background: radial-gradient(ellipse at 50% 210px, var(--tint), transparent 60%);
+	font: var(--semantic-typography-ui-primary);
+	font-size: 15px;
+	line-height: 1.5;
+}
+.shell {
+	width: min(100%, 700px);
+	margin: auto;
+	padding: 24px clamp(14px, 4vw, 36px) 80px;
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 16px;
+}
+.shell[data-wide="yes"] {
+	width: min(100%, 1080px);
+}
+@scope (.page) to ([data-manolo-chat], [data-task-board]) {
+	:scope * {
+		box-sizing: border-box;
+		overflow-wrap: anywhere;
+		min-width: 0;
+	}
+	:scope :is(header, nav, .actions, .bar, .row) {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 8px;
+	}
+	:scope :is(header, .bar, .row) {
+		justify-content: space-between;
+	}
+	:scope header strong {
+		font:
+			600 26px Georgia,
+			serif;
+		letter-spacing: -1px;
+	}
+	:scope nav {
+		justify-content: center;
+		margin-inline: auto;
+		padding: 4px;
+		background: var(--tint);
+		border-radius: 30px;
+		gap: 0;
+	}
+	:scope :is(h1, h2, h3, p) {
+		margin: 0;
+	}
+	:scope h1 {
+		font:
+			400 clamp(29px, 5vw, 40px) / 1.2 Georgia,
+			serif;
+		letter-spacing: -0.03em;
+	}
+	:scope h2 {
+		font-size: 19px;
+		font-weight: 600;
+	}
+	:scope h3 {
+		font-size: 17px;
+		font-weight: 550;
+	}
+	:scope :is(p, small) {
+		color: var(--muted);
+		white-space: pre-wrap;
+	}
+	:scope small {
+		font-size: 13px;
+	}
+	:scope a {
+		color: var(--accent);
+		text-decoration: none;
+	}
+	:scope a:hover {
+		text-decoration: underline;
+	}
+	:scope button {
+		cursor: pointer;
+		color: inherit;
+		background: transparent;
+		padding: 9px 14px;
+		border: 1px solid var(--line);
+		border-radius: 24px;
+		font: inherit;
+		font-size: 14px;
+		max-width: 100%;
+	}
+	:scope nav button {
+		border: none;
+		padding-inline: clamp(5px, 1.8vw, 18px);
+		font-size: clamp(12px, 3.4vw, 14px);
+	}
+	:scope button:hover {
+		background-color: var(--tint);
+	}
+	:scope button:disabled {
+		opacity: 0.55;
+		cursor: default;
+	}
+	:scope button:is([aria-current], .primary) {
+		background: #184858;
+		color: #fff;
+		border-color: #7abac6;
+	}
+	:scope button:is([aria-current], .primary):hover {
+		background: #266072;
+	}
+	:scope .hero {
+		display: grid;
+		justify-items: center;
+		gap: 8px;
+		text-align: center;
+		padding-bottom: 0;
+	}
+	:scope button.pulse {
+		width: 160px;
+		height: 160px;
+		background: transparent;
+		border: none;
+		padding: 0;
+	}
+	.card {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: 12px;
+		border: 1px solid var(--line);
+		padding: 20px;
+		border-radius: 20px;
+		box-shadow: 0 6px 24px #153d4b06;
+	}
+	:scope label {
+		display: grid;
+		flex: 1 1 190px;
+		gap: 6px;
+		font-size: 14px;
+	}
+	:scope :is(input, textarea, select) {
+		background: var(--tint);
+		border: 1px solid var(--line);
+		border-radius: 10px;
+		padding: 10px;
+		color: inherit;
+		font: inherit;
+		width: 100%;
+	}
+	:scope option {
+		background: Canvas;
+		color: CanvasText;
+	}
+	:scope textarea {
+		min-height: 75px;
+		resize: vertical;
+	}
+	:scope .row {
+		border-top: 1px solid var(--line);
+		padding-top: 12px;
+		color: var(--ink);
+	}
+	:scope [data-state="busy"] {
+		color: var(--accent);
+	}
+	:scope :is([data-state="failed"], [role="alert"]) {
+		color: color-mix(in srgb, var(--ink) 40%, #ed6447);
+	}
+
+	:scope .talk {
+		background: var(--tint);
+		padding: 14px;
+		color: var(--accent);
+		font-weight: 550;
+	}
+}

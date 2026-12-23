@@ -1,0 +1,104 @@
+import { join } from "node:path";
+import {
+	ThingsList,
+	idOf,
+	type Ctx,
+	type FacetHost,
+	forbidden,
+	type PiRoamPrincipal,
+	Workspace,
+	withTicks,
+	type WorkspaceId,
+	checkValue,
+} from "@earendil-works/pi-roam/v1";
+import { admitOwner, ServerRuntime } from "@earendil-works/pi-roam/v1/server";
+import { SessionSummary } from "@earendil-works/pi-roam/v1/sessions";
+import { Feedback } from "./requests.ts";
+import { Ledger } from "./ledger.ts";
+import { Queue } from "./queue.ts";
+import { registerReports } from "./reports-server.ts";
+import { Supervision, projectTask } from "./supervision.ts";
+
+export function withLedger<T>(dataDir: string, fn: (ledger: Ledger) => T) {
+	const file = join(dataDir, "manolo-tasks.sqlite");
+	const queue = new Queue(file);
+	queue.close();
+	const ledger = new Ledger(file);
+	try {
+		return fn(ledger);
+	} finally {
+		ledger.close();
+	}
+}
+
+export function registerSupervision(host: FacetHost<PiRoamPrincipal>) {
+	registerReports(host, ({ dataDir, owner, session, report }) => {
+		withLedger(dataDir, (ledger) => ledger.report(owner, session, report));
+	});
+	host.serve(
+		Supervision,
+		(_params, _principal, _admitted, self) => {
+			const runtime = self.registry(ServerRuntime);
+			function read<T>(ctx: Ctx<PiRoamPrincipal>, fn: (ledger: Ledger, owner: string) => T) {
+				if (ctx.principal?.kind !== "person" || !ctx.principal.signIn) throw forbidden("Sign in to Manolo");
+				const owner = ctx.principal.person;
+				return withLedger(runtime.value.dataDir, (ledger) => fn(ledger, owner));
+			}
+			function detail(ledger: Ledger, owner: string, id: string, before: number) {
+				const page = ledger.detail(owner, id, { before, limit: 40 });
+				return { ...page, task: projectTask(page.task) };
+			}
+			return {
+				inbox: async (ctx) =>
+					read(ctx, (ledger, owner) => {
+						const { cards, counts } = ledger.supervisor(owner);
+						return { cards, counts };
+					}),
+				pause: async ({ id, revision }, ctx) =>
+					read(ctx, (ledger, owner) => {
+						ledger.pause(owner, id, revision);
+						return null;
+					}),
+				list: async ({ before, state }, ctx) =>
+					read(ctx, (ledger, owner) => {
+						const page = ledger.list(owner, { before, state, limit: 50 });
+						return { ...page, tasks: page.tasks.map(projectTask) };
+					}),
+				detail: async ({ id, before }, ctx) => read(ctx, (ledger, owner) => detail(ledger, owner, id, before)),
+				review: async ({ id, ...action }, ctx) => {
+					const { session } = read(ctx, (ledger, owner) => ledger.detail(owner, id, { before: 0, limit: 1 }).task);
+					// Recheck the live row before a close. Never wake the task or touch its transcript.
+					if (session && action.op === "close") {
+						const workspace = session as WorkspaceId;
+						const ref = withTicks(await ctx.get(Workspace, { workspace }), "present");
+						const list = await ctx.get(ThingsList, { workspace, kind: Feedback.name, from: "here" });
+						const boxes = await list.list.watch(ctx);
+						try {
+							for (const row of boxes.value.rows) {
+								const thing = idOf(Feedback, row);
+								if (!thing) throw forbidden("Feedback unavailable");
+								const inbox = withTicks(await ctx.get(Feedback.contract, { workspace, thing }), "respondFeedback");
+								if (!inbox || (await inbox.pending(ctx))) throw forbidden("Resolve pending task feedback first");
+							}
+						} finally {
+							await boxes.stop();
+						}
+
+						const watch = await ref?.activity.watch(ctx);
+						const summary = watch?.value.summary;
+						await watch?.stop();
+						if (summary && !checkValue(SessionSummary.schema, summary)) {
+							const { run, busy, answeredAt } = summary as SessionSummary;
+							read(ctx, (ledger, owner) => ledger.observe(owner, session, { run, busy, answeredAt }));
+						}
+					}
+					return read(ctx, (ledger, owner) => {
+						ledger.review(owner, id, action);
+						return detail(ledger, owner, id, 0);
+					});
+				},
+			};
+		},
+		{ admit: admitOwner },
+	);
+}

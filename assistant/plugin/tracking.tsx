@@ -1,0 +1,159 @@
+import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useAction, useHeld } from "@earendil-works/pi-roam/v1/web";
+import { Supervision, type Inbox, type TaskPage, type TaskDetail } from "./supervision.ts";
+import { TaskBoard } from "./task-board.tsx";
+import type { Project } from "./contract.ts";
+import s from "./web.module.css";
+
+const empty = [] as const;
+type Props = {
+	tab: string;
+	projects: Project[];
+	coding: (id: string) => string;
+	focusTask: string;
+	setAttention: (n: number) => void;
+	goToday: () => void;
+	openTask: (id: string) => void;
+};
+
+export function TaskTracking({ tab, projects, coding, focusTask, setAttention, goToday, openTask }: Props) {
+	const hold = useHeld(Supervision, {}, empty);
+	const held = hold.kind === "ready" ? hold.held : undefined;
+	const read = useAction(held),
+		write = useAction(held);
+	const [inbox, setInbox] = useState<Inbox>();
+	const [page, setPage] = useState<TaskPage>();
+	const [detail, setDetail] = useState<TaskDetail>();
+	const [error, setError] = useState(false);
+	const [pages, setPages] = useState(1);
+	const [eventPages, setEventPages] = useState(1);
+	const [refreshKey, bump] = useState(0);
+	const epoch = useRef(0);
+	const today = tab === "Today";
+	const active = today || tab === "Tasks";
+	const selected = tab === "Tasks" ? focusTask : "";
+	// Always re-read each requested window from the head so paginated cards cannot outlive a close.
+	const poll = useEffectEvent(async () => {
+		if (!held || write.pending || document.hidden) return;
+		const n = epoch.current;
+		const result = await read.overlap(async (ctx) => {
+			if (today) return { inbox: await held.plain.inbox(ctx), list: undefined, full: undefined };
+			const state = "all";
+			let list = await held.plain.list({ before: 0, state }, ctx);
+			for (let i = 1; i < pages && list.next; i++) {
+				const next = await held.plain.list({ before: list.next, state }, ctx);
+				list = { tasks: [...list.tasks, ...next.tasks], next: next.next };
+			}
+			let full: TaskDetail | undefined;
+			if (selected) {
+				full = await held.plain.detail({ id: selected, before: 0 }, ctx);
+				for (let i = 1; i < eventPages && full.next; i++) {
+					const next = await held.plain.detail({ id: selected, before: full.next }, ctx);
+					if (next.task.revision !== full.task.revision) break;
+					full = { ...full, events: [...full.events, ...next.events], next: next.next };
+				}
+			}
+			return { list, full, inbox: undefined };
+		});
+		if (n !== epoch.current) return;
+		if (result.kind === "done") {
+			setError(false);
+			setPage(result.value.list);
+			setDetail(result.value.full);
+			setInbox(result.value.inbox);
+			if (result.value.inbox) {
+				const { blocked, review, followUp } = result.value.inbox.counts;
+				setAttention(blocked + review + followUp);
+			}
+		} else if (result.kind === "failed") setError(true);
+	});
+	useEffect(() => {
+		setPage(undefined);
+		setPages(1);
+	}, [tab]);
+	useEffect(() => {
+		setDetail(undefined);
+		setEventPages(1);
+	}, [selected]);
+	useEffect(() => {
+		if (!active || !held) return;
+		let closed = false,
+			timer: ReturnType<typeof setTimeout>;
+		async function tick() {
+			await poll();
+			if (!closed) timer = setTimeout(tick, 5000);
+		}
+		void tick();
+		return () => {
+			closed = true;
+			clearTimeout(timer);
+			epoch.current++;
+		};
+	}, [held, active, tab, selected, pages, eventPages, refreshKey]);
+	async function review(op: "close" | "reopen", revision: number, note: string) {
+		if (!held || !selected || write.pending || error) return;
+		const n = ++epoch.current;
+		const answer = await write.run((ctx) => held.plain.review({ id: selected, revision, op, note }, ctx));
+		if (n !== epoch.current) return;
+		if (answer.kind === "done") setDetail(answer.value);
+		bump((v) => v + 1);
+	}
+	if (!active) return null;
+	if (!held) return <small>Task history unavailable.</small>;
+	const attention = inbox?.cards;
+	async function pause(id: string, revision: number) {
+		if (!held || write.pending) return;
+		epoch.current++;
+		await write.run((ctx) => held.plain.pause({ id, revision }, ctx));
+		bump((v) => v + 1);
+	}
+	return (
+		<>
+			{error && <p role="alert">Task status may be out of date. Refreshing…</p>}
+			{write.error && (
+				<p role="alert">Could not confirm the change. Check for changes or pending work before retrying.</p>
+			)}
+			{today ? (
+				<>
+					{attention?.slice(0, 4).map((task) => (
+						<article key={task.id} className={s.card}>
+							<small>
+								{task.posture === "blocked" ? "Blocked" : task.posture === "review" ? "Ready to review" : "Check in"} ·{" "}
+								{projects.find((p) => p.workspace === task.workspace)?.name ?? "Task"}
+							</small>
+							<h3>{task.title}</h3>
+							<p>{task.reason}</p>
+							{task.lastReport && <p>Last report: {task.lastReport.summary}</p>}
+							<div className={s.actions}>
+								<button onClick={() => openTask(task.id)}>Inspect task</button>
+								<button disabled={write.pending} onClick={() => pause(task.id, task.revision)}>
+									Remind in 1 hour
+								</button>
+								{task.session && <a href={coding(task.session)}>Open in Coding ↗</a>}
+							</div>
+						</article>
+					))}
+					{inbox && inbox.counts.blocked + inbox.counts.review + inbox.counts.followUp > 4 && (
+						<button onClick={() => openTask("")}>View all tasks</button>
+					)}
+				</>
+			) : page ? (
+				<TaskBoard
+					tasks={page.tasks}
+					detail={detail?.task.id === selected ? detail : undefined}
+					projects={projects}
+					coding={coding}
+					select={openTask}
+					review={review}
+					more={() => setPages((n) => n + 1)}
+					older={() => setEventPages((n) => n + 1)}
+					hasMore={!!page.next}
+					busy={write.pending || error}
+					goToday={goToday}
+				/>
+			) : (
+				<p role="status">Reading tasks…</p>
+			)}
+		</>
+	);
+}

@@ -7,7 +7,7 @@ const node = process.execPath;
 const root = resolve(import.meta.dirname);
 const out = resolve(root, '.check/roam');
 const cases = {
-  controls: [node, '--test', 'home/work.spec.mjs', 'household/checks/h1.spec.mjs',
+  controls: [node, '--test', 'home/work.spec.mjs', 'assistant/*.spec.mjs', 'household/checks/h1.spec.mjs',
     'cost/gateway.test.mjs', 'memory/adapter.test.mjs', 'updates/harness/updater.test.mjs',
     'test/roam-household.test.mjs'],
   pilot: ['bash', 'pilots/roam/run.sh'],

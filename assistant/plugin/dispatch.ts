@@ -1,0 +1,199 @@
+import {
+	checkValue,
+	type Ctx,
+	forbidden,
+	invalid,
+	mayMake,
+	PI_WORKSPACE,
+	type PiRoamPrincipal,
+	sessionOf,
+	until,
+	withAbortSignal,
+	Workspace,
+	type WorkspaceId,
+	withTicks,
+} from "@earendil-works/pi-roam/v1";
+import { Project } from "@earendil-works/pi-roam/v1/coding";
+import { ModelChoice } from "@earendil-works/pi-roam/v1/harness";
+import { InstructionsKind } from "@earendil-works/pi-roam/v1/prompt";
+import { ModelProvider, SessionModels } from "@earendil-works/pi-roam/v1/providers";
+import type { InterfaceHolder } from "@earendil-works/pi-roam/v1/server";
+import { AgentConversation, ROOT_MAIN, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import { createProject } from "./channels.ts";
+import { Coordinator, mainInstructions } from "./coordinator.ts";
+import { TaskReports } from "./reports.ts";
+import { Feedback } from "./requests.ts";
+
+type Request = Ctx<PiRoamPrincipal>;
+export type TaskInput = {
+	workspace: string;
+	title: string;
+	instructions: string;
+	provider: string;
+	model: string;
+	thinking: string;
+};
+
+// The orchestration remote admits the owner. The coordinator can propose, but cannot call this backend.
+// The only identity used here is the signed-in person stamped on the request.
+function signedIn(ctx: Request) {
+	if (ctx.principal?.kind !== "person" || !ctx.principal.signIn) throw forbidden("Sign in before starting work");
+}
+
+function nonblank(raw: string, label: string, limit: number) {
+	if (typeof raw !== "string" || !raw.trim() || raw.length > limit || raw.includes("\0") || !raw.isWellFormed()) {
+		throw invalid("args", `Enter ${label} (1–${limit} characters)`);
+	}
+	return raw.trim();
+}
+
+export async function models(ctx: Request, workspace: string, asProvider: InterfaceHolder<typeof ModelProvider>) {
+	signedIn(ctx);
+	const id = (workspace || PI_WORKSPACE) as WorkspaceId;
+	const deadline = withAbortSignal(AbortSignal.timeout(8000), ctx);
+	const catalog = await ctx.get(SessionModels, { workspace: id, agents: "new" });
+	await until(catalog.complete, (complete) => complete, deadline);
+	const listed = await catalog.listed.watch(deadline);
+	const offered = listed.value.rows;
+	await listed.stop();
+	const choices = [];
+	for (const { provider, name } of offered) {
+		// Use the interface as the caller, not a credential method or a server hold.
+		let ref;
+		try {
+			ref = await asProvider({ workspace: id, thing: provider }, ctx);
+		} catch {
+			continue; // An offered provider may no longer be readable to the caller.
+		}
+		try {
+			const readable = withTicks(ref, "read");
+			if (!readable || readable.info.value.status !== "signedIn") continue;
+			const rows = await readable.models.watch(deadline);
+			try {
+				const providerName = name || readable.info.value.providerName;
+				for (const { model, name, reasoning } of rows.value.rows) {
+					if (provider && provider.length <= 200 && model && model.length <= 200) {
+						choices.push({ provider, providerName, model, name, reasoning });
+					}
+				}
+			} finally {
+				await rows.stop();
+			}
+		} finally {
+			ref.release();
+		}
+	}
+	return choices;
+}
+
+async function projectSession(
+	ctx: Request,
+	workspace: WorkspaceId,
+	title: string,
+	choice?: ModelChoice,
+	requirePrivate = false,
+) {
+	const place = withTicks(await ctx.get(Workspace, { workspace }), "present", "make");
+	const info = place?.info.value;
+	if (
+		!place ||
+		!info?.present ||
+		info.kind !== Project.name ||
+		(requirePrivate && !info.private) ||
+		!mayMake(place.makes.value, SessionWorkspace)
+	)
+		throw forbidden("Choose an accessible Coding project");
+	return (
+		await place.makeWorkspace(
+			{
+				kind: SessionWorkspace.name,
+				name: title,
+				input: { shared: false, ...(choice ? { model: choice } : {}) },
+			},
+			ctx,
+		)
+	).workspace;
+}
+
+async function configure(ctx: Request, session: WorkspaceId, instructions: string, mainProject?: WorkspaceId) {
+	const place = withTicks(await ctx.get(Workspace, { workspace: session }), "present", "make");
+	const info = place?.info.value;
+	if (
+		!place ||
+		!info?.present ||
+		!info.private ||
+		info.kind !== SessionWorkspace.name ||
+		(mainProject && info.parent !== mainProject)
+	)
+		throw forbidden("Setup requires a private session");
+	await place.makeThing(
+		{
+			kind: InstructionsKind.name,
+			name: mainProject ? "Manolo instructions" : "Task instructions",
+			input: { text: instructions },
+		},
+		ctx,
+	);
+	await place.makeThing({ kind: Feedback.name, name: "Manolo feedback", input: {} }, ctx);
+	if (mainProject) await place.makeThing({ kind: Coordinator.name, name: "Manolo orchestration", input: {} }, ctx);
+	else await place.makeThing({ kind: TaskReports.name, name: "Task reports", input: {} }, ctx);
+}
+
+/** Creates a fresh private project and session. Never adopts a project or a session by name. */
+export async function createMain(ctx: Request, home: string) {
+	signedIn(ctx);
+	const { workspace } = await createProject(ctx, "Manolo", home);
+	let session = "";
+	try {
+		session = await projectSession(ctx, workspace, "Manolo", undefined, true);
+		await configure(ctx, session as WorkspaceId, mainInstructions, workspace);
+		return { workspace, session, configured: true };
+	} catch {
+		// Project creation and child workspace/thing creation are distinct commits. Preserve any known IDs.
+		return { workspace, session, configured: false };
+	}
+}
+
+export async function createTask(ctx: Request, input: TaskInput) {
+	signedIn(ctx);
+	const title = nonblank(input.title, "a task title", 100);
+	if (/[\p{Cc}\p{Bidi_Control}]/u.test(title)) throw invalid("args", "Use a single-line task title");
+	const instructions = nonblank(input.instructions, "task instructions", 4000);
+	let choice: ModelChoice | undefined;
+	if (input.provider !== "" || input.model !== "") {
+		const provider = nonblank(input.provider, "a provider", 200);
+		const model = nonblank(input.model, "a model", 200);
+		const requested = { provider, model, thinking: input.thinking };
+		if (checkValue(ModelChoice, requested)) throw invalid("args", "Choose a valid model and thinking level");
+		choice = requested as ModelChoice;
+	}
+	// The session kind validates model availability to new session agents at the native creation commit.
+	const session = await projectSession(ctx, input.workspace as WorkspaceId, title, choice);
+	try {
+		await configure(ctx, session, instructions);
+		return { session, configured: true };
+	} catch {
+		return { session, configured: false };
+	}
+}
+
+/** Send only for the fresh, fully configured session bound by the caller's durable receipt. Never retry. */
+export async function submitTask(ctx: Request, session: string, prompt: string, requestId: string): Promise<void> {
+	signedIn(ctx);
+	const text = nonblank(prompt, "a task brief", 16000);
+	const key = nonblank(requestId, "a request ID", 200);
+	const workspace = session as WorkspaceId;
+	const place = withTicks(await ctx.get(Workspace, { workspace }), "present");
+	const info = place?.info.value;
+	if (!info?.present || !info.private || info.kind !== SessionWorkspace.name)
+		throw forbidden("Start in a private session");
+	const feed = withTicks(
+		await ctx.get(AgentConversation, { session: sessionOf(workspace), conversation: ROOT_MAIN }),
+		"send",
+	);
+	if (!feed) throw forbidden("Cannot send to the task session");
+	await feed.submit(
+		{ parts: [text.startsWith("/") ? `Task brief:\n\n${text}` : text], whenBusy: "followUp", requestId: key },
+		ctx,
+	);
+}

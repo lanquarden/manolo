@@ -1,0 +1,75 @@
+.chat {
+	min-inline-size: 0;
+	max-inline-size: 100%;
+	color: var(--semantic-color-text-primary);
+	font: var(--semantic-typography-ui-primary);
+	text-align: start;
+	white-space: normal;
+	overflow-wrap: normal;
+	border: 1px solid var(--semantic-color-border-secondary);
+	border-radius: 20px;
+}
+.toolbar {
+	display: flex;
+	align-items: center;
+	gap: 0.6rem;
+	flex-wrap: wrap;
+	padding: 0.55rem 1rem;
+}
+.link,
+.action,
+.context,
+.note,
+.toolbar {
+	font: var(--semantic-typography-ui-secondary);
+	color: var(--semantic-color-text-secondary);
+}
+.link {
+	margin-inline-start: auto;
+}
+.action {
+	cursor: pointer;
+	color: var(--semantic-color-text-primary);
+	background: color-mix(in srgb, #7abac6 14%, transparent);
+	padding: 0.45rem 0.8rem;
+	border: 1px solid var(--semantic-color-border-secondary);
+	border-radius: 2rem;
+}
+.action:hover {
+	background: color-mix(in srgb, #7abac6 25%, transparent);
+}
+.context {
+	padding-block: 0.25rem;
+}
+.context summary {
+	cursor: pointer;
+}
+.context .action {
+	margin-block-start: 0.45rem;
+}
+.preview {
+	max-block-size: 7rem;
+	overflow: auto;
+	overflow-wrap: anywhere;
+	white-space: pre-wrap;
+	margin-block: 0.45rem;
+	color: var(--semantic-color-text-primary);
+}
+.note {
+	padding: 0.6rem 1rem 1rem;
+}
+.column,
+.history {
+	display: flex;
+	flex-direction: column;
+	min-inline-size: 0;
+	min-block-size: 0;
+}
+.history {
+	block-size: clamp(12rem, 42dvh, 30rem);
+	border-block-start: 1px solid var(--semantic-color-border-secondary);
+}
+.chat > [data-attach-drop] {
+	block-size: auto;
+	flex: 0 0 auto;
+}

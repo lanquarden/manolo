@@ -1,0 +1,67 @@
+import { DatabaseSync } from "node:sqlite";
+import { randomUUID } from "node:crypto";
+import type { Proposal, ProposalInput } from "./coordinator.ts";
+
+type Binding = { workspace: string; session: string; configured: boolean };
+// One permanent mailbox per person. Never identify it by a mutable project/session title.
+export class Board {
+	private db: DatabaseSync;
+	constructor(path: string) {
+		this.db = new DatabaseSync(path);
+		this.db.exec(`PRAGMA busy_timeout=2000;
+   CREATE TABLE IF NOT EXISTS mailbox(owner TEXT PRIMARY KEY, workspace TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '', configured INTEGER NOT NULL DEFAULT 0);
+   CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY,owner TEXT NOT NULL,body TEXT NOT NULL);`);
+	}
+	close() {
+		this.db.close();
+	}
+	read(owner: string) {
+		const row = this.db.prepare("SELECT * FROM mailbox WHERE owner=?").get(owner);
+		return {
+			state: !row ? ("new" as const) : row.configured ? ("ready" as const) : ("incomplete" as const),
+			workspace: String(row?.workspace ?? ""),
+			session: String(row?.session ?? ""),
+		};
+	}
+	reserve(owner: string) {
+		return this.db.prepare("INSERT OR IGNORE INTO mailbox(owner) VALUES(?)").run(owner).changes === 1;
+	}
+	finish(owner: string, result: Binding) {
+		if (
+			!this.db
+				.prepare("UPDATE mailbox SET workspace=?,session=?,configured=? WHERE owner=? AND session='' AND configured=0")
+				.run(result.workspace, result.session, Number(result.configured), owner).changes
+		)
+			throw Error("Mailbox already bound");
+	}
+	forAgent(owner: string, session: string) {
+		const main = this.read(owner);
+		if (!session || main.session !== session || main.state !== "ready")
+			throw Error("Not the configured Manolo session");
+	}
+	pending(owner: string): Proposal[] {
+		return this.db
+			.prepare("SELECT id,body FROM proposals WHERE owner=? ORDER BY rowid")
+			.all(owner)
+			.map((row) => ({ ...JSON.parse(String(row.body)), id: String(row.id) }));
+	}
+	propose(owner: string, input: ProposalInput) {
+		if (
+			!input.title.trim() ||
+			!input.brief.trim() ||
+			/[\p{Cc}\p{Bidi_Control}]/u.test(input.title + input.project + input.provider + input.model) ||
+			/[\p{Bidi_Control}\0]/u.test(input.brief)
+		)
+			throw Error("Invalid brief");
+		const id = randomUUID();
+		const result = this.db
+			.prepare("INSERT INTO proposals SELECT ?,?,? WHERE (SELECT COUNT(*) FROM proposals WHERE owner=?)<12")
+			.run(id, owner, JSON.stringify(input), owner);
+		if (!result.changes) throw Error("Review pending handoffs first");
+		return { id };
+	}
+	consume(owner: string, id: string) {
+		if (!this.db.prepare("DELETE FROM proposals WHERE owner=? AND id=?").run(owner, id).changes)
+			throw Error("Handoff no longer pending");
+	}
+}
