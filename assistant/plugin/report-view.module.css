@@ -1,0 +1,55 @@
+.body {
+	min-width: 0;
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 12px;
+	padding-inline-start: 14px;
+	border-inline-start: 3px solid var(--accent);
+}
+.body > :first-child {
+	font-weight: 550;
+}
+.body summary {
+	cursor: pointer;
+	font-weight: 600;
+	padding-block: 6px;
+}
+.body details[open] {
+	background: var(--tint);
+	padding: 8px 12px;
+	border-radius: 12px;
+}
+.words {
+	line-height: 1.55;
+	min-width: 0;
+	overflow-wrap: anywhere;
+	overflow-x: auto;
+}
+.words.words :is(p, h4, ul, ol, pre) {
+	margin: 0;
+	color: inherit;
+	white-space: normal;
+}
+.words.words :is(p, h4, ul, ol, pre) + * {
+	margin-block-start: 0.7em;
+}
+.words.words :is(ul, ol) {
+	padding-inline-start: 1.5em;
+}
+.words.words li + li {
+	margin-block-start: 0.35em;
+}
+.words.words a {
+	text-decoration: underline;
+	text-underline-offset: 0.15em;
+}
+.words.words pre {
+	white-space: pre;
+	overflow-x: auto;
+	padding: 12px;
+	background: var(--tint);
+	border-radius: 8px;
+}
+.words.words code {
+	font-size: 0.92em;
+}

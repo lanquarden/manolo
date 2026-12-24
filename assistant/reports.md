@@ -1,5 +1,7 @@
 # Task reports
 
+See [Today report cards](report-cards.md) for the answer binding, limitations and synthetic before/after examples.
+
 A newly dispatched task has a **Task reports** thing in its private Coding session. The session's main agent can post a progress update, blocker or claimed result using a typed tool:
 
 ```js
@@ -11,7 +13,7 @@ return await tools.manolo__assistant__task_reports__report({
 });
 ```
 
-The `kind` is `progress`, `blocked` or `completed`. The server validates a nonblank single-line summary (up to 2,000 characters), plain-text details (up to 4,000 characters, optionally empty), and an ID of 1–128 ASCII letters, digits, underscores or hyphens. Use a fresh ID for each distinct report and reuse that ID only for the identical report. The receipt `{ id }` confirms acceptance into the ledger, not verification of the report. Do not put credentials in any field. Use [session feedback](requests.md) if you need to ask the owner a question.
+The `kind` is `progress`, `blocked` or `completed`. The server validates a nonblank single-line summary (up to 2,000 characters), Markdown details transported as text (up to 4,000 characters, optionally empty), and an ID of 1–128 ASCII letters, digits, underscores or hyphens. Use a fresh ID for each distinct report and reuse that ID only for the identical report. The receipt `{ id }` confirms acceptance into the ledger, not verification of the report. Do not put credentials in any field. Use [session feedback](requests.md) if you need to ask the owner a question.
 
 ## What the receipt does not do
 

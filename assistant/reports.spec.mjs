@@ -105,6 +105,7 @@ test('native report capability binds authenticated owner and worker and requires
       { ...update, summary: 'Two\nlines' },
       { ...update, detail: 'contain\u202ed' },
       { ...update, session: secondSession },
+      { ...update, turn: { input: 1, call: 2 } },
     ])
       await assert.rejects(invoke(bad));
     assert.deepEqual(reports, []);

@@ -13,6 +13,7 @@ import {
 	checkValue,
 } from "@earendil-works/pi-roam/v1";
 import { admitOwner, ServerRuntime } from "@earendil-works/pi-roam/v1/server";
+import { readResponse } from "./response.ts";
 import { SessionSummary } from "@earendil-works/pi-roam/v1/sessions";
 import { Coordinator } from "./coordinator.ts";
 import { Feedback } from "./requests.ts";
@@ -70,6 +71,23 @@ export function registerSupervision(host: FacetHost<PiRoamPrincipal>) {
 				};
 			}
 			return {
+				response: async ({ id, report, revision }, ctx) => {
+					const current = () =>
+						read(ctx, (ledger, owner) => {
+							const task = ledger.detail(owner, id, { before: 0, limit: 1 }).task;
+							return task.revision === revision && task.lastReport?.id === report && task.lastReport.turn
+								? { owner, session: task.session, project: task.workspace, turn: task.lastReport.turn }
+								: null;
+						});
+					try {
+						const bound = current();
+						if (!bound) return null;
+						const answer = await readResponse(ctx, bound);
+						return current()?.session === bound.session ? answer : null;
+					} catch {
+						return null;
+					}
+				},
 				wake: async ({ id, revision, op }, ctx) => {
 					let coordinator: string | null = null;
 					if (op !== "cancel") {

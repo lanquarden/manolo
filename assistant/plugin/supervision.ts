@@ -52,11 +52,12 @@ export const Counts = obj({ waiting: int(), blocked: int(), review: int(), follo
 export const Inbox = obj({ counts: Counts, cards: arr(Task) });
 export type Inbox = Static<typeof Inbox>;
 export const Supervision = assistant.remote("supervision", {
-	version: 2,
+	version: 3,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
 	methods: {
+		response: method(obj({ id, report: id, revision: int() }), union([str({ max: 100000 }), nul()])),
 		inbox: method(undefined, Inbox),
 		wake: method(obj({ id, revision: int(), op: oneOf("enable", "enableSuggestions", "cancel") }), Detail),
 		pause: method(obj({ id, revision: int() }), nul()),
