@@ -9,7 +9,7 @@ The [catalog and publisher](../updates/scripts/publish.mjs) build one OCI artifa
 | Component | Required grants | Purpose |
 | --- | --- | --- |
 | `manolo.home` | `checkpoints` | Home app and checkpoint actions. Starts unconfigured; project files live under `~/manolo/project`. |
-| `manolo-updates` | `update-request` | [Agent instructions](../updates/skills/manolo-updates/SKILL.md) for the local update CLI. |
+| `manolo-updates` | `update-request` | [Agent instructions](../updates/skills/manolo-updates/SKILL.md) for branch tests, the local update CLI, CI publication and fleet verification. |
 | `manolo.decisions` | `classify` | [Jev classifier](#jev-classifier), opt-in per home. |
 | `manolo.household` | `household`, `calendar` | Opt-in trial only. Needs a separately running [Household service](../household/interface.md) and a private `~/manolo/household.json` membership. No service or membership is provisioned here. |
 | `manolo.assistant` | `assistant` | [Manolo assistant](../assistant/README.md) app: conversations, reminders, task supervision, feedback and the Home tile beside Coding. Opt-in per home. |
