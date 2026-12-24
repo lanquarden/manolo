@@ -18,6 +18,12 @@ return await tools.manolo__assistant__feedback__read({ id: 'id returned by ask' 
 
 The result has `status` (`pending`, `answered`, `dismissed`) and `choice` (empty unless answered). Do not poll, send secrets, or use these choices as approvals. The question and result may appear in tool output or session history. Removing the thing does not erase transcripts.
 
+## Why a model choice may leave Tasks empty
+
+The owner reply updates the session inbox and clears the pending signal in supervision. Today reads the latest answered question back as **Preference received**, including after reload until replaced. Dismissal leaves no receipt. Choosing a model this way does not configure it. There is no automatic link between a question and a proposal.
+
+For a coordinator question, **Continue with Manolo** focuses the main draft without sending. Ask it to read the choice and propose a handoff. For another session follow its Coding link or steer the existing task. The coordinator’s separate `propose` call creates **Awaiting handoff review** on Today, not a run. Review the brief, project and model. Only **Run now** dispatches; **Running** indicates observed activity, not merely a submitted brief. A later idle status is not proof of completion.
+
 ## Limits and checks
 
 - One pending card per session. Plain one-line text, up to 400 characters and 2–5 distinct choices of up to 64 characters. The server generates an ID; the owner chooses an index in that exact card or dismisses it. Updates are serialized in the thing value. A stale ID or second response is refused. A new question replaces the previous completed card; there’s no history API.

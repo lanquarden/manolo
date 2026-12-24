@@ -24,7 +24,7 @@ When the private coordinator prepares a model request with its main-only status 
 
 ## Coordinator and task sessions
 
-The first chat request creates a private conversation. Check the model and send the retained draft. [Direct chat](chat.md) uses the native conversation and transcript, not a second store. All four tabs use the same session ID and its link opens that conversation in Coding. Creating a second project named Manolo does not redirect messages. Opening the composer can start a worker but does not send anything. If a setup does not finish, inspect Coding before intervention; an incomplete binding blocks automatic replacement. Keep the main project and session private. Do not share the coordinator or use it for group chats.
+The first chat request creates a private conversation. Check the model and send the retained draft. [Direct chat](chat.md) uses the native conversation and transcript, not a second store. Only Today has the composer. The other tabs link back to Today; the main session link opens the same conversation in Coding. Creating a second project named Manolo does not redirect messages. Opening the composer can start a worker but does not send anything. If a setup does not finish, inspect Coding before intervention; an incomplete binding blocks automatic replacement. Keep the main project and session private. Do not share the coordinator or use it for group chats.
 
 The main agent is instructed to answer conversationally, check the task ledger and propose separate sessions for substantial work. This division is **guidance**, not removal of stock tools. Its session-scoped coordinator thing offers `status`, `route` and `propose`, not execution. Status includes scheduled and proposed titles, recent run IDs (sessions), submission states and activity where readable. It does not import task transcripts, guarantee completion or give an agent access to the owner's planner. A coordinator reminder proposal requires owner review before scheduling. [Routing](routing.md) explains the optional Jev classifier and model recommendations.
 
@@ -38,7 +38,7 @@ Reviewed Infinitary at `7cda696b8416f941f04e4d441ae8d9f23ab142ea`: the [coordina
 
 Use a disposable Pi with no messaging, model or workstation credentials. Grant the signed capability (`manolo.assistant: [assistant]`), or put a copy of [plugin](plugin/) in that test server's plugins folder as `manolo-assistant` before startup. Do not copy the repository or test harness into the plugin. Sign in as the disposable owner. Nothing is seeded.
 
-1. In **Conversations**, make a private project named Telegram and add a conversation called Weekend with instructions. Use the link to inspect its Settings in Coding. [Directory and creation details](channels.md).
+1. In **Conversations**, make a private project named Telegram and add a conversation called Weekend with instructions. Open Instructions to inspect inherited settings and edit the local text. [Directory and creation details](channels.md).
 2. In **Today**, type `Decision: Pick one | A | B` and review the card, optionally linking that session. Leave the date blank for an immediate card. Pick a choice or snooze it. Check **Schedule** for upcoming reminders and recent decisions. [Timing, storage and limits](planner.md).
 3. For agent-originated questions, opt into [session feedback](requests.md) in the session’s Settings. This is distinct from your own planner. Neither surface grants permission to execute a task.
 

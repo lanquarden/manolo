@@ -18,7 +18,7 @@ type Props = {
 	tab: string;
 	projects: Project[];
 	coding: (id: string) => string;
-	onCounts: (waiting: number, scheduled: number) => void;
+	onCounts: (waiting: number, scheduled: number, main: string, running: number) => void;
 	reports: () => void;
 	remind: (draft: ReminderDraft) => void;
 	goToday: () => void;
@@ -65,10 +65,23 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 	useEffect(() => {
 		setMessage("");
 	}, [tab]);
+	const sessions = projects.flatMap((p) => p.sessions);
+	const running = (view?.runs ?? []).filter(
+		(run) =>
+			run.status === "sent" &&
+			sessions.some(
+				(row) => row.session === run.session && (row.run === "busy" || (row.busy > 0 && row.run !== "failed")),
+			),
+	);
 	const due = view?.items.filter((task) => task.state === "due").length ?? 0;
 	useEffect(() => {
-		onCounts(due + (view?.proposals.length ?? 0), (view?.items.length ?? 0) - due);
-	}, [view, due, onCounts]);
+		onCounts(
+			due + (view?.proposals.length ?? 0),
+			(view?.items.length ?? 0) - due,
+			view?.main.state === "ready" ? view.main.session : "",
+			running.length,
+		);
+	}, [view, due, onCounts, running.length]);
 	async function act(command: Command): Promise<boolean> {
 		if (!held || write.pending || stale) return false;
 		const n = ++epoch.current;
@@ -92,7 +105,6 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 	const { main, items, proposals, runs } = view;
 	const busy = stale || write.pending;
 	const today = tab === "Today";
-	const sessions = projects.flatMap((p) => p.sessions);
 	const visible = tab === "Schedule" ? items : today ? items.filter((i) => i.state === "due") : [];
 	const projectName = (id: string) => projects.find((p) => p.workspace === id)?.name ?? "Unavailable project";
 	return (
@@ -102,6 +114,7 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 				<p role="alert">Check the private Manolo project in Coding. Setup incomplete.</p>
 			) : (
 				<Chat
+					active={today}
 					reports={reports}
 					session={main.session}
 					href={main.session ? coding(main.session) : ""}
@@ -126,12 +139,33 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 					onChat={goToday}
 				/>
 			)}
+			{today && running.length > 0 && (
+				<small role="status">Running · {running.map((run) => run.title).join(" · ")}</small>
+			)}
+			{!today && (
+				<div className={s.bar}>
+					<small>
+						{proposals.length
+							? `${proposals.length} awaiting handoff review · not started`
+							: "Feedback records a preference, not a task. Ask Manolo on Today to propose a handoff."}
+					</small>
+					<button
+						onClick={() => {
+							goToday();
+							if (proposals.length)
+								requestAnimationFrame(() => document.querySelector<HTMLElement>("[data-manolo-handoff]")?.focus());
+						}}
+					>
+						{proposals.length ? "Review handoffs on Today" : "Ask Manolo on Today"}
+					</button>
+				</div>
+			)}
 			{message && <p role="status">{message}</p>}
 			{write.error && <p role="alert">{write.error}</p>}
 			{tab !== "Conversations" && (
 				<>
 					{tab === "Schedule" && visible.length > 0 && <h2>Task schedule</h2>}
-					{editor?.kind === "new" && main.state === "new" && !projects.length ? (
+					{today && editor?.kind === "new" && main.state === "new" && !projects.length ? (
 						<article className={s.card}>
 							<h3>{editor.title}</h3>
 							<p>{editor.brief}</p>
@@ -148,23 +182,25 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 							<button onClick={() => setEditor(undefined)}>Cancel</button>
 						</article>
 					) : null}
-					{editor && (editor.kind !== "new" || projects.length > 0) && (
-						<TaskForm
-							key={
-								editor.kind === "new" ? editor.brief : editor.kind === "review" ? editor.proposal.id : editor.item.id
-							}
-							editor={editor}
-							projects={projects}
-							general={main.workspace}
-							disabled={busy}
-							act={act}
-							close={() => setEditor(undefined)}
-						/>
-					)}
+					{(today || (tab === "Schedule" && editor?.kind === "run")) &&
+						editor &&
+						(editor.kind !== "new" || projects.length > 0) && (
+							<TaskForm
+								key={
+									editor.kind === "new" ? editor.brief : editor.kind === "review" ? editor.proposal.id : editor.item.id
+								}
+								editor={editor}
+								projects={projects}
+								general={main.workspace}
+								disabled={busy}
+								act={act}
+								close={() => setEditor(undefined)}
+							/>
+						)}
 					{today &&
 						proposals.map((p) => (
-							<article key={p.id} className={s.card}>
-								<small>Proposed by Manolo · not started</small>
+							<article key={p.id} data-manolo-handoff="" tabIndex={-1} className={s.card}>
+								<small>Awaiting handoff review · not started</small>
 								<h3>{p.title}</h3>
 								<p>{p.brief}</p>
 								<small>

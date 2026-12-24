@@ -1,6 +1,6 @@
 # One prompt in Manolo
 
-The field below the portrait is the starting point. Press Enter to submit or Shift+Enter for another line. No selector is required. The same field is available on the other tabs. Review cards appear on Today. Drafts in the field and unsaved local edits live only in this page, not in browser storage.
+The field below the portrait is the starting point. Press Enter to submit or Shift+Enter for another line. No selector is required. The field appears only on **Today**. From other tabs, choose **Ask Manolo on Today** to return to your main draft, or **Review handoffs on Today** to jump to pending proposals. Task steering opens Today with a separate, labeled destination. Review cards appear on Today. Drafts in the field and unsaved local edits live only in this page, not in browser storage.
 
 | Try | What happens |
 | --- | --- |

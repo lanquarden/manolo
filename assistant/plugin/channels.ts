@@ -96,10 +96,16 @@ export async function createProject(ctx: Request, raw: string, home: string) {
 	}
 }
 
-type Channel = { workspace: string; channel: "Telegram" | "WhatsApp" | "Other"; name: string; instructions: string };
+type Channel = {
+	workspace: string;
+	channel: "Telegram" | "WhatsApp";
+	scope?: "DM" | "Group";
+	name: string;
+	instructions: string;
+};
 
 export async function createChannel(ctx: Request, input: Channel) {
-	const name = `${input.channel} · ${title(input.name)}`;
+	const name = `${input.channel} · ${input.scope ? input.scope + " · " : ""}${title(input.name)}`;
 	if (!input.instructions.trim() || input.instructions.length > 4000)
 		throw invalid("args", "Enter instructions (1–4000 characters)");
 	const project = await maker(ctx, input.workspace as WorkspaceId);
@@ -127,5 +133,14 @@ export async function createChannel(ctx: Request, input: Channel) {
 		// These are separate commits. Return the real session for inspection, not
 		// a retryable creation error or a second session. No input is submitted.
 		return { session, configured: false };
+	}
+}
+
+// Older sessions predate the DM/group selector. Names are directory hints, never routing authority.
+export function markChannels(groups: Group[], isTask: (session: string) => boolean) {
+	for (const project of groups) {
+		for (const row of project.sessions) {
+			if (/^(Telegram|WhatsApp) · \S/.test(row.name) && !isTask(row.session)) row.channel = true;
+		}
 	}
 }

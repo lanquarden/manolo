@@ -15,7 +15,7 @@ type Props = {
 	focusTask: string;
 	steer: (t: TaskSummary) => void;
 	setAttention: (n: number) => void;
-	goToday: () => void;
+	goToday: (feedback?: string) => void;
 	openTask: (id: string) => void;
 };
 

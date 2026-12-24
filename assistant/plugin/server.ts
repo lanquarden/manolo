@@ -2,7 +2,7 @@ import { registerBackground } from "./background.ts";
 import { join } from "node:path";
 import { type Ctx, defineFacet, forbidden, type PiRoamPrincipal } from "@earendil-works/pi-roam/v1";
 import { admitOwner, Http, ServerRuntime, serveSelections } from "@earendil-works/pi-roam/v1/server";
-import { ChannelRows, channels, createChannel, createProject } from "./channels.ts";
+import { ChannelRows, channels, markChannels, createChannel, createProject } from "./channels.ts";
 import { type Action, Dashboard } from "./contract.ts";
 import { Planner } from "./planner.ts";
 import { registerRequests } from "./requests-server.ts";
@@ -56,6 +56,7 @@ export default defineFacet((host, facet) => {
 					if (rows.length)
 						try {
 							withLedger(runtime.value.dataDir, (ledger) => {
+								markChannels(groups, (session) => !!ledger.find(person, session));
 								for (let i = 0; i < rows.length; i += 2000) ledger.sync(person, rows.slice(i, i + 2000));
 							});
 						} catch {

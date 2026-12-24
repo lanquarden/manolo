@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { PI_WORKSPACE, SelectionList, Workspace } from '@earendil-works/pi-roam/v1';
-import { ChannelRows, channels, createChannel, createProject } from './plugin/channels.ts';
+import { ChannelRows, channels, markChannels, createChannel, createProject } from './plugin/channels.ts';
 
 const project = 'pi.coding.project';
 const session = 'pi.sessions.session';
@@ -200,4 +200,27 @@ test('private projects use new folders under the trusted home, never paths deriv
   };
   await assert.rejects(createProject(ctx, name, home), /refused/);
   assert.equal(readdirSync(home).length, 2);
+});
+
+test('directory tags both channel scopes and legacy labels without losing internal or disguised task rows', () => {
+  const sessions = [
+    'Telegram · DM · Sam',
+    'WhatsApp · Group · Club',
+    'Telegram · Family',
+    'WhatsApp · Test task',
+    'Manolo',
+    'Other · Sam',
+    'Telegram',
+    'Research Telegram · DM · Sam',
+  ].map((name, i) => ({ session: String(i), name }));
+  const original = structuredClone(sessions);
+  markChannels([{ sessions }], (id) => id === '3');
+  assert.deepEqual(
+    sessions.filter((row) => row.channel).map((row) => row.session),
+    ['0', '1', '2'],
+  );
+  assert.deepEqual(
+    sessions.map(({ session, name }) => ({ session, name })),
+    original,
+  );
 });

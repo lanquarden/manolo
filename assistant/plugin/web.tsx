@@ -19,6 +19,7 @@ import { TaskReports } from "./reports.ts";
 import { TaskTracking } from "./tracking.tsx";
 import type { ReminderDraft } from "./prompt.ts";
 import type { Destination } from "./chat.tsx";
+import { Instructions } from "./instructions.tsx";
 import { Tasks } from "./tasks.tsx";
 import { Coordinator } from "./coordinator.ts";
 import { ForumIcon, thingPage } from "@earendil-works/pi-roam/v1/web";
@@ -102,6 +103,7 @@ function Manolo() {
 	const [notice, setNotice] = useState("");
 	const [offline, setOffline] = useState(false);
 	const [editor, edit] = useState<"reminder" | "conversation" | "project" | null>(null);
+	const [inspecting, inspect] = useState("");
 	const [selected, select] = useState("");
 	const [filter, search] = useState("");
 	const epoch = useRef(0);
@@ -157,7 +159,8 @@ function Manolo() {
 					{
 						name: field(form, "name"),
 						workspace: field(form, "workspace"),
-						channel: field(form, "channel") as "Telegram" | "WhatsApp" | "Other",
+						channel: field(form, "channel") as "Telegram" | "WhatsApp",
+						scope: field(form, "scope") as "DM" | "Group",
 						instructions: field(form, "instructions"),
 					},
 					ctx,
@@ -188,15 +191,21 @@ function Manolo() {
 		edit(null);
 	}
 
-	const sessions = projects.flatMap((p) => p.sessions);
+	const [taskCounts, counts] = useState({ waiting: 0, scheduled: 0, main: "", running: 0 });
+	const all = projects.flatMap((p) => p.sessions);
+	const conversation = (row: (typeof all)[number]) => row.channel || row.session === taskCounts.main;
+	const sessions = all.filter(conversation);
 	const isBusy = (row: (typeof sessions)[number]) => row.run === "busy" || (row.busy > 0 && row.run !== "failed");
 	const working = sessions.filter(isBusy);
 	const failed = sessions.filter((row) => row.run === "failed");
 	const due = plan?.items.filter((item) => item.state === "due") ?? [];
-	const [taskCounts, counts] = useState({ waiting: 0, scheduled: 0 });
 	const updateCounts = useCallback(
-		(waiting: number, scheduled: number) =>
-			counts((prev) => (prev.waiting === waiting && prev.scheduled === scheduled ? prev : { waiting, scheduled })),
+		(waiting: number, scheduled: number, main: string, running: number) =>
+			counts((prev) =>
+				prev.waiting === waiting && prev.scheduled === scheduled && prev.main === main && prev.running === running
+					? prev
+					: { waiting, scheduled, main, running },
+			),
 		[],
 	);
 	const [attention, setAttention] = useState(0);
@@ -206,8 +215,22 @@ function Manolo() {
 		attention +
 		taskCounts.waiting +
 		due.length +
-		sessions.filter((row) => requests.has(row.session)).length;
+		all.filter((row) => requests.has(row.session)).length;
 	const disabled = write.pending || !held || offline;
+	const [feedbackSession, setFeedbackSession] = useState<string>();
+	function goToday(feedback?: string) {
+		setFeedbackSession(feedback);
+		steer(undefined);
+		show("Today");
+		showReports(false);
+		edit(null);
+		setNotice("");
+		requestAnimationFrame(() => {
+			const input = document.querySelector<HTMLTextAreaElement>("[data-manolo-chat] textarea");
+			if (!feedback) input?.focus();
+			(feedback ? document.getElementById(`feedback-${feedback}`) : input)?.scrollIntoView({ block: "center" });
+		});
+	}
 	const channelTab = tab === "Conversations";
 	const create = (form: FormData) => {
 		const when = field(form, "when");
@@ -232,12 +255,28 @@ function Manolo() {
 	};
 	if (hold.kind === "unavailable" || hold.kind === "failed")
 		return <main className={s.page}>Manolo is available to the signed-in owner only.</main>;
-	const rows = (items: typeof sessions) =>
+	const rows = (items: typeof sessions, controls = false) =>
 		items.map((row) => (
-			<a className={s.row} href={coding(row.session)} key={row.session}>
-				<span>{row.name || "Untitled session"}</span>
-				<small data-state={isBusy(row) ? "busy" : row.run}>{isBusy(row) ? "Working" : status[row.run]} ↗</small>
-			</a>
+			<div key={row.session}>
+				<div className={s.row}>
+					<a href={coding(row.session)}>
+						<span>
+							{row.session === taskCounts.main ? "Main assistant · " : ""}
+							{row.name || "Untitled session"}{" "}
+						</span>
+						<small data-state={isBusy(row) ? "busy" : row.run}>{isBusy(row) ? "Working" : status[row.run]} ↗</small>
+					</a>
+					{controls && (
+						<button
+							aria-expanded={inspecting === row.session}
+							onClick={() => inspect(inspecting === row.session ? "" : row.session)}
+						>
+							Instructions
+						</button>
+					)}
+				</div>
+				{controls && inspecting === row.session && <Instructions session={row.session} />}
+			</div>
 		));
 	return (
 		<main className={s.page} data-manolo="">
@@ -252,6 +291,8 @@ function Manolo() {
 							key={name}
 							aria-current={tab === name ? "page" : undefined}
 							onClick={() => {
+								setFeedbackSession(undefined);
+								if (name === "Today") steer(undefined);
 								show(name);
 								showReports(false);
 								focus("");
@@ -284,7 +325,7 @@ function Manolo() {
 								<h1>
 									{waiting
 										? `${waiting} ${waiting === 1 ? "thing needs" : "things need"} you`
-										: working.length
+										: working.length || taskCounts.running
 											? "Work in progress"
 											: failed.length
 												? "Check your sessions"
@@ -293,6 +334,9 @@ function Manolo() {
 								<p>
 									{[
 										working.length ? `${working.length} working` : "",
+										taskCounts.running
+											? `${taskCounts.running} ${taskCounts.running === 1 ? "task" : "tasks"} running`
+											: "",
 										taskCounts.scheduled + plan.items.length - due.length
 											? `${taskCounts.scheduled + plan.items.length - due.length} scheduled`
 											: "",
@@ -313,12 +357,7 @@ function Manolo() {
 								showReports(true);
 								edit(null);
 							}}
-							goToday={() => {
-								show("Today");
-								showReports(false);
-								edit(null);
-								setNotice("");
-							}}
+							goToday={goToday}
 							remind={(value) => {
 								change(undefined);
 								preview(value);
@@ -335,6 +374,8 @@ function Manolo() {
 							reports={reports}
 							dismissReports={() => showReports(false)}
 							steer={(task) => {
+								setFeedbackSession(undefined);
+								showReports(false);
 								steer(task);
 								show("Today");
 								edit(null);
@@ -345,7 +386,7 @@ function Manolo() {
 								});
 							}}
 							setAttention={setAttention}
-							goToday={() => show("Today")}
+							goToday={goToday}
 							openTask={(id) => {
 								focus(id);
 								show("Tasks");
@@ -524,7 +565,13 @@ function Manolo() {
 													<select name="channel">
 														<option>Telegram</option>
 														<option>WhatsApp</option>
-														<option>Other</option>
+													</select>
+												</label>
+												<label>
+													Conversation type
+													<select name="scope">
+														<option>DM</option>
+														<option>Group</option>
 													</select>
 												</label>
 												<label>
@@ -558,6 +605,11 @@ function Manolo() {
 								)}
 								{channelTab ? (
 									<>
+										{!sessions.length && (
+											<small>
+												No conversations yet. Start with Manolo on Today or add a Telegram or WhatsApp conversation.
+											</small>
+										)}
 										{projects.length ? (
 											<input
 												type="search"
@@ -571,13 +623,15 @@ function Manolo() {
 										)}
 										{projects.map((project) => {
 											const matches = (name: string) => name.toLowerCase().includes(filter.trim().toLowerCase());
-											const visible = project.sessions.filter((row) => matches(project.name) || matches(row.name));
-											return visible.length || matches(project.name) ? (
+											const visible = project.sessions.filter(
+												(row) => conversation(row) && (matches(project.name) || matches(row.name)),
+											);
+											return visible.length ? (
 												<section key={project.workspace} className={s.card}>
 													<h3>
 														<a href={coding(project.workspace)}>{project.name} ↗</a>
 													</h3>
-													{visible.length ? rows(visible) : <small>No conversations yet</small>}
+													{rows(visible, true)}
 												</section>
 											) : null;
 										})}
@@ -585,11 +639,14 @@ function Manolo() {
 								) : (
 									<>
 										{tab === "Today" &&
-											sessions.map((row) => (
+											all.map((row) => (
 												<RequestCard
 													key={row.session}
 													session={row.session}
 													sessionName={row.name}
+													main={row.session === taskCounts.main}
+													continueChat={goToday}
+													focus={feedbackSession === row.session}
 													href={coding(row.session)}
 													onPending={pending}
 												/>

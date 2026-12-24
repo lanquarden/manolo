@@ -36,6 +36,7 @@ export const Feedback = assistant.thing("feedback", {
 	methods: {
 		ask: method(Ask, Ticket),
 		readDecision: method(Ticket, Response),
+		receipt: method(undefined, union([obj({ question: str(), choice: str() }), nul()])),
 		pending: method(undefined, union([Card, nul()])),
 		respond: method(obj({ id, index: int({ min: -1, max: 4 }) }), nul()),
 	},
@@ -45,7 +46,7 @@ export const Feedback = assistant.thing("feedback", {
 			for: "people",
 			atLeast: admin,
 			label: labels.message("respond"),
-			gives: ["generation", "pending", "respond"],
+			gives: ["generation", "pending", "receipt", "respond"],
 		},
 	},
 });
