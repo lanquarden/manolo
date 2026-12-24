@@ -2,7 +2,8 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { useHeld, useAction } from "@earendil-works/pi-roam/v1/web";
 import { Orchestration, type BoardView, type Command, type Model, type Project } from "./contract.ts";
 import type { Proposal } from "./coordinator.ts";
-import { Chat } from "./chat.tsx";
+import type { ReminderDraft } from "./prompt.ts";
+import { Chat, type Destination } from "./chat.tsx";
 import s from "./web.module.css";
 
 const noRead = [] as const;
@@ -10,7 +11,7 @@ const date = (ms: number) => new Date(ms).toLocaleString(undefined, { dateStyle:
 const local = (ms: number) => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 const field = (data: FormData, key: string) => String(data.get(key) ?? "").trim();
 type Editor =
-	| { kind: "new" }
+	| { kind: "new"; title: string; brief: string }
 	| { kind: "review"; proposal: Proposal }
 	| { kind: "run"; item: BoardView["items"][number] };
 type Props = {
@@ -18,10 +19,14 @@ type Props = {
 	projects: Project[];
 	coding: (id: string) => string;
 	onCounts: (waiting: number, scheduled: number) => void;
-	context: string;
+	reports: () => void;
+	remind: (draft: ReminderDraft) => void;
+	goToday: () => void;
+	target?: Destination;
+	cancel: () => void;
 };
 
-export function Tasks({ tab, projects, coding, onCounts, context }: Props) {
+export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToday, target, cancel }: Props) {
 	const hold = useHeld(Orchestration, {}, noRead);
 	const held = hold.kind === "ready" ? hold.held : undefined;
 	const read = useAction(held),
@@ -29,7 +34,7 @@ export function Tasks({ tab, projects, coding, onCounts, context }: Props) {
 	const epoch = useRef(0);
 	const [view, setView] = useState<BoardView>();
 	const [editor, setEditor] = useState<Editor>();
-	const [open, setOpen] = useState(false);
+
 	const [stale, setStale] = useState(false);
 	const [message, setMessage] = useState("");
 	const refresh = useEffectEvent(async () => {
@@ -58,29 +63,29 @@ export function Tasks({ tab, projects, coding, onCounts, context }: Props) {
 		};
 	}, [held]);
 	useEffect(() => {
-		setEditor(undefined);
 		setMessage("");
 	}, [tab]);
 	const due = view?.items.filter((task) => task.state === "due").length ?? 0;
 	useEffect(() => {
 		onCounts(due + (view?.proposals.length ?? 0), (view?.items.length ?? 0) - due);
 	}, [view, due, onCounts]);
-	async function act(command: Command) {
-		if (!held || write.pending || stale) return;
+	async function act(command: Command): Promise<boolean> {
+		if (!held || write.pending || stale) return false;
 		const n = ++epoch.current;
 		setMessage("");
 		const answer = await write.run((ctx) => held.plain.act(command, ctx));
-		if (n !== epoch.current) return;
+		if (n !== epoch.current) return false;
 		if (answer.kind !== "done") {
 			setMessage("Could not confirm the change. Inspect Schedule and Coding before trying again.");
-			return;
+			return false;
 		}
 		setView(answer.value);
 		setEditor(undefined);
-		if (command.op === "setup") setOpen(true);
+		if (command.op === "steer") setMessage("Guidance sent to the task session.");
 		if (command.op === "schedule") setMessage("Saved in Schedule. You choose when to run it.");
 		if (command.op === "now" || command.op === "run")
 			setMessage("See Tasks for progress and Schedule for the dispatch receipt.");
+		return true;
 	}
 	if (!held || !view)
 		return <small>{stale || hold.kind === "failed" ? "Task board unavailable." : "Connecting to Manolo…"}</small>;
@@ -93,55 +98,61 @@ export function Tasks({ tab, projects, coding, onCounts, context }: Props) {
 	return (
 		<>
 			{stale && <p role="alert">Task board may be out of date. Reconnecting…</p>}
-			{main.state === "ready" ? (
-				<>
-					{open ? (
-						<Chat
-							key={main.session}
-							session={main.session}
-							href={coding(main.session)}
-							context={`${tab} · ${context} · ${due} tasks due · ${proposals.length} proposals`}
-						/>
-					) : (
-						<button className={s.talk} onClick={() => setOpen(true)}>
-							Message Manolo
-						</button>
-					)}
-				</>
-			) : main.state === "new" ? (
-				<section className={s.card}>
-					<h3>Talk to Manolo</h3>
-					<p>
-						One private conversation across these views and Coding. Set it up with a general-purpose project, feedback
-						and task handoffs. No message is sent.
-					</p>
-					<button className={s.primary} disabled={busy} onClick={() => void act({ op: "setup" })}>
-						Start my conversation
-					</button>
-				</section>
+			{main.state === "incomplete" ? (
+				<p role="alert">Check the private Manolo project in Coding. Setup incomplete.</p>
 			) : (
-				<p role="alert">
-					Main conversation unavailable or setup incomplete. Check the private Manolo project in Coding. No replacement
-					was created.
-				</p>
+				<Chat
+					reports={reports}
+					session={main.session}
+					href={main.session ? coding(main.session) : ""}
+					busy={busy}
+					setup={() => act({ op: "setup" })}
+					remind={(draft) => {
+						setEditor(undefined);
+						goToday();
+						remind(draft);
+					}}
+					task={(title, brief) => {
+						goToday();
+						setEditor({ kind: "new", title, brief });
+					}}
+					target={target}
+					cancel={cancel}
+					steer={(text, requestId) =>
+						target
+							? act({ op: "steer", id: target.id, revision: target.revision, text, requestId })
+							: Promise.resolve(false)
+					}
+					onChat={goToday}
+				/>
 			)}
 			{message && <p role="status">{message}</p>}
 			{write.error && <p role="alert">{write.error}</p>}
 			{tab !== "Conversations" && (
 				<>
-					<div className={s.bar}>
-						{tab === "Tasks" ? (
-							<small>Start a new session or inspect existing work below.</small>
-						) : (
-							<h2>{tab === "Schedule" ? "Task schedule" : "Tasks"}</h2>
-						)}
-						<button disabled={busy || !projects.length} onClick={() => setEditor({ kind: "new" })}>
-							New task
-						</button>
-					</div>
-					{editor && (
+					{tab === "Schedule" && visible.length > 0 && <h2>Task schedule</h2>}
+					{editor?.kind === "new" && main.state === "new" && !projects.length ? (
+						<article className={s.card}>
+							<h3>{editor.title}</h3>
+							<p>{editor.brief}</p>
+							<button
+								disabled={busy}
+								onClick={() =>
+									void act({ op: "setup" }).then((ok) => {
+										if (ok) setEditor(editor);
+									})
+								}
+							>
+								Create private project for review
+							</button>
+							<button onClick={() => setEditor(undefined)}>Cancel</button>
+						</article>
+					) : null}
+					{editor && (editor.kind !== "new" || projects.length > 0) && (
 						<TaskForm
-							key={editor.kind === "new" ? "new" : editor.kind === "review" ? editor.proposal.id : editor.item.id}
+							key={
+								editor.kind === "new" ? editor.brief : editor.kind === "review" ? editor.proposal.id : editor.item.id
+							}
 							editor={editor}
 							projects={projects}
 							general={main.workspace}
@@ -165,7 +176,7 @@ export function Tasks({ tab, projects, coding, onCounts, context }: Props) {
 										className={s.primary}
 										onClick={() => setEditor({ kind: "review", proposal: p })}
 									>
-										Review handoff
+										Review task
 									</button>
 									<button disabled={busy} onClick={() => void act({ op: "decline", id: p.id })}>
 										Decline
@@ -250,13 +261,16 @@ function TaskForm({
 	projects: Project[];
 	general: string;
 	disabled: boolean;
-	act: (cmd: Command) => Promise<void>;
+	act: (cmd: Command) => Promise<boolean>;
 	close: () => void;
 }) {
 	const hold = useHeld(Orchestration, {}, noRead);
 	const held = hold.kind === "ready" ? hold.held : undefined;
 	const { overlap } = useAction(held);
 	const proposal = editor.kind === "review" ? editor.proposal : undefined;
+	const original = editor.kind === "new" ? editor : editor.kind === "run" ? editor.item : editor.proposal;
+	const [title, rename] = useState(original.title),
+		[brief, revise] = useState(original.brief);
 	const item = editor.kind === "run" ? editor.item : undefined;
 	const matches = projects.filter((p) => p.name === proposal?.project);
 	const [workspace, setWorkspace] = useState(
@@ -283,7 +297,11 @@ function TaskForm({
 		};
 	}, [held, workspace, overlap, schedule, proposal]);
 	const model = catalog?.[Number.parseInt(pick, 10)];
-	const enabled = projects.some((p) => p.workspace === workspace) && (schedule || !!model || pick === "default");
+	const enabled =
+		!!title.trim() &&
+		!!brief.trim() &&
+		projects.some((p) => p.workspace === workspace) &&
+		(schedule || !!model || pick === "default");
 	return (
 		<form
 			className={s.card}
@@ -297,8 +315,8 @@ function TaskForm({
 					return;
 				}
 				const input = {
-					title: field(data, "title"),
-					brief: field(data, "brief"),
+					title: title.trim(),
+					brief: brief.trim(),
 					workspace,
 					proposal: proposal?.id ?? "",
 					requestId,
@@ -313,91 +331,103 @@ function TaskForm({
 				else void act({ op: "now", ...input, ...selection });
 			}}
 		>
-			<h3>{item ? "Review this occurrence" : proposal ? "Review handoff" : "New task"}</h3>
-			<label>
-				Task title
-				<input name="title" required readOnly={!!item} maxLength={100} defaultValue={item?.title ?? proposal?.title} />
-			</label>
-			<label>
-				Brief to send
-				<textarea
-					required
-					name="brief"
-					readOnly={!!item}
-					maxLength={8000}
-					defaultValue={item?.brief ?? proposal?.brief}
-				/>
-			</label>
-			<label>
-				Coding project
-				<select value={workspace} disabled={!!item} onChange={(event) => setWorkspace(event.target.value)}>
-					<option value="">Choose a project</option>
-					{projects.map((p) => (
-						<option key={p.workspace} value={p.workspace}>
-							{p.name}
-							{p.workspace === general ? " · General" : ""} · {p.workspace.slice(-6)}
-						</option>
-					))}
-				</select>
-			</label>
-			{!item && (
+			<small>{item ? "Scheduled task" : "Task for approval"} · Not started</small>
+			<h3>{title}</h3>
+			{title !== brief && <p>{brief}</p>}
+			<details className={s.options} open={!workspace || !!proposal?.model || schedule}>
+				<summary>{item ? "Execution options" : "Edit task"}</summary>
+				{!item && (
+					<>
+						<label>
+							Task title
+							<input name="title" required maxLength={100} value={title} onChange={(e) => rename(e.target.value)} />
+						</label>
+						<label>
+							Brief to send
+							<textarea required name="brief" maxLength={8000} value={brief} onChange={(e) => revise(e.target.value)} />
+						</label>
+					</>
+				)}
 				<label>
-					Start
-					<select
-						name="start"
-						value={schedule ? "later" : "now"}
-						onChange={(event) => setSchedule(event.target.value === "later")}
-					>
-						<option value="now">Now</option>
-						<option value="later">Schedule for review</option>
+					Coding project
+					<select value={workspace} disabled={!!item} onChange={(event) => setWorkspace(event.target.value)}>
+						<option value="">Choose a project</option>
+						{projects.map((p) => (
+							<option key={p.workspace} value={p.workspace}>
+								{p.name}
+								{p.workspace === general ? " · General" : ""} · {p.workspace.slice(-6)}
+							</option>
+						))}
 					</select>
 				</label>
-			)}
-			{schedule ? (
-				<>
+				{!item && (
 					<label>
-						First review
-						<input
-							name="due"
-							type="datetime-local"
-							max="9999-12-30T23:59"
-							required
-							defaultValue={proposal?.when ? local(proposal.when) : ""}
-						/>
-					</label>
-					<label>
-						Repeat
-						<select name="repeat" defaultValue={proposal?.repeat}>
-							<option value="once">Once</option>
-							<option value="daily">Every 24 hours</option>
-							<option value="weekly">Every 7 days</option>
+						Start
+						<select
+							name="start"
+							value={schedule ? "later" : "now"}
+							onChange={(event) => setSchedule(event.target.value === "later")}
+						>
+							<option value="now">Now</option>
+							<option value="later">Schedule for review</option>
 						</select>
 					</label>
-					<small>Choose the execution model and confirm each run when it comes due.</small>
-				</>
-			) : (
-				<>
-					<label>
-						Execution model
-						<select required value={pick} onChange={(event) => setPick(event.target.value)}>
-							<option value="">Choose model</option>
-							<option value="default">Project default</option>
-							{catalog?.map((row, i) => (
-								<option key={i} value={i}>
-									{row.model} · {row.providerName}
-									{row.reasoning ? " · medium" : ""}
-								</option>
-							))}
-						</select>
-					</label>
-					{workspace && catalog && !catalog.length && (
-						<small>No explicit model listed. Check your provider in Coding.</small>
-					)}
-					<small>
-						Run now creates a private session and sends this brief immediately using the project’s tools and
-						permissions. This may incur model charges.
-					</small>
-				</>
+				)}
+				{schedule ? (
+					<>
+						<label>
+							First review
+							<input
+								name="due"
+								type="datetime-local"
+								max="9999-12-30T23:59"
+								required
+								defaultValue={proposal?.when ? local(proposal.when) : ""}
+							/>
+						</label>
+						<label>
+							Repeat
+							<select name="repeat" defaultValue={proposal?.repeat}>
+								<option value="once">Once</option>
+								<option value="daily">Every 24 hours</option>
+								<option value="weekly">Every 7 days</option>
+							</select>
+						</label>
+						<small>Choose the execution model and confirm each run when it comes due.</small>
+					</>
+				) : (
+					<>
+						<label>
+							Execution model
+							<select required value={pick} onChange={(event) => setPick(event.target.value)}>
+								<option value="">Choose model</option>
+								<option value="default">Project default</option>
+								{catalog?.map((row, i) => (
+									<option key={i} value={i}>
+										{row.model} · {row.providerName}
+										{row.reasoning ? " · medium" : ""}
+									</option>
+								))}
+							</select>
+						</label>
+						{workspace && catalog && !catalog.length && (
+							<small>No explicit model listed. Check your provider in Coding.</small>
+						)}
+					</>
+				)}
+			</details>
+			<small>
+				{projects.find((p) => p.workspace === workspace)?.name || "Choose project"} ·{" "}
+				{schedule
+					? "Schedule for approval"
+					: model
+						? model.model + " · " + model.providerName
+						: pick === "default"
+							? "Project default"
+							: "Choose model"}
+			</small>
+			{!schedule && (
+				<small>Starts a private session with this project’s tools and permissions. Model charges may apply.</small>
 			)}
 			<div className={s.actions}>
 				<button className={s.primary} disabled={!enabled || disabled}>

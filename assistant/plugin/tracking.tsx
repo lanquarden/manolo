@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { useAction, useHeld } from "@earendil-works/pi-roam/v1/web";
-import { Supervision, type Inbox, type TaskPage, type TaskDetail } from "./supervision.ts";
+import { Supervision, type TaskSummary, type Inbox, type TaskPage, type TaskDetail } from "./supervision.ts";
 import { TaskBoard } from "./task-board.tsx";
 import type { Project } from "./contract.ts";
 import s from "./web.module.css";
@@ -10,13 +10,27 @@ type Props = {
 	tab: string;
 	projects: Project[];
 	coding: (id: string) => string;
+	reports: boolean;
+	dismissReports: () => void;
 	focusTask: string;
+	steer: (t: TaskSummary) => void;
 	setAttention: (n: number) => void;
 	goToday: () => void;
 	openTask: (id: string) => void;
 };
 
-export function TaskTracking({ tab, projects, coding, focusTask, setAttention, goToday, openTask }: Props) {
+export function TaskTracking({
+	tab,
+	projects,
+	coding,
+	focusTask,
+	reports,
+	dismissReports,
+	steer,
+	setAttention,
+	goToday,
+	openTask,
+}: Props) {
 	const hold = useHeld(Supervision, {}, empty);
 	const held = hold.kind === "ready" ? hold.held : undefined;
 	const read = useAction(held),
@@ -37,7 +51,12 @@ export function TaskTracking({ tab, projects, coding, focusTask, setAttention, g
 		if (!held || write.pending || document.hidden) return;
 		const n = epoch.current;
 		const result = await read.overlap(async (ctx) => {
-			if (today) return { inbox: await held.plain.inbox(ctx), list: undefined, full: undefined };
+			if (today)
+				return {
+					inbox: await held.plain.inbox(ctx),
+					list: reports ? await held.plain.list({ before: 0, state: "all" }, ctx) : undefined,
+					full: undefined,
+				};
 			const state = "all";
 			let list = await held.plain.list({ before: 0, state }, ctx);
 			for (let i = 1; i < pages && list.next; i++) {
@@ -89,7 +108,7 @@ export function TaskTracking({ tab, projects, coding, focusTask, setAttention, g
 			clearTimeout(timer);
 			epoch.current++;
 		};
-	}, [held, active, tab, selected, pages, eventPages, refreshKey]);
+	}, [held, active, tab, selected, pages, eventPages, refreshKey, reports]);
 	async function wake(op: "enable" | "cancel", revision: number) {
 		if (!held || !selected || write.pending || error) return;
 		const n = ++epoch.current;
@@ -108,7 +127,9 @@ export function TaskTracking({ tab, projects, coding, focusTask, setAttention, g
 	}
 	if (!active) return null;
 	if (!held) return <small>Task history unavailable.</small>;
-	const attention = inbox?.cards;
+	const attention = reports
+		? page?.tasks.filter((task) => task.lastReport).sort((a, b) => b.lastReport!.at - a.lastReport!.at)
+		: inbox?.cards;
 	async function pause(id: string, revision: number) {
 		if (!held || write.pending) return;
 		epoch.current++;
@@ -123,25 +144,51 @@ export function TaskTracking({ tab, projects, coding, focusTask, setAttention, g
 			)}
 			{today ? (
 				<>
-					{attention?.slice(0, 4).map((task) => (
+					{reports && (
+						<div className={s.bar}>
+							<h2>Recent reports</h2>
+							<button onClick={dismissReports}>Back to Today</button>
+						</div>
+					)}
+					{reports && attention?.length === 0 && <p>No reports in the latest 50 tasks.</p>}
+					{attention?.slice(0, reports ? 50 : 4).map((task) => (
 						<article key={task.id} className={s.card}>
 							<small>
-								{task.posture === "blocked" ? "Blocked" : task.posture === "review" ? "Ready to review" : "Check in"} ·{" "}
-								{projects.find((p) => p.workspace === task.workspace)?.name ?? "Task"}
+								{reports
+									? task.lastReport?.kind
+									: task.posture === "blocked"
+										? "Blocked"
+										: task.posture === "review"
+											? "Ready to review"
+											: "Check in"}{" "}
+								· {projects.find((p) => p.workspace === task.workspace)?.name ?? "Task"}
 							</small>
 							<h3>{task.title}</h3>
 							<p>{task.reason}</p>
-							{task.lastReport && <p>Last report: {task.lastReport.summary}</p>}
+							{task.lastReport && (
+								<>
+									<p>Last report: {task.lastReport.summary}</p>
+									{task.lastReport.detail && (
+										<details>
+											<summary>Read report</summary>
+											<p>{task.lastReport.detail}</p>
+										</details>
+									)}
+								</>
+							)}
 							<div className={s.actions}>
 								<button onClick={() => openTask(task.id)}>Inspect task</button>
-								<button disabled={write.pending} onClick={() => pause(task.id, task.revision)}>
-									Remind in 1 hour
-								</button>
+								{task.status === "sent" && task.review === "open" && <button onClick={() => steer(task)}>Steer</button>}
+								{!reports && (
+									<button disabled={write.pending} onClick={() => pause(task.id, task.revision)}>
+										Remind in 1 hour
+									</button>
+								)}
 								{task.session && <a href={coding(task.session)}>Open in Coding ↗</a>}
 							</div>
 						</article>
 					))}
-					{inbox && inbox.counts.blocked + inbox.counts.review + inbox.counts.followUp > 4 && (
+					{!reports && inbox && inbox.counts.blocked + inbox.counts.review + inbox.counts.followUp > 4 && (
 						<button onClick={() => openTask("")}>View all tasks</button>
 					)}
 				</>
@@ -154,6 +201,7 @@ export function TaskTracking({ tab, projects, coding, focusTask, setAttention, g
 					select={openTask}
 					review={review}
 					wake={wake}
+					steer={steer}
 					more={() => setPages((n) => n + 1)}
 					older={() => setEventPages((n) => n + 1)}
 					hasMore={!!page.next}

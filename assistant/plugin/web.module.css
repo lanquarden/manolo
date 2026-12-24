@@ -173,10 +173,17 @@
 		color: color-mix(in srgb, var(--ink) 40%, #ed6447);
 	}
 
-	:scope .talk {
+	:scope .options {
 		background: var(--tint);
 		padding: 14px;
 		color: var(--accent);
-		font-weight: 550;
+		border-radius: 14px;
+	}
+	:scope .options summary {
+		cursor: pointer;
+		font-size: 14px;
+	}
+	:scope .options label {
+		margin-top: 10px;
 	}
 }

@@ -16,6 +16,7 @@ type Props = {
 	hasMore: boolean;
 	busy: boolean;
 	goToday: () => void;
+	steer: (t: TaskSummary) => void;
 	wake: (op: "enable" | "cancel", revision: number) => void;
 };
 
@@ -72,6 +73,7 @@ export function TaskBoard({
 	hasMore,
 	busy,
 	goToday,
+	steer,
 	wake,
 }: Props) {
 	const [query, search] = useState("");
@@ -159,6 +161,7 @@ export function TaskBoard({
 					older={older}
 					busy={busy}
 					goToday={goToday}
+					steer={steer}
 					wake={wake}
 				/>
 			)}
@@ -257,6 +260,7 @@ function TaskRecord({
 	older,
 	busy,
 	goToday,
+	steer,
 	wake,
 }: {
 	detail: TaskDetail;
@@ -268,6 +272,7 @@ function TaskRecord({
 	older: Props["older"];
 	busy: boolean;
 	goToday: () => void;
+	steer: (t: TaskSummary) => void;
 	wake: (op: "enable" | "cancel", revision: number) => void;
 }) {
 	const { task, initial, events, next } = detail;
@@ -309,6 +314,11 @@ function TaskRecord({
 				</button>
 			</div>
 			<div className={s.links}>
+				{task.status === "sent" && task.review === "open" && (
+					<button type="button" className={s.primary} onClick={() => steer(task)}>
+						Steer task
+					</button>
+				)}
 				{task.session && <a href={coding(task.session)}>Open task in Coding ↗</a>}
 				{task.workspace && projectName !== undefined && (
 					<a href={coding(task.workspace)}>Open {projectName || "project"} ↗</a>

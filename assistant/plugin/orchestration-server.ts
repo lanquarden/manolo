@@ -27,6 +27,7 @@ import { assistant } from "./plugin.ts";
 import { Coordinator } from "./coordinator.ts";
 import { Orchestration, type BoardView, type Command } from "./contract.ts";
 import { Board } from "./board.ts";
+import { Planner } from "./planner.ts";
 import { Ledger } from "./ledger.ts";
 
 import { Queue } from "./queue.ts";
@@ -110,6 +111,15 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 				}
 			}
 			return {
+				remind: async (input, ctx) =>
+					access(ctx, (owner) => {
+						const planner = new Planner(join(runtime.value.dataDir, "manolo-planner.sqlite"));
+						try {
+							return planner.propose(owner, input);
+						} finally {
+							planner.close();
+						}
+					}),
 				pulse: async (ctx) => access(ctx, (owner, { ledger }) => ledger.supervisor(owner).counts),
 				propose: async (input, ctx) => access(ctx, (owner, { board }) => board.propose(owner, input)),
 				status: async (ctx) =>
@@ -175,6 +185,13 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 					if (main.state === "ready" && !(await privateMain(ctx, main).catch(() => false))) main.state = "incomplete";
 					const view = () => ({ main, proposals: board.pending(person), ...queue.read(person) });
 					if (!command || command.op === "setup") return view();
+					if (command.op === "steer") {
+						const task = ledger.detail(person, command.id, { before: 0, limit: 1 }).task;
+						if (!task.session || task.status !== "sent" || task.review !== "open" || task.revision !== command.revision)
+							throw forbidden("Task changed");
+						await submitTask(ctx, task.session, command.text, `steer:${command.requestId}`, "steer");
+						return view();
+					}
 					if (command.op === "decline") {
 						board.consume(person, command.id);
 						return view();

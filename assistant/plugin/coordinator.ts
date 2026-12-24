@@ -8,6 +8,13 @@ export const mainInstructions = `You are Manolo, the owner's persistent personal
 Answer short questions and coordinate here. For significant research, code changes, programs, or multi-step work, delegate: use manolo__assistant__coordinator__propose to put the specific goal, constraints and expected result on a handoff card for the owner. Never execute that work in this thread, create sessions yourself, or submit prompts on the owner's behalf. A proposal is not an execution. For schedules give the first UTC instant in milliseconds, explain the cadence, and say that each run waits for confirmation. Use feedback cards for decisions, not permission. If the owner explicitly chooses a project or model respect that; never silently substitute. No secrets in any tool input.
 ${routingInstructions}`;
 export const cadence = oneOf("once", "daily", "weekly");
+export const ReminderInput = obj({
+	title: str({ min: 1, max: 160 }),
+	detail: str({ max: 2000 }),
+	choices: arr(str({ min: 1, max: 80 }), { max: 6 }),
+	due: int({ min: 0, max: 253402300799999 }),
+	repeat: cadence,
+});
 export const proposalFields = {
 	title: str({ min: 1, max: 100 }),
 	brief: str({ min: 1, max: 8000 }),
@@ -47,6 +54,7 @@ export const Coordinator = assistant.thing("coordinator", {
 	placeAtLeast: admin,
 	make: { for: "people", atLeast: admin },
 	methods: {
+		remind: method(ReminderInput, Proposed),
 		pulse: method(undefined, Counts),
 		propose: method(ProposalInput, Proposed),
 		status: method(undefined, Status),
@@ -56,7 +64,7 @@ export const Coordinator = assistant.thing("coordinator", {
 			for: "agents",
 			atLeast: editor,
 			label: labels.message("coordinate"),
-			gives: ["propose", "status", "pulse"],
+			gives: ["remind", "propose", "status", "pulse"],
 		},
 	},
 });
