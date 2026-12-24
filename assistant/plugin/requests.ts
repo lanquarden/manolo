@@ -34,7 +34,7 @@ export const Card = obj({ id, ...fields });
 export type Card = Static<typeof Card>;
 
 export const Feedback = assistant.thing("feedback", {
-	version: 1,
+	version: 2,
 	override: true,
 	placeAtLeast: admin,
 	make: { for: "people", atLeast: admin },
