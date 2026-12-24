@@ -9,6 +9,7 @@ import { describe, digestPattern, hostVersion, sha256, signedBytes, verifyArtifa
 const catalog = [
   { dir: 'home/plugin', capabilities: ['checkpoints'], changes: 'Personal work and checkpoint decisions.' },
   { dir: 'household/plugin', capabilities: ['household', 'calendar'], changes: 'Shared shopping and weekend availability.' },
+  { dir: 'assistant/plugin', capabilities: ['assistant'], changes: 'Personal assistant app: chat, reminders, tasks, feedback and the Home tile.' },
   { dir: 'decisions/plugin', capabilities: ['classify'], changes: 'Classify JSON via Jev on the home model proxy.' },
   { dir: 'updates/skills/manolo-updates', name: 'manolo-updates', version: '1.0.0',
     capabilities: ['update-request'], changes: 'Inspect and request updates on this home.' },

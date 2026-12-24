@@ -1,7 +1,17 @@
 import { defineFacet, type WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { CodingApp } from "@earendil-works/pi-roam/v1/coding";
-import { appView, homePath, useAction, useHeld, useLinkHref, useLinks } from "@earendil-works/pi-roam/v1/web";
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import {
+	appView,
+	homePath,
+	useAction,
+	useHeld,
+	useLinkHref,
+	useLinks,
+	useMe,
+	useMessages,
+} from "@earendil-works/pi-roam/v1/web";
+import { type HomeTileProps, homePart, type PixelGlyph } from "@earendil-works/pi-roam/v1/web/home";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { type Action, Dashboard, Overview, type Plan, type Project } from "./contract.ts";
 import { Pulse, ManoloIcon } from "./pulse.tsx";
 import { registerRequestViews, RequestCard } from "./requests-web.tsx";
@@ -13,6 +23,7 @@ import { Tasks } from "./tasks.tsx";
 import { Coordinator } from "./coordinator.ts";
 import { ForumIcon, thingPage } from "@earendil-works/pi-roam/v1/web";
 import { labels } from "./requests.ts";
+import { assistant } from "./plugin.ts";
 import s from "./web.module.css";
 
 export default defineFacet((_host, self) => {
@@ -25,7 +36,45 @@ export default defineFacet((_host, self) => {
 		configuration: true,
 	});
 	appView(self, { id: Overview, title: labels.message("app"), component: Manolo, icon: ManoloIcon });
+	homePart(self, { slot: "tile", part: assistant.id("home-tile"), component: ManoloTile });
 });
+
+/** Manolo's icon on Home's tile beside Coding: a pixel M in the logo's colours. */
+const MARK: PixelGlyph = {
+	columns: 7,
+	cells: [
+		[0, 0, "coral"],
+		[0, 6, "blue"],
+		[1, 0, "coral"],
+		[1, 1, "yellow"],
+		[1, 5, "yellow"],
+		[1, 6, "blue"],
+		[2, 0, "blue"],
+		[2, 2, "cyan"],
+		[2, 4, "cyan"],
+		[2, 6, "yellow"],
+		[3, 0, "blue"],
+		[3, 6, "yellow"],
+		[4, 0, "cyan"],
+		[4, 6, "cyan"],
+	],
+};
+
+/**
+ * Manolo as Home's tile beside Coding (Home's one tile slot; the first tile part in plugin order
+ * is drawn, and Manolo's Chord name sorts before onboarding's). Tells Home before the page
+ * paints; only an owner sees it because the app admits owners only.
+ */
+function ManoloTile({ onTile }: HomeTileProps) {
+	const { t } = useMessages(labels);
+	const me = useMe();
+	const shown = me?.kind === "person" && me.owner;
+	const title = t("app");
+	useLayoutEffect(() => {
+		onTile(shown ? { title, glyph: MARK, path: homePath([], Overview) } : null);
+	}, [onTile, shown, title]);
+	return null;
+}
 
 const noRead = [] as const;
 const tabs = ["Today", "Tasks", "Conversations", "Schedule"] as const;

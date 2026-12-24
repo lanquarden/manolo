@@ -1,7 +1,7 @@
 import { registerBackground } from "./background.ts";
 import { join } from "node:path";
 import { type Ctx, defineFacet, forbidden, type PiRoamPrincipal } from "@earendil-works/pi-roam/v1";
-import { admitOwner, ServerRuntime, serveSelections } from "@earendil-works/pi-roam/v1/server";
+import { admitOwner, Http, ServerRuntime, serveSelections } from "@earendil-works/pi-roam/v1/server";
 import { ChannelRows, channels, createChannel, createProject } from "./channels.ts";
 import { type Action, Dashboard } from "./contract.ts";
 import { Planner } from "./planner.ts";
@@ -14,7 +14,19 @@ function owner(ctx: Ctx<PiRoamPrincipal>) {
 	return ctx.principal.person;
 }
 
-export default defineFacet((host) => {
+export default defineFacet((host, facet) => {
+	// The install's update probe exercises the planner's codec on a private in-memory database.
+	facet.contribute(Http, { routes: {
+		"GET /__manolo/health/manolo.assistant": { public: true, handler: async () => {
+			const db = new Planner(":memory:");
+			try {
+				const plan = db.read("probe");
+				return { kind: "json", value: { ok: plan.drafts.length === 0 && plan.items.length === 0 && plan.history.length === 0 } };
+			} finally {
+				db.close();
+			}
+		} },
+	} });
 	registerSupervision(host);
 	registerBackground(host);
 	registerRequests(host, ({ dataDir, owner, session, generation, pending }) =>

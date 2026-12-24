@@ -12,6 +12,7 @@ The [catalog and publisher](../updates/scripts/publish.mjs) build one OCI artifa
 | `manolo-updates` | `update-request` | [Agent instructions](../updates/skills/manolo-updates/SKILL.md) for the local update CLI. |
 | `manolo.decisions` | `classify` | [Jev classifier](#jev-classifier), opt-in per home. |
 | `manolo.household` | `household`, `calendar` | Opt-in trial only. Needs a separately running [Household service](../household/interface.md) and a private `~/manolo/household.json` membership. No service or membership is provisioned here. |
+| `manolo.assistant` | `assistant` | [Manolo assistant](../assistant/README.md) app: conversations, reminders, task supervision, feedback and the Home tile beside Coding. Opt-in per home. |
 
 Plugin artifacts can include UI, tools and workflow logic. Only plugin and skill formats are supported, not arbitrary package installers. The [verifier](../updates/release.mjs) requires an exact stock Roam version, API 1 and storage 1. Treat a host upgrade or migration as a managed rollout with backups and compatibility checks. A successful code rollback cannot undo a booking or migrate data back.
 
@@ -27,7 +28,7 @@ Plugin artifacts can include UI, tools and workflow logic. Only plugin and skill
 
 See the [chart example and Secret mounts](../helm/manolo/README.md#capability-updates-home-pods-only). Enabling `updates.enabled` or changing the repository, interval or mount names changes the home pod template. After that, changing `homes[].updates` updates only the projected policy ConfigMap. Allow time for projection and the next poll (300 seconds by default). Each home can follow `canary`, `stable` (default), or `pinned` with an exact signed release digest from either channel.
 
-Omitting `grants` selects Home and the update skill. An explicit mapping replaces those defaults. New components are opt-in. Extra permissions for an enabled component or a missing component block the whole selection. Use `grants: {}` with a reachable, trusted release to remove managed components, verify removal and only then disable polling if desired. Neither disabling the updater nor withdrawing a grant instantly revokes running code.
+Omitting `grants` selects Home and the update skill. An explicit mapping replaces those defaults. New components are opt-in. For example, adding the Manolo app beside them is `manolo.assistant: [assistant]`; it takes stock Home's one plugin tile slot, while Show me around remains under a new session's composer. Extra permissions for an enabled component or a missing component block the whole selection. Use `grants: {}` with a reachable, trusted release to remove managed components, verify removal and only then disable polling if desired. Neither disabling the updater nor withdrawing a grant instantly revokes running code.
 
 These grants constrain **managed installations**, not execution inside a fully owned Roam home. The owner and their agent share the PVC, local socket and process trust boundary. A skill is guidance, not an access control. Owners can modify their own files. They have no signing credentials, other owners' volumes or ability through this interface to promote releases.
 
