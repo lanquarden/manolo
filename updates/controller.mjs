@@ -69,7 +69,7 @@ export function operationalMetrics(state) {
   if (Array.isArray(artifacts) && artifacts.length <= 64) {
     const versions = {};
     for (const item of artifacts) {
-      if (!['manolo.assistant', 'manolo.home', 'manolo.household', 'manolo.decisions', 'manolo-updates'].includes(item?.name) ||
+      if (!['manolo.assistant', 'manolo.home', 'manolo.household', 'manolo.decisions', 'manolo.admin', 'manolo-updates'].includes(item?.name) ||
           typeof item.version !== 'string' || !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(item.version)) return result;
       versions[item.name] = item.version;
     }

@@ -247,6 +247,7 @@ Every home Deployment receives only its own key:
 | Secret key | Environment variable | Purpose |
 | --- | --- | --- |
 | `home-key` | `MANOLO_HOME_KEY` | Per-home proxy credential shared with the gateway's `homes.json` entry. |
+| `admin-binding` | `MANOLO_ADMIN_BINDING` | Optional per-home binding for [co-owner launch](../../docs/deployment.md#optional-co-owner-launch). Never a Google token or owner link. |
 
 Use one independent Secret per home. Do not reuse the gateway Secret or copy
 one home's key into another home.

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -25,6 +25,7 @@ async function bind(server) {
 
 async function launch(t, script, env) {
   const home = await mkdtemp(join(tmpdir(), "home-test-"));
+  if (env.MANOLO_ADMIN_BINDING) await cp(resolve("identity/admin"), join(home, ".config/pi/server/default/plugins/manolo.admin"), { recursive: true });
   const reservation = http.createServer();
   const port = await bind(reservation);
   const local = http.createServer();
@@ -186,4 +187,37 @@ test("offline proxy cannot issue sessions; shared transport strips private heade
   const headers = JSON.parse(res.body);
   for (const name of ["cookie", "forwarded", "x-forwarded-proto", "x-manolo-key"]) assert.ok(!(name in headers));
   assert.equal(headers.origin, `http://${host}:${port}`);
+});
+
+test('native admin needs separate enrollment and live co-owner grant; never the machine owner', { timeout: 60000 }, async t => {
+  const { AllPeople, BACKGROUND_CONTEXT, createHost, Me, webSocketLink, withAbortSignal } = await import('@earendil-works/pi-roam/v1');
+  const binding = 'a'.repeat(64);
+  const home = await launch(t, 'home.mjs', { MANOLO_HOME_KEY: key, MANOLO_ADMIN_BINDING: binding });
+  await home.ready();
+  const admin = (value = binding) => home.request('/__manolo/admin-session', { ...admitted, 'x-manolo-binding': value }, 'POST');
+  assert.equal((await admin('b'.repeat(64))).status, 403);
+  assert.equal((await admin()).status, 403);
+  const ctx = withAbortSignal(AbortSignal.timeout(25000), BACKGROUND_CONTEXT);
+  async function connect(response) {
+    assert.equal(response.status, 200);
+    const client = createHost({ onError: () => {} });
+    const socket = new WebSocket(`ws://127.0.0.1:${home.roamPort}/chord`, ['pi-roam', `pi.token.${JSON.parse(response.body).token}`]);
+    t.after(async () => { await client.close(BACKGROUND_CONTEXT).catch(() => {}); socket.close(); });
+    client.connect(webSocketLink(socket), { principal: { kind: 'server' } }, ctx);
+    await client.load([], ctx);
+    return client;
+  }
+  const primary = await connect(await home.request(session, admitted, 'POST'));
+  const people = await primary.get(AllPeople, {}, ctx);
+  await people.list.watch(ctx);
+  const other = people.list.value.rows.find(row => !row.machineOwner);
+  assert.ok(other && !other.owner);
+  await people.setOwner({ person: other.person, owner: true }, ctx);
+  const second = await connect(await admin());
+  const me = await second.get(Me, {}, ctx);
+  assert.equal(me.me.value.person, other.person);
+  assert.equal(me.me.value.owner, true);
+  await people.setOwner({ person: other.person, owner: false }, ctx);
+  assert.equal((await admin()).status, 403);
+  assert.equal((await primary.get(Me, {}, ctx)).me.value.owner, true);
 });

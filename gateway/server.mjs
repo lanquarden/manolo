@@ -15,14 +15,14 @@ const mac = (home, ...parts) => createHmac('sha256', home.secret)
 function configure(homes) {
   const map = new Map(), upstreams = new Set(), keys = new Set();
   if (!Array.isArray(homes) || !homes.length) throw Error('Expected homes');
-  for (const { subject, upstream, secret, label } of homes) {
+  for (const { subject, upstream, secret, label, adminId } of homes) {
     const url = new URL(upstream);
     if (typeof subject !== 'string' || !/^[!-~]{1,255}$/.test(subject) ||
         typeof secret !== 'string' || !/^[!-~]{32,}$/.test(secret) ||
         url.protocol !== 'http:' || ![url.origin, url.origin + '/'].includes(upstream) ||
         map.has(subject) || upstreams.has(url.origin) || keys.has(secret)) throw Error('Invalid or ambiguous home');
     if (label !== undefined && (typeof label !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9 _-]{0,39}$/.test(label))) throw Error('Invalid assistant label');
-    map.set(subject, { subject, secret, label, requests: 0, errors: 0, upstream: url.origin });
+    map.set(subject, { subject, secret, label, adminId, requests: 0, errors: 0, upstream: url.origin });
     upstreams.add(url.origin);
     keys.add(secret);
   }
@@ -54,20 +54,26 @@ function copyHeaders(up, res) {
   if (/^\/(?![\\/])/.test(location)) res.setHeader('location', location);
 }
 
-function landing(res) {
+function landing(res, delegated) {
   const nonce = randomBytes(18).toString('base64');
   res.writeHead(200, {
     'content-type': 'text/html; charset=utf-8',
     'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`,
   });
-  res.end(`<!doctype html><title>Manolo</title><body>Signing in…<script nonce="${nonce}">(${bootstrap})();</script>`);
+  res.end(`<!doctype html><title>Manolo</title><body>Signing in…<script nonce="${nonce}">(${bootstrap})(${Boolean(delegated)});</script>`);
 }
 
-async function mint(home, host) {
+// Enroll each destination independently. This digest also pins the verified
+// actor to that particular home: changing the admin never inherits a grant.
+export const adminBinding = (home, actor) => createHmac('sha256', home.secret)
+  .update(JSON.stringify(['manolo-admin-v1', home.subject, actor, home.adminId])).digest('hex');
+
+async function mint(home, host, delegated) {
   const response = await new Promise((resolve, reject) => {
-    http.request(home.upstream + '/__manolo/session', {
+    http.request(home.upstream + (delegated ? '/__manolo/admin-session' : '/__manolo/session'), {
       method: 'POST', signal: AbortSignal.timeout(15000),
-      headers: { host, 'x-forwarded-proto': 'https', 'x-manolo-key': home.secret },
+      headers: { host, 'x-forwarded-proto': 'https', 'x-manolo-key': home.secret,
+        ...(delegated ? { 'x-manolo-binding': delegated } : {}) },
     }, resolve).on('error', reject).end();
   });
   let body = '';
@@ -75,6 +81,7 @@ async function mint(home, host) {
     body += chunk;
     if (body.length > 8192) fail(502);
   }
+  if (delegated && response.statusCode === 403) fail(403);
   if (response.statusCode !== 200) fail(502);
   const { token } = JSON.parse(body);
   if (typeof token !== 'string' || !tokenFormat.test(token)) fail(502);
@@ -85,6 +92,15 @@ export function createGateway({ origin, clientId, homes, adminSubject, jwks = cr
   const { host, protocol, origin: canonical } = new URL(origin);
   if (protocol !== 'https:' || canonical !== origin || typeof clientId !== 'string' || !clientId.trim()) throw Error('Invalid origin or client ID');
   const configured = configure(homes);
+  const destinations = new Map();
+  for (const home of configured.values()) {
+    if (home.adminId === undefined) continue;
+    if (typeof home.adminId !== 'string' || !/^[a-z][a-z0-9-]{0,30}[a-z0-9]$/.test(home.adminId)) throw Error('Invalid admin ID');
+    const address = `${home.adminId}.admin.${host}`;
+    if (destinations.has(address)) throw Error('Duplicate admin ID');
+    destinations.set(address, home);
+    if (configured.has(adminSubject) && home.subject !== adminSubject) home.adminHost = address;
+  }
   const started = new Date().toISOString();
   const links = new Set();
   const signingOut = new Set();
@@ -94,9 +110,11 @@ export function createGateway({ origin, clientId, homes, adminSubject, jwks = cr
 
   async function authenticate(req, ws = false) {
     const h = req.headers;
-    if (req.headersDistinct.host?.length !== 1 || h.host !== host) fail(403);
+    const target = destinations.get(h.host);
+    if (req.headersDistinct.host?.length !== 1 || (h.host !== host && !target?.adminHost)) fail(403);
+    const expectedOrigin = target ? `https://${target.adminHost}` : origin;
     if (['GET', 'HEAD'].includes(req.method) && (h['transfer-encoding'] || Number(h['content-length'] ?? 0))) fail(400);
-    if ((ws || !['GET', 'HEAD'].includes(req.method) || h.origin !== undefined) && h.origin !== origin) fail(403);
+    if ((ws || !['GET', 'HEAD'].includes(req.method) || h.origin !== undefined) && h.origin !== expectedOrigin) fail(403);
     if (h['sec-fetch-dest'] === 'serviceworker' || h['service-worker'] !== undefined) fail(403);
     if (h['sec-fetch-site'] && !['same-origin', 'none'].includes(h['sec-fetch-site']) &&
         !(req.method === 'GET' && h['sec-fetch-dest'] === 'document')) fail(403);
@@ -110,15 +128,19 @@ export function createGateway({ origin, clientId, homes, adminSubject, jwks = cr
         (Array.isArray(payload.aud) && payload.aud.length > 1 && payload.azp !== clientId)) fail(401);
     // Let a person obtain their own verified subject for operator enrollment.
     // No home lookup, account roster, forwarded token or native session here.
-    if (!ws && req.method === 'GET' && req.url === '/__manolo/identity') return { identity: payload.sub };
-    const home = configured.get(payload.sub);
+    if (!target && !ws && req.method === 'GET' && req.url === '/__manolo/identity') return { identity: payload.sub };
+    const actor = payload.sub;
+    if (target && (actor !== adminSubject || !configured.has(actor) || !configured.has(target.subject))) fail(403);
+    const home = target ?? configured.get(actor);
+    const delegated = target && adminBinding(target, actor);
+    const bind = (...parts) => delegated ? mac(home, 'admin', delegated, h.host, ...parts) : mac(home, ...parts);
     const cookie = (h.cookie ?? '').split(/;\s*/).find(value => value.startsWith(COOKIE + '='))?.slice(COOKIE.length + 1);
     const [binding] = cookie?.split('.') ?? [];
-    const valid = home && binding && cookie === `${binding}.${mac(home, 'cookie', binding)}`;
+    const valid = home && binding && cookie === `${binding}.${bind('cookie', binding)}`;
     if (cookie && !valid) disconnect(link => link.cookie === cookie);
     if (!home) fail(403);
-    const accepts = token => valid && tokenFormat.test(token) && mac(home, 'token', token) === binding;
-    return { home, cookie, binding: valid ? binding : null, accepts, expires: payload.exp * 1000 };
+    const accepts = token => valid && tokenFormat.test(token) && bind('token', token) === binding;
+    return { home, actor, delegated, bind, cookie, binding: valid ? binding : null, accepts, expires: payload.exp * 1000 };
   }
 
   async function serve(req, res) {
@@ -127,14 +149,14 @@ export function createGateway({ origin, clientId, homes, adminSubject, jwks = cr
     res.setHeader('x-frame-options', 'DENY');
     res.setHeader('cross-origin-resource-policy', 'same-origin');
     if (req.method === 'GET' && req.url === '/healthz') return res.end('ok\n');
-    const { identity, home, cookie, binding, accepts, expires } = await authenticate(req);
+    const { identity, home, actor, delegated, bind, cookie, binding, accepts, expires } = await authenticate(req);
     if (identity !== undefined) {
       res.writeHead(200, { 'content-type': 'application/json', 'x-content-type-options': 'nosniff',
         'content-security-policy': "default-src 'none'; frame-ancestors 'none'" });
       return res.end(JSON.stringify({ subject: identity }));
     }
     const path = pathOf(req.url);
-    if (req.url === '/__manolo/admin') {
+    if (!delegated && req.url === '/__manolo/admin') {
       // A denied dashboard visit must not clear a regular owner's Roam storage.
       if (home.subject !== adminSubject) return res.writeHead(403).end();
       if (req.method !== 'GET') fail(405);
@@ -158,23 +180,23 @@ export function createGateway({ origin, clientId, homes, adminSubject, jwks = cr
       </script>`);
     }
     if (req.url === '/__manolo/bootstrap' && req.method === 'POST' && req.headers['x-manolo-bootstrap'] === '1') {
-      const token = await mint(home, host);
-      if (!configured.has(home.subject) || expires <= Date.now()) fail(403);
-      const id = mac(home, 'token', token);
+      const token = await mint(home, req.headers.host, delegated);
+      if (!configured.has(actor) || !configured.has(home.subject) || expires <= Date.now()) fail(403);
+      const id = bind('token', token);
       disconnect(link => link.cookie === cookie);
       res.writeHead(200, { 'content-type': 'application/json',
-        'set-cookie': `${COOKIE}=${id}.${mac(home, 'cookie', id)}${flags}` });
+        'set-cookie': `${COOKIE}=${id}.${bind('cookie', id)}${flags}` });
       return res.end(JSON.stringify({ token, binding: id }));
     }
     if (req.url === '/__manolo/check' && req.method === 'POST') {
       if (!binding || req.headers['x-manolo-binding'] !== binding) fail(401);
       return res.writeHead(204).end();
     }
-    if (req.url === '/__manolo/start' && req.method === 'GET') return landing(res);
+    if (req.url === '/__manolo/start' && req.method === 'GET') return landing(res, delegated);
     if (/^\/(?:__manolo|oauth2|sw\.js|_(?:pi-roam|p4)\/sign-in)(?:\/|$)/i.test(path)) fail(404);
     const document = req.method === 'GET' && (path === '/' || req.headers['sec-fetch-dest'] === 'document');
     if (document && (!binding || path === '/' && !req.url.includes('?'))) {
-      if (!binding) return landing(res);
+      if (!binding) return landing(res, delegated);
       return res.writeHead(302, { location: '/?app=pi.coding.app' }).end();
     }
     const auth = req.headers.authorization;
@@ -198,7 +220,7 @@ export function createGateway({ origin, clientId, homes, adminSubject, jwks = cr
       home.requests++;
       if (res.statusCode >= 500) home.errors++;
     });
-    const proxy = http.request(home.upstream + req.url, { method: req.method, headers: headersFor(req, home, host) });
+    const proxy = http.request(home.upstream + req.url, { method: req.method, headers: headersFor(req, home, req.headers.host) });
     res.on('close', () => proxy.destroy());
     const up = await new Promise((resolve, reject) => {
       proxy.on('response', resolve).on('error', reject).setTimeout(60000, () => proxy.destroy(new Error()));
@@ -226,7 +248,8 @@ export function createGateway({ origin, clientId, homes, adminSubject, jwks = cr
       }
       const first = /<script nonce="[^"]+">/;
       if (!html.includes('<title>Pi Roam</title>') || !first.test(html)) fail(502);
-      return res.end(html.replace(first, tag => `${tag}(${guard})(${JSON.stringify(binding)});\n`));
+      const mode = delegated ? 'co-owner' : actor === adminSubject ? 'administrator' : '';
+      return res.end(html.replace(first, tag => `${tag}(${guard})(${JSON.stringify(binding)},${JSON.stringify(mode)});\n`));
     }
     res.writeHead(up.statusCode);
     up.pipe(res);
@@ -235,23 +258,23 @@ export function createGateway({ origin, clientId, homes, adminSubject, jwks = cr
   async function upgrade(req, socket, head) {
     if (req.method !== 'GET' || req.url !== '/chord' || req.headers.upgrade?.toLowerCase() !== 'websocket' ||
         req.headers['content-length'] || req.headers['transfer-encoding']) fail(400);
-    const { home, cookie, accepts, expires } = await authenticate(req, true);
+    const { home, actor, cookie, accepts, expires } = await authenticate(req, true);
     const protocols = req.headers['sec-websocket-protocol'];
     const token = /^pi-roam,\s*pi\.token\.([\w.-]+)$/.exec(protocols)?.[1];
     if (!token || !accepts(token)) fail(401);
-    const headers = headersFor(req, home, host);
+    const headers = headersFor(req, home, req.headers.host);
     Object.assign(headers, { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-protocol': protocols,
       'sec-websocket-key': req.headers['sec-websocket-key'], 'sec-websocket-version': '13' });
-    if (socket.destroyed || !configured.has(home.subject) || expires <= Date.now()) fail(403);
+    if (socket.destroyed || !configured.has(actor) || !configured.has(home.subject) || expires <= Date.now()) fail(403);
     const proxy = http.request(home.upstream + '/chord', { headers });
-    const link = { cookie, home, socket };
+    const link = { cookie, home, actor, socket };
     links.add(link);
     const timer = setTimeout(() => socket.destroy(), Math.min(2147483647, expires - Date.now()));
     socket.on('close', () => { clearTimeout(timer); links.delete(link); proxy.destroy(); });
     proxy.on('error', () => socket.destroy());
     proxy.on('response', up => { up.destroy(); socket.destroy(); });
     proxy.on('upgrade', (up, peer, bytes) => {
-      if (socket.destroyed || up.statusCode !== 101 || up.headers['sec-websocket-protocol'] !== 'pi-roam') {
+      if (socket.destroyed || !configured.has(actor) || !configured.has(home.subject) || up.statusCode !== 101 || up.headers['sec-websocket-protocol'] !== 'pi-roam') {
         peer.destroy(); socket.destroy(); return;
       }
       peer.on('error', () => socket.destroy()).on('close', () => socket.destroy());
@@ -282,7 +305,7 @@ export function createGateway({ origin, clientId, homes, adminSubject, jwks = cr
   });
   server.revoke = subject => {
     configured.delete(subject);
-    disconnect(link => link.home.subject === subject);
+    disconnect(link => link.actor === subject || link.home.subject === subject);
   };
   server.shutdown = () => {
     configured.clear();

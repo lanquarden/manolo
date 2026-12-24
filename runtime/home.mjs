@@ -1,4 +1,5 @@
 // One stock Pi per PVC. Only the proxy receives the gateway credential.
+import { randomBytes } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
@@ -9,7 +10,7 @@ import { operationalMetrics, startUpdates } from "../updates/controller.mjs";
 import { applyOwnerName, validOwnerName } from "./owner-name.mjs";
 
 let metrics = operationalMetrics;
-const listen = homeProxy(process.env.MANOLO_HOME_KEY, session, () => metrics());
+const listen = homeProxy(process.env.MANOLO_HOME_KEY, session, () => metrics(), adminSession);
 const home = process.env.HOME;
 if (!home || !isAbsolute(home) || resolve(home) === "/") throw new Error("a private HOME is required");
 const ownerName = process.env.MANOLO_OWNER_NAME;
@@ -27,6 +28,25 @@ const options = {
   env: { HOME: home, PATH: process.env.PATH, LANG: "C.UTF-8", TMPDIR: "/tmp", NODE_ENV: "production",
     MANOLO_PROJECT_DIR: project, PI_HOUSEHOLD_MEMBER_FILE: resolve(home, "manolo/household.json") },
 };
+// The optional binding is a home-specific, operator-provisioned digest.
+const adminBinding = process.env.MANOLO_ADMIN_BINDING;
+if (adminBinding && /^[a-f0-9]{64}$/.test(adminBinding)) {
+  options.env.MANOLO_ADMIN_BINDING = adminBinding;
+  options.env.MANOLO_ADMIN_LOOPBACK = randomBytes(32).toString("hex");
+}
+async function adminSession(binding) {
+  const key = options.env.MANOLO_ADMIN_LOOPBACK;
+  if (!key || binding !== adminBinding) throw Error();
+  const response = await fetch(`${roamOrigin}/__manolo/co-owner`, {
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
+    headers: { origin: roamOrigin, "x-manolo-loopback": key },
+  });
+  if (response.status !== 200 || !response.headers.get("content-type")?.startsWith("application/json")) throw Error();
+  const { token } = await response.json();
+  if (typeof token !== "string" || !token) throw Error();
+  return token;
+}
+
 // Per-home commit attribution only. GitHub login lives on the private PVC.
 for (const name of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"]) {
   if (process.env[name]) options.env[name] = process.env[name];

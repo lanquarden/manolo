@@ -13,6 +13,7 @@ The [catalog and publisher](../updates/scripts/publish.mjs) build one OCI artifa
 | `manolo.decisions` | `classify` | [Jev classifier](#jev-classifier), opt-in per home. |
 | `manolo.household` | `household`, `calendar` | Opt-in trial only. Needs a separately running [Household service](../household/interface.md) and a private `~/manolo/household.json` membership. No service or membership is provisioned here. |
 | `manolo.assistant` | `assistant` | [Manolo assistant](../assistant/README.md) app: conversations, reminders, task supervision, feedback and the Home tile beside Coding. Opt-in per home. |
+| `manolo.admin` | `co-owner-sign-in` | Optional [named co-owner sign-in](deployment.md#optional-co-owner-launch) on a target home. Does not grant ownership. |
 
 Plugin artifacts can include UI, tools and workflow logic. Only plugin and skill formats are supported, not arbitrary package installers. The [verifier](../updates/release.mjs) requires an exact stock Roam version, API 1 and storage 1. Treat a host upgrade or migration as a managed rollout with backups and compatibility checks. A successful code rollback cannot undo a booking or migrate data back.
 

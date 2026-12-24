@@ -1,5 +1,14 @@
 // Executed before Roam's first head script, under its existing CSP nonce.
-export function guard(binding) {
+export function guard(binding, mode) {
+  // Presentation only; the gateway and target Pi each check admission.
+  if (mode === 'administrator') document.documentElement.dataset.manoloAdmin = 'true';
+  if (mode === 'co-owner') {
+    const mark = () => {
+      if (!document.title.startsWith('[Admin] ')) document.title = '[Admin] ' + document.title;
+    };
+    mark();
+    new MutationObserver(mark).observe(document.head, { subtree: true, childList: true, characterData: true });
+  }
   const current = () => localStorage.getItem('manolo.binding') === binding && localStorage.getItem('pi.sign-in');
   function leave(target = 'about:blank') {
     window.stop();
@@ -47,13 +56,17 @@ export function guard(binding) {
 
 // This page has no Roam scripts. A top-level navigation (including an OAuth
 // return) never mints a credential: a separate same-origin POST does.
-export async function bootstrap() {
+export async function bootstrap(delegated) {
   try {
     localStorage.clear();
     sessionStorage.clear();
     const result = await fetch('/__manolo/bootstrap', {
       method: 'POST', redirect: 'error', headers: { 'X-Manolo-Bootstrap': '1' },
     });
+    if (delegated && result.status === 403) {
+      document.body.textContent = 'Administrator access unavailable. Ask the home owner to verify enrollment and co-ownership, then reload.';
+      return;
+    }
     if (!result.ok) throw new Error();
     const { token, binding } = await result.json();
     localStorage.setItem('pi.sign-in', token);

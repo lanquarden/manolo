@@ -200,8 +200,9 @@ assert_count 3 "$OUT" "- name: HOME"
 assert_count 3 "$OUT" "value: /home/roam"
 assert_count 2 "$OUT" "- name: MANOLO_HOME_KEY"
 assert_count 2 "$OUT" "key: home-key"
-assert_count 1 "$OUT" 'name: "manolo-alice"'
-assert_count 1 "$OUT" 'name: "manolo-bob"'
+assert_count 2 "$OUT" "key: admin-binding"
+assert_count 2 "$OUT" 'name: "manolo-alice"'
+assert_count 2 "$OUT" 'name: "manolo-bob"'
 assert_count 2 "$OUT" "mountPath: /home/roam"
 assert_count 3 "$OUT" "mountPath: /tmp"
 assert_count 3 "$OUT" "emptyDir: {}"

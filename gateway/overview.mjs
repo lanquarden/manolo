@@ -28,7 +28,7 @@ function probe(home, metrics) {
 
 const missing = '<span>Unavailable</span>';
 const version = value => typeof value === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(value) ? value : null;
-const catalog = ['manolo.assistant', 'manolo.home', 'manolo.household', 'manolo.decisions', 'manolo-updates'];
+const catalog = ['manolo.assistant', 'manolo.home', 'manolo.household', 'manolo.decisions', 'manolo.admin', 'manolo-updates'];
 function capabilities(versions) {
   if (!versions || typeof versions !== 'object' || Array.isArray(versions)) return missing;
   if (!Object.keys(versions).length) return 'None recorded';
@@ -41,6 +41,8 @@ export async function overview(homes, started) {
   const rows = await Promise.all(homes.map(async (home, index) => {
     const [health, metrics] = await Promise.all([probe(home, false), probe(home, true)]);
     const update = metrics?.lastOK === true ? 'Succeeded' : metrics?.lastOK === false ? 'Failed' : missing;
+    const launch = home.adminHost
+      ? `<p><a href="https://${home.adminHost}/" target="_blank" rel="noopener noreferrer">Open as admin ↗</a></p>` : '';
     return { health, html: `<article><h2>${home.label ?? `Assistant ${index + 1}`}</h2>
       <strong class="${health === 'Ready' ? 'ok' : 'warn'}">${health ?? 'Readiness unavailable'}</strong>
       <dl><dt>Pi Roam</dt><dd>${version(metrics?.roam) ?? missing}</dd>
@@ -48,7 +50,7 @@ export async function overview(homes, started) {
       <dt>Last update</dt><dd>${update}</dd>
       <dt>HTTP requests</dt><dd>${home.requests}</dd>
       <dt>HTTP 5xx errors</dt><dd>${home.errors}</dd>
-      <dt>Model usage &amp; cost</dt><dd>${missing}</dd></dl></article>` };
+      <dt>Model usage &amp; cost</dt><dd>${missing}</dd></dl>${launch}</article>` };
   }));
   const nonce = randomBytes(18).toString('base64');
   return { nonce, html: `<!doctype html><html lang="en"><meta charset="utf-8">
