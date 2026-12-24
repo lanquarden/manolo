@@ -1,3 +1,4 @@
+import { whatsappRouter } from './whatsapp.mjs';
 import { overview } from './overview.mjs';
 import http from 'node:http';
 import { createHmac, randomBytes } from 'node:crypto';
@@ -88,7 +89,7 @@ async function mint(home, host, delegated) {
   return token;
 }
 
-export function createGateway({ origin, clientId, homes, adminSubject, jwks = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs')) }) {
+export function createGateway({ origin, clientId, homes, adminSubject, whatsappFixtures, jwks = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs')) }) {
   const { host, protocol, origin: canonical } = new URL(origin);
   if (protocol !== 'https:' || canonical !== origin || typeof clientId !== 'string' || !clientId.trim()) throw Error('Invalid origin or client ID');
   const configured = configure(homes);
@@ -101,6 +102,8 @@ export function createGateway({ origin, clientId, homes, adminSubject, jwks = cr
     destinations.set(address, home);
     if (configured.has(adminSubject) && home.subject !== adminSubject) home.adminHost = address;
   }
+  // Test harness only: no environment switch, network ingress or live credentials.
+  const whatsapp = whatsappFixtures && whatsappRouter(whatsappFixtures, subject => configured.has(subject));
   const started = new Date().toISOString();
   const links = new Set();
   const signingOut = new Set();
@@ -156,15 +159,46 @@ export function createGateway({ origin, clientId, homes, adminSubject, jwks = cr
       return res.end(JSON.stringify({ subject: identity }));
     }
     const path = pathOf(req.url);
+    if (!delegated && whatsapp && req.url === '/__manolo/admin/whatsapp/pair') {
+      if (home.subject !== adminSubject) return res.writeHead(403).end();
+      if (req.method !== 'POST') fail(405);
+      if (req.headers['x-manolo-pair'] !== '1' || req.headers['transfer-encoding'] ||
+          Number(req.headers['content-length'] ?? 0) !== 0) fail(400);
+      if (!whatsapp.pair) fail(409);
+      const result = await whatsapp.pair();
+      if (expires <= Date.now() || !configured.has(home.subject)) fail(403);
+      if (result.status !== 200) return res.writeHead(result.status).end();
+      res.writeHead(200, { 'content-type': 'application/json', 'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; frame-ancestors 'none'" });
+      return res.end(JSON.stringify({ rows: result.rows, displayMs: result.displayMs }));
+    }
+    if (!delegated && whatsapp && req.url === '/__manolo/admin/whatsapp') {
+      if (home.subject !== adminSubject) return res.writeHead(403).end();
+      if (req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json', 'x-content-type-options': 'nosniff' });
+        return res.end(JSON.stringify(whatsapp.review()));
+      }
+      if (req.method !== 'POST') fail(405);
+      if (req.headers['content-type'] !== 'application/json') fail(415);
+      let raw = '';
+      for await (const chunk of req.setEncoding('utf8')) {
+        raw += chunk;
+        if (raw.length > 24576) fail(413);
+      }
+      let input;
+      try { input = JSON.parse(raw); } catch { fail(400); }
+      if (expires <= Date.now() || !configured.has(home.subject)) fail(403);
+      return res.writeHead(await whatsapp.change(input, () => expires > Date.now() && configured.has(home.subject))).end();
+    }
     if (!delegated && req.url === '/__manolo/admin') {
       // A denied dashboard visit must not clear a regular owner's Roam storage.
       if (home.subject !== adminSubject) return res.writeHead(403).end();
       if (req.method !== 'GET') fail(405);
       const homes = [...configured.values()];
-      const { nonce, html } = await overview(homes, started);
+      const { nonce, html } = await overview(homes, started, !!whatsapp);
       if (expires <= Date.now() || homes.some(item => !configured.has(item.subject))) fail(403);
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'x-content-type-options': 'nosniff',
-        'content-security-policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'` });
+        'content-security-policy': `default-src 'none'; ${whatsapp ? "connect-src 'self'; " : ''}style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'` });
       return res.end(html);
     }
     // Let Roam finish reading the sign-out response before clearing storage.
@@ -303,6 +337,10 @@ export function createGateway({ origin, clientId, homes, adminSubject, jwks = cr
     socket.on('error', () => socket.destroy());
     upgrade(req, socket, head).catch(error => socket.end(`HTTP/1.1 ${error.status ?? 502} Refused\r\nConnection: close\r\n\r\n`));
   });
+  if (whatsapp) {
+    server.once('close', whatsapp.close);
+    if (!whatsappFixtures.socket && !whatsappFixtures.pairingSocket) server.whatsappReceiver = whatsapp.receiver;
+  }
   server.revoke = subject => {
     configured.delete(subject);
     disconnect(link => link.actor === subject || link.home.subject === subject);

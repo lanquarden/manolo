@@ -7,5 +7,6 @@
 - [Manolo assistant](../assistant/README.md) — personal conversations, scheduling, task supervision and agent feedback.
 - [Trials and evidence](roam-results.md) — local setup, offline demo, test journeys and what they do **not** establish.
 - [Remaining work](roam-plan.md) — adoption gates beyond the first personal homes.
+- [WhatsApp routing trial](../gateway/whatsapp.md) — offline admin API, provider limits and cutover gates.
 - [Personal assistant research tracker](research/README.md) — dated upstream comparisons, decisions and manual refresh instructions.
 - [Brand artwork](../assets/brand/README.md)

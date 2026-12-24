@@ -11,9 +11,10 @@ COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --omit=dev --no-audit --no-fund \
     && npm cache clean --force
 
-# Gateway: Node and jose only, without Pi or any home runtime.
+# Gateway: Node, jose and the local QR encoder, without Pi or any home runtime.
 FROM base AS gateway
 COPY --from=deps /opt/manolo/node_modules/jose ./node_modules/jose
+COPY --from=deps /opt/manolo/node_modules/qrcode-generator ./node_modules/qrcode-generator
 COPY gateway/*.mjs ./gateway/
 USER 10001:10001
 CMD ["node", "gateway/server.mjs"]
