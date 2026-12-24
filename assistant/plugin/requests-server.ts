@@ -27,7 +27,7 @@ import {
 import { Things, OwnerAccess, ServerRuntime, thingServer, WorkspaceKindOf } from "@earendil-works/pi-roam/v1/server";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { assistant } from "./plugin.ts";
-import { Card, Feedback, Response } from "./requests.ts";
+import { Card, Feedback, alreadyResolved, prepared, Response } from "./requests.ts";
 
 const Schema = obj({
 	owner: str(),
@@ -150,9 +150,7 @@ export function registerRequests(
 						const board = new Board(join(runtime.value.dataDir, "manolo-tasks.sqlite"));
 						try {
 							const ids = board.prepare(box.owner, box.session, link.requestId, card.id, batch);
-							result = ids
-								? `Prepared ${ids.length} for review on Today. Only Run now starts a task.`
-								: "Request already resolved. Check existing handoffs or ask Manolo for a new request.";
+							result = ids ? prepared(ids.length) : alreadyResolved;
 						} finally {
 							board.close();
 						}

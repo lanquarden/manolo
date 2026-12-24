@@ -67,7 +67,7 @@ export const Supervision = assistant.remote("supervision", {
 });
 
 // Order matters. A reported result is NOT host verification and an idle worker is not a result.
-export function projectTask(row: RecordRow): TaskSummary {
+export function projectTask({ priorBlocker, ...row }: RecordRow): TaskSummary {
 	const show = (posture: TaskSummary["posture"], reason: string): TaskSummary => ({ ...row, posture, reason });
 	if (row.review === "closed") return show("closed", "Closed by you. The Coding session is unchanged.");
 	if (row.feedback === "pending") return show("waiting", "Your answer is needed on a feedback card.");
@@ -75,8 +75,9 @@ export function projectTask(row: RecordRow): TaskSummary {
 	if (row.status !== "sent") return show("unknown", "Submission not confirmed. Inspect before retrying.");
 	if (row.activity === "failed" || row.activity === "stopped")
 		return show("blocked", "The session failed or stopped. Inspect the last turn.");
-	if (row.activity === "busy" || row.busy > 0) return show("working", "Coding reports active work.");
 	if (row.lastReport?.kind === "blocked") return show("blocked", "The task agent reported a blocker.");
+	if (priorBlocker) return show("blocked", `Outstanding blocker: ${priorBlocker}`);
+	if (row.activity === "busy" || row.busy > 0) return show("working", "Coding reports active work.");
 	if (row.lastReport?.kind === "completed") return show("review", "Result reported. Review it before closing.");
 	if (row.activity === "idle" && row.answeredAt >= row.at)
 		return show("review", "A turn ended without a final report. Check the answer.");

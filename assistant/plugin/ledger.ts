@@ -24,6 +24,7 @@ export type TaskSummary = Run & {
 	answeredAt: number;
 	feedback: Feedback;
 	lastReport: TaskReport | null;
+	priorBlocker?: string;
 };
 export type Event = {
 	seq: number;
@@ -48,8 +49,15 @@ export type TaskDetail = { task: TaskSummary; initial: Initial | null; events: E
 type Row = Record<string, SQLOutputValue>;
 const MAX_TIME = 253402300799999;
 const DISPATCH_REV = { claimed: 0, bound: 1, sent: 2, failed: 3 } as const;
+// Only look back through the session timeline for a progress update. Keep
+// lastReport unchanged: the latest event still controls background wake eligibility.
 const LOAD = `SELECT q.seq, q.body, s.revision, s.closed, s.activity, s.busy, s.answeredAt, s.feedback,
-    s.feedbackGeneration, s.dispatched, s.initial, e.body AS lastReportEvent`;
+    s.feedbackGeneration, s.dispatched, s.initial, e.body AS lastReportEvent,
+    CASE WHEN json_extract(e.body,'$.report.kind')='progress' THEN (
+      SELECT CASE WHEN json_extract(body,'$.report.kind')='blocked' THEN json_extract(body,'$.report.summary') END
+      FROM supervision_events WHERE owner=q.owner AND runId=q.runId AND reportId IS NOT NULL
+      AND json_extract(body,'$.report.kind') IN ('blocked','completed') ORDER BY seq DESC LIMIT 1
+    ) END AS priorBlocker`;
 const SOURCE = `
   FROM queue_receipts q
   LEFT JOIN supervision_tasks s ON s.owner=q.owner AND s.runId=q.runId
@@ -96,6 +104,7 @@ function summary(row: Row): TaskSummary {
 		busy: Number(row.busy ?? 0),
 		answeredAt: Number(row.answeredAt ?? 0),
 		feedback: (row.feedback ?? "unknown") as Feedback,
+		...(typeof row.priorBlocker === "string" && { priorBlocker: String(row.priorBlocker) }),
 		lastReport: row.lastReportEvent ? decode<Event>(row.lastReportEvent).report : null,
 	};
 }

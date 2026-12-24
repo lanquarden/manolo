@@ -69,7 +69,24 @@ try {
   browser = await chromium.launch({ executablePath: execFileSync('which', [process.env.CHROMIUM_BIN ?? 'chrome-headless-shell'], { encoding: 'utf8' }).trim() });
   const signedInContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const page = await signedInContext.newPage();
-  page.setDefaultTimeout(20000);
+  let drop, interrupted = false, submissions = 0;
+  await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, (socket) => {
+    const upstream = socket.connectToServer();
+    socket.onMessage((frame) => {
+      if (frame.includes('Compare the scripted trains')) {
+        if (drop) {
+          interrupted = true;
+          drop = false;
+          socket.close();
+          upstream.close();
+          return;
+        }
+        submissions++;
+      }
+      upstream.send(frame);
+    });
+  });
+  page.setDefaultTimeout(25000);
   const origin = `http://127.0.0.1:${server.port}`;
   await page.goto(`${origin}/_pi-roam/signed-in`);
   await page.evaluate(([key, value]) => localStorage.setItem(key, value), [SIGN_IN_STORAGE, token]);
@@ -153,6 +170,11 @@ try {
     const read = await ask(server, session);
     await click('Today');
     await click('Reply: Detailed');
+    const history = app.getByText('Session feedback history', { exact: true });
+    await history.waitFor();
+    await app.getByText(/Preference received/).waitFor({ state: 'attached' });
+    assert.equal(await app.getByText(/Preference received/).isVisible(), false);
+    await history.click();
     await app.getByText(/Preference received/).waitFor();
     await app.getByText('All caught up').waitFor();
     assert.deepEqual(await read(), { status: 'answered', choice: 'Detailed' });
@@ -193,8 +215,11 @@ try {
         access.ask({ question: 'Which model?', choices: ['Faux', 'Default'] }, ctx),
       );
       await click('Reply: Faux');
+      await history.click();
       await app.getByText('Preference received: Faux').waitFor();
+      assert.equal(await app.getByText(/Preference received/).count(), 2);
       await page.reload();
+      await history.click();
       await click('Continue with Manolo');
       assert.deepEqual((await board.read(context)).proposals, []);
       assert.deepEqual((await board.read(context)).runs, []);
@@ -202,21 +227,31 @@ try {
       const draft = { title: 'Review only', brief: 'Check the itinerary', project: '', provider: '', model: '', when: 0, repeat: 'once' };
       await asCoordinator(Feedback, 'askFeedback', (access, ctx) => access.ask({
         question: 'Which draft?', choices: ['Itinerary', 'Not sure'],
-        handoff: { requestId: 'itinerary', batches: [[draft], []] },
+        handoff: { requestId: 'itinerary', batches: [[draft, { ...draft, brief: 'Another itinerary' }], []] },
       }, ctx));
       await click('Today');
+      await app.getByText('Which draft?', { exact: true }).waitFor();
       await app.getByText('Other — write my own answer').click();
       await app.getByLabel('Your preference').fill('Itinerary');
       await click('Send preference');
-      await app.getByText(/Prepared 1 for review/).waitFor();
+      await history.click();
+      await app.getByText(/Prepared 2 for review/).waitFor();
+      assert.equal(await app.getByText('Preference received: Faux').count(), 0);
       await click('Tasks');
       await click('Review handoffs on Today');
-      await app.getByText(/Awaiting handoff review/).waitFor();
-      await click('Review task');
+      const [first, second] = (await board.read(context)).proposals;
+      assert.notEqual(first.id, second.id);
+      const handoff = (id) => app.locator(`[data-manolo-handoff="${id}"]`);
+      await handoff(first.id).getByText('Review task').click();
+      await handoff(first.id).getByText('Run now').waitFor();
+      assert.equal(await handoff(first.id).count(), 1);
+      assert.equal(await app.getByRole('heading', { name: draft.title }).count(), 2);
       assert.deepEqual((await board.read(context)).runs, []);
       await click('Close');
-      await click('Decline');
-      await app.getByText(/Awaiting handoff review/).waitFor({ state: 'hidden' });
+      await handoff(first.id).getByText('Decline').click();
+      await handoff(first.id).waitFor({ state: 'detached' });
+      await handoff(second.id).getByText('Decline').click();
+      await handoff(second.id).waitFor({ state: 'detached' });
     } finally {
       await reviewer.close(context);
     }
@@ -252,15 +287,69 @@ try {
     await click('Tasks');
     assert.equal(await chat.count(), 0);
     await click('Ask Manolo on Today');
-    await prompt('Compare transport');
-    await app.getByText('Edit task', { exact: true }).click();
-    await app.getByLabel('Brief to send').fill('Compare the scripted trains');
-    const picker = app.locator('select').filter({ hasText: 'Project default' });
-    await picker.locator('option').filter({ hasText: 'faux-1' }).waitFor({ state: 'attached' });
-    const choice = await picker.locator('option').filter({ hasText: 'faux-1' }).first().getAttribute('value');
-    await picker.selectOption(choice);
-    await click('Run now');
-    await app.getByText(/See Tasks for progress/).waitFor();
+    const observer = await server.client(await owner(server, context), context);
+    try {
+      const board = await observer.get(Orchestration, {}, context);
+      const coordinator = (await board.read(context)).main.session;
+      async function post(session, kind, tick, fn) {
+        const things = await (await thingsStore(server.host, context)).placesIn(session, context);
+        const { thing } = things.find((row) => row.kind === kind.name);
+        return server.host.root(async (ctx) => {
+          const ref = await ctx.get(kind.contract, { workspace: session, thing });
+          return fn(withTicks(ref, tick), ctx);
+        }, context, { principal: { kind: 'worker', session } });
+      }
+      const draft = { title: 'Compare transport', brief: 'Compare the scripted trains', project: '', provider: '', model: '', when: 0, repeat: 'once' };
+      await post(coordinator, Feedback, 'askFeedback', (access, ctx) => access.ask({
+        question: 'Which route?', choices: ['Train', 'Not sure'],
+        handoff: { requestId: 'route', batches: [[draft], []] },
+      }, ctx));
+      await click('Reply: Train');
+      await app.getByText('Review task').waitFor();
+      const [{ id }] = (await board.read(context)).proposals;
+      const row = app.locator(`[data-manolo-handoff="${id}"]`);
+      await page.reload();
+      await row.getByText('Review task').click();
+      const runNow = row.getByRole('button', { name: 'Run now' });
+      await runNow.waitFor();
+      assert.equal(await app.getByRole('heading', { name: draft.title }).count(), 1);
+      drop = true;
+      await runNow.click();
+      await app.getByText(/Could not confirm the change/).waitFor();
+      assert.ok(interrupted);
+      assert.equal((await board.read(context)).proposals[0].id, id);
+      assert.deepEqual((await board.read(context)).runs, []);
+      await row.getByText('Edit task', { exact: true }).click();
+      const picker = row.locator('select').filter({ hasText: 'Project default' });
+      const option = picker.locator('option').filter({ hasText: 'faux-1' }).first();
+      await option.waitFor({ state: 'attached' });
+      await picker.selectOption(await option.getAttribute('value'));
+      await runNow.evaluate((button) => { button.click(); button.click(); button.form?.requestSubmit(); });
+      await app.getByText(/See Tasks for progress/).waitFor();
+      await row.waitFor({ state: 'detached' });
+      const snapshot = await board.read(context);
+      assert.equal(submissions, 1);
+      assert.deepEqual(snapshot.proposals, []);
+      assert.equal(snapshot.runs.length, 1);
+      const [run] = snapshot.runs;
+      assert.equal(run.status, 'sent');
+      const report = (requestId, kind, summary) => post(run.session, TaskReports, 'reportTask', (access, ctx) =>
+        access.report({ requestId, kind, summary, detail: '' }, ctx));
+      await report('stop', 'blocked', 'Need a route decision');
+      for (let i = 0; i < 6; i++) await report(`step${i}`, 'progress', `Update ${i}`);
+      await report('step5', 'progress', 'Update 5');
+      await page.reload();
+      await app.getByText(/Need a route decision/).waitFor();
+      await app.getByText('Last report: Update 5').waitFor();
+      assert.equal(await app.getByText(/Last report: Update/).count(), 1);
+      assert.equal(await row.count(), 0);
+      await report('done', 'completed', 'Routes ready');
+      await app.getByText('Last report: Routes ready').waitFor();
+      assert.equal(await app.getByText(/Need a route decision/).count(), 0);
+      assert.equal((await board.read(context)).runs.length, 1);
+    } finally {
+      await observer.close(context);
+    }
     await click('Tasks');
     const tracking = app.locator('[data-task-board]');
     await tracking.getByRole('button', { name: /Compare transport/ }).click();
@@ -372,6 +461,7 @@ try {
       await today.getByText(/Unverified blocking suggestion from/).waitFor();
       await today.getByText(/home-ops · Choose model/).waitFor();
       await today.getByRole('button', { name: 'Review task', exact: true }).click();
+      await today.locator('form[data-manolo-handoff]').getByText(/Unverified blocking suggestion from/).waitFor();
       await today.getByText('Edit task', { exact: true }).click();
       assert.equal(await today.getByLabel('Coding project').inputValue(), ops.workspace);
       await today.getByLabel('Brief to send').fill('Edited for review only');
@@ -384,7 +474,7 @@ try {
       await background.close(context);
     }
     console.log(
-      'PASS owner gate, motion preferences, phone decision and history, private session, feedback round trip, main chat continuity, schedule review, task tracking, Coding handoff and a browser-closed supervisor wake',
+      'PASS same-title handoffs, disconnect/retry, single dispatch, progress and blocker history, owner gate, motion preferences, phone decision and history, private session, feedback round trip, main chat continuity, schedule review, task tracking, Coding handoff and a browser-closed supervisor wake',
     );
   } catch (error) {
     if (!page.isClosed() && (await app.count())) console.error((await app.innerText()).slice(0, 500));

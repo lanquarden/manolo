@@ -186,6 +186,7 @@ test(
     assert.equal(queued.items.length, 1);
     await assert.rejects(board.act({ ...schedule, requestId: 'different' }, context));
     assert.equal((await board.read(context)).items.length, 1);
+    const handoff = await inMain((access, ctx) => access.propose(draft, ctx));
     const action = {
       op: 'now',
       title: 'UI investigation',
@@ -194,14 +195,16 @@ test(
       provider,
       model: 'faux-1',
       requestId: 'approved-example',
-      proposal: '',
+      proposal: handoff.id,
     };
     await assert.rejects(
       board.act({ ...action, requestId: 'refused-example', model: 'not-offered' }, context),
       /Model unavailable/,
     );
     assert.deepEqual(await store.children(workspace, context), []);
+    assert.equal((await board.read(context)).proposals[0].id, handoff.id);
     const result = await board.act(action, context);
+    assert.deepEqual(result.proposals, []);
     const run = result.runs[0];
     assert.equal(run.status, 'sent');
     const status = await inMain((access, ctx) => access.status(ctx));
@@ -212,6 +215,8 @@ test(
     await expectThing(run.session, 'pi.prompt.instructions', 'Task instructions');
     const repeated = await board.act(action, context);
     assert.deepEqual(repeated.runs, [run]);
+    await assert.rejects(board.act({ ...action, requestId: 'another-tab' }, context));
+    assert.deepEqual((await board.read(context)).runs, [run]);
     const feed = withTicks(
       await client.get(AgentConversation, { session: run.session, conversation: ROOT_MAIN }, context),
       'read',

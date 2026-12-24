@@ -1,3 +1,10 @@
+.feedbackHistory:has(> div:empty) {
+	display: none;
+}
+.feedbackHistory > div {
+	display: grid;
+	gap: 0.75rem;
+}
 .page {
 	--ink: var(--semantic-color-text-primary);
 	--muted: var(--semantic-color-text-secondary);

@@ -500,3 +500,26 @@ test('legacy wake excludes progress suggestions; scheduled follow-ups wait for c
   assert.equal(ledger.links(owner, source.run)[0].target, run.id);
   assert.equal(ledger.links(owner, run.id)[0].source, source.run);
 });
+
+test('progress supersedes progress, not a blocker; replay and reload preserve the timeline', (t) => {
+  const { ledger, dispatch, path } = fixture(t);
+  const { session, run } = dispatch();
+  ledger.observe(owner, session, signal);
+  ledger.report(owner, session, { ...report, id: 'help', kind: 'blocked', summary: 'Missing input' });
+  for (let i = 0; i < 10; i++) ledger.report(owner, session, { ...report, id: `step${i}` });
+  ledger.report(owner, session, { ...report, id: 'step4' });
+  const reopened = new Ledger(path);
+  t.after(() => reopened.close());
+  const { cards } = reopened.supervisor(owner);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].lastReport.id, 'step9');
+  assert.match(cards[0].reason, /Missing input/);
+  assert.equal(reopened.detail(owner, run, page).events.filter((e) => e.report).length, 11);
+  ledger.feedback(owner, session, { generation: 1, pending: true });
+  assert.equal(reopened.supervisor(owner).counts.waiting, 1);
+  ledger.feedback(owner, session, { generation: 2, pending: false });
+  assert.equal(reopened.supervisor(owner).counts.blocked, 1);
+  ledger.report(owner, session, { ...report, id: 'result', kind: 'completed' });
+  ledger.report(owner, session, { ...report, id: 'later' });
+  assert.equal(reopened.supervisor(owner).counts.blocked, 0);
+});

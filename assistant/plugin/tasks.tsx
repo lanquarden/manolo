@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { type ReactNode, useEffect, useEffectEvent, useRef, useState } from "react";
 import { useHeld, useAction } from "@earendil-works/pi-roam/v1/web";
 import { Orchestration, type BoardView, type Command, type Model, type Project } from "./contract.ts";
 import type { Proposal } from "./coordinator.ts";
@@ -35,15 +35,27 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 	const [view, setView] = useState<BoardView>();
 	const [editor, setEditor] = useState<Editor>();
 
+	// Polls and mutation responses are complete snapshots, never append events.
+	const writing = useRef(false);
+	function reconcile(next: BoardView) {
+		const proposals = new Map(next.proposals.map((p) => [p.id, p]));
+		setView({ ...next, proposals: [...proposals.values()] });
+		setEditor((open) => {
+			if (open?.kind === "review" && !proposals.has(open.proposal.id)) return undefined;
+			if (open?.kind === "run" && !next.items.some((i) => i.id === open.item.id && i.revision === open.item.revision))
+				return undefined;
+			return open;
+		});
+	}
 	const [stale, setStale] = useState(false);
 	const [message, setMessage] = useState("");
 	const refresh = useEffectEvent(async () => {
-		if (!held || write.pending || document.hidden) return;
+		if (!held || writing.current || write.pending || document.hidden) return;
 		const n = epoch.current;
 		const result = await read.overlap((ctx) => held.plain.read(ctx));
 		if (n !== epoch.current) return;
 		if (result.kind === "done") {
-			setView(result.value);
+			reconcile(result.value);
 			setStale(false);
 		} else if (result.kind === "failed") setStale(true);
 	});
@@ -86,29 +98,48 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 		);
 	}, [view, due, onCounts, running.length]);
 	async function act(command: Command): Promise<boolean> {
-		if (!held || write.pending || stale) return false;
+		if (!held || writing.current || write.pending || stale) return false;
+		// Two submit events can arrive before React commits the disabled button.
+		writing.current = true;
+		try {
+			return await send(command, held);
+		} finally {
+			writing.current = false;
+		}
+	}
+	async function send(command: Command, board: NonNullable<typeof held>): Promise<boolean> {
 		const n = ++epoch.current;
 		setMessage("");
-		const answer = await write.run((ctx) => held.plain.act(command, ctx));
+		const answer = await write.run((ctx) => board.plain.act(command, ctx));
 		if (n !== epoch.current) return false;
 		if (answer.kind !== "done") {
 			setMessage("Could not confirm the change. Inspect Schedule and Coding before trying again.");
 			return false;
 		}
-		setView(answer.value);
+		reconcile(answer.value);
 		setEditor(undefined);
 		if (command.op === "steer" || command.op === "steerImages") setMessage("Guidance sent to the task session.");
 		if (command.op === "schedule") setMessage("Saved in Schedule. You choose when to run it.");
 		if (command.op === "now" || command.op === "run")
-			setMessage("See Tasks for progress and Schedule for the dispatch receipt.");
+			setMessage("See Tasks for progress and Schedule for the dispatch receipt. Verify submission before retrying.");
 		return true;
 	}
 	if (!held || !view)
 		return <small>{stale || hold.kind === "failed" ? "Task board unavailable." : "Connecting to Manolo…"}</small>;
 	const { main, items, proposals, runs, links, guidance } = view;
+	const rationale = (id: string) => links
+		.filter((l) => l.proposal === id)
+		.map((l) => (
+			<p key={l.source}>
+				Unverified {l.suggestion.relationship} suggestion from{" "}
+				<a href={coding(l.sourceSession)}>{l.sourceTitle}</a> · {l.suggestion.rationale}
+			</p>
+		));
 	const busy = stale || write.pending;
 	const today = tab === "Today";
-	const visible = tab === "Schedule" ? items : today ? items.filter((i) => i.state === "due") : [];
+	const visible = items.filter(
+		(i) => (tab === "Schedule" || (today && i.state === "due")) && !(editor?.kind === "run" && editor.item.id === i.id),
+	);
 	const projectName = (id: string) => projects.find((p) => p.workspace === id)?.name ?? "Unavailable project";
 	return (
 		<>
@@ -247,24 +278,18 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 								editor={editor}
 								projects={projects}
 								general={main.workspace}
+								rationale={editor.kind === "review" && rationale(editor.proposal.id)}
 								disabled={busy}
 								act={act}
 								close={() => setEditor(undefined)}
 							/>
 						)}
 					{today &&
-						proposals.map((p) => (
-							<article key={p.id} data-manolo-handoff="" tabIndex={-1} className={s.card}>
+						proposals.filter((p) => editor?.kind !== "review" || editor.proposal.id !== p.id).map((p) => (
+							<article key={p.id} data-manolo-handoff={p.id} tabIndex={-1} className={s.card}>
 								<small>Awaiting handoff review · not started</small>
 								<h3>{p.title}</h3>
-								{links
-									.filter((l) => l.proposal === p.id)
-									.map((l) => (
-										<p key={l.source}>
-											Unverified {l.suggestion.relationship} suggestion from{" "}
-											<a href={coding(l.sourceSession)}>{l.sourceTitle}</a> · {l.suggestion.rationale}
-										</p>
-									))}
+								{rationale(p.id)}
 								<p>{p.brief}</p>
 								<small>
 									{projects.find((row) => row.workspace === p.project)?.name || p.project || "General"} ·{" "}
@@ -353,6 +378,7 @@ function TaskForm({
 	editor,
 	projects,
 	general,
+	rationale,
 	disabled,
 	act,
 	close,
@@ -360,6 +386,7 @@ function TaskForm({
 	editor: Editor;
 	projects: Project[];
 	general: string;
+	rationale: ReactNode;
 	disabled: boolean;
 	act: (cmd: Command) => Promise<boolean>;
 	close: () => void;
@@ -404,6 +431,8 @@ function TaskForm({
 		(schedule || !!model || pick === "default");
 	return (
 		<form
+			data-manolo-handoff={proposal?.id}
+			tabIndex={-1}
 			className={s.card}
 			onSubmit={(event) => {
 				event.preventDefault();
@@ -433,6 +462,7 @@ function TaskForm({
 		>
 			<small>{item ? "Scheduled task" : "Task for approval"} · Not started</small>
 			<h3>{title}</h3>
+			{rationale}
 			{title !== brief && <p>{brief}</p>}
 			<details className={s.options} open={!workspace || !!proposal?.model || schedule}>
 				<summary>{item ? "Execution options" : "Edit task"}</summary>

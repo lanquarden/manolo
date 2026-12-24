@@ -16,10 +16,18 @@ export const labels = assistant.messages(
 	"feedback-labels",
 );
 
+// Shared with the v2 receipt producer; unknown outcomes stay visible for intervention.
+export const prepared = (count: number) => `Prepared ${count} for review on Today. Only Run now starts a task.`;
+export const alreadyResolved = "Request already resolved. Check existing handoffs or ask Manolo for a new request.";
+const maxBatch = 12;
+const resolved = new Set([alreadyResolved, ...Array.from({ length: maxBatch }, (_, i) => prepared(i + 1))]);
+export function needsFollowUp(result?: string) {
+	return !!result && !resolved.has(result);
+}
 const link = obj({
 	requestId: str({ min: 1, max: 100 }),
 	// Aligned by choice index; an empty batch needs clarification.
-	batches: arr(arr(ProposalInput, { max: 12 }), { min: 2, max: 5 }),
+	batches: arr(arr(ProposalInput, { max: maxBatch }), { min: 2, max: 5 }),
 });
 const fields = {
 	handoff: opt(link),

@@ -193,7 +193,8 @@ function Manolo() {
 	}
 
 	const [taskCounts, counts] = useState({ waiting: 0, scheduled: 0, main: "", running: 0 });
-	const all = projects.flatMap((p) => p.sessions);
+	const [history, setHistory] = useState<HTMLDivElement | null>(null);
+	const all = [...new Map(projects.flatMap((p) => p.sessions).map((row) => [row.session, row])).values()];
 	const conversation = (row: (typeof all)[number]) => row.channel || row.session === taskCounts.main;
 	const sessions = all.filter(conversation);
 	const isBusy = (row: (typeof sessions)[number]) => row.run === "busy" || (row.busy > 0 && row.run !== "failed");
@@ -647,6 +648,7 @@ function Manolo() {
 												<RequestCard
 													key={row.session}
 													session={row.session}
+													history={history}
 													sessionName={row.name}
 													main={row.session === taskCounts.main}
 													continueChat={goToday}
@@ -705,6 +707,12 @@ function Manolo() {
 												{rows(failed)}
 											</section>
 										) : null}
+										{tab === "Today" && (
+											<details className={s.feedbackHistory}>
+												<summary>Session feedback history</summary>
+												<div ref={setHistory} />
+											</details>
+										)}
 										{tab === "Schedule" && (
 											<>
 												{!plan.items.length && <p>Nothing scheduled.</p>}
