@@ -2,7 +2,7 @@
 
 Minimal production packaging for Manolo on Roam: one authenticated gateway and
 one private, single-writer stock Roam home per person. The chart is version
-`0.5.1` and is intended to be installed as release `manolo` in namespace `ai`.
+`0.6.0` and is intended to be installed as release `manolo` in namespace `ai`.
 
 The chart renders no live route, no Envoy `SecurityPolicy`, no `HTTPRoute`, no
 `Ingress` and no `Secret` objects. `home-ops` owns the internal gateway route
@@ -231,6 +231,7 @@ The gateway receives two required environment values from this Secret:
 | --- | --- | --- |
 | `client-id` | `GOOGLE_CLIENT_ID` | Google OIDC audience/client ID also used by the Envoy `SecurityPolicy`. |
 | `homes.json` | `MANOLO_HOMES` | JSON home-routing configuration consumed by `gateway/server.mjs`. |
+| `admin-subject` | `MANOLO_ADMIN_SUBJECT` | Optional single enrolled Google subject for the [read-only overview](../../docs/deployment.md#family-overview). Omit to disable. |
 
 `homes.json` is an array of gateway home entries with the shape
 `{"subject":"<google-subject>","upstream":"http://manolo-<id>:8080","secret":"<home-key>"}`.

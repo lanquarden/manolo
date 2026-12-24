@@ -5,10 +5,11 @@ import { isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
 import { homeProxy, roamOrigin, roamPort } from "../ops/proxy.mjs";
 import { recover } from "../updates/install.mjs";
-import { startUpdates } from "../updates/controller.mjs";
+import { operationalMetrics, startUpdates } from "../updates/controller.mjs";
 import { applyOwnerName, validOwnerName } from "./owner-name.mjs";
 
-const listen = homeProxy(process.env.MANOLO_HOME_KEY, session);
+let metrics = operationalMetrics;
+const listen = homeProxy(process.env.MANOLO_HOME_KEY, session, () => metrics());
 const home = process.env.HOME;
 if (!home || !isAbsolute(home) || resolve(home) === "/") throw new Error("a private HOME is required");
 const ownerName = process.env.MANOLO_OWNER_NAME;
@@ -86,7 +87,7 @@ roam.on("message", (msg) => {
   proxy = listen();
   proxy.once("error", () => shutdown(1));
   if (process.env.MANOLO_UPDATE_REPOSITORY) {
-    startUpdates({ home, origin: roamOrigin }).then(close => {
+    startUpdates({ home, origin: roamOrigin, exposeMetrics: read => { metrics = read; } }).then(close => {
       if (stop.signal.aborted) close();
       else stopUpdates = close;
     }).catch(() => shutdown(1));

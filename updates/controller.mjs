@@ -5,7 +5,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { install, readReceipt, saveReceipt, verifyInstalled } from './install.mjs';
 import { createRegistry, manifestDigest } from './oci.mjs';
-import { checkPolicy, select, verifyArtifact, verifyRelease } from './release.mjs';
+import { hostVersion, checkPolicy, select, verifyArtifact, verifyRelease } from './release.mjs';
 import { commands, socketPath } from './request.mjs';
 
 const read = file => readFile(file, 'utf8');
@@ -60,12 +60,31 @@ async function candidate({ registry, keys, policy }, state, rollback) {
   return { digest, envelope, artifacts };
 }
 
-export async function startUpdates({ home, origin, env = process.env }) {
+// Only allow catalog version numbers and the outcome bit out of the supervisor.
+// Receipts are private and writable by the home owner; never forward raw status.
+export function operationalMetrics(state) {
+  const result = { roam: hostVersion };
+  if (typeof state?.last?.ok === 'boolean') result.lastOK = state.last.ok;
+  const artifacts = state?.active?.artifacts;
+  if (Array.isArray(artifacts) && artifacts.length <= 64) {
+    const versions = {};
+    for (const item of artifacts) {
+      if (!['manolo.assistant', 'manolo.home', 'manolo.household', 'manolo.decisions', 'manolo-updates'].includes(item?.name) ||
+          typeof item.version !== 'string' || !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(item.version)) return result;
+      versions[item.name] = item.version;
+    }
+    result.versions = versions;
+  }
+  return result;
+}
+
+export async function startUpdates({ home, origin, env = process.env, exposeMetrics }) {
   const interval = Number(env.MANOLO_UPDATE_INTERVAL ?? 300);
   if (!Number.isInteger(interval) || interval < 30 || interval > 86400) throw Error('Invalid update interval');
   const dir = join(home, 'manolo/updates');
   await mkdir(dir, { recursive: true, mode: 0o700 });
   let state = await readReceipt(home) ?? { seen: {} };
+  exposeMetrics?.(() => operationalMetrics(state));
   async function save(next) {
     await saveReceipt(home, next);
     state = next;

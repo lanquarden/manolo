@@ -147,7 +147,7 @@ function reserved(target) {
   }
 }
 
-function createProxy(admit, mintSession) {
+function createProxy(admit, mintSession, metrics) {
   const server = http.createServer((req, res) => {
     const path = req.url;
     if (req.method === "GET" && path === "/__roam_proxy/healthz") {
@@ -157,6 +157,13 @@ function createProxy(admit, mintSession) {
       return upstreamReady().then((ok) => sendText(res, ok ? 200 : 503, ok ? "ready\n" : "upstream unavailable\n"));
     }
     if (!admit(req)) return sendText(res, 403, "forbidden\n");
+    if (metrics && req.method === "GET" && path === "/__manolo/metrics") {
+      try {
+        const body = JSON.stringify(metrics());
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        return res.end(body);
+      } catch { return sendText(res, 503, "unavailable\n"); }
+    }
     if (mintSession && req.method === "POST" && path === "/__manolo/session") {
       req.resume();
       return mintSession().then((token) => {
@@ -178,7 +185,7 @@ function createProxy(admit, mintSession) {
   return server.listen(listenPort, listenHost);
 }
 
-export function homeProxy(key, mintSession) {
+export function homeProxy(key, mintSession, metrics) {
   if (!/^[!-~]{32,}$/.test(key ?? "") || typeof mintSession !== "function") {
     throw new Error("MANOLO_HOME_KEY must contain at least 32 visible ASCII characters");
   }
@@ -190,7 +197,7 @@ export function homeProxy(key, mintSession) {
     if (candidate.length !== secret.length || !timingSafeEqual(secret, candidate)) return false;
     const origin = req.headers.origin;
     return origin === undefined || origin === proxyOriginOf(req);
-  }, mintSession);
+  }, mintSession, metrics);
 }
 
 function forward(req, res) {

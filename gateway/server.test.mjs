@@ -18,7 +18,7 @@ const sign = (sub, claims = {}, key = privateKey) => new SignJWT({
 }).setProtectedHeader({ alg: 'RS256' }).sign(key);
 const alice = await sign('one'), bob = await sign('two');
 
-async function fixture(t) {
+async function fixture(t, adminSubject) {
   const requests = [], homes = [];
   async function listen(server) {
     server.listen(0, '127.0.0.1');
@@ -29,6 +29,15 @@ async function fixture(t) {
   for (const subject of ['one', 'two']) {
     const home = http.createServer((req, res) => {
       requests.push({ subject, path: req.url, headers: req.headers });
+      if (req.url === '/__roam_proxy/readyz') return res.writeHead(subject === 'one' ? 200 : 503).end('private');
+      if (req.url === '/__manolo/metrics') {
+        if (subject === 'two') return res.writeHead(302, { location: '/__manolo/session' }).end('private');
+        return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          roam: '1.11.0', versions: { 'manolo.home': '2.0.1', 'manolo.assistant': '<script>private', private: '1.0.0' },
+          lastOK: false, reason: 'private', secret: 'private',
+        }));
+      }
+      if (req.url === '/broken') return res.writeHead(502).end();
       res.setHeader('set-cookie', 'leak=1');
       res.setHeader('x-secret', 'hidden');
       if (req.url === '/__manolo/session') return res.end(JSON.stringify({ token: subject + '.secret' }));
@@ -45,7 +54,7 @@ async function fixture(t) {
     });
     homes.push({ subject, upstream: await listen(home), secret: subject.repeat(12) });
   }
-  const options = { origin, clientId: 'test', homes, jwks };
+  const options = { origin, adminSubject, clientId: 'test', homes, jwks };
   const server = createGateway(options);
   const url = await listen(server);
   function call(path, jwt = alice, headers = {}, method = 'GET') {
@@ -174,4 +183,44 @@ test('WS requires matching origin and owner; switch, revocation and JWT expiry e
   const short = await ws(await sign('one', { exp: Math.floor(Date.now() / 1000) + 2 }), a);
   short.resume();
   await once(short, 'close');
+});
+
+test('overview disabled without a configured administrator', async t => {
+  const { call, requests } = await fixture(t);
+  assert.equal((await call('/__manolo/admin')).status, 403);
+  assert.deepEqual(requests, []);
+});
+
+test('only the verified configured subject can read the fixed, filtered family snapshot', async t => {
+  const { call, requests, login, server, homes } = await fixture(t, 'one');
+  const path = '/__manolo/admin';
+  const { cookie, token } = await login(alice);
+  await call('/broken', alice, { cookie });
+  requests.length = 0;
+  const denied = await call(path, bob, { 'sec-fetch-dest': 'document' });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.headers['clear-site-data'], undefined);
+  assert.equal((await call(path, '')).status, 401);
+  assert.equal((await call(path, await sign('one', { email_verified: false }))).status, 401);
+  assert.equal((await call(path, await sign('two', { email: 'one', admin: true }), {
+    cookie, authorization: `Bearer ${token}`, 'x-admin': 'one', 'x-forwarded-user': 'one',
+  })).status, 403);
+  assert.equal((await call(path, alice, { origin }, 'POST')).status, 405);
+  assert.equal((await call(path + '?subject=two')).status, 404);
+  assert.equal((await call('/__manolo/metrics', alice, { cookie })).status, 404);
+  assert.deepEqual(requests, []);
+  const { status, headers, body } = await call(path, alice, { cookie });
+  assert.equal(status, 200);
+  assert.equal(headers['cache-control'], 'no-store');
+  assert.equal(headers['set-cookie'], undefined);
+  for (const value of ['1 of 2 ready', 'Not ready', '1.11.0', 'manolo.home 2.0.1', 'Failed', 'Unavailable', 'HTTP 5xx errors</dt><dd>1']) assert.ok(body.includes(value), value);
+  for (const value of ['private', token, cookie, ...homes.flatMap(h => [h.secret, h.upstream])]) assert.ok(!body.includes(value));
+  assert.equal(requests.length, 4);
+  for (const req of requests) {
+    assert.ok(['/__manolo/metrics', '/__roam_proxy/readyz'].includes(req.path));
+    assert.equal(req.headers['x-manolo-key'], req.path.endsWith('metrics') ? req.subject.repeat(12) : undefined);
+    for (const name of [header, 'cookie', 'authorization']) assert.equal(req.headers[name], undefined);
+  }
+  server.revoke('one');
+  assert.equal((await call(path)).status, 403);
 });

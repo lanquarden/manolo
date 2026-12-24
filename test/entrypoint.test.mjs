@@ -145,3 +145,29 @@ test('one HTTPS origin opens the correct private owner session, including after 
   });
   assert.equal(ended.status, 401, 'logout revoked the native session');
 });
+
+test('family overview reads two disposable homes without issuing an owner session', { timeout: 60000 }, async t => {
+  const homes = await Promise.all(['1001', '1002'].map(subject => home(t, subject)));
+  homes[1].label = 'Garden';
+  const { privateKey, publicKey } = await generateKeyPair('RS256');
+  const gatewayPort = await port();
+  const address = `${loopback}:${gatewayPort}`;
+  const gateway = createGateway({ origin: `https://${address}`, clientId: 'offline', homes, adminSubject: '1001',
+    jwks: createLocalJWKSet({ keys: [await exportJWK(publicKey)] }) });
+  t.after(() => gateway.shutdown());
+  gateway.listen(gatewayPort, loopback);
+  await once(gateway, 'listening');
+  async function get(subject) {
+    const token = await new SignJWT({ email_verified: true }).setProtectedHeader({ alg: 'RS256' })
+      .setIssuer('https://accounts.google.com').setAudience('offline').setSubject(subject).setExpirationTime('1m').sign(privateKey);
+    return fetch(`http://${address}/__manolo/admin`, { headers: { 'x-envoy-oidc-id-token': token } });
+  }
+  assert.equal((await get('1002')).status, 403);
+  const response = await get('1001');
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.has('set-cookie'), false);
+  const html = await response.text();
+  assert.match(html, /2 of 2 ready/);
+  assert.match(html, /Garden/);
+  assert.equal(html.match(/<dd>1\.11\.0<\/dd>/g)?.length, 2);
+});

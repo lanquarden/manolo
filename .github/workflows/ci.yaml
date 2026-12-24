@@ -60,7 +60,7 @@ jobs:
           }
           common='^(Dockerfile|\.dockerignore|package(-lock)?\.json)$'
           changed home "$common|^(runtime/(home|owner-name)|ops/proxy|updates/(controller|install|oci|release|request))\.mjs$"
-          changed gateway "$common|^gateway/(browser|server)\.mjs$"
+          changed gateway "$common|^gateway/(browser|overview|server)\.mjs$"
           changed canary '^(home/plugin/|household/plugin/|decisions/plugin/|assistant/plugin/|updates/skills/|updates/scripts/publish\.mjs$)'
 
   publish:

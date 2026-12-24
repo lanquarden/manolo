@@ -1,3 +1,4 @@
+import { overview } from './overview.mjs';
 import http from 'node:http';
 import { createHmac, randomBytes } from 'node:crypto';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
@@ -14,13 +15,14 @@ const mac = (home, ...parts) => createHmac('sha256', home.secret)
 function configure(homes) {
   const map = new Map(), upstreams = new Set(), keys = new Set();
   if (!Array.isArray(homes) || !homes.length) throw Error('Expected homes');
-  for (const { subject, upstream, secret } of homes) {
+  for (const { subject, upstream, secret, label } of homes) {
     const url = new URL(upstream);
     if (typeof subject !== 'string' || !/^[!-~]{1,255}$/.test(subject) ||
         typeof secret !== 'string' || !/^[!-~]{32,}$/.test(secret) ||
         url.protocol !== 'http:' || ![url.origin, url.origin + '/'].includes(upstream) ||
         map.has(subject) || upstreams.has(url.origin) || keys.has(secret)) throw Error('Invalid or ambiguous home');
-    map.set(subject, { subject, secret, upstream: url.origin });
+    if (label !== undefined && (typeof label !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9 _-]{0,39}$/.test(label))) throw Error('Invalid assistant label');
+    map.set(subject, { subject, secret, label, requests: 0, errors: 0, upstream: url.origin });
     upstreams.add(url.origin);
     keys.add(secret);
   }
@@ -79,10 +81,11 @@ async function mint(home, host) {
   return token;
 }
 
-export function createGateway({ origin, clientId, homes, jwks = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs')) }) {
+export function createGateway({ origin, clientId, homes, adminSubject, jwks = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs')) }) {
   const { host, protocol, origin: canonical } = new URL(origin);
   if (protocol !== 'https:' || canonical !== origin || typeof clientId !== 'string' || !clientId.trim()) throw Error('Invalid origin or client ID');
   const configured = configure(homes);
+  const started = new Date().toISOString();
   const links = new Set();
   const signingOut = new Set();
   function disconnect(match) {
@@ -131,6 +134,17 @@ export function createGateway({ origin, clientId, homes, jwks = createRemoteJWKS
       return res.end(JSON.stringify({ subject: identity }));
     }
     const path = pathOf(req.url);
+    if (req.url === '/__manolo/admin') {
+      // A denied dashboard visit must not clear a regular owner's Roam storage.
+      if (home.subject !== adminSubject) return res.writeHead(403).end();
+      if (req.method !== 'GET') fail(405);
+      const homes = [...configured.values()];
+      const { nonce, html } = await overview(homes, started);
+      if (expires <= Date.now() || homes.some(item => !configured.has(item.subject))) fail(403);
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'x-content-type-options': 'nosniff',
+        'content-security-policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'` });
+      return res.end(html);
+    }
     // Let Roam finish reading the sign-out response before clearing storage.
     // Otherwise Chromium can terminate the page before it follows `leave`.
     if (req.url === '/__manolo/logout' && req.method === 'GET') {
@@ -180,6 +194,10 @@ export function createGateway({ origin, clientId, homes, jwks = createRemoteJWKS
         setTimeout(() => signingOut.delete(binding), 5000).unref();
       });
     }
+    res.once('finish', () => {
+      home.requests++;
+      if (res.statusCode >= 500) home.errors++;
+    });
     const proxy = http.request(home.upstream + req.url, { method: req.method, headers: headersFor(req, home, host) });
     res.on('close', () => proxy.destroy());
     const up = await new Promise((resolve, reject) => {
@@ -277,7 +295,7 @@ export function createGateway({ origin, clientId, homes, jwks = createRemoteJWKS
 if (import.meta.main) {
   const { MANOLO_ORIGIN, GOOGLE_CLIENT_ID, MANOLO_HOMES } = process.env;
   try {
-    const server = createGateway({ origin: MANOLO_ORIGIN, clientId: GOOGLE_CLIENT_ID, homes: JSON.parse(MANOLO_HOMES) });
+    const server = createGateway({ origin: MANOLO_ORIGIN, clientId: GOOGLE_CLIENT_ID, adminSubject: process.env.MANOLO_ADMIN_SUBJECT, homes: JSON.parse(MANOLO_HOMES) });
     server.listen(8080, '0.0.0.0');
     process.once('SIGTERM', server.shutdown);
     process.once('SIGINT', server.shutdown);

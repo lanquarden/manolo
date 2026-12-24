@@ -52,6 +52,12 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.gatewaySecret | quote }}
                   key: client-id
+            - name: MANOLO_ADMIN_SUBJECT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gatewaySecret | quote }}
+                  key: admin-subject
+                  optional: true
             - name: MANOLO_HOMES
               valueFrom:
                 secretKeyRef:

@@ -1,3 +1,4 @@
+import { operationalMetrics } from './controller.mjs';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
@@ -199,4 +200,12 @@ test('real home pulls signed OCI, reloads without restart, gates grants, pins an
   assert.equal((await ready()).active.digest, newer);
   const recovered = await fetch(`http://127.0.0.1:${env.ROAM_PORT}/__manolo/health/manolo.home`);
   assert.equal((await recovered.json()).ok, true, 'installed plugin survived offline restart');
+});
+
+test('operations exposes only known component versions and the last outcome', () => {
+  const artifact = { name: 'manolo.assistant', version: '2.1.0', files: ['private'] };
+  const state = { active: { artifacts: [artifact] }, last: { ok: false, reason: 'private' } };
+  assert.deepEqual(operationalMetrics(state), { roam: '1.11.0', versions: { 'manolo.assistant': '2.1.0' }, lastOK: false });
+  artifact.name = 'private';
+  assert.deepEqual(operationalMetrics(state), { roam: '1.11.0', lastOK: false });
 });
