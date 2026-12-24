@@ -13,7 +13,8 @@ import {
 import { type HomeTileProps, homePart, type PixelGlyph } from "@earendil-works/pi-roam/v1/web/home";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { type Action, Dashboard, Overview, type Plan, type Project } from "./contract.ts";
-import { Pulse, ManoloIcon } from "./pulse.tsx";
+import { Orbit } from "./orbit.tsx";
+import { ManoloIcon } from "./pulse.tsx";
 import { registerRequestViews, RequestCard } from "./requests-web.tsx";
 import { TaskReports } from "./reports.ts";
 import { TaskTracking } from "./tracking.tsx";
@@ -323,7 +324,7 @@ function Manolo() {
 										edit(null);
 									}}
 								>
-									<Pulse working={working.length} waiting={waiting} blocked={failed.length} />
+									<Orbit working={working.length > 0} waiting={waiting > 0} blocked={failed.length > 0} />
 								</button>
 								<h1>
 									{waiting

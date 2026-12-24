@@ -97,6 +97,17 @@ test('Today pastes images, keeps the draft on failure, and delivers real bytes t
   await page.evaluate(([key, token]) => localStorage.setItem(key, token), [SIGN_IN_STORAGE, signIn.token]);
   await page.goto(today);
   const app = page.locator('[data-manolo]');
+  // Check the actual Today surface, not just the standalone renderer.
+  const portrait = app.getByRole('button', { name: 'Inspect activity' }).locator('canvas');
+  const snapshot = () => portrait.evaluate(canvas => canvas.toDataURL());
+  await portrait.waitFor();
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.waitForTimeout(300);
+  const still = await snapshot();
+  await page.waitForTimeout(250);
+  assert.ok(still === await snapshot());
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.waitForFunction(image => document.querySelector('[data-manolo] canvas')?.toDataURL() !== image, still);
   const chat = app.locator('[data-manolo-chat]');
   const input = chat.getByRole('textbox', { name: 'Message' });
   const send = chat.getByRole('button', { name: 'Send', exact: true });

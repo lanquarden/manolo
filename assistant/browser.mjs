@@ -101,11 +101,7 @@ try {
     await fill('title', 'Choose a destination');
     await click('Save reminder');
     await app.getByText('1 thing needs you').waitFor();
-    const portrait = app.locator('svg').first();
-    assert.ok(await portrait.evaluate((el) => el.getAnimations({ subtree: true }).length > 0));
-    await page.emulateMedia({ reducedMotion: 'reduce' });
-    assert.equal(await portrait.evaluate((el) => el.getAnimations({ subtree: true }).length), 0);
-    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await app.getByRole('button', { name: 'Inspect activity' }).locator('canvas').waitFor();
     if (process.env.MANOLO_SHOT) await page.screenshot({ path: process.env.MANOLO_SHOT });
     await page.reload();
     await click('Ghent');

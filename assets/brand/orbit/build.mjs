@@ -29,9 +29,12 @@ const samples = Object.entries(examples).map(([name, [working, waiting, blocked]
   const svg = renderToStaticMarkup(createElement(mod.exports.Pulse, { working, waiting, blocked }));
   return `<template id="${name}">${svg}</template>`;
 });
+const painter = await build({
+  entryPoints: ['assistant/plugin/orbit-painter.ts'], bundle: true, write: false, format: 'esm',
+});
 console.log(
   read('review.html')
     .replace('/* pulse */', () => css.text)
     .replace('<!-- samples -->', () => samples.join(''))
-    .replace('/* orbit */', () => read('orbit.js')),
+    .replace('/* orbit */', () => painter.outputFiles[0].text + read('orbit.js')),
 );
