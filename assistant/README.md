@@ -1,6 +1,6 @@
 # Manolo assistant
 
-A separate, optional app for stock Pi Roam 1.11.0. Choose **Manolo** in the app switcher (`?app=manolo.assistant.overview`). **Open Coding** stays available; session and project links open the original workspaces. This is a local candidate, not an installed capability or a change to the stock Home screen.
+The Manolo app for stock Pi Roam 1.11.0, shipped as the signed `manolo.assistant` capability with grant `assistant`. Choose **Manolo** in the app switcher or its tile beside Coding on Home (`?app=manolo.assistant.overview`). **Open Coding** stays available; session and project links open the original workspaces. Stock Home draws one plugin tile beside Coding; while Manolo is installed its tile takes that place, and Show me around remains under a new session's composer.
 
 ## One prompt (0.6.0)
 
@@ -36,7 +36,7 @@ Reviewed Infinitary at `7cda696b8416f941f04e4d441ae8d9f23ab142ea`: the [coordina
 
 ## Try it
 
-Use a disposable Pi with no messaging, model or workstation credentials. Put a copy of [plugin](plugin/) in that test server's plugins folder as `manolo-assistant` before startup. Do not copy the repository or test harness into the plugin. Sign in as the disposable owner. Nothing is seeded.
+Use a disposable Pi with no messaging, model or workstation credentials. Grant the signed capability (`manolo.assistant: [assistant]`), or put a copy of [plugin](plugin/) in that test server's plugins folder as `manolo-assistant` before startup. Do not copy the repository or test harness into the plugin. Sign in as the disposable owner. Nothing is seeded.
 
 1. In **Conversations**, make a private project named Telegram and add a conversation called Weekend with instructions. Use the link to inspect its Settings in Coding. [Directory and creation details](channels.md).
 2. In **Today**, type `Decision: Pick one | A | B` and review the card, optionally linking that session. Leave the date blank for an immediate card. Pick a choice or snooze it. Check **Schedule** for upcoming reminders and recent decisions. [Timing, storage and limits](planner.md).

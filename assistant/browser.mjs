@@ -1,5 +1,8 @@
 // A real app and owner sign-in, entirely inside stock Roam's disposable test server.
 import assert from 'node:assert/strict';
+import { cpSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { withTicks } from '@earendil-works/pi-roam/v1';
 import { AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
@@ -19,7 +22,11 @@ import { TaskReports } from './plugin/reports.ts';
 import { Supervision } from './plugin/supervision.ts';
 import { Dashboard, Orchestration } from './plugin/contract.ts';
 
-const server = await testServer({ plugins: ['assistant/plugin', TEST_MODEL_PROVIDER] }, context);
+// Installed capabilities live in plugins/manolo.assistant, whose folder path also sets their order.
+const aliases = mkdtempSync(join(tmpdir(), 'manolo-assistant-'));
+const installed = join(aliases, 'manolo.assistant');
+cpSync(join(import.meta.dirname, 'plugin'), installed, { recursive: true });
+const server = await testServer({ plugins: [installed, TEST_MODEL_PROVIDER] }, context);
 let browser;
 try {
   const guest = await makePerson(server, { name: 'Guest' }, context);
@@ -62,6 +69,12 @@ try {
   const origin = `http://127.0.0.1:${server.port}`;
   await page.goto(`${origin}/_pi-roam/signed-in`);
   await page.evaluate(([key, value]) => localStorage.setItem(key, value), [SIGN_IN_STORAGE, token]);
+  await page.goto(`${origin}/`);
+  const tile = page.locator('[data-app-tile="tile"]');
+  await tile.waitFor();
+  assert.match(await tile.innerText(), /Manolo/);
+  await tile.click();
+  await page.waitForURL(/app=manolo\.assistant\.overview/);
   await page.goto(`${origin}/?app=manolo.assistant.overview`);
   const app = page.locator('[data-manolo]');
   const click = (name) => app.getByRole('button', { name, exact: true }).click();
@@ -274,4 +287,5 @@ try {
 } finally {
   await browser?.close();
   await server.close(context);
+  rmSync(aliases, { recursive: true, force: true });
 }
