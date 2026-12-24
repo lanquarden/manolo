@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { BACKGROUND_CONTEXT, until, withAbortSignal, Workspace, withTicks } from '@earendil-works/pi-roam/v1';
 import { AgentKind, AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
 import {
+  callAnswer,
   owner,
   TEST_MODEL_PROVIDER,
   testModelProvider,
@@ -187,12 +188,21 @@ test(
     await assert.rejects(board.act({ ...schedule, requestId: 'different' }, context));
     assert.equal((await board.read(context)).items.length, 1);
     const handoff = await inMain((access, ctx) => access.propose(draft, ctx));
+    const report = {
+      requestId: 'report1', kind: 'completed', summary: 'Two options found', detail: 'Private evidence here',
+    };
+    const taskProvider = await testModelProvider(server, {
+      by: person, workspace, name: 'Report fixture',
+      script: [callAnswer('codemode', {
+        code: `return await tools.manolo__assistant__task_reports__report(${JSON.stringify(report)})`,
+      }), 'Synthetic result', 'Unrelated later reply'],
+    }, context);
     const action = {
       op: 'now',
       title: 'UI investigation',
       brief: 'Describe the synthetic result',
       workspace,
-      provider,
+      provider: taskProvider,
       model: 'faux-1',
       requestId: 'approved-example',
       proposal: handoff.id,
@@ -252,12 +262,14 @@ test(
       first.events.filter((e) => e.kind === 'dispatch').map((e) => e.dispatch),
       ['sent', 'bound', 'claimed'],
     );
-    const report = {
-      requestId: 'report1',
-      kind: 'completed',
-      summary: 'Two options found',
-      detail: 'Private evidence here',
-    };
+    assert.ok(!JSON.stringify(first).includes("Synthetic result"));
+    const key = { id: run.id, report: report.requestId, revision: first.task.revision };
+    assert.equal(await supervision.response(key, context), 'Synthetic result');
+    assert.equal(await supervision.response({ ...key, report: 'other' }, context), null);
+    assert.equal(await supervision.response({ ...key, revision: key.revision - 1 }, context), null);
+    await store.setPrivate({ workspace: run.session, private: false }, context);
+    assert.equal(await supervision.response(key, context), null);
+    await store.setPrivate({ workspace: run.session, private: true }, context);
     const sendReport = () => taskThing(TaskReports, 'reportTask', (access, ctx) => access.report(report, ctx));
     await sendReport();
     await sendReport();
@@ -305,6 +317,14 @@ test(
       (await feed.entries({ limit: 30 }, context)).items.filter((e) => e.kind === 'pi.harness.input').length,
       1,
     );
+    const sender = withTicks(
+      await client.get(AgentConversation, { session: run.session, conversation: ROOT_MAIN }, context), 'send',
+    );
+    const priorAnswer = page.items.find(e => e.model?.[0]?.stopReason === "stop").model[0].timestamp;
+    await sender.submit({ parts: ['Different question'], whenBusy: 'followUp', requestId: 'later' }, context);
+    await until(activity, ({ summary }) => summary?.answeredAt > priorAnswer, context);
+    assert.match(JSON.stringify((await feed.entries({ limit: 30 }, context)).items), /Unrelated later reply/);
+    assert.equal(await supervision.response({ ...key, revision: (await detail()).task.revision }, context), 'Synthetic result');
     // Initialize the scripted main conversation. No further chat turn needed after setup.
     const agent = (await store.placesIn(main.session, context)).find((r) => r.kind === AgentKind.name);
     const config = withTicks(
@@ -356,6 +376,9 @@ test(
     await store.setPrivate({ workspace: ops.workspace, private: true }, context);
     await suggest('home-ops');
     await suggest('home-ops');
+    const replaced = await detail();
+    assert.equal(await supervision.response({ ...key, revision: replaced.task.revision }, context), null);
+    assert.equal(await supervision.response({ ...key, report: 'ops', revision: replaced.task.revision }, context), null);
     for (let n = 0; n < 30 && (await detail()).wake.state !== 'submitted'; n++)
       await new Promise((resolve) => setTimeout(resolve, 500));
     assert.equal((await detail()).wake.state, 'submitted');
@@ -387,7 +410,7 @@ test(
     assert.equal((await board.read(context)).guidance[0].id, draftGuide.id);
     assert.equal(
       (await feed.entries({ limit: 50 }, context)).items.filter((e) => e.kind === 'pi.harness.input').length,
-      1,
+      2, // Initial brief and unrelated follow-up; drafting guidance sent nothing.
     );
     const guidance = {
       draft: draftGuide.id,

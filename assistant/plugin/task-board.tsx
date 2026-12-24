@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Project } from "./contract.ts";
 import type { TaskDetail, TaskSummary } from "./supervision.ts";
+import { ReportView, ReportText } from "./report-view.tsx";
 import s from "./task-board.module.css";
 
 type Review = "close" | "reopen";
@@ -391,14 +392,7 @@ function TaskRecord({
 					<p className={s.hint}>
 						The task agent reported this {when(task.lastReport.at)}. It is not owner verification.
 					</p>
-					<p className={s.prose} dir="auto">
-						{task.lastReport.summary}
-					</p>
-					{task.lastReport.detail && (
-						<p className={s.prose} dir="auto">
-							{task.lastReport.detail}
-						</p>
-					)}
+					<ReportView key={`${task.id}:${task.revision}:${task.lastReport.id}`} task={task} />
 				</section>
 			)}
 			<details className={s.initial}>
@@ -583,16 +577,10 @@ function TimelineEvent({ event }: { event: TaskDetail["events"][number] }) {
 				<strong>{label}</strong>
 				<time dateTime={new Date(event.at).toISOString()}>{when(event.at)}</time>
 			</div>
-			{info && (
-				<p className={s.prose} dir="auto">
-					{info}
-				</p>
+			{event.report ? <ReportText text={event.report.summary} /> : info && (
+				<p className={s.prose} dir="auto">{info}</p>
 			)}
-			{event.report?.detail && (
-				<p className={s.prose} dir="auto">
-					{event.report.detail}
-				</p>
-			)}
+			{event.report?.detail && <ReportText text={event.report.detail} />}
 			{event.note && (
 				<p className={s.prose} dir="auto">
 					{event.note}

@@ -256,13 +256,13 @@
 	color: inherit;
 	font-size: 14px;
 }
-.history ol {
+.history > ol {
 	display: grid;
 	gap: 0;
 	list-style: none;
 	padding: 0;
 }
-.history ol li {
+.history > ol > li {
 	border-left: 1px solid var(--task-line);
 	padding: 6px 0 11px 12px;
 }

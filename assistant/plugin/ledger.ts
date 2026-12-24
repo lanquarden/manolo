@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { projectTask } from "./supervision.ts";
-import type { Suggestion, Dependency } from "./reports.ts";
+import type { Suggestion, Dependency, Turn } from "./reports.ts";
 import type { Run } from "./queue.ts";
 
 export type Activity = "idle" | "busy" | "failed" | "stopped" | "unknown";
 export type Feedback = "pending" | "clear" | "unknown";
 export type TaskReport = {
+	turn?: Turn;
 	suggestion?: Suggestion;
 	kind: "progress" | "blocked" | "completed";
 	summary: string;
@@ -492,7 +493,11 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 			const at = number(this.now(), "report time", 0, MAX_TIME);
 			const seq = this.event(owner, task.id, "report", {
 				at,
-				report: { ...(suggestion ? { suggestion } : {}), kind, summary: summaryText, detail, id: reportId, at },
+				report: {
+					...(input.turn ? { turn: input.turn } : {}),
+					...(suggestion ? { suggestion } : {}),
+					kind, summary: summaryText, detail, id: reportId, at,
+				},
 			});
 			this.update(owner, task.id, "lastReport=?", seq);
 			// The event and the one-shot trigger commit together. Never replay a previous report on opt-in.

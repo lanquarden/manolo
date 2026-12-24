@@ -24,6 +24,9 @@ export const Dependency = obj({
 });
 export type Dependency = Static<typeof Dependency>;
 export const Guidance = obj({ id: str(), run: str(), revision: int(), title: str(), text: str() });
+// Only the worker supplies this metadata, never the model's tool arguments.
+export const Turn = obj({ input: int({ min: 1 }), call: int({ min: 1 }) });
+export type Turn = Static<typeof Turn>;
 const reportFields = {
 	suggestion: opt(Suggestion),
 	kind: oneOf("progress", "blocked", "completed"),
@@ -35,16 +38,16 @@ export const ReportId = str({ min: 1, max: 128, pattern: "^[a-zA-Z0-9_-]+$" });
 export const TaskReportInput = obj({ requestId: ReportId, ...reportFields });
 export type TaskReportInput = Static<typeof TaskReportInput>;
 
-export const TaskReport = obj({ id: ReportId, at: int({ min: 0 }), ...reportFields });
+export const TaskReport = obj({ id: ReportId, turn: opt(Turn), at: int({ min: 0 }), ...reportFields });
 export type TaskReport = Static<typeof TaskReport>;
 export const ReportReceipt = obj({ id: ReportId });
 
 export const TaskReports = assistant.thing("task-reports", {
-	version: 2,
+	version: 3,
 	override: true,
 	placeAtLeast: admin,
 	make: { for: "people", atLeast: admin },
-	methods: { report: method(TaskReportInput, ReportReceipt) },
+	methods: { report: method(obj({ requestId: ReportId, ...reportFields, turn: opt(Turn) }), ReportReceipt) },
 	ticks: {
 		reportTask: { for: "agents", atLeast: editor, label: labels.message("report"), gives: ["report"] },
 	},

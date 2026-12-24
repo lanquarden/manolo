@@ -60,7 +60,7 @@ export function registerReports(host: FacetHost<PiRoamPrincipal>, onReport: Repo
 			const binding = Binding.at(self, thing);
 			const runtime = self.registry(ServerRuntime);
 			return {
-				report: async ({ requestId, kind, summary, detail, suggestion }, ctx) => {
+				report: async ({ requestId, kind, summary, detail, suggestion, turn }, ctx) => {
 					const { owner, session } = binding.value.value;
 					if (
 						!owner ||
@@ -88,6 +88,7 @@ export function registerReports(host: FacetHost<PiRoamPrincipal>, onReport: Repo
 						throw invalid("args", "Use a single-line task summary and plain-text details");
 					const report = {
 						...(suggestion ? { suggestion } : {}),
+						...(turn ? { turn } : {}),
 						id: requestId,
 						kind,
 						summary: summary.trim(),

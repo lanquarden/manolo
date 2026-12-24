@@ -3,6 +3,7 @@ import { useAction, useHeld } from "@earendil-works/pi-roam/v1/web";
 import { Supervision, type TaskSummary, type Inbox, type TaskPage, type TaskDetail } from "./supervision.ts";
 import { TaskBoard } from "./task-board.tsx";
 import type { Project } from "./contract.ts";
+import { ReportView } from "./report-view.tsx";
 import s from "./web.module.css";
 
 const empty = [] as const;
@@ -167,17 +168,7 @@ export function TaskTracking({
 							</small>
 							<h3>{task.title}</h3>
 							<p>{task.reason}</p>
-							{task.lastReport && (
-								<>
-									<p>Last report: {task.lastReport.summary}</p>
-									{task.lastReport.detail && (
-										<details>
-											<summary>Read report</summary>
-											<p>{task.lastReport.detail}</p>
-										</details>
-									)}
-								</>
-							)}
+							{task.lastReport && <ReportView key={`${task.id}:${task.revision}:${task.lastReport.id}`} task={task} />}
 							<div className={s.actions}>
 								<button onClick={() => openTask(task.id)}>Inspect task</button>
 								{task.status === "sent" && task.review === "open" && <button onClick={() => steer(task)}>Steer</button>}
