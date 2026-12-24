@@ -57,3 +57,7 @@ explored and dropped for now.
 
 Generated with Gemini (the file arrived named `Gemini_Generated_Image_hybsgghybsgghybs.jpeg`),
 2048×2048, sRGB. The generating prompt is not recorded here.
+
+## Motion comparison (review only)
+
+[Pulse and Orbit](orbit/README.md) compares the current Today portrait with a projected wireframe. Neither the app nor the plugin imports this study.

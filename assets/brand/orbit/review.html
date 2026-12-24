@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Manolo · Motion study</title>
+  <style>
+    /* pulse */
+    :root {
+      --paper: #f5f6ef;
+      --ink: #172e3b;
+      --accent: #006962;
+      --amber: #9a5204;
+      --red: #b13229;
+      --line: #cbd6cf;
+    }
+    :root[data-color-scheme='dark'] {
+      --paper: #101d27;
+      --ink: #def2f3;
+      --accent: #64e3cd;
+      --amber: #ffc176;
+      --red: #ff917c;
+      --line: #334b57;
+    }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font: 15px/1.5 system-ui;
+    }
+    main {
+      max-width: 780px;
+      margin: 6vh auto;
+      padding: 0 4vw;
+    }
+    header,
+    nav,
+    footer {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    header {
+      justify-content: space-between;
+      color: var(--accent);
+      font: 600 12px monospace;
+      letter-spacing: 0.1em;
+    }
+    h1 {
+      font: normal clamp(30px, 6vw, 50px)/1.1 Georgia;
+      margin: 24px 0;
+    }
+    button {
+      font: 500 14px system-ui;
+      border: 1px solid var(--line);
+      border-radius: 24px;
+      background: none;
+      color: var(--ink);
+      padding: 8px 12px;
+      cursor: pointer;
+    }
+    button[aria-pressed='true'] {
+      background: var(--ink);
+      color: var(--paper);
+    }
+    section {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border-block: 1px solid var(--line);
+      margin: 24px 0;
+      padding: 24px 0;
+    }
+    figure {
+      margin: 0;
+      text-align: center;
+      min-width: 0;
+    }
+    figure + figure {
+      border-left: 1px solid var(--line);
+    }
+    figcaption {
+      font-size: 14px;
+      font-weight: 600;
+      margin-top: 16px;
+    }
+    .art {
+      width: min(44vw, 160px);
+      aspect-ratio: 1;
+      margin: auto;
+      display: block;
+    }
+    .large .art {
+      width: min(44vw, 320px);
+    }
+    footer {
+      justify-content: center;
+    }
+    p {
+      max-width: 60ch;
+      margin: 20px auto;
+      text-align: center;
+    }
+    .paused * {
+      animation-play-state: paused !important;
+    }
+  </style>
+  <main>
+    <header>MANOLO &nbsp; / &nbsp; MOTION STUDY<button id="theme">Dark theme</button></header>
+    <h1>Portrait in orbit</h1>
+    <nav aria-label="Sample activity"></nav>
+    <section>
+      <figure>
+        <div class="art" id="current"></div>
+        <figcaption>Current · Pulse</figcaption>
+      </figure>
+      <figure>
+        <canvas class="art" aria-hidden="true"></canvas>
+        <figcaption>Study · Orbit</figcaption>
+      </figure>
+    </section>
+    <footer><button id="pause">Pause both</button><button id="size">Enlarge</button></footer>
+    <p role="status"></p>
+    <!-- samples -->
+  </main>
+  <script type="module">
+    /* orbit */
+  </script>
+</html>
