@@ -21,6 +21,7 @@ const Project = obj({
 	sessions: arr(
 		obj({
 			session: str(),
+			channel: opt(bool()),
 			name: str(),
 			run: oneOf("idle", "busy", "failed", "stopped", "unknown"),
 			busy: int(),
@@ -31,7 +32,8 @@ const Project = obj({
 export type Project = Static<typeof Project>;
 const Channel = obj({
 	workspace: str(),
-	channel: oneOf("Telegram", "WhatsApp", "Other"),
+	channel: oneOf("Telegram", "WhatsApp"),
+	scope: opt(oneOf("DM", "Group")),
 	name: str(),
 	instructions: str(),
 });

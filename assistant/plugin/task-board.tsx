@@ -15,7 +15,7 @@ type Props = {
 	older: () => void;
 	hasMore: boolean;
 	busy: boolean;
-	goToday: () => void;
+	goToday: (feedback?: string) => void;
 	steer: (t: TaskSummary) => void;
 	wake: (op: "enable" | "cancel", revision: number) => void;
 };
@@ -45,7 +45,7 @@ function lane(task: TaskSummary): Lane {
 
 const postureLabel: Record<TaskSummary["posture"], string> = {
 	waiting: "Feedback pending",
-	working: "Working",
+	working: "Running",
 	blocked: "Blocked",
 	review: "Review requested",
 	idle: "Idle",
@@ -140,7 +140,7 @@ export function TaskBoard({
 						))}
 					</select>
 				</label>
-				<button className={s.subtle} ref={source} type="button" onClick={goToday}>
+				<button className={s.subtle} ref={source} type="button" onClick={() => goToday()}>
 					Go to Today
 				</button>
 			</div>
@@ -271,7 +271,7 @@ function TaskRecord({
 	review: Props["review"];
 	older: Props["older"];
 	busy: boolean;
-	goToday: () => void;
+	goToday: (feedback?: string) => void;
 	steer: (t: TaskSummary) => void;
 	wake: (op: "enable" | "cancel", revision: number) => void;
 }) {
@@ -324,7 +324,7 @@ function TaskRecord({
 					<a href={coding(task.workspace)}>Open {projectName || "project"} ↗</a>
 				)}
 				{task.feedback === "pending" && (
-					<button className={s.primary} type="button" onClick={goToday}>
+					<button className={s.primary} type="button" onClick={() => goToday(task.session)}>
 						Open feedback in Today
 					</button>
 				)}

@@ -4,8 +4,9 @@ import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
-import { withTicks } from '@earendil-works/pi-roam/v1';
+import { withTicks, Workspace } from '@earendil-works/pi-roam/v1';
 import { AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
+import { InstructionsKind } from '@earendil-works/pi-roam/v1/prompt';
 import { ask } from './feedback-fixture.mjs';
 import { BACKGROUND_CONTEXT as context, SIGN_IN_STORAGE } from '@earendil-works/pi-roam/v1';
 import { SignIns } from '@earendil-works/pi-roam/v1/server/sign-in';
@@ -18,6 +19,8 @@ import {
   testModelProvider,
 } from '@earendil-works/pi-roam/v1/testing';
 
+import { Coordinator } from './plugin/coordinator.ts';
+import { Feedback } from './plugin/requests.ts';
 import { TaskReports } from './plugin/reports.ts';
 import { Supervision } from './plugin/supervision.ts';
 import { Dashboard, Orchestration } from './plugin/contract.ts';
@@ -114,20 +117,46 @@ try {
     await click('New project');
     await fill('name', 'Telegram');
     await click('Save');
+    assert.equal(await chat.count(), 0);
+    const directory = await server.client(await owner(server, context), context);
+    try {
+      const projects = await (await directory.get(Dashboard, {}, context)).projects(context);
+      const workspace = projects.find((p) => p.name === 'Telegram').workspace;
+      const place = withTicks(await directory.get(Workspace, { workspace }, context), 'make');
+      await place.makeThing(
+        { kind: InstructionsKind.name, name: 'Project defaults', input: { text: 'Inherited policy' } },
+        context,
+      );
+    } finally {
+      await directory.close(context);
+    }
     await click('New conversation');
     await fill('name', 'Weekend');
     await fill('instructions', 'Ask before responding.');
     await click('Save');
     await app.getByText('Session created with instructions.').waitFor();
-    const link = app.getByRole('link', { name: /Telegram · Weekend/ });
+    const link = app.getByRole('link', { name: /Telegram · DM · Weekend/ });
     await link.waitFor();
     const session = (await link.getAttribute('href'))
       .match(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/g)
       ?.at(-1);
     assert.ok(session);
+    await click('Instructions');
+    await app.getByText('Inherited policy', { exact: true }).waitFor();
+    const local = app.getByLabel(/This conversation · Conversation instructions/);
+    assert.equal(await local.inputValue(), 'Ask before responding.');
+    await local.fill('Ask every time.');
+    await click('Save instructions');
+    await app.getByText('Saved', { exact: true }).waitFor();
+    await page.reload();
+    await click('Conversations');
+    await click('Instructions');
+    await app.getByText('Inherited policy', { exact: true }).waitFor();
+    assert.equal(await local.inputValue(), 'Ask every time.');
     const read = await ask(server, session);
     await click('Today');
     await click('Reply: Detailed');
+    await app.getByText(/Preference received/).waitFor();
     await app.getByText('All caught up').waitFor();
     assert.deepEqual(await read(), { status: 'answered', choice: 'Detailed' });
     await click('Conversations');
@@ -146,7 +175,61 @@ try {
     await chat.getByText('A local test answer.', { exact: true }).waitFor();
     await click('Hide chat');
     const main = await chat.getByRole('link').getAttribute('href');
+    // A real coordinator inbox reply is neither a proposal nor a dispatch, even after reload.
+    const reviewer = await server.client(await owner(server, context), context);
+    try {
+      const board = await reviewer.get(Orchestration, {}, context);
+      const workspace = (await board.read(context)).main.session;
+      const things = await (await thingsStore(server.host, context)).placesIn(workspace, context);
+      const asCoordinator = (kind, tick, fn) =>
+        server.host.root(
+          async (ctx) => {
+            const { thing } = things.find((row) => row.kind === kind.name);
+            const ref = await ctx.get(kind.contract, { workspace, thing });
+            return fn(withTicks(ref, tick), ctx);
+          },
+          context,
+          { principal: { kind: 'worker', session: workspace } },
+        );
+      await asCoordinator(Feedback, 'askFeedback', (access, ctx) =>
+        access.ask({ question: 'Which model?', choices: ['Faux', 'Default'] }, ctx),
+      );
+      await click('Reply: Faux');
+      await app.getByText('Preference received: Faux').waitFor();
+      await page.reload();
+      await click('Continue with Manolo');
+      assert.deepEqual((await board.read(context)).proposals, []);
+      assert.deepEqual((await board.read(context)).runs, []);
+      await click('Tasks');
+      await asCoordinator(Coordinator, 'coordinate', (access, ctx) =>
+        access.propose(
+          {
+            title: 'Review only',
+            brief: 'Check the itinerary',
+            project: '',
+            provider: '',
+            model: '',
+            when: 0,
+            repeat: 'once',
+          },
+          ctx,
+        ),
+      );
+      await click('Review handoffs on Today');
+      await app.getByText(/Awaiting handoff review/).waitFor();
+      await click('Review task');
+      assert.deepEqual((await board.read(context)).runs, []);
+      await click('Close');
+      await click('Decline');
+      await app.getByText(/Awaiting handoff review/).waitFor({ state: 'hidden' });
+    } finally {
+      await reviewer.close(context);
+    }
+    await textbox.fill('Keep draft');
     await click('Schedule');
+    assert.equal(await chat.count(), 0);
+    await click('Ask Manolo on Today');
+    assert.equal(await textbox.inputValue(), 'Keep draft');
     assert.equal(await chat.getByRole('link').getAttribute('href'), main);
     await prompt('Task: Review the schedule');
     await app.getByText('Edit task', { exact: true }).click();
@@ -172,6 +255,8 @@ try {
     assert.equal(await chat.getByRole('link').getAttribute('href'), main);
     await click('Conversations');
     await click('Tasks');
+    assert.equal(await chat.count(), 0);
+    await click('Ask Manolo on Today');
     await prompt('Compare transport');
     await app.getByText('Edit task', { exact: true }).click();
     await app.getByLabel('Brief to send').fill('Compare the scripted trains');
@@ -231,6 +316,8 @@ try {
     await click('Allow one background turn');
     await tracking.getByText(/Background update · armed/).waitFor();
     await click('Conversations');
+    await app.getByRole('link', { name: /Main assistant/ }).waitFor();
+    assert.equal(await app.getByRole('link', { name: /Compare transport/ }).count(), 0);
     await link.click();
     await page.waitForURL(/pi.coding.app/);
     await page.close();

@@ -27,7 +27,11 @@ test('native feedback thing and worker: opt-in, local decisions and stale replie
   });
   // Use the real session workspace kind without starting the sessions plugin or a model.
   world = await kindServer(
-    { name: 'manolo.assistant', root: join(import.meta.dirname, 'plugin'), server: defineFacet(registerRequests) },
+    {
+      name: 'manolo.assistant',
+      root: join(import.meta.dirname, 'plugin'),
+      server: defineFacet(registerRequests),
+    },
     Feedback,
     context,
     [{ name: 'pi.sessions', facet: defineFacet((host) => workspaceServer(host, SessionWorkspace, {})) }],
@@ -66,6 +70,7 @@ test('native feedback thing and worker: opt-in, local decisions and stale replie
   const as = (principal, fn) =>
     world.holding(principal, session, thing, (ref, ctx) => fn(withTicks(ref, 'respondFeedback'), ctx));
   const peek = (principal) => as(principal, (access, ctx) => access.pending(ctx));
+  const receipt = (principal) => as(principal, (access, ctx) => access.receipt(ctx));
   const respond = (id, index) => as(me, (access, ctx) => access.respond({ id, index }, ctx));
   await world.giving(at, [thing], async (part, ctx) => {
     assert.deepEqual(toolNames(part), [ask, read]);
@@ -96,13 +101,18 @@ test('native feedback thing and worker: opt-in, local decisions and stale replie
     assert.equal((await call(read, { id })).status, 'pending');
     await assert.rejects(respond(id, 2), /outdated/);
     await respond(id, 1);
+    assert.deepEqual(await receipt(me), { question: prompt.question, choice: 'There' });
+    await assert.rejects(receipt(other), /original owner/);
+    await assert.rejects(receipt({ ...me, signIn: undefined }), /original owner/);
     await assert.rejects(respond(id, 0), /outdated/);
     assert.equal(await peek(me), null);
     assert.deepEqual(await call(read, { id }), { status: 'answered', choice: 'There' });
     const next = await call(ask, prompt);
     await assert.rejects(respond(id, 0), /outdated/);
     await assert.rejects(call(read, { id }), /Unknown/);
+    assert.equal(await receipt(me), null);
     await respond(next.id, -1);
+    assert.equal(await receipt(me), null);
     assert.deepEqual(await call(read, next), { status: 'dismissed', choice: '' });
   });
 });

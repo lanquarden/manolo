@@ -12,6 +12,7 @@ const none = [] as const,
 	fields = ["model", "archived"] as const;
 export type Destination = Pick<TaskSummary, "id" | "revision" | "title">;
 type Props = {
+	active: boolean;
 	reports: () => void;
 	session: string;
 	href: string;
@@ -36,6 +37,7 @@ export function Chat(props: Props) {
 	const change = (value: string) => update({ id: props.target?.id ?? "", value });
 	const text = props.target ? instruction : draft;
 
+	if (!props.active) return null;
 	const session = props.session as SessionId;
 	return (
 		<section className={s.chat} data-manolo-chat="" aria-label="Ask Manolo">

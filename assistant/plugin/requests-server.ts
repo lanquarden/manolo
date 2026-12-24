@@ -111,6 +111,13 @@ export function registerRequests(
 					if (box.card?.id !== id) throw forbidden("Unknown feedback request");
 					return box.decision;
 				},
+				receipt: async (ctx) => {
+					const box = inbox.value.value;
+					checkOwner(box, ctx);
+					return box.card && box.decision.status === "answered"
+						? { question: box.card.question, choice: box.decision.choice }
+						: null;
+				},
 				pending: async (ctx) => {
 					const box = inbox.value.value;
 					checkOwner(box, ctx);
