@@ -140,7 +140,9 @@ test('real home pulls signed OCI, reloads without restart, gates grants, pins an
   assert.match((await request(home, 'rollback')).reason, /No permitted rollback/);
   await configure('stable');
   assert.equal((await cli('apply')).active.digest, approved);
-  assert.match(await readFile(join(home, '.config/pi/skills/manolo-updates/SKILL.md'), 'utf8'), /manolo-update check/);
+  const installedSkill = await readFile(join(home, '.config/pi/skills/manolo-updates/SKILL.md'), 'utf8');
+  assert.equal(installedSkill, await readFile(new URL('./skills/manolo-updates/SKILL.md', import.meta.url), 'utf8'));
+  assert.match(installedSkill, /manolo-update check/);
   const origin = `http://127.0.0.1:${env.ROAM_PORT}`;
   const { token: session } = await (await fetch(`http://127.0.0.1:${env.PROXY_PORT}/__manolo/session`, {
     method: 'POST', headers: { 'x-manolo-key': env.MANOLO_HOME_KEY },

@@ -3,6 +3,7 @@
 - [Getting started](../README.md) · [Contributor instructions](../AGENTS.md)
 - [Architecture](roam-architecture.md) — one Google entry point, separate Roam owners, storage and trust boundaries.
 - [Deployment](deployment.md) — prepare, verify and roll back the Kubernetes release in `ai`.
+- [Update skill: branch tests and fleet rollout](../updates/skills/manolo-updates/SKILL.md) — choose CI, signed promotion or a GitOps image change.
 - [Capability releases](capabilities.md) — sign, promote, pin and roll back plugins and skills in running homes.
 - [Manolo assistant](../assistant/README.md) — personal conversations, scheduling, task supervision and agent feedback.
 - [Trials and evidence](roam-results.md) — local setup, offline demo, test journeys and what they do **not** establish.
