@@ -12,7 +12,7 @@ import {
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import { type ClipboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { clipboardFiles, clipboardImage, MAX_IMAGES } from "./clipboard.ts";
-import { ClipboardChat } from "./contract.ts";
+import { ClipboardChat, type GuidanceImages } from "./contract.ts";
 import { routePrompt, type ReminderDraft } from "./prompt.ts";
 import type { TaskSummary } from "./supervision.ts";
 import s from "./chat.module.css";
@@ -21,7 +21,7 @@ const none = [] as const,
 type ImageDraft = { id: string; file: File };
 type Send = (text: string, key: string, images: readonly ImageDraft[]) => Promise<string | undefined>;
 const uncertain = "Could not confirm delivery. Check Coding before trying again.";
-export type Destination = Pick<TaskSummary, "id" | "revision" | "title">;
+export type Destination = Pick<TaskSummary, "id" | "revision" | "title" | "session">;
 type Props = {
 	active: boolean;
 	reports: () => void;
@@ -33,11 +33,20 @@ type Props = {
 	remind: (draft: ReminderDraft) => void;
 	target?: Destination;
 	cancel: () => void;
-	steer: (text: string, requestId: string) => Promise<boolean>;
+	steer: (text: string, requestId: string, images?: GuidanceImages) => Promise<boolean>;
 	onChat: () => void;
 };
+// Keep the coordinator draft mounted; task drafts and upload receipts never move between destinations.
 export function Chat(props: Props) {
-	const [draft, set] = useState("");
+	return (
+		<>
+			<Composer {...props} target={undefined} active={props.active && !props.target} />
+			{props.target && <Composer key={props.target.id} {...props} session={props.target.session} />}
+		</>
+	);
+}
+function Composer(props: Props) {
+	const [text, set] = useState("");
 	const [note, tell] = useState("");
 	const [pasteNote, tellPaste] = useState("");
 	const [images, setImages] = useState<ImageDraft[]>([]);
@@ -48,12 +57,7 @@ export function Chat(props: Props) {
 	const uploads = useRef(new Map<string, { destination: string; part: SendPart }>());
 	const [open, expand] = useState(false);
 	const key = useRef("");
-	const steerKey = useRef("");
 	const pending = useRef(false);
-	const [guidance, update] = useState({ id: "", value: "" });
-	const instruction = guidance.id === props.target?.id ? guidance.value : "";
-	const change = (value: string) => update({ id: props.target?.id ?? "", value });
-	const text = props.target ? instruction : draft;
 
 	if (!props.active) return null;
 	const session = props.session as SessionId;
@@ -63,21 +67,16 @@ export function Chat(props: Props) {
 				<div className={s.toolbar}>
 					<strong>Steer · {props.target.title}</strong>
 					<span>Sending can start a paid turn.</span>
-					<button
-						className={s.action}
-						disabled={props.busy}
-						onClick={() => {
-							change("");
-							props.cancel();
-						}}
-					>
+					<button className={s.action} disabled={props.busy || sending} onClick={props.cancel}>
 						Cancel
 					</button>
 				</div>
 			)}
-			{session && !props.target ? (
+			{session && (!props.target || images.length > 0) ? (
 				<Connected
 					session={session}
+					target={props.target}
+					steer={props.steer}
 					open={open}
 					expand={expand}
 					href={props.href}
@@ -94,7 +93,7 @@ export function Chat(props: Props) {
 					{pasteNote}
 				</div>
 			)}
-			{!props.target && note && (
+			{note && (
 				<div role="status" className={s.note}>
 					{note}
 				</div>
@@ -103,7 +102,7 @@ export function Chat(props: Props) {
 	);
 	function form(send?: Send, waiting = false, preparingImages = false) {
 		const busy = props.busy || waiting || sending;
-		const pictures = props.target ? [] : images;
+		const pictures = images;
 		const hasMessage = !!text.trim() || pictures.length > 0;
 		const sendDisabled = busy || validating || preparingImages || !hasMessage;
 		async function paste(e: ClipboardEvent<HTMLTextAreaElement>) {
@@ -112,10 +111,6 @@ export function Chat(props: Props) {
 			if (!e.clipboardData.getData("text/plain")) e.preventDefault();
 			if (props.busy || pending.current || reading.current) {
 				tellPaste("Wait for the current action to finish, then paste images again.");
-				return;
-			}
-			if (props.target) {
-				tellPaste("Task guidance is text-only. Return to the main Today prompt to send images.");
 				return;
 			}
 			const available = MAX_IMAGES - images.length;
@@ -161,11 +156,13 @@ export function Chat(props: Props) {
 			try {
 				const raw = text.trim();
 				if (props.target) {
-					if (await props.steer(raw, (steerKey.current ||= crypto.randomUUID()))) {
-						change("");
-						steerKey.current = "";
-						props.cancel();
-					}
+					const id = (key.current ||= crypto.randomUUID());
+					if (pictures.length) {
+						if (!send) return tell("Check the task model in Coding before sending images.");
+						const failure = await send(raw, id, pictures);
+						if (failure) return tell(failure);
+					} else if (!(await props.steer(raw, id))) return;
+					props.cancel();
 					return;
 				}
 				if (
@@ -248,9 +245,9 @@ export function Chat(props: Props) {
 						readOnly={props.busy || sending}
 						onPaste={(e) => void paste(e)}
 						onChange={(e) => {
-							(props.target ? steerKey : key).current = "";
+							key.current = "";
 							tell("");
-							(props.target ? change : set)(e.target.value);
+							set(e.target.value);
 						}}
 						onKeyDown={(e) => {
 							if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -301,6 +298,8 @@ function Preview({
 	);
 }
 function Connected({
+	target,
+	steer,
 	session,
 	open,
 	expand,
@@ -310,6 +309,8 @@ function Connected({
 	sending,
 	uploads,
 }: {
+	target?: Destination;
+	steer: Props["steer"];
 	session: SessionId;
 	open: boolean;
 	expand: (v: boolean) => void;
@@ -366,14 +367,26 @@ function Connected({
 								return "Could not check the model’s image support. Try again or check Coding.";
 							const verify = async () => {
 								const checked = await check.run((ctx) =>
-									preflight.held.plain.check({ session, conversation, model }, withAbortSignal(signal, ctx)),
+									preflight.held.plain.check(
+										{
+											session,
+											conversation,
+											model,
+											...(target ? { task: { id: target.id, revision: target.revision } } : {}),
+										},
+										withAbortSignal(signal, ctx),
+									),
 								);
 								if (checked.kind !== "done" || checked.value === "unavailable")
 									return "Could not check the model’s image support. Try again or check Coding.";
 								if (checked.value === "textOnly")
-									return "This model does not accept images. Choose a vision-capable model or remove the images.";
+									return target
+										? "This task model does not accept images. Check Coding or remove the images."
+										: "This model does not accept images. Choose a vision-capable model or remove the images.";
 								if (checked.value === "changed")
-									return "The private conversation or model changed. Check the destination before sending again.";
+									return target
+										? "Task or model changed. Reopen the task and check the destination before retrying."
+										: "The private conversation or model changed. Check the destination before sending again.";
 							};
 							const failure = await verify();
 							if (failure) return failure;
@@ -401,6 +414,12 @@ function Connected({
 							if (changed) return changed;
 							if (signal.aborted) return "Image send was interrupted before submission. Your draft is still here.";
 						}
+						if (target) {
+							const files = parts.filter((part) => typeof part !== "string");
+							return (await steer(text, requestId, { session, model, files }))
+								? undefined
+								: "Check Tasks and Coding before retrying guidance.";
+						}
 						const result = await write.run((ctx) => access.submit({ parts, requestId, whenBusy: "followUp" }, ctx));
 						return result.kind === "done" ? undefined : uncertain;
 					} finally {
@@ -425,24 +444,28 @@ function Connected({
 						attachment?.kind === "loading" ||
 						(!!where && NativeFiles?.slot === "attach" && !attachment)),
 			)}
-			<div className={s.toolbar}>
-				<button type="button" className={s.action} aria-expanded={open} onClick={() => expand(!open)}>
-					{open ? "Hide chat" : "Show chat"}
-				</button>
-				<ModelPicker
-					models={offered.kind === "ready" ? offered.rows : undefined}
-					value={model}
-					variant="ghost"
-					onChange={
-						config && conversation && !sending && !save.pending
-							? (next) => void save.run((ctx) => config.setModel({ conversation, model: next }, ctx))
-							: undefined
-					}
-				/>
-				<a className={s.link} href={href}>
-					Coding ↗
-				</a>
-			</div>
+			{target ? (
+				<small>Task model: {model?.model ?? "unavailable"} · Change in Coding</small>
+			) : (
+				<div className={s.toolbar}>
+					<button type="button" className={s.action} aria-expanded={open} onClick={() => expand(!open)}>
+						{open ? "Hide chat" : "Show chat"}
+					</button>
+					<ModelPicker
+						models={offered.kind === "ready" ? offered.rows : undefined}
+						value={model}
+						variant="ghost"
+						onChange={
+							config && conversation && !sending && !save.pending
+								? (next) => void save.run((ctx) => config.setModel({ conversation, model: next }, ctx))
+								: undefined
+						}
+					/>
+					<a className={s.link} href={href}>
+						Coding ↗
+					</a>
+				</div>
+			)}
 			{save.error && (
 				<div role="alert" className={s.note}>
 					Model change failed. Check Coding.

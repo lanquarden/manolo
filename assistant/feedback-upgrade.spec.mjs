@@ -28,7 +28,8 @@ test('live upgrade retains an existing v1 preference and allows the next answer'
   server = await testServer({ plugins: [plugin] }, context);
   const person = await owner(server, context);
   const client = await server.client(person, context);
-  const board = await client.get(Orchestration, {}, context);
+  const legacy = await import(join(plugin, 'contract.ts'));
+  const board = await client.get(legacy.Orchestration, {}, context);
   const { main } = await board.act({ op: 'setup' }, context);
   const workspace = main.session;
   const rows = await (await thingsStore(server.host, context)).placesIn(workspace, context);
@@ -49,6 +50,7 @@ test('live upgrade retains an existing v1 preference and allows the next answer'
     }
   }
   const next = await server.client(person, context);
+  assert.equal((await (await next.get(Orchestration, {}, context)).read(context)).main.session, workspace);
   const inbox = withTicks(await next.get(Feedback.contract, binding, context), 'respondFeedback');
   assert.equal((await inbox.pending(context)).id, ticket.id);
   await inbox.respond({ ...ticket, index: 1 }, context);

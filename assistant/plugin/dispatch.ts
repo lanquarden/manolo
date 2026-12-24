@@ -18,7 +18,7 @@ import { ModelChoice } from "@earendil-works/pi-roam/v1/harness";
 import { InstructionsKind } from "@earendil-works/pi-roam/v1/prompt";
 import { ModelProvider, SessionModels } from "@earendil-works/pi-roam/v1/providers";
 import type { InterfaceHolder } from "@earendil-works/pi-roam/v1/server";
-import { AgentConversation, ROOT_MAIN, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import { AgentConversation, ROOT_MAIN, SessionWorkspace, type SendPart } from "@earendil-works/pi-roam/v1/sessions";
 import { createProject } from "./channels.ts";
 import { Coordinator, mainInstructions } from "./coordinator.ts";
 import { TaskReports } from "./reports.ts";
@@ -184,9 +184,10 @@ export async function submitTask(
 	prompt: string,
 	requestId: string,
 	whenBusy: "steer" | "followUp" = "followUp",
+	files: readonly Exclude<SendPart, string>[] = [],
 ): Promise<void> {
 	signedIn(ctx);
-	const text = nonblank(prompt, "a task brief", 16000);
+	const text = files.length && !prompt ? "" : nonblank(prompt, "a task brief", 16000);
 	const key = nonblank(requestId, "a request ID", 200);
 	const workspace = session as WorkspaceId;
 	const place = withTicks(await ctx.get(Workspace, { workspace }), "present");
@@ -198,5 +199,10 @@ export async function submitTask(
 		"send",
 	);
 	if (!feed) throw forbidden("Cannot send to the task session");
-	await feed.submit({ parts: [text.startsWith("/") ? `Task brief:\n\n${text}` : text], whenBusy, requestId: key }, ctx);
+	const parts: SendPart[] = text ? [text.startsWith("/") ? `Task brief:\n\n${text}` : text] : [];
+	for (const file of files) {
+		if (parts.length) parts.push("\n");
+		parts.push(file);
+	}
+	await feed.submit({ parts, whenBusy, requestId: key }, ctx);
 }

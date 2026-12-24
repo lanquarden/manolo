@@ -13,11 +13,12 @@ import { BACKGROUND_CONTEXT as context, SIGN_IN_STORAGE, withTicks } from '@eare
 import { SignIns } from '@earendil-works/pi-roam/v1/server/sign-in';
 import { AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
 import { owner, person as makePerson, testServer } from '@earendil-works/pi-roam/v1/testing';
+import { Supervision } from './plugin/supervision.ts';
 import { ClipboardChat, Orchestration } from './plugin/contract.ts';
 
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-test('Today pastes images, keeps the draft on failure, and delivers real bytes to private chat and the selected vision model', { timeout: 120000 }, async (t) => {
+test('Today and steering isolate pasted drafts and deliver image bytes to the selected private session and vision model', { timeout: 120000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'manolo-clipboard-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const plugin = join(dir, 'manolo.assistant');
@@ -266,4 +267,66 @@ test('Today pastes images, keeps the draft on failure, and delivers real bytes t
     await viewer.waitFor({ state: 'hidden' });
   }
   assert.deepEqual(visibleColors.sort(), ['0,0,255,255', '0,128,0,255', '255,0,0,255']);
+
+  // A new task has its own model, private root and revision. Never reuse the coordinator's uploads.
+  await input.fill('Compare transport');
+  await send.click();
+  await app.getByText('Edit task', { exact: true }).click();
+  await app.getByLabel('Brief to send').fill('Compare scripted trains');
+  const picker = app.locator('select').filter({ hasText: 'Project default' });
+  const option = picker.locator('option').filter({ hasText: 'clipboard-vision' }).first();
+  await option.waitFor({ state: 'attached' });
+  await picker.selectOption(await option.getAttribute('value'));
+  await app.getByRole('button', { name: 'Run now' }).click();
+  await app.getByText(/See Tasks for progress/).waitFor();
+  await page.waitForFunction(() => !document.querySelector('[data-manolo-chat] textarea')?.readOnly);
+  await paste([{ url: fixtures.green }]);
+  await picture.first().waitFor();
+  await app.getByRole('button', { name: 'Tasks', exact: true }).click();
+  const board = app.locator('[data-task-board]');
+  await board.getByRole('button', { name: /Compare transport/ }).click();
+  await board.getByText('Session activity observed').first().waitFor();
+  await board.getByRole('button', { name: 'Steer task' }).click();
+  await chat.getByText(/Steer · Compare transport/).waitFor();
+  assert.equal(await picture.count(), 0);
+  await paste([{ url: fixtures.blue }]);
+  await picture.first().waitFor();
+  await chat.getByRole('button', { name: 'Cancel' }).click();
+  await picture.first().waitFor();
+  await app.getByRole('button', { name: 'Tasks', exact: true }).click();
+  await board.getByRole('button', { name: /Compare transport/ }).click();
+  await board.getByRole('button', { name: 'Steer task' }).click();
+  await chat.getByText(/Steer · Compare transport/).waitFor();
+  assert.equal(await picture.count(), 0);
+  assert.equal(puts, 4);
+  await paste([{ url: fixtures.red }]);
+  await picture.first().waitFor();
+  await input.fill('Research this screenshot');
+  await chat.getByRole('button', { name: 'Send guidance' }).click();
+  await app.getByText('Guidance sent to the task session.').waitFor();
+  await picture.first().waitFor(); // restored coordinator draft
+  assert.equal(puts, 5);
+  const { runs } = await (await client.get(Orchestration, {}, context)).read(context);
+  const task = { session: runs[0].session, conversation: ROOT_MAIN };
+  assert.notEqual(task.session, main.session);
+  await assert.rejects(outsider.get(AgentConversation, task, context));
+  const worker = withTicks(await client.get(AgentConversation, task, context), 'read');
+  for (let n = 0; requests.length < 4 && n < 100; n++) await page.waitForTimeout(100);
+  assert.deepEqual(requests[3], { model: 'clipboard-vision', hasText: true, images: [hash('red')] });
+  const messages = async (conversation) => (await conversation.entries({ limit: 30 }, context)).items
+    .filter((entry) => entry.kind === 'pi.harness.input' && entry.data.author.kind === 'person');
+  const guidance = await messages(worker);
+  assert.equal(guidance.length, 2);
+  assert.ok(guidance.some(({ data }) => data.mentions?.some(m => m.outcome === 'expanded')));
+  assert.equal((await messages(feed)).length, 2);
+  const detail = await (await client.get(Supervision, {}, context)).detail({ id: runs[0].id, before: 0 }, context);
+  assert.equal(detail.initial.brief, 'Compare scripted trains');
+  const check = await client.get(ClipboardChat, {}, context);
+  const preflight = {
+    ...task, task: { id: runs[0].id, revision: detail.task.revision },
+    model: { provider: detail.initial.provider, model: detail.initial.model, thinking: 'off' },
+  };
+  assert.equal(await check.check(preflight, context), 'ready');
+  assert.equal(await check.check({ ...preflight, session: main.session }, context), 'changed');
+  assert.equal(await check.check({ ...preflight, task: { ...preflight.task, revision: 0 } }, context), 'changed');
 });
