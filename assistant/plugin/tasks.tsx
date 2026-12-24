@@ -94,7 +94,7 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 		}
 		setView(answer.value);
 		setEditor(undefined);
-		if (command.op === "steer") setMessage("Guidance sent to the task session.");
+		if (command.op === "steer" || command.op === "steerImages") setMessage("Guidance sent to the task session.");
 		if (command.op === "schedule") setMessage("Saved in Schedule. You choose when to run it.");
 		if (command.op === "now" || command.op === "run")
 			setMessage("See Tasks for progress and Schedule for the dispatch receipt.");
@@ -131,9 +131,11 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 					}}
 					target={target}
 					cancel={cancel}
-					steer={(text, requestId) =>
+					steer={(text, requestId, images) =>
 						target
-							? act({ op: "steer", id: target.id, revision: target.revision, text, requestId })
+							? images
+								? act({ op: "steerImages", id: target.id, revision: target.revision, text, requestId, images })
+								: act({ op: "steer", id: target.id, revision: target.revision, text, requestId })
 							: Promise.resolve(false)
 					}
 					onChat={goToday}

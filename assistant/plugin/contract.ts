@@ -13,6 +13,7 @@ import {
 	union,
 } from "@earendil-works/pi-roam/v1";
 import { ConversationKey, ModelChoice } from "@earendil-works/pi-roam/v1/harness";
+import { MentionPart } from "@earendil-works/pi-roam/v1/mentions";
 import { assistant } from "./plugin.ts";
 
 export const Overview = assistant.app("overview");
@@ -112,8 +113,11 @@ const BoardView = obj({
 export type BoardView = Static<typeof BoardView>;
 const Model = obj({ ...pick, providerName: str(), name: str(), reasoning: bool() });
 export type Model = Static<typeof Model>;
+const GuidanceImages = obj({ session: str(), model: ModelChoice, files: arr(MentionPart, { min: 1, max: 4 }) });
+export type GuidanceImages = Static<typeof GuidanceImages>;
 const Command = union([
 	obj({ op: lit("setup") }),
+	obj({ op: lit("steerImages"), ...target, ...request, text: str({ max: 8000 }), images: GuidanceImages }),
 	obj({ op: lit("steer"), ...target, ...request, text: str({ min: 1, max: 8000 }) }),
 	obj({ op: lit("decline"), id: str() }),
 	obj({ op: lit("now"), ...approval, ...task, ...pick }),
@@ -125,7 +129,7 @@ const Command = union([
 ]);
 export type Command = Static<typeof Command>;
 export const Orchestration = assistant.remote("orchestration", {
-	version: 1,
+	version: 2,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
@@ -138,7 +142,7 @@ export const Orchestration = assistant.remote("orchestration", {
 
 // Metadata-only preflight; image data uses Roam's native attachment transport, never this RPC.
 export const ClipboardChat = assistant.remote("clipboard-chat", {
-	version: 1,
+	version: 2,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
@@ -147,6 +151,7 @@ export const ClipboardChat = assistant.remote("clipboard-chat", {
 			obj({
 				session: str({ min: 1, max: 128 }),
 				conversation: ConversationKey,
+				task: opt(obj(target)),
 				model: ModelChoice,
 			}),
 			oneOf("ready", "textOnly", "changed", "unavailable"),

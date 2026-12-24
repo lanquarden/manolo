@@ -167,6 +167,7 @@ try {
     await chat.getByText('faux-1', { exact: true }).first().waitFor();
     await app.getByRole('button', { name: 'Send', exact: true }).waitFor();
     await textbox.fill('Synthetic request');
+    await page.waitForFunction(() => !document.querySelector('[data-manolo-chat] button[aria-label=Send]')?.disabled);
     await textbox.press('Enter');
     await chat.getByText('A local test answer.', { exact: true }).waitFor();
     await click('Hide chat');

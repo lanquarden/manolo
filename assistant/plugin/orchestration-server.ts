@@ -24,6 +24,7 @@ import {
 } from "@earendil-works/pi-roam/v1/server";
 import { ModelProvider, SessionModels } from "@earendil-works/pi-roam/v1/providers";
 import { ConversationChoice, ROOT_MAIN, SessionSummary, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import type { ConversationKey, ModelChoice } from "@earendil-works/pi-roam/v1/harness";
 import { Project } from "@earendil-works/pi-roam/v1/coding";
 import { assistant } from "./plugin.ts";
 import { Coordinator } from "./coordinator.ts";
@@ -49,7 +50,7 @@ async function place(ctx: Context, id: string) {
 	if (!ref?.info.value.present) throw forbidden("Workspace unavailable");
 	return ref.info.value;
 }
-export async function privateMain(ctx: Context, main: BoardView["main"]) {
+export async function privateMain(ctx: Context, main: Pick<BoardView["main"], "workspace" | "session">) {
 	const p = await place(ctx, main.workspace),
 		s = await place(ctx, main.session);
 	return (
@@ -83,54 +84,82 @@ function stores(dir: string) {
 		throw error;
 	}
 }
+async function checkImages(
+	runtime: ServerRuntime,
+	{
+		session,
+		conversation,
+		model,
+		task,
+	}: {
+		session: string;
+		conversation: ConversationKey;
+		model: ModelChoice;
+		task?: { id: string; revision: number };
+	},
+	ctx: Context,
+): Promise<"changed" | "ready" | "textOnly" | "unavailable"> {
+	const caller = ctx.principal;
+	if (caller?.kind !== "person" || !caller.signIn) throw forbidden("Sign in to Manolo");
+	try {
+		const db = stores(runtime.dataDir);
+		const allowed = async () => {
+			if (task) {
+				const row = db.ledger.detail(caller.person, task.id, { before: 0, limit: 1 }).task;
+				return (
+					conversation === ROOT_MAIN &&
+					row.session === session &&
+					row.revision === task.revision &&
+					row.status === "sent" &&
+					row.review === "open" &&
+					(await privateMain(ctx, row))
+				);
+			}
+			const main = db.board.read(caller.person);
+			return main.state === "ready" && main.session === session && (await privateMain(ctx, main));
+		};
+		try {
+			if (!(await allowed())) return "changed";
+			const id = session as SessionId;
+			const deadline = withAbortSignal(AbortSignal.timeout(8000), ctx);
+			const workspace = withTicks(await ctx.get(Workspace, { workspace: id }), "present");
+			if (!workspace) return "changed";
+			const choice = await ctx.get(ConversationChoice, { session: id, conversation });
+			const current = async () => {
+				const watch = await workspace.activity.watch(deadline);
+				const summary = watch.value.summary as SessionSummary | null;
+				await watch.stop();
+				const selected = choice.model.value;
+				return (
+					(summary?.main ?? ROOT_MAIN) === conversation &&
+					!choice.archived.value &&
+					selected?.provider === model.provider &&
+					selected.model === model.model
+				);
+			};
+			if (!(await current())) return "changed";
+			// Picker rows omit input modalities. Return only the effective capability, not the definition.
+			const vision = await runtime.host.root(async (root) => {
+				const catalog = withTicks(await root.get(SessionModels, { workspace: id, agents: "own" }), "worker");
+				if (!catalog) throw forbidden("Model definition unavailable");
+				return takesImages(await catalog.definition({ provider: model.provider, model: model.model }, root));
+			}, deadline);
+			if (!(await current()) || !(await allowed())) return "changed";
+			return vision ? "ready" : "textOnly";
+		} finally {
+			db.close();
+		}
+	} catch {
+		return "unavailable";
+	}
+}
 export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 	host.serve(
 		ClipboardChat,
 		(_params, _principal, _admitted, self) => {
 			const runtime = self.registry(ServerRuntime);
 			return {
-				check: async ({ session, conversation, model }, ctx) => {
-					const caller = ctx.principal;
-					if (caller?.kind !== "person" || !caller.signIn) throw forbidden("Sign in to Manolo");
-					try {
-						const db = new Board(join(runtime.value.dataDir, "manolo-tasks.sqlite"));
-						let main: BoardView["main"];
-						try {
-							main = db.read(caller.person);
-						} finally {
-							db.close();
-						}
-						if (main.state !== "ready" || main.session !== session || !(await privateMain(ctx, main)))
-							return "changed";
-						const id = main.session as SessionId;
-						const deadline = withAbortSignal(AbortSignal.timeout(8000), ctx);
-						const workspace = withTicks(await ctx.get(Workspace, { workspace: id }), "present");
-						if (!workspace) return "changed";
-						const choice = await ctx.get(ConversationChoice, { session: id, conversation });
-						const current = async () => {
-							const watch = await workspace.activity.watch(deadline);
-							const summary = watch.value.summary as SessionSummary | null;
-							await watch.stop();
-							const selected = choice.model.value;
-							return (
-								(summary?.main ?? ROOT_MAIN) === conversation &&
-								!choice.archived.value &&
-								selected?.provider === model.provider && selected.model === model.model
-							);
-						};
-						if (!(await current())) return "changed";
-						// Picker rows omit input modalities. Return only the effective capability, not the definition.
-						const vision = await runtime.value.host.root(async (root) => {
-							const catalog = withTicks(await root.get(SessionModels, { workspace: id, agents: "own" }), "worker");
-							if (!catalog) throw forbidden("Model definition unavailable");
-							return takesImages(await catalog.definition({ provider: model.provider, model: model.model }, root));
-						}, deadline);
-						if (!(await current()) || !(await privateMain(ctx, main))) return "changed";
-						return vision ? "ready" : "textOnly";
-					} catch {
-						return "unavailable";
-					}
-				},
+				check: (input, ctx) => checkImages(runtime.value, input, ctx),
 			};
 		},
 		{ admit: admitOwner },
@@ -239,6 +268,30 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 					if (main.state === "ready" && !(await privateMain(ctx, main).catch(() => false))) main.state = "incomplete";
 					const view = () => ({ main, proposals: board.pending(person), ...queue.read(person) });
 					if (!command || command.op === "setup") return view();
+					if (command.op === "steerImages") {
+						const { session, model, files } = command.images;
+						for (const file of files) {
+							const path = (file.subject as { path?: unknown } | null)?.path;
+							// Native pi.files places each attachment in the workspace folder with an 8-hex prefix.
+							const segments = typeof path === "string" ? path.split(/[\\/]/) : [];
+							const name = segments.at(-1) ?? "";
+							if (
+								file.type !== "pi.files.file" ||
+								!/^pasted-[a-f0-9-]{36}\.(png|jpg|webp)$/.test(file.label) ||
+								segments.at(-2) !== session ||
+								!/^[a-f0-9]{8}-/.test(name) ||
+								name.slice(9) !== file.label
+							)
+								throw forbidden("Expected a task image");
+						}
+						if (
+							(await checkImages(runtime.value, { session, model, conversation: ROOT_MAIN, task: command }, ctx)) !==
+							"ready"
+						)
+							throw forbidden("Task or model changed");
+						await submitTask(ctx, session, command.text, `steer:${command.requestId}`, "steer", files);
+						return view();
+					}
 					if (command.op === "steer") {
 						const task = ledger.detail(person, command.id, { before: 0, limit: 1 }).task;
 						if (!task.session || task.status !== "sent" || task.review !== "open" || task.revision !== command.revision)
