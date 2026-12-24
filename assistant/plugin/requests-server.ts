@@ -5,6 +5,7 @@ import { privateMain } from "./orchestration-server.ts";
 import { randomUUID } from "node:crypto";
 import {
 	callerKeyOf,
+	checkValue,
 	opt,
 	ManagedThingsList,
 	ThingsList,
@@ -43,7 +44,16 @@ const empty: Static<typeof Schema> = {
 	card: null,
 	decision: { status: "pending", choice: "" },
 };
-const Inbox = assistant.thingValue(Feedback, "feedback-inbox", { version: 1, schema: Schema, empty });
+const Inbox = assistant.thingValue(Feedback, "feedback-inbox", {
+	version: 2,
+	schema: Schema,
+	empty,
+	migrate(old, from) {
+		// v2 adds optional fields only. Never infer a handoff for a legacy card.
+		if (from !== 1 || checkValue(Schema, old)) throw Error("Unsupported feedback inbox");
+		return old as Static<typeof Schema>;
+	},
+});
 
 function signedIn(ctx: Ctx<PiRoamPrincipal>, owner: string) {
 	return ctx.principal?.kind === "person" && !!ctx.principal.signIn && ctx.principal.person === owner;
