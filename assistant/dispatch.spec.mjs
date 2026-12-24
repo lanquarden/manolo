@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { BACKGROUND_CONTEXT, until, withAbortSignal, Workspace, withTicks } from '@earendil-works/pi-roam/v1';
-import { AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
+import { AgentKind, AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
 import {
   owner,
   TEST_MODEL_PROVIDER,
@@ -188,7 +188,7 @@ test(
     assert.equal((await board.read(context)).items.length, 1);
     const action = {
       op: 'now',
-      title: 'Test only',
+      title: 'UI investigation',
       brief: 'Describe the synthetic result',
       workspace,
       provider,
@@ -300,16 +300,101 @@ test(
       (await feed.entries({ limit: 30 }, context)).items.filter((e) => e.kind === 'pi.harness.input').length,
       1,
     );
+    // Initialize the scripted main conversation. No further chat turn needed after setup.
+    const agent = (await store.placesIn(main.session, context)).find((r) => r.kind === AgentKind.name);
+    const config = withTicks(
+      await client.get(AgentKind.contract, { workspace: main.session, thing: agent.thing }, context),
+      'configure',
+    );
+    await config.setModel(
+      { conversation: ROOT_MAIN, model: { provider, model: 'faux-1', thinking: 'off' } },
+      context,
+    );
+    const mainFeed = withTicks(
+      await client.get(AgentConversation, { session: main.session, conversation: ROOT_MAIN }, context),
+      'send',
+    );
+    await mainFeed.submit({ parts: ['Initial setup'], whenBusy: 'followUp', requestId: 'setup' }, context);
+    const mainActivity = withTicks(
+      await client.get(Workspace, { workspace: main.session }, context),
+      'present',
+    ).activity;
+    await until(mainActivity, ({ summary }) => summary?.run === 'idle' && summary.answeredAt > 0, context);
+    await supervision.wake(
+      { id: run.id, op: 'enableSuggestions', revision: reopened.task.revision },
+      context,
+    );
+    const ops = await dashboard.createProject({ name: 'home-ops' }, context);
+    const suggestion = {
+      goal: 'Check home routes',
+      project: 'home-ops',
+      relationship: 'blocking',
+      rationale: 'UI needs a private route check',
+    };
+    const suggest = (project) =>
+      taskThing(TaskReports, 'reportTask', (access, ctx) =>
+        access.report(
+          {
+            requestId: 'ops',
+            kind: 'blocked',
+            summary: 'Do not execute the suggested task',
+            detail: '',
+            suggestion: { ...suggestion, project },
+          },
+          ctx,
+        ),
+      );
+    await assert.rejects(suggest('unknown-project'));
+    await assert.rejects(suggest(run.session));
+    await store.setPrivate({ workspace: ops.workspace, private: false }, context);
+    await assert.rejects(suggest('home-ops'));
+    await store.setPrivate({ workspace: ops.workspace, private: true }, context);
+    await suggest('home-ops');
+    await suggest('home-ops');
+    for (let n = 0; n < 30 && (await detail()).wake.state !== 'submitted'; n++)
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal((await detail()).wake.state, 'submitted');
+    const coordinatorFeed = withTicks(
+      await client.get(AgentConversation, { session: main.session, conversation: ROOT_MAIN }, context),
+      'read',
+    );
+    const notices = (await coordinatorFeed.entries({ limit: 40 }, context)).items.filter(
+      (e) => e.kind === 'pi.harness.input' && e.data.author.kind === 'plugin',
+    );
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].data.author.kind, 'plugin');
+    assert.match(JSON.stringify(notices), /follow-up suggestion awaits review/);
+    assert.ok(!JSON.stringify(notices).includes(suggestion.rationale));
+    const pending = await board.read(context);
+    assert.equal(pending.runs.length, 1);
+    assert.equal(pending.proposals.length, 1);
+    assert.equal(pending.proposals[0].project, ops.workspace);
+    const inbox = await inMain((access, ctx) => access.status(ctx));
+    assert.deepEqual(inbox.links, pending.links);
+    assert.equal(inbox.links[0].source, run.id);
+    assert.equal(inbox.links[0].suggestion.rationale, suggestion.rationale);
+    await board.act({ op: 'decline', id: pending.proposals[0].id }, context);
+    await suggest('home-ops');
+    assert.equal((await board.read(context)).proposals.length, 0);
+    const draftGuide = await inMain((access, ctx) =>
+      access.guide({ run: run.id, text: 'Consider direct routes' }, ctx),
+    );
+    assert.equal((await board.read(context)).guidance[0].id, draftGuide.id);
+    assert.equal(
+      (await feed.entries({ limit: 50 }, context)).items.filter((e) => e.kind === 'pi.harness.input').length,
+      1,
+    );
     const guidance = {
+      draft: draftGuide.id,
       op: 'steer',
       id: run.id,
-      revision: reopened.task.revision,
+      revision: (await detail()).task.revision,
       text: 'Compare only the direct routes',
       requestId: 'guidance-1',
     };
     await assert.rejects(board.act({ ...guidance, revision: closed.task.revision }, context));
     await board.act(guidance, context);
-    await board.act(guidance, context);
+    await assert.rejects(board.act(guidance, context));
     assert.equal(
       (await feed.entries({ limit: 50 }, context)).items.filter(
         (e) => e.kind === 'pi.harness.input' && JSON.stringify(e).includes(guidance.text),

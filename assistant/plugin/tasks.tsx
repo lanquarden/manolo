@@ -76,7 +76,10 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 	const due = view?.items.filter((task) => task.state === "due").length ?? 0;
 	useEffect(() => {
 		onCounts(
-			due + (view?.proposals.length ?? 0),
+			due +
+				(view?.proposals.length ?? 0) +
+				(view?.guidance.length ?? 0) +
+				(view?.links.filter((l) => l.state === "ready").length ?? 0),
 			(view?.items.length ?? 0) - due,
 			view?.main.state === "ready" ? view.main.session : "",
 			running.length,
@@ -102,7 +105,7 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 	}
 	if (!held || !view)
 		return <small>{stale || hold.kind === "failed" ? "Task board unavailable." : "Connecting to Manolo…"}</small>;
-	const { main, items, proposals, runs } = view;
+	const { main, items, proposals, runs, links, guidance } = view;
 	const busy = stale || write.pending;
 	const today = tab === "Today";
 	const visible = tab === "Schedule" ? items : today ? items.filter((i) => i.state === "due") : [];
@@ -141,6 +144,56 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 					onChat={goToday}
 				/>
 			)}
+			{today &&
+				guidance.map((g) => (
+					<form
+						className={s.card}
+						key={g.id}
+						onSubmit={(e) => {
+							e.preventDefault();
+							void act({
+								op: "steer",
+								id: g.run,
+								draft: g.id,
+								revision: g.revision,
+								text: field(new FormData(e.currentTarget), "text"),
+								requestId: crypto.randomUUID(),
+							});
+						}}
+					>
+						<h3>Proposed guidance · {g.title}</h3>
+						<label>
+							Review Manolo’s draft
+							<textarea name="text" required maxLength={4000} defaultValue={g.text} />
+						</label>
+						<small>Sending can start a model turn. Discard stale drafts if the task has changed.</small>
+						<div className={s.actions}>
+							<button disabled={busy}>Send guidance</button>
+							<button disabled={busy} type="button" onClick={() => void act({ op: "discardGuidance", id: g.id })}>
+								Dismiss
+							</button>
+						</div>
+					</form>
+				))}
+			{today &&
+				links
+					.filter((l) => l.state === "ready" || l.state === "linked" || l.state === "scheduled")
+					.map((l) => (
+						<article
+							key={JSON.stringify([l.source, l.target, l.proposal, l.item, l.suggestion.goal])}
+							className={s.card}
+						>
+							{l.state === "ready" && (
+								<strong role="status">Blocker ready for reassessment · verify before steering</strong>
+							)}
+							<p>
+								<a href={coding(l.sourceSession)}>{l.sourceTitle}</a>{" "}
+								{l.suggestion.relationship === "blocking" ? "depends on" : "suggested"}{" "}
+								{l.targetSession ? <a href={coding(l.targetSession)}>{l.targetTitle}</a> : l.targetTitle} · {l.state}
+							</p>
+							<small>Task rationale (unverified) · {l.suggestion.rationale}</small>
+						</article>
+					))}
 			{today && running.length > 0 && (
 				<small role="status">Running · {running.map((run) => run.title).join(" · ")}</small>
 			)}
@@ -204,9 +257,18 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 							<article key={p.id} data-manolo-handoff="" tabIndex={-1} className={s.card}>
 								<small>Awaiting handoff review · not started</small>
 								<h3>{p.title}</h3>
+								{links
+									.filter((l) => l.proposal === p.id)
+									.map((l) => (
+										<p key={l.source}>
+											Unverified {l.suggestion.relationship} suggestion from{" "}
+											<a href={coding(l.sourceSession)}>{l.sourceTitle}</a> · {l.suggestion.rationale}
+										</p>
+									))}
 								<p>{p.brief}</p>
 								<small>
-									{p.project || "General"} · {p.model || "Choose model"} · {p.when ? date(p.when) : "Now"} · {p.repeat}
+									{projects.find((row) => row.workspace === p.project)?.name || p.project || "General"} ·{" "}
+									{p.model || "Choose model"} · {p.when ? date(p.when) : "Now"} · {p.repeat}
 								</small>
 								<div className={s.actions}>
 									<button
@@ -310,7 +372,7 @@ function TaskForm({
 	const [title, rename] = useState(original.title),
 		[brief, revise] = useState(original.brief);
 	const item = editor.kind === "run" ? editor.item : undefined;
-	const matches = projects.filter((p) => p.name === proposal?.project);
+	const matches = projects.filter((p) => p.workspace === proposal?.project || p.name === proposal?.project);
 	const [workspace, setWorkspace] = useState(
 		item?.workspace ?? (proposal?.project ? (matches.length === 1 ? matches[0].workspace : "") : general),
 	);

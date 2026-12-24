@@ -126,6 +126,18 @@ test('native report capability binds authenticated owner and worker and requires
     });
     assert.ok(Number.isSafeInteger(reports[0].report.at));
     await assert.rejects(call(other, session), /Wrong session/);
+    await assert.rejects(
+      call(other, session, {
+        ...update,
+        suggestion: {
+          goal: 'Check routes',
+          project: 'home-ops',
+          relationship: 'blocking',
+          rationale: 'UI blocked',
+        },
+      }),
+      /Wrong session/,
+    );
     await privacy(session, false);
     await assert.rejects(invoke({ ...update, requestId: 'shared-task' }), /private session/);
     await privacy(session, true);

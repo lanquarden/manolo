@@ -4,6 +4,7 @@ import {
 	type FacetHost,
 	forbidden,
 	invalid,
+	mayMake,
 	obj,
 	PersonId,
 	type PiRoamPrincipal,
@@ -15,6 +16,8 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import { OwnerAccess, ServerRuntime, thingServer } from "@earendil-works/pi-roam/v1/server";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import { Project } from "@earendil-works/pi-roam/v1/coding";
+import { channels } from "./channels.ts";
 import { assistant } from "./plugin.ts";
 import { type TaskReport, TaskReports } from "./reports.ts";
 
@@ -24,7 +27,14 @@ const Binding = assistant.thingValue(TaskReports, "task-report-binding", {
 	empty: { owner: "" as PersonId, session: "" as SessionId },
 });
 type Context = Ctx<PiRoamPrincipal>;
-export type ReportEvent = { dataDir: string; owner: PersonId; session: SessionId; report: TaskReport };
+export type ReportEvent = {
+	dataDir: string;
+	owner: PersonId;
+	session: SessionId;
+	report: TaskReport;
+	project?: { workspace: string; name: string };
+	sourceProject?: string | null;
+};
 export type ReportSink = (event: ReportEvent, ctx: Context) => Promise<void> | void;
 
 async function checkPrivate(workspace: WorkspaceId, ctx: Context) {
@@ -32,6 +42,7 @@ async function checkPrivate(workspace: WorkspaceId, ctx: Context) {
 	const info = ref?.info.value;
 	if (!info?.present || !info.private || info.kind !== SessionWorkspace.name)
 		throw forbidden("Task reports require a private session");
+	return info.parent;
 }
 
 // A capability on one session, not a server-wide endpoint. The supplied sink must
@@ -49,7 +60,7 @@ export function registerReports(host: FacetHost<PiRoamPrincipal>, onReport: Repo
 			const binding = Binding.at(self, thing);
 			const runtime = self.registry(ServerRuntime);
 			return {
-				report: async ({ requestId, kind, summary, detail }, ctx) => {
+				report: async ({ requestId, kind, summary, detail, suggestion }, ctx) => {
 					const { owner, session } = binding.value.value;
 					if (
 						!owner ||
@@ -64,7 +75,7 @@ export function registerReports(host: FacetHost<PiRoamPrincipal>, onReport: Repo
 					const key = callerKeyOf({ kind: "person", person: owner });
 					if (!(await ctx.get(OwnerAccess, { callerKey: key })).owner.value)
 						throw forbidden("Task report owner unavailable");
-					await checkPrivate(workspace, ctx);
+					const sourceProject = await checkPrivate(workspace, ctx);
 					// Validate controls in raw text, before trimming. Keep plain text only;
 					// never make a decision about state from prose or interpret it as HTML.
 					if (
@@ -75,8 +86,53 @@ export function registerReports(host: FacetHost<PiRoamPrincipal>, onReport: Repo
 						/[\p{Cc}\p{Bidi_Control}]/u.test(detail.replace(/[\n\r\t]/g, ""))
 					)
 						throw invalid("args", "Use a single-line task summary and plain-text details");
-					const report = { id: requestId, kind, summary: summary.trim(), detail: detail.trim(), at: Date.now() };
-					await onReport({ dataDir: runtime.value.dataDir, owner, session, report }, ctx);
+					const report = {
+						...(suggestion ? { suggestion } : {}),
+						id: requestId,
+						kind,
+						summary: summary.trim(),
+						detail: detail.trim(),
+						at: Date.now(),
+					};
+					if (!suggestion) await onReport({ dataDir: runtime.value.dataDir, owner, session, report }, ctx);
+					else
+						await runtime.value.host.root(
+							async (person) => {
+								// Resolve as the bound owner, not the worker or the server. Never return the directory to a task.
+								const matches = (await channels(person)).filter(
+									(p) => p.workspace === suggestion.project || p.name === suggestion.project,
+								);
+								const target = matches.length === 1 ? matches[0] : undefined;
+								if (!target) throw forbidden("Unavailable suggestion project");
+								const ref = withTicks(
+									await person.get(Workspace, { workspace: target.workspace as WorkspaceId }),
+									"present",
+									"make",
+								);
+								const info = ref?.info.value;
+								if (
+									!ref ||
+									!info?.present ||
+									!info.private ||
+									info.kind !== Project.name ||
+									!mayMake(ref.makes.value, SessionWorkspace)
+								)
+									throw forbidden("Unavailable suggestion project");
+								await onReport(
+									{
+										dataDir: runtime.value.dataDir,
+										owner,
+										session,
+										report,
+										sourceProject,
+										project: { workspace: target.workspace, name: target.name },
+									},
+									person,
+								);
+							},
+							ctx,
+							{ principal: { kind: "person", person: owner, name: "" } },
+						);
 					return { id: requestId };
 				},
 			};

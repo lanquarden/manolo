@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { projectTask } from "./supervision.ts";
+import type { Suggestion, Dependency } from "./reports.ts";
 import type { Run } from "./queue.ts";
 
 export type Activity = "idle" | "busy" | "failed" | "stopped" | "unknown";
 export type Feedback = "pending" | "clear" | "unknown";
 export type TaskReport = {
+	suggestion?: Suggestion;
 	kind: "progress" | "blocked" | "completed";
 	summary: string;
 	detail: string;
@@ -108,6 +110,7 @@ export class Ledger {
 			this.db.exec(`
 				PRAGMA busy_timeout=2000;
 				PRAGMA synchronous=FULL;
+				CREATE TABLE IF NOT EXISTS guidance(id TEXT PRIMARY KEY, owner TEXT NOT NULL, run TEXT NOT NULL, revision INTEGER NOT NULL,title TEXT NOT NULL, text TEXT NOT NULL, UNIQUE(owner,run));
 				CREATE TABLE IF NOT EXISTS supervision_tasks (
 					owner TEXT NOT NULL, runId TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
 					closed INTEGER NOT NULL DEFAULT 0, activity TEXT NOT NULL DEFAULT 'unknown',
@@ -123,6 +126,8 @@ export class Ledger {
 				CREATE TABLE IF NOT EXISTS supervisor_wakes (
  token TEXT PRIMARY KEY, owner TEXT NOT NULL,runId TEXT NOT NULL,source TEXT NOT NULL,project TEXT NOT NULL,target TEXT NOT NULL,coordinator TEXT NOT NULL,
  expires INTEGER NOT NULL,state TEXT NOT NULL,triggerSeq INTEGER,claimed INTEGER);
+ -- Older approvals covered blockers and completion only. Do not silently widen them.
+ CREATE TABLE IF NOT EXISTS suggestion_wakes(token TEXT PRIMARY KEY);
  CREATE INDEX IF NOT EXISTS wake_run ON supervisor_wakes(owner,runId);
  CREATE INDEX IF NOT EXISTS wake_due ON supervisor_wakes(state,expires);
  CREATE TABLE IF NOT EXISTS supervisor_pauses (
@@ -264,11 +269,191 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 			}
 		});
 	}
-	report(owner: string, session: string, input: ReportInput): TaskSummary {
+	guide(owner: string, run: string, message: string) {
+		return this.atomic(owner, true, () => {
+			const task = summary(this.byRun(owner, run));
+			if (task.review !== "open" || task.status !== "sent" || task.feedback === "pending")
+				throw Error("Task not available for guidance");
+			const key = randomUUID();
+			this.db
+				.prepare("INSERT INTO guidance VALUES(?,?,?,?,?,?)")
+				.run(key, owner, run, task.revision, task.title, text(message, 4000, true));
+			return { id: key };
+		});
+	}
+	guidance(owner: string) {
+		return this.db.prepare("SELECT id,run,revision,title,text FROM guidance WHERE owner=?").all(owner) as {
+			id: string;
+			run: string;
+			revision: number;
+			title: string;
+			text: string;
+		}[];
+	}
+	discard(owner: string, key: string) {
+		if (!this.db.prepare("DELETE FROM guidance WHERE owner=? AND id=?").run(owner, key).changes)
+			throw Error("Guidance no longer pending");
+	}
+	// Claim before submission. A lost acknowledgement must not cause another steering input.
+	claimGuidance(owner: string, key: string, run: string, revision: number, message: string) {
+		text(message, 4000, true);
+		this.atomic(owner, true, () => {
+			const task = summary(this.byRun(owner, run));
+			if (task.revision !== revision || task.review !== "open" || task.status !== "sent" || task.feedback === "pending")
+				throw Error("Refresh task first");
+			const removed = this.db
+				.prepare("DELETE FROM guidance WHERE owner=? AND id=? AND run=? AND revision=?")
+				.run(owner, key, run, revision);
+			if (!removed.changes) throw Error("Guidance no longer pending");
+		});
+	}
+	links(owner: string, run = ""): Dependency[] {
+		const rows = this.db
+			.prepare(
+				`SELECT d.*,a.body AS src,b.body AS dst,s.closed AS sourceClosed,t.closed AS targetClosed,e.body AS latest,p.id AS pending,i.id AS scheduled
+ FROM dependencies d JOIN queue_receipts a ON a.owner=d.owner AND a.runId=d.source
+ LEFT JOIN supervision_tasks s ON s.owner=d.owner AND s.runId=d.source
+ LEFT JOIN queue_receipts b ON b.owner=d.owner AND b.runId=d.target
+ LEFT JOIN supervision_tasks t ON t.owner=d.owner AND t.runId=d.target
+ LEFT JOIN supervision_events e ON e.seq=t.lastReport
+ LEFT JOIN proposals p ON p.owner=d.owner AND p.id=d.proposal
+ LEFT JOIN queue_items i ON i.owner=d.owner AND i.id=d.item
+ WHERE d.owner=? AND CASE WHEN ?='' THEN (COALESCE(s.closed,0)=0 OR p.id IS NOT NULL OR i.id IS NOT NULL)
+ ELSE (d.source=? OR d.target=?) END ORDER BY d.rowid DESC`,
+			)
+			.all(owner, run, run, run);
+		return rows.map((r): Dependency => {
+			const from = decode<Run>(r.src),
+				to = r.dst ? decode<Run>(r.dst) : null,
+				suggestion = decode<Suggestion>(r.suggestion);
+			const ready =
+				!r.sourceClosed &&
+				suggestion.relationship === "blocking" &&
+				(r.targetClosed || (r.latest && decode<Event>(r.latest).report?.kind === "completed"));
+			return {
+				source: from.id,
+				sourceTitle: from.title,
+				sourceSession: from.session,
+				target: to?.id ?? "",
+				targetTitle: to?.title ?? suggestion.goal,
+				targetSession: to?.session ?? "",
+				workspace: String(r.workspace),
+				proposal: String(r.proposal),
+				item: String(r.item),
+				suggestion,
+				state: to ? (ready ? "ready" : "linked") : r.scheduled ? "scheduled" : r.pending ? "pending" : "dismissed",
+			};
+		});
+	}
+	// Runs inside the report transaction. Match exact normalized titles, never natural-language intent.
+	private suggest(
+		owner: string,
+		task: TaskSummary,
+		suggestion: Suggestion,
+		project: { workspace: string; name: string },
+	) {
+		const { goal, relationship } = suggestion;
+		if (!this.mainSession(owner) || task.status !== "sent") throw Error("Missing coordinator or task");
+		const normalize = (s: string) => s.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
+		const key = normalize(goal),
+			workspace = id(project.workspace);
+		let target = "",
+			item = "",
+			proposal = "";
+		for (const row of this.db.prepare(RECORD + " AND COALESCE(s.closed,0)=0 ORDER BY q.seq DESC").iterate(owner)) {
+			const run = decode<Run>(row.body);
+			if (run.workspace === workspace && normalize(run.title) === key) {
+				if (run.id === task.id) throw Error("Cannot suggest self");
+				target = run.id;
+				break;
+			}
+		}
+		// An owner may edit the title before approval. Keep the original goal as an alias in this project.
+		if (!target) {
+			const prior = this.db
+				.prepare(
+					`SELECT d.target,d.item,b.body AS run,i.body AS schedule FROM dependencies d
+ LEFT JOIN queue_receipts b ON b.owner=d.owner AND b.runId=d.target
+ LEFT JOIN supervision_tasks t ON t.owner=d.owner AND t.runId=d.target
+ LEFT JOIN queue_items i ON i.owner=d.owner AND i.id=d.item
+ WHERE d.owner=? AND d.workspace=? AND d.goalKey=? AND COALESCE(t.closed,0)=0 ORDER BY d.rowid DESC`,
+				)
+				.all(owner, workspace, key);
+			for (const row of prior) {
+				if (row.run && decode<Run>(row.run).workspace === workspace) {
+					target = String(row.target);
+					break;
+				}
+				if (!row.target && row.schedule && decode<Run>(row.schedule).workspace === workspace) {
+					item = String(row.item);
+					break;
+				}
+			}
+			if (target === task.id) throw Error("Cannot suggest self");
+		}
+		const pending = this.db.prepare("SELECT id,body FROM proposals WHERE owner=?").all(owner);
+		if (!target && !item)
+			for (const row of this.db.prepare("SELECT id,body FROM queue_items WHERE owner=?").iterate(owner)) {
+				const scheduled = decode<Pick<Run, "title" | "workspace">>(row.body);
+				if (scheduled.workspace === workspace && normalize(scheduled.title) === key) {
+					item = String(row.id);
+					break;
+				}
+			}
+		if (!target && !item)
+			for (const row of pending) {
+				const draft = decode<{ title: string; project: string }>(row.body);
+				if ((draft.project === workspace || draft.project === project.name) && normalize(draft.title) === key) {
+					proposal = String(row.id);
+					break;
+				}
+			}
+		if (!target && !item && !proposal) {
+			if (pending.length >= 12) throw Error("Review pending handoffs first");
+			proposal = randomUUID();
+			const draft = { title: goal, brief: goal, project: workspace, model: "", provider: "", when: 0, repeat: "once" };
+			this.db.prepare("INSERT INTO proposals VALUES(?,?,?)").run(proposal, owner, JSON.stringify(draft));
+		}
+		const column = target ? "target" : item ? "item" : "proposal";
+		const previous = this.db
+			.prepare(
+				`SELECT rowid,suggestion FROM dependencies WHERE owner=? AND source=? AND workspace=? AND goalKey=? AND ${column}=?`,
+			)
+			.get(owner, task.id, workspace, key, target || item || proposal);
+		if (previous) {
+			if (relationship === "blocking" && decode<Suggestion>(previous.suggestion).relationship === "optional")
+				this.db
+					.prepare("UPDATE dependencies SET suggestion=? WHERE rowid=?")
+					.run(JSON.stringify(suggestion), previous.rowid!);
+			return;
+		}
+		this.db
+			.prepare("INSERT INTO dependencies VALUES(?,?,?,?,?,?,?,?)")
+			.run(owner, task.id, workspace, key, JSON.stringify(suggestion), proposal, item, target);
+	}
+	report(
+		owner: string,
+		session: string,
+		input: ReportInput,
+		project?: { workspace: string; name: string },
+	): TaskSummary {
 		const { kind } = input;
 		const summaryText = text(input.summary, 2000, true);
 		const detail = text(input.detail, 4000);
 		const reportId = id(input.id);
+		const raw = input.suggestion;
+		const suggestion = raw && {
+			goal: text(raw.goal, 100, true),
+			rationale: text(raw.rationale, 2000, true),
+			project: text(raw.project, 100, true),
+			relationship: raw.relationship,
+		};
+		if (
+			suggestion &&
+			(/[\p{Cc}\u2028\u2029]/u.test(suggestion.goal + suggestion.project) ||
+				!["optional", "blocking"].includes(suggestion.relationship))
+		)
+			throw Error("Invalid suggestion");
 		if (!["progress", "blocked", "completed"].includes(kind) || !/^[\w-]+$/.test(reportId))
 			throw Error("Invalid task report.");
 		return this.atomic(owner, true, () => {
@@ -280,30 +465,47 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 				.get(owner, task.id, reportId);
 			if (previous) {
 				const report = decode<Event>(previous.body).report!;
-				if (report.kind !== kind || report.summary !== summaryText || report.detail !== detail)
+				if (
+					report.kind !== kind ||
+					report.summary !== summaryText ||
+					report.detail !== detail ||
+					JSON.stringify(report.suggestion) !== JSON.stringify(suggestion)
+				)
 					throw Error("Report ID already used for a different report.");
 				return task;
 			}
 			if (task.review === "closed") throw Error("Task is already closed.");
+			if (suggestion) {
+				if (!project || ![project.name, project.workspace].includes(suggestion.project))
+					throw Error("Invalid suggestion project");
+				this.suggest(owner, task, suggestion, project);
+			}
 			const at = number(this.now(), "report time", 0, MAX_TIME);
 			const seq = this.event(owner, task.id, "report", {
 				at,
-				report: { kind, summary: summaryText, detail, id: reportId, at },
+				report: { ...(suggestion ? { suggestion } : {}), kind, summary: summaryText, detail, id: reportId, at },
 			});
 			this.update(owner, task.id, "lastReport=?", seq);
 			// The event and the one-shot trigger commit together. Never replay a previous report on opt-in.
-			if (kind === "progress")
+			if (kind === "progress" && !suggestion)
 				this.db
 					.prepare(
 						"UPDATE supervisor_wakes SET state='armed',triggerSeq=NULL WHERE owner=? AND runId=? AND state='queued'",
 					)
 					.run(owner, task.id);
-			else
+			else {
 				this.db
 					.prepare(
-						`UPDATE supervisor_wakes SET state='queued',triggerSeq=? WHERE owner=? AND runId=? AND state IN ('armed','queued') AND expires>?`,
+						`UPDATE supervisor_wakes SET state='queued',triggerSeq=? WHERE owner=? AND runId=? AND state IN ('armed','queued') AND expires>? AND (? OR token IN (SELECT token FROM suggestion_wakes))`,
 					)
-					.run(seq, owner, task.id, at);
+					.run(seq, owner, task.id, at, Number(kind !== "progress"));
+				if (kind === "progress")
+					this.db
+						.prepare(
+							"UPDATE supervisor_wakes SET state='armed',triggerSeq=NULL WHERE owner=? AND runId=? AND state='queued' AND token NOT IN (SELECT token FROM suggestion_wakes)",
+						)
+						.run(owner, task.id);
+			}
 			return summary(this.byRun(owner, task.id));
 		});
 	}
@@ -344,7 +546,7 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 			this.db.prepare("SELECT session FROM mailbox WHERE owner=? AND configured=1").get(owner)?.session ?? "",
 		);
 	}
-	configureWake(owner: string, run: string, revision: number, coordinator: string | null) {
+	configureWake(owner: string, run: string, revision: number, coordinator: string | null, suggestions = false) {
 		this.atomic(owner, true, () => {
 			const task = summary(this.byRun(owner, run));
 			if (task.revision !== revision) throw Error("Refresh first");
@@ -361,11 +563,13 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 				)
 					throw Error("Set up Manolo and submit the task first");
 				this.cancelWake(owner, run);
+				const token = randomUUID();
+				if (suggestions) this.db.prepare("INSERT INTO suggestion_wakes VALUES(?)").run(token);
 				this.db
 					.prepare(
 						`INSERT INTO supervisor_wakes(token,owner,runId,source,project,target,coordinator,expires,state) VALUES(?,?,?,?,?,?,?,?,'armed')`,
 					)
-					.run(randomUUID(), owner, run, task.session, box.workspace, box.session, coordinator, this.now() + 86400000);
+					.run(token, owner, run, task.session, box.workspace, box.session, coordinator, this.now() + 86400000);
 			} else if (!this.cancelWake(owner, run)) throw Error("Already claimed or no longer armed");
 			this.db
 				.prepare(
@@ -408,7 +612,7 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 				task.review !== "open" ||
 				task.status !== "sent" ||
 				task.feedback === "pending" ||
-				task.lastReport?.kind === "progress" ||
+				(task.lastReport?.kind === "progress" && !task.lastReport.suggestion) ||
 				!task.lastReport
 			)
 				return;
@@ -423,7 +627,13 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 				.get(owner, now - 86400000)!;
 			if (Number(budget.n) >= 3 || (budget.last !== null && Number(budget.last) > now - 900000)) return;
 			this.db.prepare("UPDATE supervisor_wakes SET state='claimed',claimed=? WHERE token=?").run(now, token);
-			return { run, kind: task.lastReport.kind };
+			const notice = task.lastReport.suggestion
+				? "suggestion"
+				: task.lastReport.kind === "completed" &&
+					  this.links(owner, run).some((l) => l.target === run && l.state === "ready")
+					? "reassessment"
+					: null;
+			return { run, kind: task.lastReport.kind, ...(notice ? { notice } : {}) };
 		});
 	}
 	currentClaim(owner: string, token: string) {

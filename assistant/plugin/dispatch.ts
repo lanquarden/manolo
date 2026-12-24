@@ -29,6 +29,7 @@ export type TaskInput = {
 	workspace: string;
 	title: string;
 	instructions: string;
+	requirePrivate?: boolean;
 	provider: string;
 	model: string;
 	thinking: string;
@@ -168,7 +169,7 @@ export async function createTask(ctx: Request, input: TaskInput) {
 		choice = requested as ModelChoice;
 	}
 	// The session kind validates model availability to new session agents at the native creation commit.
-	const session = await projectSession(ctx, input.workspace as WorkspaceId, title, choice);
+	const session = await projectSession(ctx, input.workspace as WorkspaceId, title, choice, input.requirePrivate);
 	try {
 		await configure(ctx, session, instructions);
 		return { session, configured: true };

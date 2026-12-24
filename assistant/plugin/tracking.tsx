@@ -112,7 +112,9 @@ export function TaskTracking({
 	async function wake(op: "enable" | "cancel", revision: number) {
 		if (!held || !selected || write.pending || error) return;
 		const n = ++epoch.current;
-		const answer = await write.run((ctx) => held.plain.wake({ id: selected, revision, op }, ctx));
+		const answer = await write.run((ctx) =>
+			held.plain.wake({ id: selected, revision, op: op === "enable" ? "enableSuggestions" : op }, ctx),
+		);
 		if (n !== epoch.current) return;
 		if (answer.kind === "done") setDetail(answer.value);
 		bump((v) => v + 1);

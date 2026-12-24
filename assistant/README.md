@@ -8,7 +8,7 @@ Type what you need below the portrait. [Prompt examples and behavior](chat.md) c
 
 ## Background updates
 
-[Allow a single background turn](background.md) from a task’s details. Off by default. A future blocker or completion report can notify the private coordinator while the dashboard is closed. This can cost money and uses normal session tools.
+[Allow a single background turn](background.md) from a task’s details. Off by default. A future [follow-up suggestion](reports.md), blocker or completion report can notify the private coordinator while the dashboard is closed. This can cost money and uses normal session tools.
 
 ## Supervisor loop
 
@@ -20,7 +20,7 @@ The signed-in directory refresh samples activity roughly every five seconds when
 
 Today shows up to four prioritized cards plus the existing feedback surface. **Remind in 1 hour** hides that revision from Today and the coordinator, not Tasks. The pause survives restart. A changed revision bypasses it and a closed record drops out. The supervisor reads one current record per run, so repeat polls cannot enqueue duplicate work. Timers are evaluated on read, not an independent daemon.
 
-When the private coordinator prepares a model request with its main-only status tool available, a native prompt section checks for attention. It provides fixed text and counts only; no task names, report text or user-controlled instructions are interpolated. The model may request up to 20 priority records with untrusted report summaries, not report details, briefs, owner notes or session transcripts. The hint is omitted when empty or unavailable. It never starts a model turn; there's no automatic retry, dependency graph, background recovery or autonomous dispatch.
+When the private coordinator prepares a model request with its main-only status tool available, a native prompt section checks for attention. It provides fixed text and counts only; no task names, report text or user-controlled instructions are interpolated. The model may request linked suggestions (including unverified goals and rationales) and up to 20 priority records with untrusted report summaries, not report details, briefs, owner notes or session transcripts. The hint is omitted when empty or unavailable. It never starts a model turn; there's no automatic retry, dependency execution, background recovery or autonomous dispatch.
 
 ## Coordinator and task sessions
 

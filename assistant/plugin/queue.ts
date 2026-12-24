@@ -68,6 +68,10 @@ export class Queue {
 					runId TEXT, session TEXT, body TEXT,
 					UNIQUE(owner,requestId), UNIQUE(owner,runId), UNIQUE(owner,session)
 				);
+				CREATE TABLE IF NOT EXISTS dependencies (
+					owner TEXT NOT NULL, source TEXT NOT NULL, workspace TEXT NOT NULL, goalKey TEXT NOT NULL,
+					suggestion TEXT NOT NULL, proposal TEXT NOT NULL, item TEXT NOT NULL, target TEXT NOT NULL,
+					UNIQUE(owner,source,workspace,goalKey,proposal,item,target));
 				CREATE INDEX IF NOT EXISTS queue_recent ON queue_receipts(owner,seq) WHERE runId IS NOT NULL;
 			`);
 		} catch (error) {
@@ -141,8 +145,12 @@ export class Queue {
 	}
 
 	// Commit the removal of an agent suggestion and the owner's handoff together.
-	private accept(owner: string, proposal: string) {
-		if (proposal && !this.db.prepare("DELETE FROM proposals WHERE owner=? AND id=?").run(owner, proposal).changes)
+	private accept(owner: string, proposal: string, item: string, target: string) {
+		if (!proposal) return;
+		this.db
+			.prepare("UPDATE dependencies SET item=?,target=? WHERE owner=? AND proposal=? AND item='' AND target=''")
+			.run(item, target, owner, proposal);
+		if (!this.db.prepare("DELETE FROM proposals WHERE owner=? AND id=?").run(owner, proposal).changes)
 			throw Error("Handoff no longer pending");
 	}
 	private consume(owner: string, item: Stored, now: number) {
@@ -163,10 +171,10 @@ export class Queue {
 				const data = task(action);
 				const hash = fingerprint(action.op, data, due, action.repeat);
 				if (!this.receipt(owner, action.requestId, hash)) {
-					this.accept(owner, proposal);
 					const count = this.db.prepare("SELECT count(*) AS n FROM queue_items WHERE owner=?").get(owner);
 					if (Number(count?.n) >= 100) throw Error("Limit of 100 active schedules reached.");
 					const item: Stored = { ...data, id: randomUUID(), due, anchor: due, repeat: action.repeat, revision: 1 };
+					this.accept(owner, proposal, item.id, "");
 					this.db
 						.prepare("INSERT INTO queue_items(owner,id,body) VALUES(?,?,?)")
 						.run(owner, item.id, JSON.stringify(item));
@@ -204,7 +212,7 @@ export class Queue {
 				input.op === "now" ? fingerprint(input.op, task(input)) : fingerprint(input.op, text(input.id), input.revision);
 			const previous = this.receipt(owner, input.requestId, hash);
 			if (previous) return { run: JSON.parse(String(previous.body)), brief: "", fresh: false };
-			this.accept(owner, proposal);
+
 			const item = input.op === "run" ? this.current(owner, input) : null;
 			if (item) this.consume(owner, item, now);
 			const { title, workspace, brief } = input.op === "now" ? input : item!;
@@ -217,6 +225,11 @@ export class Queue {
 				at: now,
 				status: "claimed",
 			};
+			this.accept(owner, proposal, "", run.id);
+			if (item)
+				this.db
+					.prepare("UPDATE dependencies SET target=? WHERE owner=? AND item=? AND target=''")
+					.run(run.id, owner, item.id);
 			this.db
 				.prepare("INSERT INTO queue_receipts(owner,requestId,fingerprint,runId,body) VALUES(?,?,?,?,?)")
 				.run(owner, input.requestId, hash, run.id, JSON.stringify(run));

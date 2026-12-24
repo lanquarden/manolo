@@ -2,7 +2,7 @@ import { arr, int, method, nul, obj, oneOf, Server, type Static, str, union } fr
 import { assistant } from "./plugin.ts";
 import type { TaskSummary as RecordRow } from "./ledger.ts";
 
-import { TaskReport } from "./reports.ts";
+import { Dependency, TaskReport } from "./reports.ts";
 const report = union([TaskReport, nul()]);
 const Task = obj({
 	id: str(),
@@ -36,6 +36,7 @@ const Event = obj({
 	note: str(),
 });
 const Detail = obj({
+	links: arr(Dependency),
 	wake: obj({ state: str(), expires: int() }),
 	task: Task,
 	initial: union([obj({ brief: str(), provider: str(), model: str(), thinking: str() }), nul()]),
@@ -51,13 +52,13 @@ export const Counts = obj({ waiting: int(), blocked: int(), review: int(), follo
 export const Inbox = obj({ counts: Counts, cards: arr(Task) });
 export type Inbox = Static<typeof Inbox>;
 export const Supervision = assistant.remote("supervision", {
-	version: 1,
+	version: 2,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
 	methods: {
 		inbox: method(undefined, Inbox),
-		wake: method(obj({ id, revision: int(), op: oneOf("enable", "cancel") }), Detail),
+		wake: method(obj({ id, revision: int(), op: oneOf("enable", "enableSuggestions", "cancel") }), Detail),
 		pause: method(obj({ id, revision: int() }), nul()),
 		list: method(obj({ before: cursor, state: oneOf("all", "open", "closed") }), Page),
 		detail: method(obj({ id, before: cursor }), Detail),

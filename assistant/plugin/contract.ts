@@ -84,6 +84,7 @@ export const Dashboard = assistant.remote("dashboard", {
 	},
 });
 
+import { Dependency, Guidance } from "./reports.ts";
 import { cadence, Proposal } from "./coordinator.ts";
 const task = {
 	title: str({ min: 1, max: 100 }),
@@ -105,6 +106,8 @@ const run = obj({
 	status: oneOf("claimed", "bound", "sent", "failed"),
 });
 const BoardView = obj({
+	links: arr(Dependency),
+	guidance: arr(Guidance),
 	main: obj({ state: oneOf("new", "ready", "incomplete"), workspace: str(), session: str() }),
 	proposals: arr(Proposal),
 	items: arr(item),
@@ -118,7 +121,8 @@ export type GuidanceImages = Static<typeof GuidanceImages>;
 const Command = union([
 	obj({ op: lit("setup") }),
 	obj({ op: lit("steerImages"), ...target, ...request, text: str({ max: 8000 }), images: GuidanceImages }),
-	obj({ op: lit("steer"), ...target, ...request, text: str({ min: 1, max: 8000 }) }),
+	obj({ op: lit("discardGuidance"), id: str() }),
+	obj({ op: lit("steer"), draft: opt(str()), ...target, ...request, text: str({ min: 1, max: 8000 }) }),
 	obj({ op: lit("decline"), id: str() }),
 	obj({ op: lit("now"), ...approval, ...task, ...pick }),
 	obj({ op: lit("schedule"), ...approval, ...task, ...timing }),
@@ -129,7 +133,7 @@ const Command = union([
 ]);
 export type Command = Static<typeof Command>;
 export const Orchestration = assistant.remote("orchestration", {
-	version: 2,
+	version: 3,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),

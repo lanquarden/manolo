@@ -313,6 +313,26 @@ function TaskRecord({
 					Back to board
 				</button>
 			</div>
+			{detail.links.map((l) => {
+				const outgoing = l.source === task.id;
+				const session = outgoing ? l.targetSession : l.sourceSession;
+				const name = outgoing ? l.targetTitle : l.sourceTitle;
+				return (
+					<p key={JSON.stringify([l.source, l.proposal, l.target, l.item, l.suggestion.goal])}>
+						{l.suggestion.relationship === "blocking"
+							? outgoing
+								? "Depends on"
+								: "Blocks"
+							: outgoing
+								? "Suggested"
+								: "Suggested by"}{" "}
+						{session ? <a href={coding(session)}>{name}</a> : name} ·{" "}
+						{l.state === "ready" ? "Ready for reassessment (unverified)" : l.state}
+						<br />
+						Proposed project: {l.suggestion.project} · {l.suggestion.rationale}
+					</p>
+				);
+			})}
 			<div className={s.links}>
 				{task.status === "sent" && task.review === "open" && (
 					<button type="button" className={s.primary} onClick={() => steer(task)}>
@@ -414,9 +434,9 @@ function TaskRecord({
 					) : arming === task.revision ? (
 						<>
 							<p>
-								Allow one automatic turn in your main Manolo conversation on this task’s next blocker or completion
-								report within 24 hours. It uses your main model and its usual tools, may cost money, and can run while
-								you’re away. At most three background turns per rolling day, at least 15 minutes apart.
+								Allow one automatic turn in your main Manolo conversation on this task’s next suggestion, blocker or
+								completion report within 24 hours. It uses your main model and its usual tools, may cost money, and can
+								run while you’re away. At most three background turns per rolling day, at least 15 minutes apart.
 							</p>
 							<button
 								className={s.primary}
