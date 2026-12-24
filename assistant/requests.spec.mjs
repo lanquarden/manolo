@@ -6,7 +6,7 @@ import { BACKGROUND_CONTEXT as context, defineFacet, Workspace, withTicks } from
 import { workspaceServer } from '@earendil-works/pi-roam/v1/server';
 import { SessionWorkspace } from '@earendil-works/pi-roam/v1/sessions';
 import { kindServer, owner, person, runTool, toolNames } from '@earendil-works/pi-roam/v1/testing';
-import { Feedback } from './plugin/requests.ts';
+import { Feedback, needsFollowUp, prepared, alreadyResolved } from './plugin/requests.ts';
 import { registerRequests } from './plugin/requests-server.ts';
 
 const ask = 'manolo__assistant__feedback__ask';
@@ -124,4 +124,12 @@ test('native feedback thing and worker: opt-in, local decisions and stale replie
     assert.equal(await receipt(me), null);
     assert.deepEqual(await call(read, next), { status: 'dismissed', choice: '' });
   });
+});
+
+
+test('v2 feedback receipts fold only known resolved outcomes', () => {
+  for (const result of [undefined, alreadyResolved, prepared(1), prepared(12)]) assert.equal(needsFollowUp(result), false);
+  for (const result of ['Clarify the task', 'Could not confirm', 'Prepared an unknown result']) {
+    assert.equal(needsFollowUp(result), true);
+  }
 });

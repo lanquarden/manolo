@@ -10,7 +10,8 @@ import {
 	useThings,
 } from "@earendil-works/pi-roam/v1/web";
 import { useEffect, useState } from "react";
-import { type Card, Feedback, labels } from "./requests.ts";
+import { createPortal } from "react-dom";
+import { type Card, Feedback, labels, needsFollowUp } from "./requests.ts";
 import s from "./requests.module.css";
 
 function Note() {
@@ -38,6 +39,7 @@ export function registerRequestViews(self: FacetSelf) {
 }
 
 type Props = {
+	history: HTMLDivElement | null;
 	session: string;
 	sessionName: string;
 	main: boolean;
@@ -48,7 +50,7 @@ type Props = {
 };
 const watched = ["generation"] as const;
 
-export function RequestCard({ session, sessionName, main, continueChat, href, onPending, focus }: Props) {
+export function RequestCard({ history, session, sessionName, main, continueChat, href, onPending, focus }: Props) {
 	const workspace = session as WorkspaceId;
 	const list = useThings(workspace, { kind: Feedback, from: "here" });
 	const row = list.kind === "ready" ? list.rows[0] : undefined;
@@ -86,9 +88,11 @@ export function RequestCard({ session, sessionName, main, continueChat, href, on
 		onPending(session, true);
 		return () => onPending(session, false);
 	}, [session, card, onPending, focus]);
-	if (current?.receipt)
-		return (
-			<article className={s.card} role="status">
+	if (current?.receipt) {
+		// Keep a single generation watcher per session, including receipt reads that
+		// resume interrupted handoffs. Only the presentation moves to history.
+		const receipt = (
+			<article className={s.card}>
 				<a href={href}>
 					Session feedback · <bdi>{sessionName}</bdi> ↗
 				</a>
@@ -110,6 +114,9 @@ export function RequestCard({ session, sessionName, main, continueChat, href, on
 				)}
 			</article>
 		);
+		if (needsFollowUp(current.receipt.result)) return receipt;
+		return history && createPortal(receipt, history);
+	}
 	if (error && !current) return <small role="alert">Couldn’t load feedback. Check session access and reload Today.</small>;
 	if (!card || !access) return null;
 	const respond = (index: number, custom?: string) =>
