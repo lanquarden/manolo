@@ -6,6 +6,8 @@ import {
 	type FacetHost,
 	forbidden,
 	type PiRoamPrincipal,
+	type SessionId,
+	withAbortSignal,
 	Workspace,
 	type WorkspaceId,
 	withTicks,
@@ -20,13 +22,14 @@ import {
 	thingServer,
 	WorkspaceKindOf,
 } from "@earendil-works/pi-roam/v1/server";
-import { ModelProvider } from "@earendil-works/pi-roam/v1/providers";
-import { SessionSummary, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import { ModelProvider, SessionModels } from "@earendil-works/pi-roam/v1/providers";
+import { ConversationChoice, ROOT_MAIN, SessionSummary, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { Project } from "@earendil-works/pi-roam/v1/coding";
 import { assistant } from "./plugin.ts";
 import { Coordinator } from "./coordinator.ts";
-import { Orchestration, type BoardView, type Command } from "./contract.ts";
+import { ClipboardChat, Orchestration, type BoardView, type Command } from "./contract.ts";
 import { Board } from "./board.ts";
+import { takesImages } from "./clipboard.ts";
 import { Planner } from "./planner.ts";
 import { Ledger } from "./ledger.ts";
 
@@ -81,6 +84,57 @@ function stores(dir: string) {
 	}
 }
 export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
+	host.serve(
+		ClipboardChat,
+		(_params, _principal, _admitted, self) => {
+			const runtime = self.registry(ServerRuntime);
+			return {
+				check: async ({ session, conversation, model }, ctx) => {
+					const caller = ctx.principal;
+					if (caller?.kind !== "person" || !caller.signIn) throw forbidden("Sign in to Manolo");
+					try {
+						const db = new Board(join(runtime.value.dataDir, "manolo-tasks.sqlite"));
+						let main: BoardView["main"];
+						try {
+							main = db.read(caller.person);
+						} finally {
+							db.close();
+						}
+						if (main.state !== "ready" || main.session !== session || !(await privateMain(ctx, main)))
+							return "changed";
+						const id = main.session as SessionId;
+						const deadline = withAbortSignal(AbortSignal.timeout(8000), ctx);
+						const workspace = withTicks(await ctx.get(Workspace, { workspace: id }), "present");
+						if (!workspace) return "changed";
+						const choice = await ctx.get(ConversationChoice, { session: id, conversation });
+						const current = async () => {
+							const watch = await workspace.activity.watch(deadline);
+							const summary = watch.value.summary as SessionSummary | null;
+							await watch.stop();
+							const selected = choice.model.value;
+							return (
+								(summary?.main ?? ROOT_MAIN) === conversation &&
+								!choice.archived.value &&
+								selected?.provider === model.provider && selected.model === model.model
+							);
+						};
+						if (!(await current())) return "changed";
+						// Picker rows omit input modalities. Return only the effective capability, not the definition.
+						const vision = await runtime.value.host.root(async (root) => {
+							const catalog = withTicks(await root.get(SessionModels, { workspace: id, agents: "own" }), "worker");
+							if (!catalog) throw forbidden("Model definition unavailable");
+							return takesImages(await catalog.definition({ provider: model.provider, model: model.model }, root));
+						}, deadline);
+						if (!(await current()) || !(await privateMain(ctx, main))) return "changed";
+						return vision ? "ready" : "textOnly";
+					} catch {
+						return "unavailable";
+					}
+				},
+			};
+		},
+		{ admit: admitOwner },
+	);
 	thingServer(host, Coordinator, {
 		values: [Identity],
 		making: async ({ thing, by, workspace }, ctx) => {
