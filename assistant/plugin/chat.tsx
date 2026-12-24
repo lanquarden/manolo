@@ -1,15 +1,26 @@
-import { type SessionId } from "@earendil-works/pi-roam/v1";
-import { AgentConversation, ConversationChoice } from "@earendil-works/pi-roam/v1/sessions";
-import { useAction, useHeld } from "@earendil-works/pi-roam/v1/web";
+import { type SessionId, withAbortSignal } from "@earendil-works/pi-roam/v1";
+import { AgentConversation, ConversationChoice, type SendPart } from "@earendil-works/pi-roam/v1/sessions";
+import { useAction, useHeld, useRegistry } from "@earendil-works/pi-roam/v1/web";
 import { useMainConversation, useSessionAgent } from "@earendil-works/pi-roam/v1/web/sessions";
 import { ModelPicker, useSessionModels } from "@earendil-works/pi-roam/v1/web/providers";
-import { Transcript, useMarkRead } from "@earendil-works/pi-roam/v1/web/transcript";
-import { useRef, useState } from "react";
+import {
+	type AttacherProps,
+	type AttachReport,
+	ComposerParts,
+	Transcript,
+	useMarkRead,
+} from "@earendil-works/pi-roam/v1/web/transcript";
+import { type ClipboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { clipboardFiles, clipboardImage, MAX_IMAGES } from "./clipboard.ts";
+import { ClipboardChat } from "./contract.ts";
 import { routePrompt, type ReminderDraft } from "./prompt.ts";
 import type { TaskSummary } from "./supervision.ts";
 import s from "./chat.module.css";
 const none = [] as const,
 	fields = ["model", "archived"] as const;
+type ImageDraft = { id: string; file: File };
+type Send = (text: string, key: string, images: readonly ImageDraft[]) => Promise<string | undefined>;
+const uncertain = "Could not confirm delivery. Check Coding before trying again.";
 export type Destination = Pick<TaskSummary, "id" | "revision" | "title">;
 type Props = {
 	active: boolean;
@@ -28,6 +39,13 @@ type Props = {
 export function Chat(props: Props) {
 	const [draft, set] = useState("");
 	const [note, tell] = useState("");
+	const [pasteNote, tellPaste] = useState("");
+	const [images, setImages] = useState<ImageDraft[]>([]);
+	const [sending, setSending] = useState(false);
+	const [validating, setValidating] = useState(false);
+	const reading = useRef(false);
+	// Reuse successful uploads on retry, even after changing tabs. They belong only to this destination.
+	const uploads = useRef(new Map<string, { destination: string; part: SendPart }>());
 	const [open, expand] = useState(false);
 	const key = useRef("");
 	const steerKey = useRef("");
@@ -58,9 +76,23 @@ export function Chat(props: Props) {
 				</div>
 			)}
 			{session && !props.target ? (
-				<Connected session={session} open={open} expand={expand} href={props.href} form={form} />
+				<Connected
+					session={session}
+					open={open}
+					expand={expand}
+					href={props.href}
+					form={form}
+					images={images.length > 0}
+					sending={sending}
+					uploads={uploads.current}
+				/>
 			) : (
 				form()
+			)}
+			{pasteNote && (
+				<div role="status" className={s.note}>
+					{pasteNote}
+				</div>
 			)}
 			{!props.target && note && (
 				<div role="status" className={s.note}>
@@ -69,11 +101,62 @@ export function Chat(props: Props) {
 			)}
 		</section>
 	);
-	function form(send?: (text: string, key: string) => Promise<boolean>, waiting = false) {
-		const busy = props.busy || waiting;
+	function form(send?: Send, waiting = false, preparingImages = false) {
+		const busy = props.busy || waiting || sending;
+		const pictures = props.target ? [] : images;
+		const hasMessage = !!text.trim() || pictures.length > 0;
+		const sendDisabled = busy || validating || preparingImages || !hasMessage;
+		async function paste(e: ClipboardEvent<HTMLTextAreaElement>) {
+			const files = clipboardFiles(e.clipboardData);
+			if (!files.length) return; // Let the browser handle ordinary text, selection, and undo.
+			if (!e.clipboardData.getData("text/plain")) e.preventDefault();
+			if (props.busy || pending.current || reading.current) {
+				tellPaste("Wait for the current action to finish, then paste images again.");
+				return;
+			}
+			if (props.target) {
+				tellPaste("Task guidance is text-only. Return to the main Today prompt to send images.");
+				return;
+			}
+			const available = MAX_IMAGES - images.length;
+			reading.current = true;
+			setValidating(true);
+			tellPaste("");
+			const accepted: ImageDraft[] = [];
+			const errors = new Set<string>();
+			try {
+				// Bound work per paste; never decode an unlimited set of clipboard files.
+				if (files.length > available) errors.add(`You can attach up to ${MAX_IMAGES} images per message.`);
+				for (const file of files.slice(0, available)) {
+					const id = crypto.randomUUID();
+					const checked = await clipboardImage(file, id, async (source) => {
+						const url = URL.createObjectURL(source);
+						try {
+							const image = new Image();
+							image.src = url;
+							await image.decode();
+						} finally {
+							URL.revokeObjectURL(url);
+						}
+					});
+					if (checked.error) errors.add(checked.error);
+					else accepted.push({ id, file: checked.file });
+				}
+				if (accepted.length) {
+					setImages((before) => [...before, ...accepted]);
+					key.current = "";
+					tell("");
+				}
+				tellPaste([...errors].join(" "));
+			} finally {
+				reading.current = false;
+				setValidating(false);
+			}
+		}
 		async function submit() {
-			if (!text.trim() || pending.current || busy) return;
+			if (sendDisabled || pending.current || reading.current) return;
 			pending.current = true;
+			setSending(true);
 			tell("");
 			try {
 				const raw = text.trim();
@@ -85,13 +168,16 @@ export function Chat(props: Props) {
 					}
 					return;
 				}
-				if (/^(?:(?:show|read|view)(?: me)?(?: the| my)? )?(?:latest )?(?:task )?reports?[.!?]?$/i.test(raw)) {
+				if (
+					!pictures.length &&
+					/^(?:(?:show|read|view)(?: me)?(?: the| my)? )?(?:latest )?(?:task )?reports?[.!?]?$/i.test(raw)
+				) {
 					expand(false);
 					props.reports();
 					set("");
 					return;
 				}
-				const intent = routePrompt(raw);
+				const intent = pictures.length ? { kind: "chat" as const } : routePrompt(raw);
 				if (intent.kind === "task") {
 					expand(false);
 					props.task(intent.title, intent.brief);
@@ -105,18 +191,24 @@ export function Chat(props: Props) {
 					tell("Choose a model to send this message.");
 					return;
 				} else {
-					const ok = await send(raw, (key.current ||= crypto.randomUUID()));
-					if (!ok) {
-						tell("Could not confirm delivery. Check Coding before trying again.");
+					const failure = await send(raw, (key.current ||= crypto.randomUUID()), pictures);
+					if (failure) {
+						tell(failure);
 						return;
 					}
 					expand(true);
 					props.onChat();
 				}
 				set("");
+				setImages([]);
+				uploads.current.clear();
+				tellPaste("");
 				key.current = "";
+			} catch {
+				tell(uncertain);
 			} finally {
 				pending.current = false;
+				setSending(false);
 			}
 		}
 		return (
@@ -127,31 +219,86 @@ export function Chat(props: Props) {
 					void submit();
 				}}
 			>
-				<textarea
-					rows={2}
-					maxLength={8000}
-					aria-label="Message"
-					placeholder={props.target ? "What should change?" : "Ask me anything, plan a task, or set a reminder…"}
-					value={text}
-					readOnly={busy}
-					onChange={(e) => {
-						(props.target ? steerKey : key).current = "";
-						tell("");
-						(props.target ? change : set)(e.target.value);
-					}}
-					onKeyDown={(e) => {
-						if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-							e.preventDefault();
-							e.currentTarget.form?.requestSubmit();
-						}
-					}}
-				/>
-				<button className={s.send} aria-label={props.target ? "Send guidance" : "Send"} disabled={busy || !text.trim()}>
-					{props.target ? "Send guidance" : "↑"}
-				</button>
+				{pictures.length > 0 && (
+					<ul className={s.previews} aria-label="Pasted images">
+						{pictures.map(({ id, file }, index) => (
+							<Preview
+								key={id}
+								file={file}
+								index={index}
+								disabled={busy || validating}
+								remove={() => {
+									setImages((before) => before.filter((image) => image.id !== id));
+									uploads.current.delete(id);
+									key.current = "";
+									tell("");
+									tellPaste("");
+								}}
+							/>
+						))}
+					</ul>
+				)}
+				<div className={s.field}>
+					<textarea
+						rows={2}
+						maxLength={8000}
+						aria-label="Message"
+						placeholder={props.target ? "What should change?" : "Ask me anything, plan a task, or set a reminder…"}
+						value={text}
+						readOnly={props.busy || sending}
+						onPaste={(e) => void paste(e)}
+						onChange={(e) => {
+							(props.target ? steerKey : key).current = "";
+							tell("");
+							(props.target ? change : set)(e.target.value);
+						}}
+						onKeyDown={(e) => {
+							if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+								e.preventDefault();
+								e.currentTarget.form?.requestSubmit();
+							}
+						}}
+					/>
+					<button className={s.send} aria-label={props.target ? "Send guidance" : "Send"} disabled={sendDisabled}>
+						{props.target ? "Send guidance" : "↑"}
+					</button>
+				</div>
+				{sending && pictures.length > 0 && <span role="status">Sending images…</span>}
 			</form>
 		);
 	}
+}
+function Preview({
+	file,
+	index,
+	disabled,
+	remove,
+}: {
+	file: File;
+	index: number;
+	disabled: boolean;
+	remove: () => void;
+}) {
+	const [src, setSrc] = useState("");
+	useEffect(() => {
+		const url = URL.createObjectURL(file);
+		setSrc(url);
+		return () => URL.revokeObjectURL(url);
+	}, [file]);
+	return (
+		<li>
+			{src && <img src={src} alt={`Pasted image ${index + 1}`} />}
+			<button
+				type="button"
+				className={s.remove}
+				aria-label={`Remove image ${index + 1}`}
+				disabled={disabled}
+				onClick={remove}
+			>
+				×
+			</button>
+		</li>
+	);
 }
 function Connected({
 	session,
@@ -159,12 +306,18 @@ function Connected({
 	expand,
 	href,
 	form,
+	images,
+	sending,
+	uploads,
 }: {
 	session: SessionId;
 	open: boolean;
 	expand: (v: boolean) => void;
 	href: string;
-	form: (send?: (text: string, key: string) => Promise<boolean>, waiting?: boolean) => React.ReactNode;
+	form: (send?: Send, waiting?: boolean, preparingImages?: boolean) => React.ReactNode;
+	images: boolean;
+	sending: boolean;
+	uploads: Map<string, { destination: string; part: SendPart }>;
 }) {
 	const main = useMainConversation(session),
 		conversation = main.kind === "ready" ? main.main : undefined;
@@ -179,6 +332,82 @@ function Connected({
 	const access = feed.kind === "ready" ? feed.held.can.send : undefined;
 	const write = useAction(access);
 	const { onShown } = useMarkRead(session);
+	const where = useMemo(
+		() => (conversation ? { workspace: session, session, conversation } : undefined),
+		[session, conversation],
+	);
+	const parts = useRegistry(ComposerParts);
+	// Roam's public ComposerParts registry; reuse its stock, permission-checked uploader.
+	const NativeFiles = parts?.get("pi.files.attach")?.value;
+	const [reported, setReported] = useState<{
+		where: typeof where;
+		report: AttachReport;
+	}>();
+	const onReport = useCallback<AttacherProps["report"]>((report) => setReported({ where, report }), [where]);
+	const attachment =
+		images && where && NativeFiles?.slot === "attach" && reported?.where === where ? reported.report : undefined;
+	const preflight = useHeld(ClipboardChat, images ? {} : undefined, none);
+	const check = useAction(preflight.kind === "ready" ? preflight.held : undefined);
+	const inFlight = useRef<AbortController | null>(null);
+	useLayoutEffect(() => () => inFlight.current?.abort(), [where, model?.provider, model?.model]);
+	const isWaiting =
+		save.pending || write.pending || feed.kind === "loading" || main.kind === "loading" || choice.kind === "loading";
+	const send =
+		access && model && choice.kind === "ready" && !choice.held.data.archived && conversation
+			? async (text: string, requestId: string, pictures: readonly ImageDraft[]) => {
+					// A stock slash template can rewrite the words/mentions. Image prompts are literal chat.
+					const parts: SendPart[] = !text ? [] : [pictures.length && text.startsWith("/") ? `Message:\n${text}` : text];
+					const controller = new AbortController();
+					inFlight.current = controller;
+					const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]);
+					try {
+						if (pictures.length) {
+							if (preflight.kind !== "ready")
+								return "Could not check the model’s image support. Try again or check Coding.";
+							const verify = async () => {
+								const checked = await check.run((ctx) =>
+									preflight.held.plain.check({ session, conversation, model }, withAbortSignal(signal, ctx)),
+								);
+								if (checked.kind !== "done" || checked.value === "unavailable")
+									return "Could not check the model’s image support. Try again or check Coding.";
+								if (checked.value === "textOnly")
+									return "This model does not accept images. Choose a vision-capable model or remove the images.";
+								if (checked.value === "changed")
+									return "The private conversation or model changed. Check the destination before sending again.";
+							};
+							const failure = await verify();
+							if (failure) return failure;
+							if (attachment?.kind !== "attach")
+								return "Image uploads are unavailable in this conversation. Your draft is still here.";
+							const destination = `${session}/${conversation}`;
+							for (const { id, file } of pictures) {
+								const saved = uploads.get(id);
+								let part = saved?.destination === destination ? saved.part : undefined;
+								if (!part) {
+									try {
+										const result = await attachment.attach.upload(file, () => {}, signal);
+										if (result.kind === "landed") part = result.mention;
+									} catch {
+										// Never show raw transport errors or capability URLs.
+									}
+									if (!part)
+										return "An image failed to upload. No message was sent; your text and images are still here.";
+									uploads.set(id, { destination, part });
+								}
+								if (parts.length) parts.push("\n");
+								parts.push(part);
+							}
+							const changed = await verify();
+							if (changed) return changed;
+							if (signal.aborted) return "Image send was interrupted before submission. Your draft is still here.";
+						}
+						const result = await write.run((ctx) => access.submit({ parts, requestId, whenBusy: "followUp" }, ctx));
+						return result.kind === "done" ? undefined : uncertain;
+					} finally {
+						if (inFlight.current === controller) inFlight.current = null;
+					}
+				}
+			: undefined;
 	return (
 		<>
 			{open && conversation && feed.kind === "ready" && feed.held.can.read && (
@@ -186,20 +415,15 @@ function Connected({
 					<Transcript session={session} conversation={conversation} onShown={onShown} />
 				</div>
 			)}
+			{images && where && NativeFiles?.slot === "attach" && <NativeFiles.component where={where} report={onReport} />}
 			{form(
-				access && model && choice.kind === "ready" && !choice.held.data.archived
-					? async (text, requestId) => {
-							const result = await write.run((ctx) =>
-								access.submit({ parts: [text], requestId, whenBusy: "followUp" }, ctx),
-							);
-							return result.kind === "done";
-						}
-					: undefined,
-				save.pending ||
-					write.pending ||
-					feed.kind === "loading" ||
-					main.kind === "loading" ||
-					choice.kind === "loading",
+				send,
+				isWaiting,
+				images &&
+					!!model &&
+					(preflight.kind === "loading" ||
+						attachment?.kind === "loading" ||
+						(!!where && NativeFiles?.slot === "attach" && !attachment)),
 			)}
 			<div className={s.toolbar}>
 				<button type="button" className={s.action} aria-expanded={open} onClick={() => expand(!open)}>
@@ -210,7 +434,7 @@ function Connected({
 					value={model}
 					variant="ghost"
 					onChange={
-						config && conversation
+						config && conversation && !sending && !save.pending
 							? (next) => void save.run((ctx) => config.setModel({ conversation, model: next }, ctx))
 							: undefined
 					}

@@ -46,7 +46,7 @@ The central portrait uses the [Manolo mark](../assets/brand/README.md). Amber sp
 
 ## Why one plugin?
 
-One app, three owner-only remotes and three session thing kinds share a version and ship together. Tabs are views, not independent runtimes. `channels.ts` delegates to Coding, Sessions and Prompt for their existing records. `planner.ts` keeps private reminders and recent choices in `manolo-planner.sqlite` in the Pi's private data directory. Session feedback lives in Roam instead, with its own permission checks; the coordinator can draft but not schedule reminders. Stock Coding and the earlier [checkpoint trial](../home/interface.md) are unchanged.
+One app, owner-only remotes and three session thing kinds share a version and ship together. Tabs are views, not independent runtimes. `channels.ts` delegates to Coding, Sessions and Prompt for their existing records. `planner.ts` keeps private reminders and recent choices in `manolo-planner.sqlite` in the Pi's private data directory. Session feedback lives in Roam instead, with its own permission checks; the coordinator can draft but not schedule reminders. Stock Coding and the earlier [checkpoint trial](../home/interface.md) are unchanged.
 
 External messaging bridges and autonomous task execution would have different credentials, delivery and approval boundaries. They are **not** part of this plugin. Channel names are labels, not chat bindings. Only the explicitly armed background update may submit a coordinator notice. No external message ingestion or automatic task replay.
 
@@ -57,6 +57,9 @@ After the [local setup](../docs/roam-results.md), run:
 ```sh
 mise exec -- node --test assistant/*.spec.mjs
 mise exec -- node assistant/browser.mjs
+mise exec -- node --test assistant/clipboard.browser.mjs
 ```
 
 The browser journey needs a working `CHROMIUM_BIN` and a private temporary directory (set `TMPDIR` to a mode-700 directory if needed). It starts a disposable loopback test server via Roam's testing API, signs in a test owner, checks guest refusal and reduced motion, exercises the planner, creates a project and conversation, answers a test worker’s feedback request and follows the Coding link. It tests chat, reload, task submission, the timeline, owner review, coordinator hint and snooze with a scripted local model. No real inference is used. Set `MANOLO_SHOT` to a local PNG path to save the synthetic phone view. The browser journey is separate from the unit tests in `npm run roam -- controls`.
+
+The [Today clipboard browser test](chat.md#rollout-and-verification) verifies real image bytes through the stock upload, worker and OpenAI-compatible request path, without live inference.

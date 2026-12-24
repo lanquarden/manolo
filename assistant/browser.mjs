@@ -1,5 +1,6 @@
 // A real app and owner sign-in, entirely inside stock Roam's disposable test server.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -65,7 +66,7 @@ try {
       ),
     context,
   );
-  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN });
+  browser = await chromium.launch({ executablePath: execFileSync('which', [process.env.CHROMIUM_BIN ?? 'chrome-headless-shell'], { encoding: 'utf8' }).trim() });
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   page.setDefaultTimeout(20000);
   const origin = `http://127.0.0.1:${server.port}`;

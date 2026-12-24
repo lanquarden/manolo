@@ -12,6 +12,7 @@ import {
 	str,
 	union,
 } from "@earendil-works/pi-roam/v1";
+import { ConversationKey, ModelChoice } from "@earendil-works/pi-roam/v1/harness";
 import { assistant } from "./plugin.ts";
 
 export const Overview = assistant.app("overview");
@@ -132,5 +133,23 @@ export const Orchestration = assistant.remote("orchestration", {
 		read: method(undefined, BoardView),
 		models: method(obj({ workspace: str() }), arr(Model)),
 		act: method(Command, BoardView),
+	},
+});
+
+// Metadata-only preflight; image data uses Roam's native attachment transport, never this RPC.
+export const ClipboardChat = assistant.remote("clipboard-chat", {
+	version: 1,
+	params: {},
+	hostAddress: () => Server(),
+	admission: obj({}),
+	methods: {
+		check: method(
+			obj({
+				session: str({ min: 1, max: 128 }),
+				conversation: ConversationKey,
+				model: ModelChoice,
+			}),
+			oneOf("ready", "textOnly", "changed", "unavailable"),
+		),
 	},
 });
