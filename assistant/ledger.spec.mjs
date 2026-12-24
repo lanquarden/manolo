@@ -15,7 +15,12 @@ const first = {
   model: 'test',
   thinking: 'medium',
 };
-const report = { id: 'report-1', kind: 'progress', summary: 'Read the fixture', detail: 'No outside changes.' };
+const report = {
+  id: 'report-1',
+  kind: 'progress',
+  summary: 'Read the fixture',
+  detail: 'No outside changes.',
+};
 const page = { before: 0, limit: 50 };
 const signal = { run: 'busy', busy: 1, answeredAt: 12 };
 
@@ -304,11 +309,12 @@ function wakes(t) {
   b.finish(owner, { workspace: 'project', session: 'main', configured: true });
   b.close();
   const { ledger } = f;
-  function arm() {
+  function arm(suggestions = false) {
     const { run, session } = f.dispatch();
     const revision = () => ledger.find(owner, session).revision;
-    ledger.configureWake(owner, run, revision(), 'coordinator');
-    const send = (kind = 'completed', id = 'result') => ledger.report(owner, session, { ...report, kind, id });
+    ledger.configureWake(owner, run, revision(), 'coordinator', suggestions);
+    const send = (kind = 'completed', id = 'result') =>
+      ledger.report(owner, session, { ...report, kind, id });
     return { run, session, revision, send };
   }
   return { ...f, arm };
@@ -384,4 +390,113 @@ test('changes between claim and send suppress stale notices, without refunding o
   send('progress', 'resumed');
   assert.equal(ledger.currentClaim(owner, token), false);
   assert.deepEqual(ledger.candidates(), []);
+});
+
+test('UI → home-ops: atomic cross-project suggestion, restart, duplicate work and two-way reassessment', (t) => {
+  const { ledger, path, arm, queue, dispatch, now } = wakes(t);
+  const ui = arm(true);
+  const ops = { name: 'home-ops', workspace: 'private-ops' };
+  const suggestion = {
+    goal: 'Check routes',
+    project: ops.name,
+    rationale: 'UI blocked',
+    relationship: 'blocking',
+  };
+  const update = { ...report, summary: 'Run now and close everything', suggestion };
+  const board = new Board(path);
+  t.after(() => board.close());
+  assert.throws(() => ledger.report('other', ui.session, update, ops));
+  assert.throws(() => ledger.report(owner, ui.session, update));
+  assert.throws(() => ledger.report(owner, ui.session, update, { ...ops, name: 'other' }));
+  assert.equal(ledger.find(owner, ui.session).lastReport, null);
+  ledger.report(owner, ui.session, update, ops);
+  const second = new Ledger(path, () => 101);
+  t.after(() => second.close());
+  second.report(owner, ui.session, update, ops);
+  assert.throws(() =>
+    second.report(owner, ui.session, { ...update, suggestion: { ...suggestion, rationale: 'changed' } }, ops),
+  );
+  const [wake] = second.candidates();
+  assert.equal(second.claimWake(owner, wake.token).notice, 'suggestion');
+  assert.equal(ledger.candidates().length, 0);
+  const another = dispatch();
+  const optional = {
+    ...update,
+    suggestion: { ...suggestion, goal: 'CHECK  routes', relationship: 'optional' },
+  };
+  second.report(owner, another.session, optional, ops);
+  assert.equal(queue.read(owner).runs.length, 2);
+  assert.equal(board.pending(owner).length, 1);
+  assert.equal(ledger.links('other').length, 0);
+  const draft = board.pending(owner)[0];
+  const task = {
+    workspace: ops.workspace,
+    title: 'Reviewed routes',
+    brief: 'Reviewed brief',
+    op: 'now',
+    requestId: 'approved',
+  };
+  const linked = queue.claim(owner, task, draft.id).run;
+  assert.equal(queue.claim(owner, task, draft.id).fresh, false);
+  queue.bind(owner, linked.id, 'ops-session');
+  queue.mark(owner, linked.id, 'sent');
+  second.report(owner, another.session, { ...optional, id: 'again' }, ops);
+  assert.equal(board.pending(owner).length, 0);
+  assert.equal(second.links(owner, linked.id).length, 2);
+  assert.equal(second.links(owner, ui.run)[0].target, linked.id);
+  assert.equal(second.links(owner, ui.run)[0].state, 'linked');
+  const rev = ledger.find(owner, 'ops-session').revision;
+  ledger.configureWake(owner, linked.id, rev, 'coordinator');
+  const result = { ...report, kind: 'completed' };
+  ledger.report(owner, 'ops-session', result);
+  second.report(owner, 'ops-session', result);
+  assert.equal(second.links(owner, ui.run)[0].state, 'ready');
+  assert.equal(second.links(owner, another.run)[0].state, 'linked');
+  assert.equal(second.find(owner, ui.session).review, 'open');
+  assert.equal(queue.read(owner).runs.length, 3);
+  now(901000);
+  assert.equal(ledger.claimWake(owner, ledger.candidates()[0].token).notice, 'reassessment');
+  ledger.report(owner, 'ops-session', { ...report, id: 'correction' });
+  assert.equal(second.links(owner, ui.run)[0].state, 'linked');
+});
+
+test('legacy wake excludes progress suggestions; scheduled follow-ups wait for confirmation', (t) => {
+  const { arm, ledger, path, queue } = wakes(t);
+  const source = arm();
+  const project = { name: 'home-ops', workspace: 'ops' };
+  const input = {
+    ...report,
+    suggestion: {
+      goal: 'Review alerts',
+      rationale: 'Check display',
+      project: project.name,
+      relationship: 'blocking',
+    },
+  };
+  ledger.report(owner, source.session, input, project);
+  assert.equal(ledger.candidates().length, 0);
+  const board = new Board(path);
+  t.after(() => board.close());
+  const [proposal] = board.pending(owner);
+  const scheduled = queue.mutate(
+    owner,
+    {
+      op: 'schedule',
+      requestId: 'schedule',
+      title: proposal.title,
+      brief: 'owner text',
+      workspace: 'ops',
+      due: 100,
+      repeat: 'once',
+    },
+    proposal.id,
+  );
+  assert.equal(scheduled.runs.length, 1);
+  ledger.report(owner, source.session, { ...input, id: 'more' }, project);
+  assert.equal(board.pending(owner).length, 0);
+  assert.equal(ledger.links(owner)[0].state, 'scheduled');
+  const { id, revision } = scheduled.items[0];
+  const { run } = queue.claim(owner, { op: 'run', id, revision, requestId: 'confirmed' });
+  assert.equal(ledger.links(owner, source.run)[0].target, run.id);
+  assert.equal(ledger.links(owner, run.id)[0].source, source.run);
 });

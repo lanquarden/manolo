@@ -5,6 +5,7 @@ import {
 	type Ctx,
 	type FacetHost,
 	forbidden,
+	type PersonId,
 	type PiRoamPrincipal,
 	type SessionId,
 	withAbortSignal,
@@ -43,7 +44,7 @@ const Identity = assistant.thingValue(Coordinator, "binding", {
 	schema: obj({ owner: str(), session: str() }),
 	empty: { owner: "", session: "" },
 });
-const taskInstructions = `Work on the owner's submitted brief only. Respect the project's rules and permissions. If a preference is needed, use manolo__assistant__feedback__ask for one clear question and distinct options. Wait for the owner's next message before continuing; use manolo__assistant__feedback__read then. Preferences do not grant permission. Summarize the result, evidence, and any unfinished steps in this session. Report material progress, blockers and the result via manolo__assistant__task_reports__report({requestId,kind,summary,detail}) with kind progress, blocked or completed. Use a distinct short ASCII id per report and reuse it only for the same report. The owner sees your detail; your short summary also goes to the private Manolo coordinator. Omit secrets and third-party private information. Include evidence and remaining work. A completed report requests review, not closure or permission. Do not start further tasks or send messages elsewhere.`;
+const taskInstructions = `Work on the owner's submitted brief only. Respect the project's rules and permissions. If a preference is needed, use manolo__assistant__feedback__ask for one clear question and distinct options. Wait for the owner's next message before continuing; use manolo__assistant__feedback__read then. Preferences do not grant permission. Summarize the result, evidence, and any unfinished steps in this session. Report material progress, blockers and the result via manolo__assistant__task_reports__report({requestId,kind,summary,detail}) with kind progress, blocked or completed. For related work include optional suggestion:{goal,rationale,project,relationship} using an exact private project name or ID and blocking or optional. Use a distinct short ASCII id per report and reuse it only for the same report. The owner sees your detail; your short summary also goes to the private Manolo coordinator. Omit secrets and third-party private information. Include evidence and remaining work. A completed report requests review, not closure or permission. Do not start further tasks or send messages elsewhere.`;
 
 async function place(ctx: Context, id: string) {
 	const ref = withTicks(await ctx.get(Workspace, { workspace: id as WorkspaceId }), "present");
@@ -180,14 +181,26 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 			const runtime = self.registry(ServerRuntime);
 			async function access<T>(ctx: Context, fn: (owner: string, db: ReturnType<typeof stores>) => T) {
 				const { owner, session } = identity.value.value;
-				if (caller.kind !== "agent" || caller.session !== session || session !== workspace)
+				if (
+					ctx.principal?.kind !== "worker" ||
+					ctx.principal.session !== session ||
+					caller.kind !== "agent" ||
+					caller.session !== session ||
+					session !== workspace ||
+					!(await ctx.get(OwnerAccess, { callerKey: callerKeyOf({ kind: "person", person: owner as PersonId }) })).owner
+						.value
+				)
 					throw forbidden("Wrong session");
 				const here = await place(ctx, session);
 				if (!here.private) throw forbidden("Keep Manolo private");
 				const db = stores(runtime.value.dataDir);
 				try {
 					db.board.forAgent(owner, session);
-					if (here.parent !== db.board.read(owner).workspace) throw forbidden("Manolo moved");
+					if (
+						here.parent !== db.board.read(owner).workspace ||
+						!(await runtime.value.host.root((root) => privateMain(root, db.board.read(owner)), ctx))
+					)
+						throw forbidden("Manolo moved");
 					return await fn(owner, db);
 				} finally {
 					db.close();
@@ -203,7 +216,16 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 							planner.close();
 						}
 					}),
-				pulse: async (ctx) => access(ctx, (owner, { ledger }) => ledger.supervisor(owner).counts),
+				guide: async ({ run, text }, ctx) => access(ctx, (owner, { ledger }) => ledger.guide(owner, run, text)),
+				pulse: async (ctx) =>
+					access(ctx, (owner, { ledger }) => {
+						const links = ledger.links(owner);
+						return {
+							...ledger.supervisor(owner).counts,
+							dependencies: links.filter((l) => l.state !== "dismissed").length,
+							ready: links.filter((l) => l.state === "ready").length,
+						};
+					}),
 				propose: async (input, ctx) => access(ctx, (owner, { board }) => board.propose(owner, input)),
 				status: async (ctx) =>
 					access(ctx, async (owner, { board, queue, ledger }) => {
@@ -240,6 +262,7 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						);
 						return {
 							now: Date.now(),
+							links: ledger.links(owner).filter((l) => l.state !== "dismissed"),
 							pending,
 							scheduled: items.map(({ title, due, repeat }) => ({ title, due, repeat })),
 							runs: recent,
@@ -266,7 +289,13 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						board.finish(person, await createMain(ctx, runtime.value.home));
 					const main = board.read(person);
 					if (main.state === "ready" && !(await privateMain(ctx, main).catch(() => false))) main.state = "incomplete";
-					const view = () => ({ main, proposals: board.pending(person), ...queue.read(person) });
+					const view = () => ({
+						main,
+						links: ledger.links(person),
+						guidance: ledger.guidance(person),
+						proposals: board.pending(person),
+						...queue.read(person),
+					});
 					if (!command || command.op === "setup") return view();
 					if (command.op === "steerImages") {
 						const { session, model, files } = command.images;
@@ -292,11 +321,26 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						await submitTask(ctx, session, command.text, `steer:${command.requestId}`, "steer", files);
 						return view();
 					}
+					if (command.op === "discardGuidance") {
+						ledger.discard(person, command.id);
+						return view();
+					}
 					if (command.op === "steer") {
 						const task = ledger.detail(person, command.id, { before: 0, limit: 1 }).task;
 						if (!task.session || task.status !== "sent" || task.review !== "open" || task.revision !== command.revision)
 							throw forbidden("Task changed");
-						await submitTask(ctx, task.session, command.text, `steer:${command.requestId}`, "steer");
+						if ((await place(ctx, task.session)).parent !== task.workspace) throw forbidden("Task moved");
+						if (command.draft) {
+							if (main.state !== "ready") throw forbidden("Private coordinator required");
+							ledger.claimGuidance(person, command.draft, task.id, command.revision, command.text);
+						}
+						await submitTask(
+							ctx,
+							task.session,
+							command.text,
+							command.draft ? `guidance:${command.draft}` : `steer:${command.requestId}`,
+							"steer",
+						);
 						return view();
 					}
 					if (command.op === "decline") {
@@ -314,6 +358,15 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 							: command.workspace;
 					if (!workspace || (await place(ctx, workspace)).kind !== Project.name)
 						throw forbidden("Choose an accessible Coding project");
+					const linked = ledger
+						.links(person)
+						.some((l) =>
+							command.op === "run"
+								? l.state === "scheduled" && l.item === command.id
+								: !!command.proposal && l.proposal === command.proposal,
+						);
+					if (linked && !(await place(ctx, workspace)).private)
+						throw forbidden("Choose a private project for follow-up work");
 					if (command.op === "schedule") {
 						queue.mutate(person, command, command.proposal);
 						return view();
@@ -339,6 +392,7 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 							workspace,
 							title: run.title,
 							instructions: taskInstructions,
+							requirePrivate: linked,
 							provider,
 							model,
 							thinking: selected?.reasoning ? "medium" : "off",

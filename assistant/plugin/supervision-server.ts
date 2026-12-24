@@ -18,6 +18,8 @@ import { Coordinator } from "./coordinator.ts";
 import { Feedback } from "./requests.ts";
 import { Ledger } from "./ledger.ts";
 import { Queue } from "./queue.ts";
+import { Board } from "./board.ts";
+import { privateMain } from "./orchestration-server.ts";
 import { registerReports } from "./reports-server.ts";
 import { Supervision, projectTask } from "./supervision.ts";
 
@@ -34,8 +36,20 @@ export function withLedger<T>(dataDir: string, fn: (ledger: Ledger) => T) {
 }
 
 export function registerSupervision(host: FacetHost<PiRoamPrincipal>) {
-	registerReports(host, ({ dataDir, owner, session, report }) => {
-		withLedger(dataDir, (ledger) => ledger.report(owner, session, report));
+	registerReports(host, async ({ dataDir, owner, session, report, project, sourceProject }, ctx) => {
+		if (project) {
+			const board = new Board(join(dataDir, "manolo-tasks.sqlite"));
+			try {
+				const main = board.read(owner);
+				if (main.state !== "ready" || !(await privateMain(ctx, main))) throw forbidden("Private coordinator required");
+			} finally {
+				board.close();
+			}
+		}
+		withLedger(dataDir, (ledger) => {
+			if (project && ledger.find(owner, session)?.workspace !== sourceProject) throw forbidden("Task moved");
+			ledger.report(owner, session, report, project);
+		});
 	});
 	host.serve(
 		Supervision,
@@ -48,12 +62,17 @@ export function registerSupervision(host: FacetHost<PiRoamPrincipal>) {
 			}
 			function detail(ledger: Ledger, owner: string, id: string, before: number) {
 				const page = ledger.detail(owner, id, { before, limit: 40 });
-				return { ...page, wake: ledger.wakeState(owner, id), task: projectTask(page.task) };
+				return {
+					...page,
+					links: ledger.links(owner, id),
+					wake: ledger.wakeState(owner, id),
+					task: projectTask(page.task),
+				};
 			}
 			return {
 				wake: async ({ id, revision, op }, ctx) => {
 					let coordinator: string | null = null;
-					if (op === "enable") {
+					if (op !== "cancel") {
 						const workspace = read(ctx, (ledger, owner) => ledger.mainSession(owner)) as WorkspaceId;
 						if (!workspace) throw forbidden("Set up Manolo first");
 						const list = await ctx.get(ManagedThingsList, { workspace, kind: Coordinator.name, from: "here" });
@@ -67,7 +86,7 @@ export function registerSupervision(host: FacetHost<PiRoamPrincipal>) {
 						if (!coordinator) throw forbidden("Missing coordinator");
 					}
 					return read(ctx, (ledger, owner) => {
-						ledger.configureWake(owner, id, revision, coordinator);
+						ledger.configureWake(owner, id, revision, coordinator, op === "enableSuggestions");
 						return detail(ledger, owner, id, 0);
 					});
 				},

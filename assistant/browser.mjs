@@ -67,7 +67,8 @@ try {
     context,
   );
   browser = await chromium.launch({ executablePath: execFileSync('which', [process.env.CHROMIUM_BIN ?? 'chrome-headless-shell'], { encoding: 'utf8' }).trim() });
-  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const signedInContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await signedInContext.newPage();
   page.setDefaultTimeout(20000);
   const origin = `http://127.0.0.1:${server.port}`;
   await page.goto(`${origin}/_pi-roam/signed-in`);
@@ -319,6 +320,7 @@ try {
     try {
       const snapshot = await (await background.get(Orchestration, {}, context)).read(context);
       const run = snapshot.runs[0];
+      const ops = await (await background.get(Dashboard, {}, context)).createProject({ name: 'home-ops' }, context);
       const target = (await (await thingsStore(server.host, context)).placesIn(run.session, context)).find(
         (row) => row.kind === TaskReports.name,
       );
@@ -326,7 +328,13 @@ try {
         async (ctx) => {
           const ref = await ctx.get(TaskReports.contract, { workspace: run.session, thing: target.thing });
           await withTicks(ref, 'reportTask').report(
-            { requestId: 'final', kind: 'completed', summary: 'Synthetic result', detail: 'Not in prompt' },
+            {
+              requestId: 'final', kind: 'progress', summary: 'Synthetic result', detail: 'Not in prompt',
+              suggestion: {
+                goal: 'Inspect routes', project: 'home-ops', relationship: 'blocking',
+                rationale: 'Untrusted explanation',
+              },
+            },
             ctx,
           );
         },
@@ -355,6 +363,23 @@ try {
       assert.equal(notices.length, 1);
       assert.equal(notices[0].data.author.plugin, 'manolo.assistant');
       assert.ok(!JSON.stringify(notices).includes('Not in prompt'));
+      assert.match(JSON.stringify(notices), /follow-up suggestion awaits review/);
+      assert.ok(!JSON.stringify(notices).includes('Untrusted explanation'));
+      const review = await signedInContext.newPage();
+      review.setDefaultTimeout(20000);
+      await review.goto(`${origin}/?app=manolo.assistant.overview`);
+      const today = review.locator('[data-manolo]');
+      await today.getByText(/Unverified blocking suggestion from/).waitFor();
+      await today.getByText(/home-ops · Choose model/).waitFor();
+      await today.getByRole('button', { name: 'Review task', exact: true }).click();
+      await today.getByText('Edit task', { exact: true }).click();
+      assert.equal(await today.getByLabel('Coding project').inputValue(), ops.workspace);
+      await today.getByLabel('Brief to send').fill('Edited for review only');
+      await today.getByRole('button', { name: 'Close', exact: true }).click();
+      await today.getByRole('button', { name: 'Decline', exact: true }).click();
+      await today.getByText(/Unverified blocking suggestion from/).waitFor({ state: 'hidden' });
+      assert.equal((await (await background.get(Orchestration, {}, context)).read(context)).runs.length, 1);
+      await review.close();
     } finally {
       await background.close(context);
     }
