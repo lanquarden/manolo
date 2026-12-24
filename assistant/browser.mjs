@@ -340,11 +340,14 @@ try {
       await report('step5', 'progress', 'Update 5');
       await page.reload();
       await app.getByText(/Need a route decision/).waitFor();
-      await app.getByText('Last report: Update 5').waitFor();
-      assert.equal(await app.getByText(/Last report: Update/).count(), 1);
+      const taskCard = app.locator('article').filter({ hasText: 'Compare transport' });
+      await taskCard.getByText('Update 5', { exact: true }).waitFor();
+      assert.equal(await taskCard.getByText(/^Update \d+$/).count(), 1);
+      assert.equal(await taskCard.count(), 1);
       assert.equal(await row.count(), 0);
       await report('done', 'completed', 'Routes ready');
-      await app.getByText('Last report: Routes ready').waitFor();
+      await taskCard.getByText('Routes ready', { exact: true }).waitFor();
+      assert.equal(await taskCard.getByText(/^Update \d+$/).count(), 0);
       assert.equal(await app.getByText(/Need a route decision/).count(), 0);
       assert.equal((await board.read(context)).runs.length, 1);
     } finally {
