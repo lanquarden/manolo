@@ -11,7 +11,8 @@ type Reminder = {
 };
 type Target = { id: string; revision: number };
 export type PlannerAction =
-	| ({ op: "create" } & Reminder)
+	| ({ op: "create"; draft?: string } & Reminder)
+	| { op: "declineDraft"; id: string }
 	| ({ op: "answer"; choice: string } & Target)
 	| ({ op: "snooze"; until: number } & Target)
 	| ({ op: "dismiss" } & Target);
@@ -23,7 +24,7 @@ export type PlannerEvent = {
 	action: "created" | "answered" | "snoozed" | "dismissed";
 	choice: string;
 };
-export type Plan = { items: PlannerItem[]; history: PlannerEvent[] };
+export type Plan = { drafts: (Reminder & { id: string })[]; items: PlannerItem[]; history: PlannerEvent[] };
 
 // Keep the regular deadline separate so snoozing never shifts a series.
 type Stored = Reminder & Target & { anchor: number };
@@ -75,7 +76,8 @@ export class Planner {
 			this.db.exec(`
 				PRAGMA busy_timeout=2000;
 				PRAGMA synchronous=FULL;
-				CREATE TABLE IF NOT EXISTS planner_items (
+				CREATE TABLE IF NOT EXISTS reminder_drafts(owner TEXT NOT NULL,id TEXT PRIMARY KEY,body TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS planner_items (
 					owner TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(owner, id)
 				);
 				CREATE TABLE IF NOT EXISTS planner_events (
@@ -93,6 +95,18 @@ export class Planner {
 		this.db.close();
 	}
 
+	propose(owner: string, draft: Omit<Reminder, "sourceSession">) {
+		const { anchor, revision, id, ...body } = create({ ...draft, sourceSession: "", due: draft.due || this.now() });
+		if (
+			!this.db
+				.prepare(
+					"INSERT INTO reminder_drafts SELECT ?,?,? WHERE (SELECT COUNT(*) FROM reminder_drafts WHERE owner=?)<12",
+				)
+				.run(owner, id, JSON.stringify(body), owner).changes
+		)
+			throw Error("Review pending reminders first");
+		return { id };
+	}
 	read(owner: string): Plan {
 		return this.snapshot(owner);
 	}
@@ -121,8 +135,12 @@ export class Planner {
 				.prepare("SELECT body FROM planner_events WHERE owner=? ORDER BY seq DESC LIMIT 50")
 				.all(owner)
 				.map(({ body }): PlannerEvent => JSON.parse(String(body)));
+			const drafts = this.db
+				.prepare("SELECT id,body FROM reminder_drafts WHERE owner=? ORDER BY rowid")
+				.all(owner)
+				.map((row) => ({ ...JSON.parse(String(row.body)), id: String(row.id) }));
 			this.db.exec("COMMIT");
-			return { items, history };
+			return { items, history, drafts };
 		} catch (error) {
 			if (this.db.isTransaction) this.db.exec("ROLLBACK");
 			throw error;
@@ -130,6 +148,13 @@ export class Planner {
 	}
 
 	private apply(owner: string, action: PlannerAction, now: number) {
+		const draft = action.op === "declineDraft" ? action.id : action.op === "create" ? action.draft : undefined;
+		if (
+			draft !== undefined &&
+			!this.db.prepare("DELETE FROM reminder_drafts WHERE owner=? AND id=?").run(owner, draft).changes
+		)
+			throw Error("Reminder proposal no longer pending");
+		if (action.op === "declineDraft") return;
 		let item: Stored;
 		let event: PlannerEvent["action"];
 		let choice = "";

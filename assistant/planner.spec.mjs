@@ -96,7 +96,7 @@ test('owners are isolated, including history, and stale clients cannot overwrite
     ['dismissed', 'snoozed', 'created'],
   );
   assert.deepEqual(first.read('b'), other);
-  assert.deepEqual(first.read('c'), { items: [], history: [] });
+  assert.deepEqual(first.read('c'), { items: [], history: [], drafts: [] });
 });
 
 for (const [repeat, period] of [
@@ -145,7 +145,7 @@ test('invalid inputs and action choices leave both item and history unchanged', 
     { sourceSession: 'x'.repeat(129) },
   ])
     assert.throws(() => db.mutate('a', { ...create, ...invalid }));
-  assert.deepEqual(db.read('a'), { items: [], history: [] });
+  assert.deepEqual(db.read('a'), { items: [], history: [], drafts: [] });
   const plan = db.mutate('a', create);
   const ref = target(plan.items[0]);
   for (const action of [
@@ -194,4 +194,21 @@ test('active and history limits are per owner; history is newest first even on t
   } finally {
     probe.close();
   }
+});
+
+test('coordinator drafts are not scheduled before approval; acceptance is atomic and owner-scoped', (t) => {
+  const { open } = fixture(t),
+    db = open();
+  const { id } = db.propose('a', create);
+  assert.equal(db.read('a').items.length, 0);
+  assert.equal(db.read('b').drafts.length, 0);
+  const approve = { ...create, draft: id };
+  assert.throws(() => db.mutate('b', approve));
+  assert.throws(() => db.mutate('a', { ...approve, title: '' }));
+  assert.equal(db.read('a').drafts.length, 1);
+  assert.equal(db.mutate('a', approve).drafts.length, 0);
+  assert.throws(() => db.mutate('a', approve));
+  assert.equal(db.read('a').items.length, 1);
+  const next = db.propose('a', create);
+  assert.equal(db.mutate('a', { op: 'declineDraft', id: next.id }).drafts.length, 0);
 });

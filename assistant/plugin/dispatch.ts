@@ -178,7 +178,13 @@ export async function createTask(ctx: Request, input: TaskInput) {
 }
 
 /** Send only for the fresh, fully configured session bound by the caller's durable receipt. Never retry. */
-export async function submitTask(ctx: Request, session: string, prompt: string, requestId: string): Promise<void> {
+export async function submitTask(
+	ctx: Request,
+	session: string,
+	prompt: string,
+	requestId: string,
+	whenBusy: "steer" | "followUp" = "followUp",
+): Promise<void> {
 	signedIn(ctx);
 	const text = nonblank(prompt, "a task brief", 16000);
 	const key = nonblank(requestId, "a request ID", 200);
@@ -192,8 +198,5 @@ export async function submitTask(ctx: Request, session: string, prompt: string, 
 		"send",
 	);
 	if (!feed) throw forbidden("Cannot send to the task session");
-	await feed.submit(
-		{ parts: [text.startsWith("/") ? `Task brief:\n\n${text}` : text], whenBusy: "followUp", requestId: key },
-		ctx,
-	);
+	await feed.submit({ parts: [text.startsWith("/") ? `Task brief:\n\n${text}` : text], whenBusy, requestId: key }, ctx);
 }

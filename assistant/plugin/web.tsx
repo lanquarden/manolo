@@ -7,6 +7,8 @@ import { Pulse, ManoloIcon } from "./pulse.tsx";
 import { registerRequestViews, RequestCard } from "./requests-web.tsx";
 import { TaskReports } from "./reports.ts";
 import { TaskTracking } from "./tracking.tsx";
+import type { ReminderDraft } from "./prompt.ts";
+import type { Destination } from "./chat.tsx";
 import { Tasks } from "./tasks.tsx";
 import { Coordinator } from "./coordinator.ts";
 import { ForumIcon, thingPage } from "@earendil-works/pi-roam/v1/web";
@@ -43,6 +45,11 @@ function Manolo() {
 	const [tab, show] = useState<(typeof tabs)[number]>("Today");
 	const [projects, setProjects] = useState<Project[]>([]);
 	const [plan, setPlan] = useState<Plan>();
+	const [draft, preview] = useState<ReminderDraft & { id?: string }>();
+	const [changes, change] = useState<ReminderDraft>();
+	const shown = changes ?? draft;
+	const [reports, showReports] = useState(false);
+	const [target, steer] = useState<Destination>();
 	const [notice, setNotice] = useState("");
 	const [offline, setOffline] = useState(false);
 	const [editor, edit] = useState<"reminder" | "conversation" | "project" | null>(null);
@@ -146,7 +153,11 @@ function Manolo() {
 	const [attention, setAttention] = useState(0);
 	const [focusTask, focus] = useState("");
 	const waiting =
-		attention + taskCounts.waiting + due.length + sessions.filter((row) => requests.has(row.session)).length;
+		(plan?.drafts.length ?? 0) +
+		attention +
+		taskCounts.waiting +
+		due.length +
+		sessions.filter((row) => requests.has(row.session)).length;
 	const disabled = write.pending || !held || offline;
 	const channelTab = tab === "Conversations";
 	const create = (form: FormData) => {
@@ -161,6 +172,7 @@ function Manolo() {
 		}
 		void submit({
 			op: "create",
+			...(draft?.id ? { draft: draft.id } : {}),
 			title: field(form, "title"),
 			detail: field(form, "detail"),
 			choices,
@@ -192,6 +204,7 @@ function Manolo() {
 							aria-current={tab === name ? "page" : undefined}
 							onClick={() => {
 								show(name);
+								showReports(false);
 								focus("");
 								edit(null);
 								setNotice("");
@@ -229,8 +242,15 @@ function Manolo() {
 												: "All caught up"}
 								</h1>
 								<p>
-									{working.length} working · {taskCounts.scheduled + plan.items.length - due.length} scheduled ·{" "}
-									{failed.length} failed
+									{[
+										working.length ? `${working.length} working` : "",
+										taskCounts.scheduled + plan.items.length - due.length
+											? `${taskCounts.scheduled + plan.items.length - due.length} scheduled`
+											: "",
+										failed.length ? `${failed.length} failed` : "",
+									]
+										.filter(Boolean)
+										.join(" · ")}
 								</p>
 							</section>
 						)}
@@ -239,13 +259,42 @@ function Manolo() {
 							projects={projects}
 							coding={coding}
 							onCounts={updateCounts}
-							context={`${working.length} working, ${failed.length} failed, ${due.length} reminders due`}
+							reports={() => {
+								show("Today");
+								showReports(true);
+								edit(null);
+							}}
+							goToday={() => {
+								show("Today");
+								showReports(false);
+								edit(null);
+								setNotice("");
+							}}
+							remind={(value) => {
+								change(undefined);
+								preview(value);
+								edit("reminder");
+							}}
+							target={target}
+							cancel={() => steer(undefined)}
 						/>
 						<TaskTracking
 							tab={tab}
 							projects={projects}
 							coding={coding}
 							focusTask={focusTask}
+							reports={reports}
+							dismissReports={() => showReports(false)}
+							steer={(task) => {
+								steer(task);
+								show("Today");
+								edit(null);
+								requestAnimationFrame(() => {
+									const input = document.querySelector<HTMLTextAreaElement>("[data-manolo-chat] textarea");
+									input?.focus();
+									input?.scrollIntoView({ block: "center" });
+								});
+							}}
 							setAttention={setAttention}
 							goToday={() => show("Today")}
 							openTask={(id) => {
@@ -255,24 +304,54 @@ function Manolo() {
 						/>
 						{tab !== "Tasks" && (
 							<>
-								<div className={s.bar}>
-									<h2>{tab === "Today" ? "For you" : tab === "Schedule" ? "Reminders" : tab}</h2>
-									<div className={s.actions}>
-										{channelTab && <button onClick={() => edit("project")}>New project</button>}
-										<button
-											className={s.primary}
-											disabled={disabled || (channelTab && !projects.length)}
-											onClick={() => edit(channelTab ? "conversation" : "reminder")}
-										>
-											{channelTab ? "New conversation" : "New reminder"}
-										</button>
+								{channelTab && (
+									<div className={s.bar}>
+										<h2>Conversations</h2>
+										<div className={s.actions}>
+											<button onClick={() => edit("project")}>New project</button>
+											<button
+												className={s.primary}
+												disabled={disabled || !projects.length}
+												onClick={() => edit("conversation")}
+											>
+												New conversation
+											</button>
+										</div>
 									</div>
-								</div>
+								)}
+								{tab === "Schedule" && <h2>Reminders</h2>}
+								{tab === "Today" &&
+									plan.drafts.map((d) =>
+										editor === "reminder" && draft?.id === d.id ? null : (
+											<article key={d.id} className={s.card}>
+												<small>
+													Proposed reminder · {date(d.due)} · {d.repeat}
+												</small>
+												<h3>{d.title}</h3>
+												{d.detail && <p>{d.detail}</p>}
+												<div className={s.actions}>
+													<button
+														className={s.primary}
+														onClick={() => {
+															change(undefined);
+															preview(d);
+															edit("reminder");
+														}}
+													>
+														Review reminder
+													</button>
+													<button disabled={disabled} onClick={() => void submit({ op: "declineDraft", id: d.id })}>
+														Decline
+													</button>
+												</div>
+											</article>
+										),
+									)}
 								{notice && <p role="status">{notice}</p>}
 								{write.error && <p role="alert">{write.error}</p>}
 								{editor && (
 									<form
-										key={editor}
+										key={editor === "reminder" ? JSON.stringify(draft) : editor}
 										className={s.card}
 										onSubmit={(event) => {
 											event.preventDefault();
@@ -284,46 +363,92 @@ function Manolo() {
 									>
 										{editor === "reminder" ? (
 											<>
-												<label>
-													Reminder or question
-													<input required maxLength={160} name="title" placeholder="What needs a decision?" />
-												</label>
-												<label>
-													Details
-													<textarea name="detail" maxLength={2000} />
-												</label>
-												<label>
-													Choices · one per line
-													<textarea name="choices" placeholder="Leave blank for a Done button" />
-												</label>
-												<div className={s.actions}>
+												<small>
+													{shown?.choices.length ? "Decision" : "Reminder"} ·{" "}
+													{shown && shown.due > Date.now() ? date(shown.due) : "Now"}
+													{shown?.repeat !== "once" ? " · " + shown?.repeat : ""}
+												</small>
+												<h3>{shown?.title}</h3>
+												{shown?.detail && <p>{shown.detail}</p>}
+												{!!shown?.choices.length && <p>{shown.choices.join(" · ")}</p>}
+												<details
+													className={s.options}
+													onChange={(event) => {
+														const form = event.currentTarget.closest("form");
+														if (!form) return;
+														const data = new FormData(form);
+														const when = field(data, "when");
+														change({
+															title: field(data, "title"),
+															detail: field(data, "detail"),
+															choices: field(data, "choices").split("\n").filter(Boolean),
+															due: when ? new Date(when).getTime() : 0,
+															repeat: field(data, "repeat") as ReminderDraft["repeat"],
+														});
+													}}
+												>
+													<summary>Edit details</summary>
 													<label>
-														When · blank for now
-														<input type="datetime-local" name="when" max="9999-12-30T23:59" />
+														Reminder or question
+														<input
+															required
+															maxLength={160}
+															name="title"
+															defaultValue={draft?.title}
+															placeholder="What needs a decision?"
+														/>
 													</label>
 													<label>
-														Repeat
-														<select name="repeat">
-															<option value="once">Once</option>
-															<option value="daily">Every 24 hours</option>
-															<option value="weekly">Every 7 days</option>
-														</select>
+														Details
+														<textarea name="detail" defaultValue={draft?.detail} maxLength={2000} />
 													</label>
-												</div>
-												{sessions.length > 0 && (
 													<label>
-														Related session
-														<select name="source">
-															<option value="">None</option>
-															{sessions.map((row) => (
-																<option key={row.session} value={row.session}>
-																	{row.name}
-																</option>
-															))}
-														</select>
+														Choices · one per line
+														<textarea
+															name="choices"
+															defaultValue={draft?.choices.join("\n")}
+															placeholder="Leave blank for a Done button"
+														/>
 													</label>
-												)}
-												<small>Answers are saved here. They don’t send messages or run tasks.</small>
+													<div className={s.actions}>
+														<label>
+															When · blank for now
+															<input
+																type="datetime-local"
+																name="when"
+																defaultValue={
+																	draft && draft.due > Date.now()
+																		? new Date(draft.due - new Date(draft.due).getTimezoneOffset() * 60000)
+																				.toISOString()
+																				.slice(0, 16)
+																		: ""
+																}
+																max="9999-12-30T23:59"
+															/>
+														</label>
+														<label>
+															Repeat
+															<select name="repeat" defaultValue={draft?.repeat}>
+																<option value="once">Once</option>
+																<option value="daily">Every 24 hours</option>
+																<option value="weekly">Every 7 days</option>
+															</select>
+														</label>
+													</div>
+													{sessions.length > 0 && (
+														<label>
+															Related session
+															<select name="source">
+																<option value="">None</option>
+																{sessions.map((row) => (
+																	<option key={row.session} value={row.session}>
+																		{row.name}
+																	</option>
+																))}
+															</select>
+														</label>
+													)}
+												</details>
 											</>
 										) : editor === "project" ? (
 											<>
@@ -374,7 +499,7 @@ function Manolo() {
 										)}
 										<div className={s.actions}>
 											<button className={s.primary} disabled={disabled}>
-												Save
+												{editor === "reminder" ? "Save reminder" : "Save"}
 											</button>
 											<button type="button" onClick={() => edit(null)}>
 												Cancel
@@ -420,9 +545,7 @@ function Manolo() {
 													onPending={pending}
 												/>
 											))}
-										{tab === "Today" && !waiting && !editor && (
-											<p>No decisions due. Add a reminder or a question for later.</p>
-										)}
+
 										{(tab === "Today" ? due : plan.items).map((item) => {
 											const { id, revision } = item;
 											const source = sessions.find((row) => row.session === item.sourceSession);
@@ -466,10 +589,10 @@ function Manolo() {
 												</article>
 											);
 										})}
-										{tab === "Today" && (working.length || failed.length) ? (
+										{tab === "Today" && failed.length ? (
 											<section className={s.card}>
-												<h3>Activity</h3>
-												{rows([...working, ...failed])}
+												<h3>Check these sessions</h3>
+												{rows(failed)}
 											</section>
 										) : null}
 										{tab === "Schedule" && (

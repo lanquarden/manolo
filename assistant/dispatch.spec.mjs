@@ -85,6 +85,23 @@ test(
         context,
         { principal: { kind: 'worker', session: main.session } },
       );
+    const reminder = {
+      title: 'Call back',
+      detail: 'Tomorrow',
+      choices: [],
+      due: Date.now() + 3600000,
+      repeat: 'once',
+    };
+    const proposed = await inMain((access, ctx) => access.remind(reminder, ctx));
+    const plan = await dashboard.read(context);
+    assert.equal(plan.items.length, 0);
+    assert.equal(plan.drafts[0].id, proposed.id);
+    const approved = await dashboard.mutate(
+      { ...reminder, op: 'create', draft: proposed.id, sourceSession: '' },
+      context,
+    );
+    assert.equal(approved.drafts.length, 0);
+    assert.equal(approved.items[0].title, reminder.title);
     const draft = {
       title: 'Draft a plan',
       brief: 'Prepare options',
@@ -220,6 +237,22 @@ test(
     assert.equal(reopened.task.review, 'open');
     assert.equal(
       (await feed.entries({ limit: 30 }, context)).items.filter((e) => e.kind === 'pi.harness.input').length,
+      1,
+    );
+    const guidance = {
+      op: 'steer',
+      id: run.id,
+      revision: reopened.task.revision,
+      text: 'Compare only the direct routes',
+      requestId: 'guidance-1',
+    };
+    await assert.rejects(board.act({ ...guidance, revision: closed.task.revision }, context));
+    await board.act(guidance, context);
+    await board.act(guidance, context);
+    assert.equal(
+      (await feed.entries({ limit: 50 }, context)).items.filter(
+        (e) => e.kind === 'pi.harness.input' && JSON.stringify(e).includes(guidance.text),
+      ).length,
       1,
     );
   },

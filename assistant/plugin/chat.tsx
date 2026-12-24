@@ -1,122 +1,227 @@
-import { checkValue, type SessionId } from "@earendil-works/pi-roam/v1";
-import { AgentConversation, SessionSummary } from "@earendil-works/pi-roam/v1/sessions";
-import { useHeld, useWorkspace } from "@earendil-works/pi-roam/v1/web";
-import { useMainConversation } from "@earendil-works/pi-roam/v1/web/sessions";
-import {
-	AttachDrop,
-	type Quote,
-	SessionComposer,
-	type SessionComposerHandle,
-	Transcript,
-	TranscriptDock,
-	useMarkRead,
-} from "@earendil-works/pi-roam/v1/web/transcript";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type SessionId } from "@earendil-works/pi-roam/v1";
+import { AgentConversation, ConversationChoice } from "@earendil-works/pi-roam/v1/sessions";
+import { useAction, useHeld } from "@earendil-works/pi-roam/v1/web";
+import { useMainConversation, useSessionAgent } from "@earendil-works/pi-roam/v1/web/sessions";
+import { ModelPicker, useSessionModels } from "@earendil-works/pi-roam/v1/web/providers";
+import { Transcript, useMarkRead } from "@earendil-works/pi-roam/v1/web/transcript";
+import { useRef, useState } from "react";
+import { routePrompt, type ReminderDraft } from "./prompt.ts";
+import type { TaskSummary } from "./supervision.ts";
 import s from "./chat.module.css";
-
-type Props = { session: string; href: string; context: string };
-const ACTIVITY = ["activity"] as const;
-const NO_READ = [] as const;
-const CONTEXT_LIMIT = 800;
-
-// Only the selected session in an admitted dashboard. Never open a worker for a directory row.
+const none = [] as const,
+	fields = ["model", "archived"] as const;
+export type Destination = Pick<TaskSummary, "id" | "revision" | "title">;
+type Props = {
+	reports: () => void;
+	session: string;
+	href: string;
+	busy: boolean;
+	setup: () => Promise<boolean>;
+	task: (title: string, brief: string) => void;
+	remind: (draft: ReminderDraft) => void;
+	target?: Destination;
+	cancel: () => void;
+	steer: (text: string, requestId: string) => Promise<boolean>;
+	onChat: () => void;
+};
 export function Chat(props: Props) {
-	return <SessionChat key={props.session} {...props} />;
-}
+	const [draft, set] = useState("");
+	const [note, tell] = useState("");
+	const [open, expand] = useState(false);
+	const key = useRef("");
+	const steerKey = useRef("");
+	const pending = useRef(false);
+	const [guidance, update] = useState({ id: "", value: "" });
+	const instruction = guidance.id === props.target?.id ? guidance.value : "";
+	const change = (value: string) => update({ id: props.target?.id ?? "", value });
+	const text = props.target ? instruction : draft;
 
-function SessionChat({ session: id, href, context }: Props) {
-	const session = id as SessionId;
-	const main = useMainConversation(session);
-	const conversation = main.kind === "ready" ? main.main : undefined;
-	const feed = useHeld(AgentConversation, conversation ? { session, conversation } : undefined, NO_READ);
-	const place = useWorkspace(session, ACTIVITY);
-	const facts = place.kind === "ready" ? place.held.data.activity : undefined;
-	const summary =
-		!facts || checkValue(SessionSummary.schema, facts.summary) ? undefined : (facts.summary as SessionSummary);
-	const composer = useRef<SessionComposerHandle>(null);
-	const quote = useCallback((value: Quote) => composer.current?.quote(value), []);
-	const pickModel = useCallback(() => composer.current?.pickModel(), []);
-	const { onShown, error } = useMarkRead(session);
-	const [open, setOpen] = useState(false);
-	const previous = useRef<SessionSummary | null | undefined>(undefined);
-	// Never send from an effect. Only reveal the native transcript on a new run or answer.
-	useEffect(() => {
-		if (place.kind !== "ready") return;
-		const last = previous.current;
-		if (
-			(summary?.run === "busy" && last?.run !== "busy") ||
-			(summary?.run === "failed" && last?.run === "busy") ||
-			(last !== undefined && summary && summary.answeredAt > (last?.answeredAt ?? 0))
-		)
-			setOpen(true);
-		previous.current = summary ?? null;
-	}, [place.kind, summary]);
-
-	const loading = main.kind === "loading" || (main.kind === "ready" && feed.kind === "loading");
-	const readable = feed.kind === "ready" && !!feed.held.can.read;
-	const writes = feed.kind === "ready" && !!feed.held.can.send;
-	const preview = context.trim().slice(0, CONTEXT_LIMIT);
+	const session = props.session as SessionId;
 	return (
-		<section className={s.chat} aria-label="Session chat" data-manolo-chat="">
-			<div className={s.toolbar}>
-				{readable && (
-					<button type="button" className={s.action} aria-expanded={open} onClick={() => setOpen(!open)}>
-						{open ? "Hide chat" : "Show chat"}
+		<section className={s.chat} data-manolo-chat="" aria-label="Ask Manolo">
+			{props.target && (
+				<div className={s.toolbar}>
+					<strong>Steer · {props.target.title}</strong>
+					<span>Sending can start a paid turn.</span>
+					<button
+						className={s.action}
+						disabled={props.busy}
+						onClick={() => {
+							change("");
+							props.cancel();
+						}}
+					>
+						Cancel
 					</button>
-				)}
-				{summary?.run === "busy" && <span role="status">Working…</span>}
-				<a className={s.link} href={href}>
-					Open in Coding ↗
-				</a>
-			</div>
-			{loading ? (
-				<div className={s.note} role="status">
-					Opening session…
 				</div>
-			) : !readable || !conversation ? (
-				<div className={s.note} role="alert">
-					Chat unavailable. Check this session in Coding.
-				</div>
+			)}
+			{session && !props.target ? (
+				<Connected session={session} open={open} expand={expand} href={props.href} form={form} />
 			) : (
-				<AttachDrop to={composer}>
-					<div className={s.column}>
-						{open && (
-							<div className={s.history}>
-								{error && <div role="status">Couldn’t mark this conversation as read.</div>}
-								<Transcript
-									session={session}
-									conversation={conversation}
-									key={conversation}
-									onQuote={writes ? quote : undefined}
-									onPickModel={writes ? pickModel : undefined}
-									onShown={onShown}
-								/>
-							</div>
-						)}
-						{writes ? (
-							<TranscriptDock>
-								{preview && (
-									<details className={s.context} key={preview}>
-										<summary>Page context</summary>
-										<div className={s.preview}>{preview}</div>
-										<div>If you send it, this text becomes part of the session transcript.</div>
-										<button
-											className={s.action}
-											type="button"
-											onClick={() => composer.current?.insert(`Manolo context: ${preview}\n`)}
-										>
-											Add context to draft
-										</button>
-									</details>
-								)}
-								<SessionComposer key={conversation} session={session} conversation={conversation} ref={composer} />
-							</TranscriptDock>
-						) : (
-							<div className={s.note}>Read-only session</div>
-						)}
-					</div>
-				</AttachDrop>
+				form()
+			)}
+			{!props.target && note && (
+				<div role="status" className={s.note}>
+					{note}
+				</div>
 			)}
 		</section>
+	);
+	function form(send?: (text: string, key: string) => Promise<boolean>, waiting = false) {
+		const busy = props.busy || waiting;
+		async function submit() {
+			if (!text.trim() || pending.current || busy) return;
+			pending.current = true;
+			tell("");
+			try {
+				const raw = text.trim();
+				if (props.target) {
+					if (await props.steer(raw, (steerKey.current ||= crypto.randomUUID()))) {
+						change("");
+						steerKey.current = "";
+						props.cancel();
+					}
+					return;
+				}
+				if (/^(?:(?:show|read|view)(?: me)?(?: the| my)? )?(?:latest )?(?:task )?reports?[.!?]?$/i.test(raw)) {
+					expand(false);
+					props.reports();
+					set("");
+					return;
+				}
+				const intent = routePrompt(raw);
+				if (intent.kind === "task") {
+					expand(false);
+					props.task(intent.title, intent.brief);
+				} else if (intent.kind === "reminder") {
+					expand(false);
+					props.remind(intent.draft);
+				} else if (!session) {
+					if (await props.setup()) tell("Your private conversation is ready. Check the model, then send your draft.");
+					return;
+				} else if (!send) {
+					tell("Choose a model to send this message.");
+					return;
+				} else {
+					const ok = await send(raw, (key.current ||= crypto.randomUUID()));
+					if (!ok) {
+						tell("Could not confirm delivery. Check Coding before trying again.");
+						return;
+					}
+					expand(true);
+					props.onChat();
+				}
+				set("");
+				key.current = "";
+			} finally {
+				pending.current = false;
+			}
+		}
+		return (
+			<form
+				className={s.input}
+				onSubmit={(e) => {
+					e.preventDefault();
+					void submit();
+				}}
+			>
+				<textarea
+					rows={2}
+					maxLength={8000}
+					aria-label="Message"
+					placeholder={props.target ? "What should change?" : "Ask me anything, plan a task, or set a reminder…"}
+					value={text}
+					readOnly={busy}
+					onChange={(e) => {
+						(props.target ? steerKey : key).current = "";
+						tell("");
+						(props.target ? change : set)(e.target.value);
+					}}
+					onKeyDown={(e) => {
+						if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+							e.preventDefault();
+							e.currentTarget.form?.requestSubmit();
+						}
+					}}
+				/>
+				<button className={s.send} aria-label={props.target ? "Send guidance" : "Send"} disabled={busy || !text.trim()}>
+					{props.target ? "Send guidance" : "↑"}
+				</button>
+			</form>
+		);
+	}
+}
+function Connected({
+	session,
+	open,
+	expand,
+	href,
+	form,
+}: {
+	session: SessionId;
+	open: boolean;
+	expand: (v: boolean) => void;
+	href: string;
+	form: (send?: (text: string, key: string) => Promise<boolean>, waiting?: boolean) => React.ReactNode;
+}) {
+	const main = useMainConversation(session),
+		conversation = main.kind === "ready" ? main.main : undefined;
+	const params = conversation ? { session, conversation } : undefined;
+	const choice = useHeld(ConversationChoice, params, fields);
+	const model = choice.kind === "ready" ? choice.held.data.model : null;
+	const agent = useSessionAgent(session, none);
+	const config = agent.kind === "ready" ? agent.held.can.configure : undefined;
+	const offered = useSessionModels(session, "own");
+	const save = useAction(config);
+	const feed = useHeld(AgentConversation, params, none);
+	const access = feed.kind === "ready" ? feed.held.can.send : undefined;
+	const write = useAction(access);
+	const { onShown } = useMarkRead(session);
+	return (
+		<>
+			{open && conversation && feed.kind === "ready" && feed.held.can.read && (
+				<div className={s.history}>
+					<Transcript session={session} conversation={conversation} onShown={onShown} />
+				</div>
+			)}
+			{form(
+				access && model && choice.kind === "ready" && !choice.held.data.archived
+					? async (text, requestId) => {
+							const result = await write.run((ctx) =>
+								access.submit({ parts: [text], requestId, whenBusy: "followUp" }, ctx),
+							);
+							return result.kind === "done";
+						}
+					: undefined,
+				save.pending ||
+					write.pending ||
+					feed.kind === "loading" ||
+					main.kind === "loading" ||
+					choice.kind === "loading",
+			)}
+			<div className={s.toolbar}>
+				<button type="button" className={s.action} aria-expanded={open} onClick={() => expand(!open)}>
+					{open ? "Hide chat" : "Show chat"}
+				</button>
+				<ModelPicker
+					models={offered.kind === "ready" ? offered.rows : undefined}
+					value={model}
+					variant="ghost"
+					onChange={
+						config && conversation
+							? (next) => void save.run((ctx) => config.setModel({ conversation, model: next }, ctx))
+							: undefined
+					}
+				/>
+				<a className={s.link} href={href}>
+					Coding ↗
+				</a>
+			</div>
+			{save.error && (
+				<div role="alert" className={s.note}>
+					Model change failed. Check Coding.
+				</div>
+			)}
+		</>
 	);
 }

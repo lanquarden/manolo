@@ -1,4 +1,17 @@
-import { arr, bool, int, lit, method, obj, oneOf, Server, type Static, str, union } from "@earendil-works/pi-roam/v1";
+import {
+	opt,
+	arr,
+	bool,
+	int,
+	lit,
+	method,
+	obj,
+	oneOf,
+	Server,
+	type Static,
+	str,
+	union,
+} from "@earendil-works/pi-roam/v1";
 import { assistant } from "./plugin.ts";
 
 export const Overview = assistant.app("overview");
@@ -32,6 +45,7 @@ const reminder = {
 };
 const target = { id: str(), revision: int() };
 const Plan = obj({
+	drafts: arr(obj({ id: str(), ...reminder })),
 	items: arr(obj({ ...target, ...reminder, state: oneOf("scheduled", "due") })),
 	history: arr(
 		obj({
@@ -45,7 +59,8 @@ const Plan = obj({
 });
 export type Plan = Static<typeof Plan>;
 const Action = union([
-	obj({ op: lit("create"), ...reminder }),
+	obj({ op: lit("create"), draft: opt(str()), ...reminder }),
+	obj({ op: lit("declineDraft"), id: str() }),
 	obj({ op: lit("answer"), ...target, choice: str() }),
 	obj({ op: lit("dismiss"), ...target }),
 	obj({ op: lit("snooze"), ...target, until: int() }),
@@ -96,6 +111,7 @@ const Model = obj({ ...pick, providerName: str(), name: str(), reasoning: bool()
 export type Model = Static<typeof Model>;
 const Command = union([
 	obj({ op: lit("setup") }),
+	obj({ op: lit("steer"), ...target, ...request, text: str({ min: 1, max: 8000 }) }),
 	obj({ op: lit("decline"), id: str() }),
 	obj({ op: lit("now"), ...approval, ...task, ...pick }),
 	obj({ op: lit("schedule"), ...approval, ...task, ...timing }),

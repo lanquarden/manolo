@@ -1,15 +1,18 @@
-# Direct chat in Manolo
+# One prompt in Manolo
 
-Chat is a compact view of a selected Coding session, not a second conversation or a different assistant. Choose **Show chat** to read the main conversation. The history starts collapsed so it does not displace the dashboard on a phone; it opens when a new run or answer is observed. You can compose while the history is closed. **Open in Coding** opens that same session with its full controls. If no model is configured for the session, use the native model picker or check the session in Coding.
+The field below the portrait is the starting point. Press Enter to submit or Shift+Enter for another line. No selector is required. The same field is available on the other tabs. Review cards appear on Today. Drafts in the field and unsaved local edits live only in this page, not in browser storage.
 
-## What the composer sends
+| Try | What happens |
+| --- | --- |
+| Remind me tomorrow at 9 to call Sam | Preview a reminder at 09:00 in the browser's timezone. Edit details or save it. |
+| Remind me to check the oven in 15 minutes | Preview a relative deadline. |
+| Decision: Where should we go? \| Lisbon \| Ghent | Preview a personal decision card with selectable answers after saving. |
+| Research train routes to Ghent | Review a brief, destination project, timing and model. Only **Run now** dispatches. |
+| Show my reports | Read the latest structured report for each of the newest 50 task records. Use Tasks for older records. |
+| How did we get here? | Send to the private coordinator. **Show chat** opens the same history as Coding. |
 
-- It sends only what you submit, using the stock Pi Roam composer. Drafts are keyed to the conversation and follow Pi Roam's ordinary per-person, per-device draft handling. This plugin adds no retry queue and does not replay a prompt after navigation or a reconnect. If the connection dropped mid-send, inspect the transcript before sending again.
-- **Page context** previews the dashboard context before you share it. **Add context to draft** inserts the displayed text into the editable draft, without sending. You can remove or edit it. If you send it, it is visible to the agent and goes into the session transcript like any other message. This is not a hidden prompt field, a grant, or an instruction to act. Context can remain in the draft when you change views; review it before sending.
-- Native Send, Read and model configuration permissions still apply. Opening a chat can start its worker, just as opening it in Coding can. This is different from displaying session summaries in the Conversations directory, which does not hold workers.
+Explicit requests like the examples are parsed locally without a model. `Task:` and `Reminder:` are shortcuts for a task brief or immediate reminder. Local previews aren't submitted to the coordinator. Other wording, including ambiguous dates, is sent as written to the main conversation. For the first chat submission Manolo creates the private project and session and keeps the text for you to send after checking the model. Ordinary chat uses the current model and can cost money. The coordinator can propose a [task](dispatch.md), draft a reminder, or ask for [feedback](requests.md). It can't read the planner or approve proposals through these tools. Reminder drafts persist separately from scheduled reminders, up to 12 per owner. Acceptance consumes a draft and saves the owner's version in one transaction.
 
-## Plugin boundary
+**Steer** on a task or report gives the field a visible destination. **Send guidance** submits to that existing task session with native steer semantics. It can start a paid turn if idle. The server checks the owner, run revision, open status and private session. Cancel to return to the main draft. An answer to a feedback or decision card is not a steer or authorization.
 
-`Chat` mounts only for a session in the owner dashboard. It takes `session`, a Coding `href` generated with Roam's link helpers, and a short plain-text `context` selected by the app. Do not pass raw URLs, query strings, login details, private tool output, or text the person cannot share with the selected session. The component shows and inserts the same text (capped at 800 characters). Keep dashboard styles from matching stock composer and transcript controls inside `[data-manolo-chat]`.
-
-The component uses only the Pi Roam 1.11.0 public APIs: `useMainConversation`, the `AgentConversation` holder, and `Transcript`, `TranscriptDock`, `AttachDrop`, `useMarkRead` and `SessionComposer`. It does not import Coding internals or make its own `submit` calls. Feedback and reminder choices do not send a chat message.
+The prompt uses Roam's public `AgentConversation`, `ModelPicker` and `Transcript` APIs. Opening the dashboard with a configured main conversation can start its worker; it does not submit a message on mount or replay after a disconnect. If delivery is uncertain, check the original session in Coding. Use Coding for attachments, commands, stopping work and full transcript controls.

@@ -2,7 +2,11 @@
 
 A separate, optional app for stock Pi Roam 1.11.0. Choose **Manolo** in the app switcher (`?app=manolo.assistant.overview`). **Open Coding** stays available; session and project links open the original workspaces. This is a local candidate, not an installed capability or a change to the stock Home screen.
 
-## Background updates (0.5.0)
+## One prompt (0.6.0)
+
+Type what you need below the portrait. [Prompt examples and behavior](chat.md) cover chat, reminders, task approvals, steering and reports. The other tabs remain available for inspection.
+
+## Background updates
 
 [Allow a single background turn](background.md) from a task’s details. Off by default. A future blocker or completion report can notify the private coordinator while the dashboard is closed. This can cost money and uses normal session tools.
 
@@ -20,11 +24,11 @@ When the private coordinator prepares a model request with its main-only status 
 
 ## Coordinator and task sessions
 
-Choose **Start my conversation** once, then **Message Manolo** on later visits. [Direct chat](chat.md) is the native composer and transcript, not a second store. All four tabs use the same session ID and its link opens that conversation in Coding. Creating a second project named Manolo does not redirect messages. Opening the composer can start a worker but does not send anything. If a setup does not finish, inspect Coding before intervention; an incomplete binding blocks automatic replacement. Keep the main project and session private. Do not share the coordinator or use it for group chats.
+The first chat request creates a private conversation. Check the model and send the retained draft. [Direct chat](chat.md) uses the native conversation and transcript, not a second store. All four tabs use the same session ID and its link opens that conversation in Coding. Creating a second project named Manolo does not redirect messages. Opening the composer can start a worker but does not send anything. If a setup does not finish, inspect Coding before intervention; an incomplete binding blocks automatic replacement. Keep the main project and session private. Do not share the coordinator or use it for group chats.
 
-The main agent is instructed to answer conversationally, check the task ledger and propose separate sessions for substantial work. This division is **guidance**, not removal of stock tools. Its session-scoped coordinator thing offers `status`, `route` and `propose`, not execution. Status includes scheduled and proposed titles, recent run IDs (sessions), submission states and activity where readable. It does not import task transcripts, guarantee completion or give an agent access to the owner's planner. The owner can attach the visible page summary to a draft. [Routing](routing.md) explains the optional Jev classifier and model recommendations.
+The main agent is instructed to answer conversationally, check the task ledger and propose separate sessions for substantial work. This division is **guidance**, not removal of stock tools. Its session-scoped coordinator thing offers `status`, `route` and `propose`, not execution. Status includes scheduled and proposed titles, recent run IDs (sessions), submission states and activity where readable. It does not import task transcripts, guarantee completion or give an agent access to the owner's planner. A coordinator reminder proposal requires owner review before scheduling. [Routing](routing.md) explains the optional Jev classifier and model recommendations.
 
-A proposal appears in **Today**. Review the project, brief, timing and model. Or use **New task** directly. **Run now** is a real submission to a new private session and may incur costs. **Schedule task** stores a brief for review, not permission to run it. **Schedule** lists saved tasks and recent dispatches separately from reminders. Use the Coding links to check outcomes, steer or stop work. The queue, owner-to-session binding and proposals live in `manolo-tasks.sqlite` under the Pi's private data directory. Protect it as personal data. See [task dispatch](dispatch.md) and [recurrence, missed occurrences and replay safety](queue.md).
+A proposal appears in **Today**. Review the project, brief, timing and model. Or type a brief starting with **Task:** directly. **Run now** is a real submission to a new private session and may incur costs. **Schedule task** stores a brief for review, not permission to run it. **Schedule** lists saved tasks and recent dispatches separately from reminders. Use the Coding links to check outcomes, steer or stop work. The queue, owner-to-session binding and proposals live in `manolo-tasks.sqlite` under the Pi's private data directory. Protect it as personal data. See [task dispatch](dispatch.md) and [recurrence, missed occurrences and replay safety](queue.md).
 
 ### Reference and boundaries
 
@@ -35,14 +39,14 @@ Reviewed Infinitary at `7cda696b8416f941f04e4d441ae8d9f23ab142ea`: the [coordina
 Use a disposable Pi with no messaging, model or workstation credentials. Put a copy of [plugin](plugin/) in that test server's plugins folder as `manolo-assistant` before startup. Do not copy the repository or test harness into the plugin. Sign in as the disposable owner. Nothing is seeded.
 
 1. In **Conversations**, make a private project named Telegram and add a conversation called Weekend with instructions. Use the link to inspect its Settings in Coding. [Directory and creation details](channels.md).
-2. In **Today**, add a question with one choice per line, optionally linking that session. Leave the date blank for an immediate card. Pick a choice or snooze it. Check **Schedule** for upcoming reminders and recent decisions. [Timing, storage and limits](planner.md).
+2. In **Today**, type `Decision: Pick one | A | B` and review the card, optionally linking that session. Leave the date blank for an immediate card. Pick a choice or snooze it. Check **Schedule** for upcoming reminders and recent decisions. [Timing, storage and limits](planner.md).
 3. For agent-originated questions, opt into [session feedback](requests.md) in the session’s Settings. This is distinct from your own planner. Neither surface grants permission to execute a task.
 
 The central portrait uses the [Manolo mark](../assets/brand/README.md). Amber sparks show working sessions, teal rings indicate outstanding feedback or due reminders and coral diamonds flag failed sessions. Each indicator caps at five; counts are written below. The face breathes and blinks even when idle. Reduced motion keeps a static portrait. Select the portrait to inspect the directory. The overview refreshes about every five seconds while visible; it is not a worker health monitor.
 
 ## Why one plugin?
 
-One app, three owner-only remotes and three session thing kinds share a version and ship together. Tabs are views, not independent runtimes. `channels.ts` delegates to Coding, Sessions and Prompt for their existing records. `planner.ts` keeps private reminders and recent choices in `manolo-planner.sqlite` in the Pi's private data directory. Session feedback lives in Roam instead, with its own permission checks; the worker gets no planner access. Stock Coding and the earlier [checkpoint trial](../home/interface.md) are unchanged.
+One app, three owner-only remotes and three session thing kinds share a version and ship together. Tabs are views, not independent runtimes. `channels.ts` delegates to Coding, Sessions and Prompt for their existing records. `planner.ts` keeps private reminders and recent choices in `manolo-planner.sqlite` in the Pi's private data directory. Session feedback lives in Roam instead, with its own permission checks; the coordinator can draft but not schedule reminders. Stock Coding and the earlier [checkpoint trial](../home/interface.md) are unchanged.
 
 External messaging bridges and autonomous task execution would have different credentials, delivery and approval boundaries. They are **not** part of this plugin. Channel names are labels, not chat bindings. Only the explicitly armed background update may submit a coordinator notice. No external message ingestion or automatic task replay.
 
