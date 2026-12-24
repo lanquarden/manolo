@@ -10,6 +10,8 @@ export class Board {
 		this.db = new DatabaseSync(path);
 		this.db.exec(`PRAGMA busy_timeout=2000;
    CREATE TABLE IF NOT EXISTS mailbox(owner TEXT PRIMARY KEY, workspace TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '', configured INTEGER NOT NULL DEFAULT 0);
+   CREATE TABLE IF NOT EXISTS feedback_reviews(owner TEXT, session TEXT, request TEXT, card TEXT, ids TEXT NOT NULL,
+     PRIMARY KEY(owner, session, request));
    CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY,owner TEXT NOT NULL,body TEXT NOT NULL);`);
 	}
 	close() {
@@ -45,7 +47,7 @@ export class Board {
 			.all(owner)
 			.map((row) => ({ ...JSON.parse(String(row.body)), id: String(row.id) }));
 	}
-	propose(owner: string, input: ProposalInput) {
+	static validate(input: ProposalInput) {
 		if (
 			!input.title.trim() ||
 			!input.brief.trim() ||
@@ -53,12 +55,36 @@ export class Board {
 			/[\p{Bidi_Control}\0]/u.test(input.brief)
 		)
 			throw Error("Invalid brief");
+	}
+	propose(owner: string, input: ProposalInput) {
+		Board.validate(input);
 		const id = randomUUID();
 		const result = this.db
 			.prepare("INSERT INTO proposals SELECT ?,?,? WHERE (SELECT COUNT(*) FROM proposals WHERE owner=?)<12")
 			.run(id, owner, JSON.stringify(input), owner);
 		if (!result.changes) throw Error("Review pending handoffs first");
 		return { id };
+	}
+	// Keep the receipt even when the owner consumes every proposal. Never replay a declined handoff.
+	prepare(owner: string, session: string, request: string, card: string, drafts: ProposalInput[]) {
+		this.forAgent(owner, session);
+		this.db.exec("BEGIN IMMEDIATE");
+		try {
+			const prior = this.db.prepare("SELECT card,ids FROM feedback_reviews WHERE owner=? AND session=? AND request=?")
+				.get(owner, session, request);
+			if (prior && prior.card !== card) {
+				this.db.exec("ROLLBACK");
+				return null;
+			}
+			const ids: string[] = prior ? JSON.parse(String(prior.ids)) : drafts.map((draft) => this.propose(owner, draft).id);
+			if (!prior) this.db.prepare("INSERT INTO feedback_reviews VALUES(?,?,?,?,?)")
+				.run(owner, session, request, card, JSON.stringify(ids));
+			this.db.exec("COMMIT");
+			return ids;
+		} catch (error) {
+			this.db.exec("ROLLBACK");
+			throw error;
+		}
 	}
 	consume(owner: string, id: string) {
 		if (!this.db.prepare("DELETE FROM proposals WHERE owner=? AND id=?").run(owner, id).changes)

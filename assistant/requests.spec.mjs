@@ -107,6 +107,15 @@ test('native feedback thing and worker: opt-in, local decisions and stale replie
     await assert.rejects(respond(id, 0), /outdated/);
     assert.equal(await peek(me), null);
     assert.deepEqual(await call(read, { id }), { status: 'answered', choice: 'There' });
+    const custom = await call(ask, prompt);
+    const answer = (text, index = -1, who = me) => as(who, (access, ctx) =>
+      access.respond({ ...custom, index, custom: text }, ctx));
+    for (const bad of [' ', 'x'.repeat(401), 'one\ntwo', 'x\u202e']) await assert.rejects(answer(bad));
+    await assert.rejects(answer('both', 0));
+    await assert.rejects(answer('not mine', -1, other));
+    await answer('  Somewhere else  ');
+    assert.deepEqual(await call(read, custom), { status: 'answered', choice: 'Somewhere else', source: 'owner-custom' });
+    await assert.rejects(answer('replace'));
     const next = await call(ask, prompt);
     await assert.rejects(respond(id, 0), /outdated/);
     await assert.rejects(call(read, { id }), /Unknown/);

@@ -1,6 +1,15 @@
+import { join } from "node:path";
+import { Board } from "./board.ts";
+import { Coordinator } from "./coordinator.ts";
+import { privateMain } from "./orchestration-server.ts";
 import { randomUUID } from "node:crypto";
 import {
 	callerKeyOf,
+	opt,
+	ManagedThingsList,
+	ThingsList,
+	withTicks,
+	idOf,
 	type Ctx,
 	type FacetHost,
 	forbidden,
@@ -14,7 +23,7 @@ import {
 	str,
 	union,
 } from "@earendil-works/pi-roam/v1";
-import { OwnerAccess, ServerRuntime, thingServer, WorkspaceKindOf } from "@earendil-works/pi-roam/v1/server";
+import { Things, OwnerAccess, ServerRuntime, thingServer, WorkspaceKindOf } from "@earendil-works/pi-roam/v1/server";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { assistant } from "./plugin.ts";
 import { Card, Feedback, Response } from "./requests.ts";
@@ -25,6 +34,7 @@ const Schema = obj({
 	generation: int(),
 	card: union([Card, nul()]),
 	decision: Response,
+	result: opt(str()),
 });
 const empty: Static<typeof Schema> = {
 	owner: "",
@@ -57,6 +67,7 @@ export function registerRequests(
 		implement: ({ caller, workspace, thing, self }) => {
 			const inbox = Inbox.at(self, thing);
 			const runtime = self.registry(ServerRuntime);
+			const things = self.get(Things, {});
 			function mirror() {
 				if (typeof changed !== "function") return;
 				const box = inbox.value.value;
@@ -84,9 +95,91 @@ export function registerRequests(
 			function checkAgent(box: typeof empty) {
 				if (!local(box) || caller.kind !== "agent" || box.session !== caller.session) throw forbidden("Wrong session");
 			}
+			async function coordinator(box: typeof empty, ctx: Ctx<PiRoamPrincipal>, asking: boolean) {
+				const board = new Board(join(runtime.value.dataDir, "manolo-tasks.sqlite"));
+				try {
+					board.forAgent(box.owner, box.session);
+					if (!asking && !(await privateMain(ctx, board.read(box.owner)))) throw forbidden("Keep Manolo private");
+					const list = asking
+						? await ctx.get(ThingsList, { workspace, kind: Coordinator.name, from: "here" })
+						: await ctx.get(ManagedThingsList, { workspace, kind: Coordinator.name, from: "here" });
+					const watch = await list.list.watch(ctx);
+					const row = watch.value.rows.find((r) => !r.hidden);
+					await watch.stop();
+					const thing = row && idOf(Coordinator, row);
+					if (!thing) throw forbidden("Coordinator required");
+					if (asking) {
+						if (ctx.principal?.kind !== "worker" || ctx.principal.session !== box.session) throw forbidden("Wrong worker");
+						const ref = await ctx.get(Coordinator.contract, { workspace, thing });
+						const grant = withTicks(ref, "coordinate");
+						if (!grant) throw forbidden("Coordinator grant required");
+						await grant.pulse(ctx); // Same identity, private session and parent checks as propose.
+					} else {
+						const grant = await things.answerOf({
+							workspace, thing, callerKey: callerKeyOf({ kind: "agent", session: sessionOf(workspace) }),
+						}, ctx);
+						if (grant?.kind !== Coordinator.name || grant.depth !== 0 || !grant.ticks.includes("coordinate"))
+							throw forbidden("Coordinator grant required");
+					}
+				} finally {
+					board.close();
+				}
+			}
+			// An answered linked card without a result is a durable outbox entry.
+			// Either respond or the next authenticated receipt read can finish it.
+			async function resume(box: typeof empty, ctx: Ctx<PiRoamPrincipal>) {
+				const card = box.card;
+				const link = card?.handoff;
+				if (!card || !link || box.result || box.decision.status !== "answered") return box.result;
+				const batch = link.batches[card.choices.indexOf(box.decision.choice)];
+				let result = "Which listed option does this mean? Clarify the task and model with Manolo; no handoff prepared.";
+				try {
+					if (batch?.length) {
+						await coordinator(box, ctx, false);
+						checkOwner(inbox.value.value, ctx);
+						const board = new Board(join(runtime.value.dataDir, "manolo-tasks.sqlite"));
+						try {
+							const ids = board.prepare(box.owner, box.session, link.requestId, card.id, batch);
+							result = ids
+								? `Prepared ${ids.length} for review on Today. Only Run now starts a task.`
+								: "Request already resolved. Check existing handoffs or ask Manolo for a new request.";
+						} finally {
+							board.close();
+						}
+					}
+					await inbox.update((current) => {
+						checkOwner(current, ctx);
+						if (current.card?.id === card.id && !current.result) {
+							current.result = result;
+							current.generation++;
+						}
+						return current;
+					}, ctx);
+					return result;
+				} catch {
+					return "Couldn’t confirm preparation. Check existing handoffs, privacy and board capacity, then reload to retry.";
+				}
+			}
 			return {
 				generation: () => self.derive([inbox.value, owner], ([box, ok]) => (ok && mine(box) ? box.generation : 0)),
-				ask: async ({ question, choices }, ctx) => {
+				ask: async ({ question, choices, handoff }, ctx) => {
+					if (handoff) {
+						const box = inbox.value.value;
+						checkAgent(box);
+						if (!/^[a-zA-Z0-9._:-]+$/.test(handoff.requestId) || handoff.batches.length !== choices.length)
+							throw invalid("args", "Provide a request key and one task batch per answer");
+						for (const batch of handoff.batches) {
+							const seen = new Set<string>();
+							for (const draft of batch) {
+								Board.validate(draft);
+								const key = JSON.stringify(draft, Object.keys(draft).sort());
+								if (seen.has(key) || !!draft.provider.trim() !== !!draft.model.trim())
+									throw invalid("args", "Provide distinct tasks and complete provider/model pairs");
+								seen.add(key);
+							}
+						}
+						await coordinator(box, ctx, true);
+					}
 					const clean = (s: string) => !!s.trim() && s.trim() === s && !/[\p{Cc}\p{Bidi_Control}]/u.test(s);
 					if (
 						![question, ...choices].every(clean) ||
@@ -97,7 +190,10 @@ export function registerRequests(
 					await inbox.update((box) => {
 						checkAgent(box);
 						if (box.card && box.decision.status === "pending") throw forbidden("Feedback already pending");
-						box.card = { id, question, choices };
+						if (box.card?.handoff && box.decision.status === "answered" && !box.result)
+							throw forbidden("Handoff preparation pending");
+						delete box.result;
+						box.card = { id, question, choices, ...(handoff && { handoff }) };
 						box.decision = { status: "pending", choice: "" };
 						box.generation = Math.max(box.generation + 1, Date.now());
 						return box;
@@ -114,9 +210,9 @@ export function registerRequests(
 				receipt: async (ctx) => {
 					const box = inbox.value.value;
 					checkOwner(box, ctx);
-					return box.card && box.decision.status === "answered"
-						? { question: box.card.question, choice: box.decision.choice }
-						: null;
+					if (!box.card || box.decision.status !== "answered") return null;
+					const result = await resume(box, ctx);
+					return { question: box.card.question, choice: box.decision.choice, ...(result && { result }) };
 				},
 				pending: async (ctx) => {
 					const box = inbox.value.value;
@@ -124,19 +220,24 @@ export function registerRequests(
 					mirror();
 					return box.decision.status === "pending" ? box.card : null;
 				},
-				respond: async ({ id, index }, ctx) => {
+				respond: async ({ id, index, custom }, ctx) => {
+					if (custom !== undefined && (index !== -1 || !custom.trim() || !custom.isWellFormed() || /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(custom)))
+						throw invalid("args", "Use one line of plain text");
 					await inbox.update((box) => {
 						checkOwner(box, ctx);
 						if (box.card?.id !== id || box.decision.status !== "pending" || index >= box.card.choices.length)
 							throw forbidden("Invalid or outdated response");
-						box.decision =
-							index === -1
+						box.decision = custom !== undefined
+							? { status: "answered", choice: custom.trim(), source: "owner-custom" }
+							: index === -1
 								? { status: "dismissed", choice: "" }
 								: { status: "answered", choice: box.card.choices[index]! };
 						box.generation = Math.max(box.generation + 1, Date.now());
 						return box;
 					}, ctx);
 					mirror();
+					const saved = inbox.value.value;
+					if (saved.card?.id === id) await resume(saved, ctx);
 					return null;
 				},
 			};
