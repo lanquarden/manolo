@@ -116,7 +116,10 @@ for (const path of [
 ]) {
   await assert.rejects(stat(path), { code: 'ENOENT' });
 }
-assert.deepEqual((await readdir('/opt/manolo/gateway')).sort(), ['browser.mjs', 'overview.mjs', 'server.mjs']);
+assert.deepEqual((await readdir('/opt/manolo/gateway')).sort(), [
+  'browser.mjs', 'overview.mjs', 'server.mjs',
+  'whatsapp-admin.mjs', 'whatsapp-pair.mjs', 'whatsapp-web.mjs', 'whatsapp.mjs',
+]);
 
 const base = 'http://127.0.0.1:8080';
 for (let i = 0; i < 150; i++) {
