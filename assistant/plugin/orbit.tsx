@@ -1,0 +1,78 @@
+import { useEffect, useRef, useState } from "react";
+import { type Activity, paintOrbit } from "./orbit-painter.ts";
+import { Pulse } from "./pulse.tsx";
+
+export function Orbit({ working, waiting, blocked }: Activity) {
+	const ref = useRef<HTMLCanvasElement>(null);
+	const time = useRef(0);
+	const [fallback, setFallback] = useState(false);
+	useEffect(() => {
+		const canvas = ref.current;
+		if (!canvas) return;
+		const ctx = canvas.getContext("2d");
+		if (!ctx) {
+			setFallback(true);
+			return;
+		}
+		const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+		const system = matchMedia("(prefers-color-scheme: dark)");
+		const root = document.documentElement;
+		const activity = { working, waiting, blocked };
+		let visible = false,
+			disposed = false,
+			dark = false,
+			frame = 0,
+			previous = 0;
+		const draw = () => paintOrbit(ctx, time.current, activity, dark);
+		function tick(now: number) {
+			const elapsed = now - previous;
+			if (elapsed >= 1000 / 25) {
+				time.current += (Math.min(elapsed, 100) / 1000) * (working ? 1 : 0.34);
+				previous = now;
+				draw();
+			}
+			frame = requestAnimationFrame(tick);
+		}
+		function refresh() {
+			if (disposed) return;
+			cancelAnimationFrame(frame);
+			if (!visible || document.hidden) return;
+			dark = root.dataset.colorScheme ? root.dataset.colorScheme === "dark" : system.matches;
+			draw();
+			previous = performance.now();
+			if (!reduced.matches && (working || !(waiting || blocked))) frame = requestAnimationFrame(tick);
+		}
+		const visibility = new IntersectionObserver(([entry]) => {
+			visible = entry.isIntersecting;
+			refresh();
+		});
+		visibility.observe(canvas);
+		const size = new ResizeObserver(() => {
+			canvas.width = canvas.height = Math.round(canvas.clientWidth * Math.min(devicePixelRatio, 2));
+			refresh();
+		});
+		size.observe(canvas);
+		const theme = new MutationObserver(refresh);
+		theme.observe(root, { attributeFilter: ["data-color-scheme"] });
+		for (const query of [reduced, system]) query.addEventListener("change", refresh);
+		document.addEventListener("visibilitychange", refresh);
+		return () => {
+			disposed = true;
+			cancelAnimationFrame(frame);
+			theme.disconnect();
+			visibility.disconnect();
+			size.disconnect();
+			for (const query of [reduced, system]) query.removeEventListener("change", refresh);
+			document.removeEventListener("visibilitychange", refresh);
+		};
+	}, [working, waiting, blocked]);
+	if (fallback)
+		return <Pulse working={Number(working)} waiting={Number(waiting)} blocked={Number(blocked)} />;
+	return (
+		<canvas
+			aria-hidden="true"
+			ref={ref}
+			style={{ width: "100%", height: "100%", display: "block", pointerEvents: "none" }}
+		/>
+	);
+}

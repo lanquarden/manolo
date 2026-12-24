@@ -60,4 +60,4 @@ Generated with Gemini (the file arrived named `Gemini_Generated_Image_hybsgghybs
 
 ## Motion comparison (review only)
 
-[Pulse and Orbit](orbit/README.md) compares the current Today portrait with a projected wireframe. Neither the app nor the plugin imports this study.
+[Pulse and Orbit](orbit/README.md) compares the previous Pulse portrait with Today’s Orbit wireframe. The standalone study imports the plugin painter, not vice versa.

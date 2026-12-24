@@ -42,7 +42,7 @@ Use a disposable Pi with no messaging, model or workstation credentials. Grant t
 2. In **Today**, type `Decision: Pick one | A | B` and review the card, optionally linking that session. Leave the date blank for an immediate card. Pick a choice or snooze it. Check **Schedule** for upcoming reminders and recent decisions. [Timing, storage and limits](planner.md).
 3. For agent-originated questions, opt into [session feedback](requests.md) in the session’s Settings. This is distinct from your own planner. Neither surface grants permission to execute a task.
 
-The central portrait uses the [Manolo mark](../assets/brand/README.md). Amber sparks show working sessions, teal rings indicate outstanding feedback or due reminders and coral diamonds flag failed sessions. Each indicator caps at five; counts are written below. The face breathes and blinks even when idle. Reduced motion keeps a static portrait. Select the portrait to inspect the directory. The overview refreshes about every five seconds while visible; it is not a worker health monitor.
+The central portrait uses the [Manolo mark](../assets/brand/README.md). In 0.11.0, Today defaults to Orbit: three decorative points drift around a wireframe face. Work accelerates them and turns one amber. A teal ring indicates outstanding feedback or due reminders and a coral diamond flags failures. Both can coexist; motion stops for attention when no work is running. Counts are written below. Reduced motion keeps a static portrait. Select the portrait to inspect the directory. The overview refreshes about every five seconds while visible; it is not a worker health monitor.
 
 ## Why one plugin?
 
