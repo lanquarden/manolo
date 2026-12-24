@@ -46,7 +46,7 @@ async function place(ctx: Context, id: string) {
 	if (!ref?.info.value.present) throw forbidden("Workspace unavailable");
 	return ref.info.value;
 }
-async function privateMain(ctx: Context, main: BoardView["main"]) {
+export async function privateMain(ctx: Context, main: BoardView["main"]) {
 	const p = await place(ctx, main.workspace),
 		s = await place(ctx, main.session);
 	return (

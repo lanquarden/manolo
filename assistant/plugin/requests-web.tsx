@@ -57,11 +57,11 @@ export function RequestCard({ session, sessionName, main, continueChat, href, on
 	const held = hold.kind === "ready" ? hold.held : undefined;
 	const access = held?.can.respondFeedback;
 	const generation = held?.data.generation;
-	const { overlap } = useAction(access);
+	const { overlap, error } = useAction(access);
 	const write = useAction(access);
 	const [snapshot, set] = useState<{
 		card: Card | null;
-		receipt: { question: string; choice: string } | null;
+		receipt: { question: string; choice: string; result?: string } | null;
 		generation: number;
 		access: typeof access;
 	}>();
@@ -97,12 +97,10 @@ export function RequestCard({ session, sessionName, main, continueChat, href, on
 				</strong>
 				<small dir="auto">{current.receipt.question}</small>
 				<small>This reply didn’t start a turn, change a model or approve a task.</small>
+				{current.receipt.result && <small>{current.receipt.result}</small>}
 				{main ? (
 					<>
-						<small>
-							If there’s no handoff to review, ask Manolo to read your choice and propose one. Only Run now starts a
-							task.
-						</small>
+						{!current.receipt.result && <small>No linked handoff. Tell Manolo which task to prepare and ask it to read this preference.</small>}
 						<button type="button" onClick={() => continueChat()}>
 							Continue with Manolo
 						</button>
@@ -112,15 +110,17 @@ export function RequestCard({ session, sessionName, main, continueChat, href, on
 				)}
 			</article>
 		);
+	if (error && !current) return <small role="alert">Couldn’t load feedback. Check session access and reload Today.</small>;
 	if (!card || !access) return null;
-	const respond = (index: number) => void write.run((ctx) => access.respond({ id: card.id, index }, ctx));
+	const respond = (index: number, custom?: string) =>
+		void write.run((ctx) => access.respond({ id: card.id, index, ...(custom !== undefined && { custom }) }, ctx));
 	return (
 		<article className={s.card} id={`feedback-${session}`} key={card.id}>
 			<a href={href}>
 				Session feedback · <bdi>{sessionName}</bdi> ↗
 			</a>
 			<strong dir="auto">{card.question}</strong>
-			<small>Your choice is shared with this session’s agent. It won’t resume work or approve a handoff.</small>
+			<small>Your choice is shared with this session’s agent. {card.handoff && "A matching choice prepares drafts for review. "}It won’t start work or grant permission.</small>
 			<div>
 				{card.choices.map((choice, i) => (
 					<button key={i} type="button" disabled={write.pending} onClick={() => respond(i)}>
@@ -128,6 +128,16 @@ export function RequestCard({ session, sessionName, main, continueChat, href, on
 					</button>
 				))}
 			</div>
+			<details>
+				<summary>Other — write my own answer</summary>
+				<form onSubmit={(event) => {
+					event.preventDefault();
+					respond(-1, String(new FormData(event.currentTarget).get("answer")));
+				}}>
+					<input aria-label="Your preference" name="answer" required maxLength={400} pattern=".*\S.*" />
+					<button disabled={write.pending}>Send preference</button>
+				</form>
+			</details>
 			<button type="button" disabled={write.pending} onClick={() => respond(-1)}>
 				Dismiss without answering
 			</button>

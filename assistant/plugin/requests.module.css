@@ -42,3 +42,13 @@
 	opacity: 0.6;
 	cursor: wait;
 }
+.card summary {
+	cursor: pointer;
+}
+.card input {
+	box-sizing: border-box;
+	width: 100%;
+	font: inherit;
+	padding: 0.6rem;
+	margin-block: 0.5rem;
+}

@@ -111,6 +111,63 @@ test(
       when: 0,
       repeat: 'once',
     };
+    const mainBox = (await store.placesIn(main.session, context)).find((r) => r.kind === Feedback.name);
+    const binding = { workspace: main.session, thing: mainBox.thing };
+    const askMain = (input) => server.host.root(async (ctx) => {
+      const ref = await ctx.get(Feedback.contract, binding);
+      return withTicks(ref, 'askFeedback').ask(input, ctx);
+    }, context, { principal: { kind: 'worker', session: main.session } });
+    const answers = withTicks(await client.get(Feedback.contract, binding, context), 'respondFeedback');
+    const question = { question: 'Which model?', choices: ['Astra', 'Undecided'] };
+    // Reproduce the old unlinked path with the same label, without starting a model.
+    const legacy = await askMain(question);
+    await answers.respond({ ...legacy, index: 0 }, context);
+    assert.equal((await answers.receipt(context)).choice, 'Astra');
+    assert.deepEqual((await board.read(context)).proposals, []);
+    const selected = { ...draft, model: 'synthetic-astra', provider };
+    const single = await askMain({ ...question, handoff: { requestId: 'one', batches: [[selected], []] } });
+    await answers.respond({ ...single, index: 0 }, context);
+    // No receipt read, chat turn or coordinator call needed for the proposal to exist.
+    const one = await board.read(context);
+    assert.equal(one.proposals.length, 1);
+    assert.deepEqual(one.proposals[0], { ...selected, id: one.proposals[0].id });
+    assert.deepEqual(one.runs, []);
+    await board.act({ op: 'decline', id: one.proposals[0].id }, context);
+    const linked = { ...question, handoff: { requestId: 'trip', batches: [[selected, { ...selected, title: 'Compare' }], []] } };
+    const undecided = await askMain(linked);
+    await answers.respond({ ...undecided, index: -1, custom: 'Another model' }, context);
+    assert.match((await answers.receipt(context)).result, /Clarify/);
+    assert.deepEqual((await board.read(context)).proposals, []);
+    const concurrent = await Promise.allSettled([askMain(linked), askMain(linked)]);
+    assert.equal(concurrent.filter((r) => r.status === 'fulfilled').length, 1);
+    const card = concurrent.find((r) => r.status === 'fulfilled').value;
+    await assert.rejects(answers.respond({ ...legacy, index: 0 }, context));
+    const reply = () => answers.respond({ ...card, index: 0 }, context);
+    const attempts = await Promise.allSettled([reply(), reply()]);
+    assert.equal(attempts.filter((a) => a.status === 'fulfilled').length, 1);
+    assert.match((await answers.receipt(context)).result, /Prepared 2/);
+    const reviewed = await board.read(context);
+    assert.deepEqual(reviewed.proposals.map(({ id, ...task }) => task), linked.handoff.batches[0]);
+    assert.deepEqual(reviewed.runs, []);
+    assert.deepEqual(reviewed.items, []);
+    for (const { id } of reviewed.proposals) await board.act({ op: 'decline', id }, context);
+    await answers.receipt(context);
+    assert.deepEqual((await board.read(context)).proposals, []);
+    const again = await askMain(linked);
+    await answers.respond({ ...again, index: 0 }, context);
+    assert.match((await answers.receipt(context)).result, /already resolved/);
+    assert.deepEqual((await board.read(context)).proposals, []);
+    // Insufficient capacity cannot leave a partial batch. Receipt recovery uses the stored answer.
+    const filler = await inMain((access, ctx) => access.propose(draft, ctx));
+    const many = Array.from({ length: 12 }, (_, i) => ({ ...selected, title: `Task ${i}` }));
+    const full = await askMain({ ...question, handoff: { requestId: 'batch', batches: [many, []] } });
+    await answers.respond({ ...full, index: -1, custom: 'Astra' }, context);
+    assert.match((await answers.receipt(context)).result, /capacity/);
+    assert.equal((await board.read(context)).proposals.length, 1);
+    await assert.rejects(askMain(question));
+    await board.act({ op: 'decline', id: filler.id }, context);
+    assert.match((await answers.receipt(context)).result, /Prepared 12/);
+    for (const { id } of (await board.read(context)).proposals) await board.act({ op: 'decline', id }, context);
     const { id } = await inMain((access, ctx) => access.propose(draft, ctx));
     assert.deepEqual((await board.read(context)).proposals, [{ ...draft, id }]);
     assert.deepEqual((await inMain((access, ctx) => access.status(ctx))).pending, [{ id, title: draft.title }]);
@@ -207,6 +264,7 @@ test(
     const latest = await inMain((access, ctx) => access.status(ctx));
     assert.equal(latest.runs[0].reportSummary, report.summary);
     assert.ok(!JSON.stringify(latest).includes(report.detail));
+    await assert.rejects(taskThing(Feedback, 'askFeedback', (access, ctx) => access.ask(linked, ctx)));
     const ticket = await taskThing(Feedback, 'askFeedback', (access, ctx) =>
       access.ask({ question: 'Pick one', choices: ['A', 'B'] }, ctx),
     );
@@ -228,6 +286,9 @@ test(
     await assert.rejects(close(reported.task.revision));
     const closed = await close(ready.task.revision);
     assert.equal(closed.task.posture, 'closed');
+    await assert.rejects(board.act({
+      op: 'steer', id: run.id, revision: closed.task.revision, text: 'Not while closed', requestId: 'closed',
+    }, context), /Task changed/);
     assert.equal((await inMain((access, ctx) => access.status(ctx))).runs.length, 0);
     assert.equal((await supervision.inbox(context)).counts.review, 0);
     const reopened = await supervision.review(

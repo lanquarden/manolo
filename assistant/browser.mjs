@@ -19,7 +19,6 @@ import {
   testModelProvider,
 } from '@earendil-works/pi-roam/v1/testing';
 
-import { Coordinator } from './plugin/coordinator.ts';
 import { Feedback } from './plugin/requests.ts';
 import { TaskReports } from './plugin/reports.ts';
 import { Supervision } from './plugin/supervision.ts';
@@ -175,7 +174,7 @@ try {
     await chat.getByText('A local test answer.', { exact: true }).waitFor();
     await click('Hide chat');
     const main = await chat.getByRole('link').getAttribute('href');
-    // A real coordinator inbox reply is neither a proposal nor a dispatch, even after reload.
+    // An unlinked coordinator preference is neither a proposal nor a dispatch, even after reload.
     const reviewer = await server.client(await owner(server, context), context);
     try {
       const board = await reviewer.get(Orchestration, {}, context);
@@ -201,20 +200,17 @@ try {
       assert.deepEqual((await board.read(context)).proposals, []);
       assert.deepEqual((await board.read(context)).runs, []);
       await click('Tasks');
-      await asCoordinator(Coordinator, 'coordinate', (access, ctx) =>
-        access.propose(
-          {
-            title: 'Review only',
-            brief: 'Check the itinerary',
-            project: '',
-            provider: '',
-            model: '',
-            when: 0,
-            repeat: 'once',
-          },
-          ctx,
-        ),
-      );
+      const draft = { title: 'Review only', brief: 'Check the itinerary', project: '', provider: '', model: '', when: 0, repeat: 'once' };
+      await asCoordinator(Feedback, 'askFeedback', (access, ctx) => access.ask({
+        question: 'Which draft?', choices: ['Itinerary', 'Not sure'],
+        handoff: { requestId: 'itinerary', batches: [[draft], []] },
+      }, ctx));
+      await click('Today');
+      await app.getByText('Other — write my own answer').click();
+      await app.getByLabel('Your preference').fill('Itinerary');
+      await click('Send preference');
+      await app.getByText(/Prepared 1 for review/).waitFor();
+      await click('Tasks');
       await click('Review handoffs on Today');
       await app.getByText(/Awaiting handoff review/).waitFor();
       await click('Review task');
