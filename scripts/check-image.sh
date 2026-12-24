@@ -102,8 +102,8 @@ assert.equal(process.getuid(), 10001);
 assert.equal(process.getgid(), 10001);
 await assert.rejects(writeFile('/opt/manolo/read-only', 'x'), error => ['EROFS', 'EACCES'].includes(error.code));
 
-// The gateway has Node and jose only; Pi and home code are absent and unloadable.
-assert.deepEqual((await readdir('/opt/manolo/node_modules')).sort(), ['jose']);
+// The gateway has Node, jose and the local QR encoder; Pi and home code are absent and unloadable.
+assert.deepEqual((await readdir('/opt/manolo/node_modules')).sort(), ['jose', 'qrcode-generator']);
 await assert.rejects(access('/opt/manolo/node_modules/@earendil-works/pi-roam'));
 await assert.rejects(import('@earendil-works/pi-roam'), error => error.code === 'ERR_MODULE_NOT_FOUND');
 for (const path of [
@@ -116,7 +116,10 @@ for (const path of [
 ]) {
   await assert.rejects(stat(path), { code: 'ENOENT' });
 }
-assert.deepEqual((await readdir('/opt/manolo/gateway')).sort(), ['browser.mjs', 'overview.mjs', 'server.mjs']);
+assert.deepEqual((await readdir('/opt/manolo/gateway')).sort(), [
+  'browser.mjs', 'overview.mjs', 'server.mjs',
+  'whatsapp-admin.mjs', 'whatsapp-pair.mjs', 'whatsapp-web.mjs', 'whatsapp.mjs',
+]);
 
 const base = 'http://127.0.0.1:8080';
 for (let i = 0; i < 150; i++) {

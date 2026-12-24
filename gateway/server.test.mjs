@@ -1,8 +1,9 @@
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawnSync } from 'node:child_process';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { createHash, randomBytes } from 'node:crypto';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { adminBinding, createGateway } from './server.mjs';
@@ -18,7 +19,7 @@ const sign = (sub, claims = {}, key = privateKey) => new SignJWT({
 }).setProtectedHeader({ alg: 'RS256' }).sign(key);
 const alice = await sign('one'), bob = await sign('two');
 
-async function fixture(t, adminSubject, adminId) {
+async function fixture(t, adminSubject, adminId, whatsappFixtures) {
   const requests = [], homes = [];
   async function listen(server) {
     server.listen(0, '127.0.0.1');
@@ -55,10 +56,10 @@ async function fixture(t, adminSubject, adminId) {
     });
     homes.push({ subject, adminId: subject === 'two' ? adminId : undefined, upstream: await listen(home), secret: subject.repeat(12) });
   }
-  const options = { origin, adminSubject, clientId: 'test', homes, jwks };
+  const options = { origin, adminSubject, whatsappFixtures, clientId: 'test', homes, jwks };
   const server = createGateway(options);
   const url = await listen(server);
-  function call(path, jwt = alice, headers = {}, method = 'GET') {
+  function call(path, jwt = alice, headers = {}, method = 'GET', data) {
     return new Promise((resolve, reject) => {
       const req = http.request(url, { path, method, headers: { host, [header]: jwt, ...headers } }, res => {
         let body = '';
@@ -66,7 +67,7 @@ async function fixture(t, adminSubject, adminId) {
         res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
       });
       req.on('upgrade', (_, socket) => { t.after(() => socket.destroy()); resolve(socket); });
-      req.on('error', reject).end();
+      req.on('error', reject).end(data);
     });
   }
   async function login(jwt, cookie = '') {
@@ -268,4 +269,312 @@ test('isolated admin launch requires both actor and destination, never reuses ow
   await closed;
   assert.equal((await call('/', alice, { host: address })).status, 403);
   assert.equal((await call('/asset', bob, { cookie: resident.cookie })).status, 200);
+});
+
+const panel = '/__manolo/admin/whatsapp';
+const account = '101@s.whatsapp.net', other = '102@s.whatsapp.net';
+const peer = '201@s.whatsapp.net', group = '301@g.us';
+const event = { chat: peer, sender: peer, id: 'm1', text: 'private text', fromMe: false };
+async function whatsapp(t, policy = 'adult', db = new DatabaseSync(':memory:')) {
+  const a = [], b = [], sent = [];
+  const rig = await fixture(t, 'one', 'garden', {
+    db,
+    accounts: [account, other].map(account => ({ account, senders: [peer], send: msg => sent.push(msg) })),
+    destinations: [
+      { id: 'a', subject: 'one', policy: 'adult', provision: () => (msg, reply) => a.push({ ...msg, reply }) },
+      { id: 'b', subject: 'two', policy, provision: () => (msg, reply) => b.push({ ...msg, reply }) },
+    ],
+  });
+  const review = async () => JSON.parse((await rig.call(panel)).body);
+  const change = async ({ account, chat, revision }, action, home, jwt = alice, from = origin) =>
+    (await rig.call(panel, jwt, { origin: from, 'content-type': 'application/json' }, 'POST',
+      JSON.stringify({ account, chat, revision, action, home, instructions: 'Stay on topic.' }))).status;
+  return { ...rig, a, b, sent, review, change, receive: rig.server.whatsappReceiver(account) };
+}
+
+test('WhatsApp disabled by default; verified platform admin only, no owner or sender override', async t => {
+  assert.equal((await (await fixture(t, 'one')).call(panel)).status, 404);
+  const { call, review, change, receive, requests, server } = await whatsapp(t, 'child');
+  assert.throws(() => server.whatsappReceiver('unknown'));
+  for (const override of [{ fromMe: true }, { sender: other }, { chat: group + ' ' }, { chat: other }, { chat: 'status@broadcast' }]) {
+    assert.equal(receive({ ...event, ...override }), false);
+  }
+  assert.equal(receive({ ...event, chat: group }), false);
+  assert.equal((await call(panel, '')).status, 401);
+  assert.equal((await call(panel, alice, { host: `garden.admin.${host}` })).status, 404);
+  assert.equal((await call(panel, bob, { 'x-admin': 'one' })).status, 403);
+  const { homes, routes } = await review();
+  assert.deepEqual(homes, ['a']);
+  const [row] = routes;
+  assert.deepEqual(routes, [{ account, chat: group, kind: 'group', state: 'pending', home: null, revision: row.revision }]);
+  assert.equal(await change(row, 'assign', 'a', bob), 403);
+  assert.equal(await change(row, 'assign', 'a', alice, 'https://evil.test'), 403);
+  for (const id of ['b', 'unknown', '*']) assert.equal(await change(row, 'assign', id), 400);
+  assert.equal(await change({ ...row, account: other }, 'assign', 'a'), 409);
+  assert.deepEqual((await review()).routes, routes);
+  assert.deepEqual(requests, []);
+});
+
+test('WhatsApp conflicts, fresh conversation per assignment, stale and duplicate replies fail closed', async t => {
+  const { a, b, sent, receive, review, change, server } = await whatsapp(t);
+  const row = async () => (await review()).routes[0];
+  assert.equal(receive(event), false);
+  const pending = await row();
+  assert.deepEqual((await Promise.all(['a', 'b'].map(id => change(pending, 'assign', id)))).sort(), [204, 409]);
+  const first = await row();
+  const [old, next, target] = first.home === 'a' ? [a, b, 'b'] : [b, a, 'a'];
+  assert.equal(await change(first, 'assign', target), 409);
+  assert.equal(receive(event), false);
+  const second = { ...event, id: 'm2' };
+  assert.equal(receive(second), true);
+  assert.equal(receive(second), false);
+  assert.equal(receive({ ...event, id: 'm3' }), true);
+  await new Promise(setImmediate);
+  assert.equal(old.length, 2);
+  assert.equal(old[0].conversation, old[1].conversation);
+  assert.equal(next.length, 0);
+  assert.equal(await change(first, 'reassign', target), 204);
+  assert.equal(await change(first, 'unpair', null), 409);
+  assert.equal(old[0].reply('late'), false);
+  assert.equal(receive(second), false);
+  assert.equal(receive({ ...event, id: 'm4', text: 'fresh' }), true);
+  await new Promise(setImmediate);
+  assert.notEqual(next[0].conversation, old[0].conversation);
+  assert.deepEqual(next.map(x => x.text), ['fresh']);
+  assert.equal(next[0].reply('ok'), true);
+  assert.equal(next[0].reply('duplicate'), false);
+  assert.equal(await change(await row(), 'unpair', null), 204);
+  assert.equal(receive({ ...event, id: 'm5' }), false);
+  assert.equal(await change(await row(), 'assign', first.home), 204);
+  assert.equal(old[1].reply('ABA'), false);
+  assert.equal(receive({ ...event, id: 'm6' }), true);
+  await new Promise(setImmediate);
+  assert.notEqual(old[2].conversation, old[0].conversation);
+  server.revoke(first.home === 'a' ? 'one' : 'two');
+  assert.equal(old[2].reply('revoked'), false);
+  assert.equal(receive({ ...event, id: 'm7' }), false);
+  assert.deepEqual(sent, [{ account, chat: peer, inReplyTo: 'm4', text: 'ok' }]);
+});
+
+test('WhatsApp group, DM and second account never share history or reply targets', async t => {
+  const { a, b, sent, review, change, receive, server } = await whatsapp(t);
+  const second = server.whatsappReceiver(other);
+  const message = { ...event, chat: group, mentioned: true };
+  receive(event); receive(message); second(message);
+  const { routes } = await review();
+  assert.equal(routes.length, 3);
+  for (const row of routes) assert.equal(await change(row, 'assign', row.account === account ? 'a' : 'b'), 204);
+
+  assert.equal(receive({ ...message, id: 'unknown', sender: other }), false);
+  for (const [feed, msg] of [[receive, event], [receive, message], [second, message]]) {
+    assert.equal(feed({ ...msg, id: 'same' }), true);
+  }
+  await new Promise(setImmediate);
+  assert.equal(new Set([...a, ...b].map(x => x.conversation)).size, 3);
+  assert.equal(a[1].reply({ chat: peer, text: 'redirect' }), false);
+  a[1].reply('one'); b[0].reply('two');
+  assert.deepEqual(sent, ['one', 'two'].map((text, i) => ({ account: i ? other : account, chat: group, inReplyTo: 'same', text })));
+});
+
+test('WhatsApp retained ledger fences retries and blocks a newly restricted home', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const first = await whatsapp(t, 'adult', db);
+  first.receive(event);
+  assert.equal(await first.change((await first.review()).routes[0], 'assign', 'b'), 204);
+  const second = await whatsapp(t, 'child', db);
+  const [blocked] = (await second.review()).routes;
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(second.receive({ ...event, id: 'm2' }), false);
+  assert.equal(await second.change(blocked, 'reassign', 'a'), 204);
+  assert.equal(second.receive(event), false);
+  assert.equal(second.receive({ ...event, id: 'm2' }), false);
+  assert.equal(second.receive({ ...event, id: 'm3' }), true);
+  assert.equal(second.b.length, 0);
+});
+
+test('WhatsApp Web: one identity, metadata discovery on add, session instructions and exact final reply', async t => {
+  const { whatsappHome } = await import('../assistant/whatsapp.ts');
+  const { Workspace } = await import('@earendil-works/pi-roam/v1');
+  const { SessionControl } = await import('@earendil-works/pi-roam/v1/sessions');
+  const sent = [], created = [], inputs = [], instructions = [];
+  const socket = { user: { id: '101:3@s.whatsapp.net' }, ev: new EventEmitter(),
+    async sendMessage(chat, body) { sent.push({ chat, body }); return { key: {} }; } };
+  const root = {
+    get(type, { workspace, session }) {
+      if (type === Workspace) return {
+        granted: new Set(['present', 'make']),
+        info: { value: { private: true, present: true, parent: 'wa',
+          kind: workspace === 'wa' ? 'pi.coding.project' : 'pi.sessions.session' } },
+        makeWorkspace(args) { created.push(args); return { workspace: 'private-' + created.length }; },
+        makeThing(args) { instructions.push({ workspace, ...args }); },
+      };
+      assert.equal(type, SessionControl);
+      return {
+        send(input) { inputs.push({ session, ...input }); },
+        answer() { return { state: 'idle', answers: [
+          { author: { kind: 'person' }, text: 'not for WhatsApp' },
+          { author: inputs.at(-1).author, text: inputs.length === 2 ? '[NO_REPLY]' : 'answer' },
+        ] }; },
+      };
+    },
+  };
+  const { call } = await fixture(t, 'one', 'garden', { socket, db: new DatabaseSync(':memory:'),
+    accounts: [{ account, senders: [peer] }], destinations: [{ id: 'a', subject: 'one', policy: 'adult',
+      provision: whatsappHome('wa', work => work(root), () => true) }] });
+  const dashboard = await call('/__manolo/admin');
+  assert.match(dashboard.body, /WhatsApp chats/);
+  assert.match(dashboard.headers['content-security-policy'], /connect-src 'self'/);
+  assert.equal((await call('/__manolo/admin', bob)).status, 403);
+  const review = async () => JSON.parse((await call(panel)).body).routes;
+  const emit = (chat, id, type = 'notify') => socket.ev.emit('messages.upsert', { type, messages: [
+    { key: { remoteJid: chat, fromMe: false, participant: peer, id }, message: { conversation: 'untrusted' } },
+  ] });
+  const membership = action => socket.ev.emit('group-participants.update', { id: group, action, participants: [{ id: account }] });
+  emit(peer, 'history', 'append');
+  assert.deepEqual(await review(), []);
+  membership('add');
+  socket.ev.emit('groups.upsert', [{ id: group, subject: 'private', participants: [{ phoneNumber: account }] }]);
+  emit('888@lid', 'unknown'); emit(peer, 'first');
+  const rows = await review();
+  assert.equal(rows.length, 3);
+  assert.doesNotMatch(JSON.stringify(rows), /untrusted|private/);
+  assert.equal(created.length, 0);
+  for (const chat of [group, peer]) {
+    const row = rows.find(row => row.chat === chat);
+    const assign = text => call(panel, alice, { origin, 'content-type': 'application/json' }, 'POST',
+      JSON.stringify({ ...row, home: 'a', action: 'assign', instructions: text }));
+    assert.equal((await assign(' ')).status, 400);
+    assert.equal((await assign('Rules for ' + chat)).status, 204);
+    assert.ok(instructions.at(-1).input.text.endsWith('Rules for ' + chat));
+    assert.deepEqual(created.at(-1).input, { shared: false });
+  }
+  emit(group, 'g1'); emit(group, 'g2'); emit(group, 'g2');
+  await new Promise(setImmediate);
+  emit(peer, 'first'); emit(peer, 'next');
+  await new Promise(setImmediate);
+  assert.deepEqual(inputs.map(i => i.session), ['private-1', 'private-1', 'private-2']);
+  assert.ok(inputs.every(i => i.author.kind === 'plugin' && i.conversation === '1'));
+  assert.deepEqual(sent, [group, peer].map(chat => ({ chat, body: { text: 'answer' } })));
+  membership('remove'); membership('add');
+  assert.equal((await review()).find(row => row.chat === group).state, 'pending');
+  socket.user.id = other;
+  emit(peer, 'switched');
+  await new Promise(setImmediate);
+  assert.equal(inputs.length, 3);
+  assert.equal(socket.ev.listenerCount('messages.upsert'), 0);
+});
+
+test('WhatsApp unpair during provisioning wins; setup failure blocks without replay or fallback', async t => {
+  const started = Promise.withResolvers(), complete = Promise.withResolvers();
+  const { call, server } = await fixture(t, 'one', 'garden', {
+    db: new DatabaseSync(':memory:'), accounts: [{ account, senders: [peer], send: assert.fail }],
+    destinations: [{ id: 'a', subject: 'one', policy: 'adult', provision: async () => {
+      started.resolve(); await complete.promise; return assert.fail;
+    } }, { id: 'b', subject: 'two', policy: 'adult', provision: () => { throw Error('private'); } }],
+  });
+  const receive = server.whatsappReceiver(account);
+  const row = async () => JSON.parse((await call(panel)).body).routes[0];
+  const post = async (action, home) => call(panel, alice, { origin, 'content-type': 'application/json' }, 'POST',
+    JSON.stringify({ ...await row(), home, action, instructions: 'Be brief.' }));
+  receive(event);
+  const assigning = post('assign', 'a');
+  await started.promise;
+  assert.equal(receive({ ...event, id: 'during' }), false);
+  assert.equal((await post('unpair', null)).status, 204);
+  complete.resolve();
+  assert.equal((await assigning).status, 409);
+  assert.equal((await row()).state, 'pending');
+  assert.equal((await post('assign', 'b')).status, 502);
+  assert.equal((await row()).state, 'blocked');
+  assert.equal(receive({ ...event, id: 'after' }), false);
+});
+
+async function pairingFixture(t) {
+  const socket = { ev: new EventEmitter() };
+  const { call, server } = await fixture(t, 'one', 'garden', { pairingSocket: socket, accounts: [{ account: "15550100000@s.whatsapp.net", senders: [peer] }],
+    destinations: [], db: new DatabaseSync(':memory:') });
+  const path = panel + '/pair';
+  const pair = (jwt = alice, from = origin, data) => call(path, jwt, { origin: from, 'x-manolo-pair': '1' }, 'POST', data);
+  const review = async () => JSON.parse((await call(panel)).body);
+  const update = event => socket.ev.emit('connection.update', event);
+  return { socket, call, server, path, pair, review, update };
+}
+
+test('WhatsApp device pairing requires deliberate admin POST, configured phone and confirmed login', async t => {
+  const { socket, call, server, path, pair, review, update } = await pairingFixture(t);
+  assert.equal(server.whatsappReceiver, undefined);
+  assert.equal((await pair()).status, 409);
+  const payload = 'synthetic-private-qr,' + 'abc+/123='.repeat(25);
+  update({ qr: payload });
+  const page = await call('/__manolo/admin');
+  assert.match(page.body, /Pair device/);
+  assert.match(page.body, /Scan this QR with the WhatsApp camera/);
+  assert.doesNotMatch(page.body, /synthetic-private-qr/);
+  assert.equal((await review()).device, 'ready');
+  assert.equal((await call(path)).status, 405);
+  assert.equal((await pair(bob)).status, 403);
+  assert.equal((await pair('')).status, 401);
+  assert.equal((await pair(alice, 'https://other.invalid')).status, 403);
+  assert.equal((await call(path, alice, { origin }, 'POST')).status, 400);
+  assert.equal((await pair(alice, origin, 'alternative-number')).status, 400);
+
+  const response = await pair();
+  assert.equal(response.status, 200);
+  assert.equal(response.headers['cache-control'], 'no-store');
+  const { rows, displayMs } = JSON.parse(response.body);
+  assert.ok(displayMs > 0 && displayMs <= 60000);
+  assert.equal(await scan(rows), payload);
+  assert.equal(socket.ev.listenerCount('messages.upsert'), 0);
+  assert.deepEqual(await review(), { device: 'ready', homes: [], routes: [] });
+  update({ qr: 'second-synthetic-challenge' });
+  const replacement = JSON.parse((await pair()).body);
+  assert.ok(replacement.displayMs <= 20000);
+  assert.equal(await scan(replacement.rows), 'second-synthetic-challenge');
+  update({ isNewLogin: true });
+  assert.equal((await review()).device, 'reconnecting');
+  assert.equal((await pair()).status, 409);
+  socket.user = { id: '15550100000:2@s.whatsapp.net' };
+  update({ connection: 'open' });
+  assert.deepEqual(await review(), { device: 'linked', homes: [], routes: [] });
+  assert.equal(socket.ev.listenerCount('messages.upsert'), 1);
+  assert.equal((await pair()).status, 409);
+});
+
+// Run the dashboard painter against a pixel buffer and decode with an independent reader.
+async function scan(rows) {
+  const { drawQR } = await import('./whatsapp-admin.mjs');
+  const { default: jsQR } = await import('jsqr');
+  let pixels;
+  const canvas = { getContext() {
+    pixels = new Uint8ClampedArray(this.width * this.height * 4);
+    return { fillRect(x, y, w, h) {
+      for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) {
+        const offset = (j * canvas.width + i) * 4;
+        pixels.fill(this.fillStyle === 'black' ? 0 : 255, offset, offset + 3);
+        pixels[offset + 3] = 255;
+      }
+    } };
+  } };
+  drawQR(canvas, rows);
+  return jsQR(pixels, canvas.width, canvas.height)?.data;
+}
+
+test('WhatsApp QR rejects expired challenges, wrong phone and revoked admin', async t => {
+  const { socket, server, pair, update, review } = await pairingFixture(t);
+  const clock = t.mock.method(Date, 'now', () => now);
+  let now = new Date().getTime();
+  update({ qr: 'synthetic' });
+  update({ qr: 'replacement' });
+  now += 21000;
+  assert.equal((await pair()).status, 409);
+  clock.mock.restore();
+  update({ qr: 'fresh' });
+  assert.equal((await pair()).status, 200);
+  socket.user = { id: other };
+  update({ connection: 'open' });
+  assert.equal((await review()).device, 'offline');
+  assert.equal(socket.ev.listenerCount('messages.upsert'), 0);
+  server.revoke('one');
+  assert.equal((await pair()).status, 403);
 });

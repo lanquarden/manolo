@@ -1,3 +1,4 @@
+import { drawQR, whatsappPanel } from './whatsapp-admin.mjs';
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 
@@ -37,7 +38,7 @@ function capabilities(versions) {
   return items.join('<br>');
 }
 
-export async function overview(homes, started) {
+export async function overview(homes, started, whatsapp = false) {
   const rows = await Promise.all(homes.map(async (home, index) => {
     const [health, metrics] = await Promise.all([probe(home, false), probe(home, true)]);
     const update = metrics?.lastOK === true ? 'Succeeded' : metrics?.lastOK === false ? 'Failed' : missing;
@@ -62,11 +63,21 @@ export async function overview(homes, started) {
     article{background:white;border:1px solid #d5dfe2;border-radius:1rem;padding:0 1.25rem 1rem;overflow-wrap:anywhere}
     .ok{color:#06714d}.warn{color:#963b09}span,p{color:#526471}dl{font-size:.94rem}
     dt{margin-top:.7rem;border-top:1px solid #e6eaed;padding-top:.45rem;color:#526471}dd{margin:0;font-weight:600}
+    #wa-qr{max-width:100%;height:auto;image-rendering:pixelated}
+    #whatsapp textarea{display:block;width:100%;margin:.6rem 0}#whatsapp button{margin-right:.5rem}
     </style><body><main><nav><a href="/">My assistant</a><a href="/__manolo/admin">Refresh status</a></nav>
     <h1>Family assistants</h1><b>${rows.filter(r => r.health === 'Ready').length} of ${rows.length} ready</b>
     <p>Read-only snapshot · ${new Date().toISOString()}</p><section>${rows.map(r => r.html).join('')}</section>
     <p>Ready checks the Roam listener. Managed versions come from the last active update receipt, not a live plugin test.
     Counts cover proxied HTTP responses on this gateway since ${started}, excluding WebSockets. Unavailable does not mean zero.</p>
-    </main><script nonce="${nonce}">addEventListener('pagehide',()=>document.body.hidden=true);
+    ${whatsapp ? `<h2>WhatsApp device</h2><article>
+      <p id="wa-state" role="status">Checking device…</p>
+      <button id="wa-pair" disabled>Pair device · Show QR</button>
+      <div id="wa-guide" hidden><p>On the Manolo phone, open WhatsApp → Linked devices → Link a device. Scan this QR with the WhatsApp camera. Never share it.</p>
+      <canvas id="wa-qr" aria-label="WhatsApp device linking QR"></canvas><br><button id="wa-hide">Hide QR</button></div>
+      <p id="wa-error" role="alert"></p></article>
+      <h2>WhatsApp chats</h2><p>Assigning creates a new private session. Earlier messages are not delivered.</p>
+      <p role="status" id="wa-notice"></p><section id="whatsapp"></section>` : ''}
+    </main><script nonce="${nonce}">${whatsapp ? `(${whatsappPanel})(${drawQR});` : ''}addEventListener('pagehide',()=>document.body.hidden=true);
     addEventListener('pageshow',e=>{if(e.persisted)location.reload()})</script></body></html>` };
 }
