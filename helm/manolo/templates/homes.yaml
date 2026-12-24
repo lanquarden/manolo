@@ -94,6 +94,12 @@ spec:
                 secretKeyRef:
                   name: {{ $home.secret | quote }}
                   key: home-key
+            - name: MANOLO_ADMIN_BINDING
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $home.secret | quote }}
+                  key: admin-binding
+                  optional: true
             {{- if $root.Values.updates.enabled }}
             - name: MANOLO_UPDATE_REPOSITORY
               value: {{ $root.Values.updates.repository | quote }}

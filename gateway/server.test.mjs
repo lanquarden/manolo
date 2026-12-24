@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash, randomBytes } from 'node:crypto';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { createGateway } from './server.mjs';
+import { adminBinding, createGateway } from './server.mjs';
 
 const origin = 'https://manolo.lanquarden.com';
 const host = new URL(origin).host;
@@ -18,7 +18,7 @@ const sign = (sub, claims = {}, key = privateKey) => new SignJWT({
 }).setProtectedHeader({ alg: 'RS256' }).sign(key);
 const alice = await sign('one'), bob = await sign('two');
 
-async function fixture(t) {
+async function fixture(t, adminSubject, adminId) {
   const requests = [], homes = [];
   async function listen(server) {
     server.listen(0, '127.0.0.1');
@@ -29,6 +29,16 @@ async function fixture(t) {
   for (const subject of ['one', 'two']) {
     const home = http.createServer((req, res) => {
       requests.push({ subject, path: req.url, headers: req.headers });
+      if (req.url === '/__roam_proxy/readyz') return res.writeHead(subject === 'one' ? 200 : 503).end('private');
+      if (req.url === '/__manolo/metrics') {
+        if (subject === 'two') return res.writeHead(302, { location: '/__manolo/session' }).end('private');
+        return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          roam: '1.11.0', versions: { 'manolo.home': '2.0.1', 'manolo.assistant': '<script>private', private: '1.0.0' },
+          lastOK: false, reason: 'private', secret: 'private',
+        }));
+      }
+      if (req.url === '/__manolo/admin-session') return res.end(JSON.stringify({ token: 'different.co-owner' }));
+      if (req.url === '/broken') return res.writeHead(502).end();
       res.setHeader('set-cookie', 'leak=1');
       res.setHeader('x-secret', 'hidden');
       if (req.url === '/__manolo/session') return res.end(JSON.stringify({ token: subject + '.secret' }));
@@ -43,9 +53,9 @@ async function fixture(t) {
       socket.on('error', () => socket.destroy());
       socket.pipe(socket);
     });
-    homes.push({ subject, upstream: await listen(home), secret: subject.repeat(12) });
+    homes.push({ subject, adminId: subject === 'two' ? adminId : undefined, upstream: await listen(home), secret: subject.repeat(12) });
   }
-  const options = { origin, clientId: 'test', homes, jwks };
+  const options = { origin, adminSubject, clientId: 'test', homes, jwks };
   const server = createGateway(options);
   const url = await listen(server);
   function call(path, jwt = alice, headers = {}, method = 'GET') {
@@ -66,7 +76,7 @@ async function fixture(t) {
     assert.match(set, /Secure; HttpOnly; SameSite=Lax/);
     return { cookie: set.split(';')[0], ...JSON.parse(result.body) };
   }
-  const ws = (jwt, { cookie, token }, from = origin) => call('/chord', jwt, {
+  const ws = (jwt, { cookie, token }, from = origin, address = host) => call('/chord', jwt, { host: address,
     cookie, origin: from, connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13',
     'sec-websocket-key': randomBytes(16).toString('base64'), 'sec-websocket-protocol': `pi-roam, pi.token.${token}`,
   });
@@ -174,4 +184,88 @@ test('WS requires matching origin and owner; switch, revocation and JWT expiry e
   const short = await ws(await sign('one', { exp: Math.floor(Date.now() / 1000) + 2 }), a);
   short.resume();
   await once(short, 'close');
+});
+
+test('overview disabled without a configured administrator', async t => {
+  const { call, requests } = await fixture(t);
+  assert.equal((await call('/__manolo/admin')).status, 403);
+  assert.deepEqual(requests, []);
+});
+
+test('only the verified configured subject can read the fixed, filtered family snapshot', async t => {
+  const { call, requests, login, server, homes } = await fixture(t, 'one');
+  const path = '/__manolo/admin';
+  const { cookie, token } = await login(alice);
+  await call('/broken', alice, { cookie });
+  requests.length = 0;
+  const denied = await call(path, bob, { 'sec-fetch-dest': 'document' });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.headers['clear-site-data'], undefined);
+  assert.equal((await call(path, '')).status, 401);
+  assert.equal((await call(path, await sign('one', { email_verified: false }))).status, 401);
+  assert.equal((await call(path, await sign('two', { email: 'one', admin: true }), {
+    cookie, authorization: `Bearer ${token}`, 'x-admin': 'one', 'x-forwarded-user': 'one',
+  })).status, 403);
+  assert.equal((await call(path, alice, { origin }, 'POST')).status, 405);
+  assert.equal((await call(path + '?subject=two')).status, 404);
+  assert.equal((await call('/__manolo/metrics', alice, { cookie })).status, 404);
+  assert.deepEqual(requests, []);
+  const { status, headers, body } = await call(path, alice, { cookie });
+  assert.equal(status, 200);
+  assert.equal(headers['cache-control'], 'no-store');
+  assert.equal(headers['set-cookie'], undefined);
+  for (const value of ['1 of 2 ready', 'Not ready', '1.11.0', 'manolo.home 2.0.1', 'Failed', 'Unavailable', 'HTTP 5xx errors</dt><dd>1']) assert.ok(body.includes(value), value);
+  for (const value of ['private', token, cookie, ...homes.flatMap(h => [h.secret, h.upstream])]) assert.ok(!body.includes(value));
+  assert.equal(requests.length, 4);
+  for (const req of requests) {
+    assert.ok(['/__manolo/metrics', '/__roam_proxy/readyz'].includes(req.path));
+    assert.equal(req.headers['x-manolo-key'], req.path.endsWith('metrics') ? req.subject.repeat(12) : undefined);
+    for (const name of [header, 'cookie', 'authorization']) assert.equal(req.headers[name], undefined);
+  }
+  server.revoke('one');
+  assert.equal((await call(path)).status, 403);
+});
+
+test('isolated admin launch requires both actor and destination, never reuses owner HTTP or WS bindings', { timeout: 8000 }, async t => {
+  const { call, requests, login, server, ws, homes, options } = await fixture(t, 'one', 'garden');
+  const address = `garden.admin.${host}`;
+  const from = `https://${address}`;
+  const headers = { host: address, origin: from, 'x-manolo-bootstrap': '1' };
+  const bootstrap = '/__manolo/bootstrap';
+  for (const adminId of ['../test', 'bad.site', '', 'A']) {
+    assert.throws(() => createGateway({ ...options, homes: [homes[0], { ...homes[1], adminId }] }));
+  }
+  assert.equal((await call('/', alice, { host: `unknown.admin.${host}` })).status, 403);
+  assert.equal((await call('/', bob, { host: address })).status, 403);
+  assert.equal((await call(bootstrap, bob, headers, 'POST')).status, 403);
+  assert.equal((await call(bootstrap, alice, { ...headers, origin }, 'POST')).status, 403);
+  assert.equal((await call('/__manolo/admin-session', alice, headers, 'POST')).status, 404);
+  assert.equal(requests.length, 0);
+  assert.ok((await call('/__manolo/admin')).body.includes(`href="${from}/"`));
+  const original = await login(alice);
+  const resident = await login(bob);
+  assert.equal(original.token, 'one.secret');
+  assert.equal(resident.token, 'two.secret');
+  assert.equal((await call('/asset', alice, { host: address, cookie: resident.cookie })).status, 401);
+  const launch = await call(bootstrap, alice, headers, 'POST');
+  assert.equal(launch.status, 200);
+  const delegated = { cookie: launch.headers['set-cookie'][0].split(';')[0], ...JSON.parse(launch.body) };
+  assert.equal(delegated.token, 'different.co-owner');
+  const request = requests.at(-1);
+  assert.equal(request.subject, 'two');
+  assert.equal(request.path, '/__manolo/admin-session');
+  assert.equal(request.headers['x-manolo-binding'], adminBinding(homes[1], 'one'));
+  assert.notEqual(adminBinding(homes[1], 'another'), adminBinding(homes[1], 'one'));
+  assert.equal(request.headers[header], undefined);
+  assert.equal((await call('/asset', bob, { cookie: delegated.cookie })).status, 401);
+  assert.equal((await ws(bob, delegated, from, address)).status, 403);
+  assert.equal((await ws(alice, resident, from, address)).status, 401);
+  assert.equal((await ws(alice, delegated, origin, address)).status, 403);
+  const socket = await ws(alice, delegated, from, address);
+  socket.resume();
+  const closed = once(socket, 'close');
+  server.revoke('one');
+  await closed;
+  assert.equal((await call('/', alice, { host: address })).status, 403);
+  assert.equal((await call('/asset', bob, { cookie: resident.cookie })).status, 200);
 });

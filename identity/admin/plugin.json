@@ -1,0 +1,8 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "manolo.admin",
+  "version": "1.0.0",
+  "title": "Manolo administrator sign-in",
+  "description": "Sign in a separately enrolled co-owner, never the machine owner.",
+  "requires": ["pi.sign-in"]
+}

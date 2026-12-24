@@ -100,7 +100,7 @@ EOF
 render -f "$TMP/two-homes.yaml" >"$TMP/base.out"
 OUT="$TMP/base.out"
 
-assert_contains "$OUT" "helm.sh/chart: manolo-0.5.1"
+assert_contains "$OUT" "helm.sh/chart: manolo-0.6.0"
 assert_contains "$OUT" "name: manolo-gateway"
 assert_contains "$OUT" "name: manolo-alice"
 assert_contains "$OUT" "name: manolo-bob"
@@ -112,7 +112,7 @@ assert_count 2 "$OUT" "kind: NetworkPolicy"
 assert_count 0 "$OUT" "kind: ConfigMap"
 assert_count 10 "$OUT" "  namespace: ai"
 # Chart labels stay on resource metadata, never on pod templates.
-assert_count 10 "$OUT" "helm.sh/chart: manolo-0.5.1"
+assert_count 10 "$OUT" "helm.sh/chart: manolo-0.6.0"
 
 assert_not_contains "$OUT" 'GIT_'
 awk '/^    secret: manolo-alice$/ { print; print "    gitIdentity: {name: Alice Example, email: alice@example.test}"; next } 1' \
@@ -192,15 +192,17 @@ assert_contains "$OUT" "- name: GOOGLE_CLIENT_ID"
 assert_contains "$OUT" "key: client-id"
 assert_contains "$OUT" "- name: MANOLO_HOMES"
 assert_contains "$OUT" "key: homes.json"
-assert_count 2 "$OUT" 'name: "manolo-gateway"'
+assert_count 1 "$OUT" "key: admin-subject"
+assert_count 3 "$OUT" 'name: "manolo-gateway"'
 
 # Per-home wiring: HOME, key reference and independent mounted PVC.
 assert_count 3 "$OUT" "- name: HOME"
 assert_count 3 "$OUT" "value: /home/roam"
 assert_count 2 "$OUT" "- name: MANOLO_HOME_KEY"
 assert_count 2 "$OUT" "key: home-key"
-assert_count 1 "$OUT" 'name: "manolo-alice"'
-assert_count 1 "$OUT" 'name: "manolo-bob"'
+assert_count 2 "$OUT" "key: admin-binding"
+assert_count 2 "$OUT" 'name: "manolo-alice"'
+assert_count 2 "$OUT" 'name: "manolo-bob"'
 assert_count 2 "$OUT" "mountPath: /home/roam"
 assert_count 3 "$OUT" "mountPath: /tmp"
 assert_count 3 "$OUT" "emptyDir: {}"

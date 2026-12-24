@@ -2,5 +2,5 @@ apiVersion: v2
 name: manolo
 description: Private per-person Manolo homes behind an authenticated gateway
 type: application
-version: 0.5.1
+version: 0.6.0
 appVersion: "0.1.0"

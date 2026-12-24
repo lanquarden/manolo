@@ -283,6 +283,9 @@ function Manolo() {
 			<div className={s.shell} data-wide={tab === "Tasks" ? "yes" : undefined}>
 				<header>
 					<strong>Manolo</strong>
+					{document.documentElement.dataset.manoloAdmin === "true" && (
+						<a href="/__manolo/admin" target="_blank" rel="noopener noreferrer">Administration ↗</a>
+					)}
 					<a href={href(homePath([], CodingApp))}>Open Coding ↗</a>
 				</header>
 				<nav aria-label="Manolo">
