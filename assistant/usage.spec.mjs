@@ -76,3 +76,23 @@ test('missing or incompatible data is not free usage; no traversal or unselected
   assert.equal(row.bills+row.estimates,0);
   assert.equal(report(snapshot,'2026-02-01','2026-02-28').projects.length,0);
 });
+
+test('served models override routing aliases; model changes across and within sessions reconcile', async t => {
+  const dir = home(t);
+  store(dir, 'first', [
+    response(now, {model:'auto', responseModel:'alpha'}),
+    response(now, {model:'auto', responseModel:'beta'}),
+    response(now, {model:'legacy'}),
+    response(now-1, {model:'auto', responseModel:'yesterday'}),
+  ]);
+  store(dir, 'second', [response(now, {model:'different-alias', responseModel:'alpha'})]);
+  const snapshot = await usage(dir,'owner',[project('a'),project('b'),session('first','a'),session('second','b')],now);
+  const {rows,totals,projects} = report(snapshot,'2026-03-01','2026-03-01');
+  const models = rank(rows, r => r.model);
+  assert.deepEqual(models.map(m => [m.first.model,m.counts.tokens,m.counts.reported]).sort(), [
+    ['local / alpha',26,2], ['local / beta',13,1], ['local / legacy',13,0],
+  ]);
+  assert.equal(totals.reported,3);
+  assert.equal(totals.tokens,52);
+  assert.equal(rank(projects[0].rows, r => r.model).length,3);
+});

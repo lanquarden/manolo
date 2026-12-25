@@ -50,7 +50,7 @@ function Breakdown({ snapshot }: { snapshot: UsageSnapshot }) {
 	const [end, to] = useState(today);
 	const [selected, select] = useState<string>();
 	const valid = start.length === 10 && end.length === 10 && start >= earliest && start <= end && end <= today;
-	const { totals: t, days, projects } = report(snapshot, start, end);
+	const { totals: t, days, projects, rows } = report(snapshot, start, end);
 	const peak = Math.max(0, ...days.values());
 	const dates = valid
 		? Array.from({ length: 1 + (Date.parse(end) - Date.parse(start)) / DAY }, (_, i) =>
@@ -147,6 +147,14 @@ function Breakdown({ snapshot }: { snapshot: UsageSnapshot }) {
 							<small>{end}</small>
 						</div>
 					</div>
+					<div className={s.panel} data-model-ranking="">
+						<h2>Models across all projects</h2>
+						<small>
+							{fmt(t.reported)} of {fmt(t.requests)} responses specify the served model. Otherwise the recorded model ID
+							may be an alias.
+						</small>
+						<List rows={rows} models overview />
+					</div>
 					<div className={s.columns}>
 						<div className={s.panel}>
 							<h2>Projects</h2>
@@ -206,21 +214,33 @@ function Components({ c }: { c: ReturnType<typeof empty> }) {
 		</>
 	);
 }
-function List({ rows, models = false }: { rows: Row[]; models?: boolean }) {
+function List({ rows, models = false, overview = false }: { rows: Row[]; models?: boolean; overview?: boolean }) {
+	const total = rows.reduce((sum, r) => sum + r.tokens, 0);
 	return (
 		<>
-			<h3>{models ? "Models" : "Tasks & sessions"}</h3>
-			{rank(rows, (r) => (models ? r.model : r.session)).map(({ first, counts: c }) => (
+			{!overview && <h3>{models ? "Models" : "Tasks & sessions"}</h3>}
+			{rank(rows, (r) => (models ? r.model : r.session)).map(({ first, counts: c, rows: members }) => (
 				<details key={models ? first.model : first.session}>
 					<summary>
 						{models ? first.model : `Session · ${first.session.slice(-8)}`} — {fmt(c.tokens)} tokens
+						{models && total > 0 && ` · ${share(c.tokens, total).toFixed(1)}%`}
+						{models && c.reported !== c.requests && (
+							<small>{c.reported ? " · includes fallback IDs" : " · recorded ID"}</small>
+						)}
+						{overview && (
+							<span className={s.track}>
+								<i style={{ width: `${share(c.tokens, total)}%` }} />
+							</span>
+						)}
 					</summary>
+
 					<small>
 						{!models && `${first.session} · `}
 						{fmt(c.requests)} requests · <Components c={c} />
 						{c.estimates > 0 && ` · ${money(c.estimated)} est.`}
 						{c.bills > 0 && ` · ${money(c.billed)} billed`} · {c.requests - c.estimates - c.bills} unpriced
 					</small>
+					{!models && <List rows={members} models />}
 				</details>
 			))}
 		</>

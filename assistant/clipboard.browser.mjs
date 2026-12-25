@@ -340,6 +340,11 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
   await usage.getByText('Daily tokens').waitFor();
   await usage.locator('strong').filter({hasText:/^640$/}).waitFor();
   assert.equal(await usage.getByText(/Session · .*320 tokens/).count(), 2);
+  const models = usage.locator('[data-model-ranking]');
+  assert.match(await models.innerText(), /clipboard-vision — 640 tokens · 100.0%/);
+  await usage.getByText(/Session · .*320 tokens/).first().click();
+  await usage.getByText(/clipboard-vision — 320 tokens/).first().waitFor();
+  await usage.getByText(/Session · .*320 tokens/).first().click();
   assert.doesNotMatch(await usage.innerText(), /Research this screenshot|Compare scripted trains/);
   await usage.getByRole('button', {name:'90 days'}).click();
   assert.equal(await usage.getByRole('button', {name:/Filter to/}).count(),90);

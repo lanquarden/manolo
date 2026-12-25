@@ -76,7 +76,7 @@ const UsageSnapshot = obj({
 	rows: arr(obj({
 		workspace: str(), project: str(), session: str(), model: str(), day: str(),
 		input: int(), output: int(), cacheRead: int(), cacheWrite: int(), tokens: int(),
-		requests: int(), estimated: num(), billed: num(), estimates: int(), bills: int(),
+		requests: int(), reported: int(), estimated: num(), billed: num(), estimates: int(), bills: int(),
 		partialCache: int(),
 	})),
 });

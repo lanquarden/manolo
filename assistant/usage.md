@@ -4,6 +4,8 @@ Open **Manolo → Usage**. Pick 7, 30 (default) or 90 days, inclusive UTC dates 
 
 [Desktop preview](usage-1180.png) · [Phone preview](usage-390.png) — disposable home, synthetic provider.
 
+**Models across all projects** ranks provider and model IDs by token share for the selected dates. The same breakdown appears for a project and inside each expanded session, including model changes and delegated calls. Each result uses pi-ai’s `responseModel` when supplied, even if a router was requested. Otherwise **recorded ID** means the message’s `model` (possibly an alias), not proof of the backend model. Missing IDs stay Unknown. Mixed groups flag fallback IDs. No inference from current settings.
+
 ## Record audit and limits
 
 - The existing signed-in owner selection supplies session workspace IDs and their **current** project parent IDs. A move reassigns history; a rename does not split it. The owner's `mailbox.workspace` in `manolo-tasks.sqlite` marks General, not a string match. Missing project joins go to Unattributed. Task dispatch uses fresh sessions in the target project. We show session IDs instead of titles derived from prompts. No guessed task/turn mapping.

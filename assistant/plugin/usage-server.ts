@@ -12,6 +12,7 @@ const fields = [
 	"timestamp",
 	"provider",
 	"model",
+	"responseModel",
 	"responseId",
 	"stopReason",
 	"usage.input",
@@ -58,7 +59,12 @@ function scan(path: string, session: string, workspace: string, project: string,
 				continue;
 			}
 			const day = dayOf(r.timestamp);
-			const model = `${label(r.provider)} / ${label(r.model)}`;
+			// A router may serve a different model than the configured alias.
+			const served =
+				typeof r.responseModel === "string" && r.responseModel.trim() && r.responseModel.length <= 160
+					? r.responseModel.trim()
+					: undefined;
+			const model = `${label(r.provider)} / ${served ?? label(r.model)}`;
 			const key = `${day}:${model}`;
 			const row = rows.get(key) ?? { session, workspace, project, day, model, ...empty() };
 			const c = empty();
@@ -100,6 +106,7 @@ function scan(path: string, session: string, workspace: string, project: string,
 				seen.add(id);
 			}
 			c.requests++;
+			c.reported = Number(!!served);
 			if (!c.tokens) unmetered++;
 			add(row, c);
 			rows.set(key, row);

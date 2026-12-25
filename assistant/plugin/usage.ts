@@ -9,6 +9,7 @@ export const empty = () => ({
 	cacheWrite: 0,
 	tokens: 0,
 	requests: 0,
+	reported: 0,
 	estimated: 0,
 	billed: 0,
 	estimates: 0,
@@ -35,5 +36,5 @@ export function report(snapshot: UsageSnapshot, start: string, end: string) {
 	const rows = snapshot.rows.filter((row) => row.day >= start && row.day <= end);
 	const days = new Map<string, number>();
 	for (const row of rows) days.set(row.day, (days.get(row.day) ?? 0) + row.tokens);
-	return { days, totals: rows.reduce(add, empty()), projects: rank(rows, (row) => row.workspace) };
+	return { rows, days, totals: rows.reduce(add, empty()), projects: rank(rows, (row) => row.workspace) };
 }

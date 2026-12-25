@@ -52,6 +52,7 @@
 	text-align: left;
 }
 .track {
+	display: block;
 	margin-top: 8px;
 	height: 6px;
 	background: var(--line);
