@@ -50,7 +50,7 @@ Use a disposable Pi with no messaging, model or workstation credentials. Grant t
 2. In **Today**, type `Decision: Pick one | A | B` and review the card, optionally linking that session. Leave the date blank for an immediate card. Pick a choice or snooze it. Check **Schedule** for upcoming reminders and recent decisions. [Timing, storage and limits](planner.md).
 3. For agent-originated questions, opt into [session feedback](requests.md) in the session’s Settings. This is distinct from your own planner. Neither surface grants permission to execute a task.
 
-The central portrait uses the [Manolo mark](../assets/brand/README.md). In 0.11.0, Today defaults to Orbit: three decorative points drift around a wireframe face. Work accelerates them and turns one amber. A teal ring indicates outstanding feedback or due reminders and a coral diamond flags failures. Both can coexist; motion stops for attention when no work is running. Counts are written below. Reduced motion keeps a static portrait. Select the portrait to inspect the directory. The overview refreshes about every five seconds while visible; it is not a worker health monitor.
+The [Today task orbit](task-orbit.md) surrounds the wireframe [Manolo mark](../assets/brand/README.md) with up to four task letters. Use the key for task status, selected model and inspection. The portrait still opens Conversations. See the guide for the synthetic demo, comparison, signal sources and limitations.
 
 ## Why one plugin?
 

@@ -18,6 +18,7 @@ type Props = {
 	tab: string;
 	projects: Project[];
 	coding: (id: string) => string;
+	onSteer: (id: string) => void;
 	onCounts: (waiting: number, scheduled: number, main: string, running: number) => void;
 	reports: () => void;
 	remind: (draft: ReminderDraft) => void;
@@ -26,7 +27,7 @@ type Props = {
 	cancel: () => void;
 };
 
-export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToday, target, cancel }: Props) {
+export function Tasks({ tab, projects, coding, onSteer, onCounts, reports, remind, goToday, target, cancel }: Props) {
 	const hold = useHeld(Orchestration, {}, noRead);
 	const held = hold.kind === "ready" ? hold.held : undefined;
 	const read = useAction(held),
@@ -118,7 +119,10 @@ export function Tasks({ tab, projects, coding, onCounts, reports, remind, goToda
 		}
 		reconcile(answer.value);
 		setEditor(undefined);
-		if (command.op === "steer" || command.op === "steerImages") setMessage("Guidance sent to the task session.");
+		if (command.op === "steer" || command.op === "steerImages") {
+			onSteer(command.id);
+			setMessage("Guidance sent to the task session.");
+		}
 		if (command.op === "schedule") setMessage("Saved in Schedule. You choose when to run it.");
 		if (command.op === "now" || command.op === "run")
 			setMessage("See Tasks for progress and Schedule for the dispatch receipt. Verify submission before retrying.");

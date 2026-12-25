@@ -523,3 +523,23 @@ test('progress supersedes progress, not a blocker; replay and reload preserve th
   ledger.report(owner, session, { ...report, id: 'later' });
   assert.equal(reopened.supervisor(owner).counts.blocked, 0);
 });
+
+test('Today sky is bounded, owner-scoped and body-free; idle answers are not completion', t => {
+  const { ledger, dispatch } = fixture(t);
+  const { session } = dispatch();
+  const sky = () => ledger.supervisor(owner).sky;
+  assert.equal(sky().stars[0].state, 'unknown');
+  assert.deepEqual(ledger.supervisor('other').sky, { total: 0, cursor: 0, stars: [] });
+  ledger.observe(owner, session, { run: 'idle', busy: 0, answeredAt: 125 });
+  assert.equal(sky().stars[0].state, 'idle');
+  ledger.report(owner, session, { ...report, kind: 'completed' });
+  assert.equal(sky().stars[0].state, 'finished');
+  assert.deepEqual(Object.keys(sky().stars[0]).sort(), ['answeredAt','id','report','sent','serial','session','state']);
+  ledger.observe(owner, session, { ...signal, answeredAt: 125 });
+  for (let n = 0; n < 8; n++) dispatch();
+  assert.equal(sky().total, 9);
+  assert.equal(sky().stars.length, 4);
+  assert.equal(sky().stars[0].state, 'running');
+  ledger.feedback(owner, session, { generation: 1, pending: true });
+  assert.equal(sky().stars[0].state, 'waiting');
+});

@@ -6,6 +6,7 @@ const node = process.execPath;
 const steps = [
   ['docs', node, 'scripts/check-docs.mjs'],
   ['sign-in', node, '--test', 'gateway/*.test.mjs', 'runtime/*.test.mjs', 'test/entrypoint.test.mjs'],
+  ['orbit browser', node, 'assets/brand/orbit/browser.mjs'],
   ['card selection browser', node, 'assistant/reports.browser.mjs'],
   ['clipboard browser', node, '--test', 'assistant/clipboard.browser.mjs'],
   ['capabilities', node, '--test', 'updates/*.test.mjs', 'decisions/*.test.mjs'],

@@ -156,7 +156,8 @@ try {
     const reply = card.locator('details[open]');
     const heading = reply.getByRole('heading', { name: 'Full comparison' });
     const prose = reply.locator('p').filter({ hasText: 'First line of the reply.' });
-    await heading.scrollIntoViewIfNeeded();
+    // Keep both drag endpoints visible regardless of the number of task key rows above the card.
+    await heading.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
     await drag(heading, prose);
     await copySelection(/^Full comparison\s+First line of the reply\.\nSecond line of the reply\.$/);
     assert.equal(await reply.count(), 1);

@@ -1,4 +1,4 @@
-import { arr, int, method, nul, obj, oneOf, Server, type Static, str, union } from "@earendil-works/pi-roam/v1";
+import { bool, arr, int, method, nul, obj, oneOf, Server, type Static, str, union } from "@earendil-works/pi-roam/v1";
 import { assistant } from "./plugin.ts";
 import type { TaskSummary as RecordRow } from "./ledger.ts";
 
@@ -49,10 +49,25 @@ export type TaskPage = Static<typeof Page>;
 const cursor = int({ min: 0 });
 const id = str({ min: 1, max: 128 });
 export const Counts = obj({ waiting: int(), blocked: int(), review: int(), followUp: int() });
-export const Inbox = obj({ counts: Counts, cards: arr(Task) });
+const Sky = obj({
+	total: int(),
+	cursor: int(),
+	stars: arr(
+		obj({
+			id: str(),
+			session: str(),
+			sent: bool(),
+			answeredAt: int(),
+			report: int(),
+			serial: int(),
+			state: oneOf("running", "waiting", "blocked", "idle", "unknown", "finished"),
+		}),
+	),
+});
+export const Inbox = obj({ sky: Sky, counts: Counts, cards: arr(Task) });
 export type Inbox = Static<typeof Inbox>;
 export const Supervision = assistant.remote("supervision", {
-	version: 3,
+	version: 4,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
