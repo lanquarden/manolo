@@ -113,6 +113,23 @@ test(
       when: 0,
       repeat: 'once',
     };
+    // A visible, non-private project can inherit the same provider as General.
+    const root = withTicks(await client.get(Workspace, { workspace: store.pi }, context), 'make');
+    const shared = await root.makeWorkspace({ kind: 'pi.coding.project', name: 'manolo', input: { folder: dir, private: false } }, context);
+    const directory = await dashboard.projects(context);
+    assert.equal(directory.find(p => p.name === 'manolo').workspace, shared.workspace);
+    const hinted = await inMain((access, ctx) => access.propose({ ...draft, project: 'manolo' }, ctx));
+    const attempt = { op: 'prepare', title: draft.title, brief: draft.brief, original: draft.brief,
+      provider, model: 'faux-1', requestId: 'hint-test', proposal: hinted.id, workspace: shared.workspace };
+    await assert.rejects(board.models(shared, context), /private Coding project/);
+    await assert.rejects(board.act(attempt, context), /private Coding project/);
+    assert.equal((await board.read(context)).proposals[0].id, hinted.id);
+    const recovery = await board.act({ ...attempt, workspace: main.workspace }, context);
+    assert.deepEqual(recovery.runs, []);
+    const [review] = recovery.plans;
+    assert.equal(review.proposal, hinted.id);
+    await board.act({ op: 'abandon', id: review.id, revision: review.revision, digest: review.digest }, context);
+    await board.act({ op: 'decline', id: hinted.id }, context);
     const mainBox = (await store.placesIn(main.session, context)).find((r) => r.kind === Feedback.name);
     const binding = { workspace: main.session, thing: mainBox.thing };
     const askMain = (input) => server.host.root(async (ctx) => {

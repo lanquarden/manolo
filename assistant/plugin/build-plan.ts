@@ -1,4 +1,11 @@
-import type { Model } from "./contract.ts";
+import type { Model, Project } from "./contract.ts";
+
+// Match across the entire visible directory, including name/ID collisions. Never redirect a hint to General.
+export function taskTarget(projects: Project[], hint: string, general: string) {
+	if (!hint) return general;
+	const matches = projects.filter((p) => p.workspace === hint || p.name === hint);
+	return matches.length === 1 ? matches[0].workspace : "";
+}
 
 // Only use capabilities returned by the caller's catalog. Never guess price or quality from a model name.
 export function recommend(rows: Model[], prompt: string) {

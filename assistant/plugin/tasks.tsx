@@ -2,6 +2,7 @@ import { createPortal } from "react-dom";
 import { type ReactNode, useEffect, useEffectEvent, useRef, useState } from "react";
 import { useHeld, useAction } from "@earendil-works/pi-roam/v1/web";
 import { Orchestration, type BuildPlan, type BoardView, type Command, type Model, type Project } from "./contract.ts";
+import { taskTarget } from "./build-plan.ts";
 import type { Proposal } from "./coordinator.ts";
 import type { ReminderDraft } from "./prompt.ts";
 import { Chat, type Destination } from "./chat.tsx";
@@ -136,7 +137,7 @@ export function Tasks({
 		if (answer.kind !== "done") {
 			setMessage(
 				command.op === "prepare"
-					? "Plan not confirmed. Check Today, private project access and available models."
+					? "Plan not confirmed. Check Today for an existing plan. Otherwise reopen this task and choose a private Coding project and available model."
 					: "Could not confirm the change. Inspect Schedule and Coding before trying again.",
 			);
 			return false;
@@ -588,23 +589,32 @@ function TaskForm({
 	const [title, rename] = useState(original.title),
 		[brief, revise] = useState(original.brief);
 	const item = editor.kind === "run" ? editor.item : undefined;
-	const matches = projects.filter((p) => p.workspace === proposal?.project || p.name === proposal?.project);
-	const [workspace, setWorkspace] = useState(
-		item?.workspace ?? (proposal?.project ? (matches.length === 1 ? matches[0].workspace : "") : general),
-	);
+	const target = item?.workspace ?? taskTarget(projects, proposal?.project ?? "", general);
+	// Never silently retarget an open draft after a rename, duplicate or directory refresh.
+	const [initial] = useState(target);
+	const [explicit, setWorkspace] = useState<string>();
+	const selected = explicit ?? (initial === target ? initial : "");
+	const workspace = projects.some((p) => p.workspace === selected) ? selected : "";
 	const [schedule, setSchedule] = useState(Boolean(proposal?.when || (proposal && proposal.repeat !== "once")));
-	const [catalog, setCatalog] = useState<Model[]>();
+	const [result, setResult] = useState<{ workspace: string; rows?: Model[] }>();
+	const current = result?.workspace === workspace ? result : undefined;
+	const catalog = current?.rows;
+	const unavailable = !!current && !catalog;
 	const [pick, setPick] = useState("");
 	const [requestId] = useState(() => crypto.randomUUID());
 	useEffect(() => {
-		setCatalog(undefined);
+		setResult(undefined);
 		setPick("");
 		if (!held || !workspace || schedule) return;
 		let closed = false;
 		void overlap((ctx) => held.plain.models({ workspace }, ctx)).then((answer) => {
 			if (closed) return;
-			const rows = answer.kind === "done" ? answer.value : [];
-			setCatalog(rows);
+			if (answer.kind !== "done") {
+				setResult({ workspace });
+				return;
+			}
+			const rows = answer.value;
+			setResult({ workspace, rows });
 			const preferred = base?.automatic ? undefined : (base ?? proposal);
 			const suggested = rows.findIndex((m) => m.provider === preferred?.provider && m.model === preferred?.model);
 			setPick(suggested >= 0 ? String(suggested) : preferred?.model ? "" : "default");
@@ -612,12 +622,12 @@ function TaskForm({
 		return () => {
 			closed = true;
 		};
-	}, [held, workspace, overlap, schedule, proposal, base]);
+	}, [held, workspace, overlap, schedule, proposal?.provider, proposal?.model, base]);
 	const model = catalog?.[Number.parseInt(pick, 10)];
 	const enabled =
 		!!title.trim() &&
 		!!brief.trim() &&
-		projects.some((p) => p.workspace === workspace) &&
+		!!workspace &&
 		(schedule || !!model || (pick === "default" && !!catalog?.length));
 	return (
 		<form
@@ -665,7 +675,15 @@ function TaskForm({
 			<h3>{title}</h3>
 			{rationale}
 			{title !== brief && <p>{brief}</p>}
-			<details className={s.options} open={!!base || !workspace || !!proposal?.model || schedule}>
+			{(unavailable || !workspace) && (
+				<p role="alert">
+					{unavailable ? "Could not verify this project and its models. " : "No unique project selected. "}
+					{item || base?.item
+						? "Check private project access in Coding, then reopen this run."
+						: "Choose a private Coding project where you can create sessions. Check the ID suffix, then select a model on this card."}
+				</p>
+			)}
+			<details className={s.options} open={!!base || !workspace || unavailable || !!proposal?.model || schedule}>
 				<summary>{item ? "Execution options" : "Edit task"}</summary>
 				{!item && !base?.item && (
 					<>
