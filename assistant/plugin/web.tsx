@@ -18,7 +18,8 @@ import { type Action, Dashboard, Overview, type Plan, type Project } from "./con
 import { ConversationChoice } from "@earendil-works/pi-roam/v1/sessions";
 import { useMainConversation } from "@earendil-works/pi-roam/v1/web/sessions";
 import { reconcile, steer as sentSteer, type Scene, type Sky } from "./constellation.ts";
-import { Orbit, Key } from "./orbit.tsx";
+import { type Tier, type Finish, visualTier } from "./satellites.ts";
+import { Orbit, Key, FinishPicker } from "./orbit.tsx";
 import { ManoloIcon } from "./pulse.tsx";
 import { registerRequestViews, RequestCard } from "./requests-web.tsx";
 import { TaskReports } from "./reports.ts";
@@ -90,7 +91,7 @@ const field = (form: FormData, key: string) => String(form.get(key) ?? "").trim(
 const status = { idle: "Idle", busy: "Working", failed: "Failed", stopped: "Stopped", unknown: "Unknown" };
 
 const modelFields = ["model", "archived"] as const;
-function Selection({ session }: { session: SessionId }) {
+function Selection({ session, report }: { session: SessionId; report: (s: string, t: Tier) => void }) {
 	const main = useMainConversation(session);
 	const choice = useHeld(
 		ConversationChoice,
@@ -98,10 +99,28 @@ function Selection({ session }: { session: SessionId }) {
 		modelFields,
 	);
 	const model = choice.kind === "ready" && !choice.held.data.archived ? choice.held.data.model : null;
+	const tier = visualTier(model?.model);
+	useLayoutEffect(() => {
+		report(session, tier);
+		return () => report(session, 0);
+	}, [report, session, tier]);
 	return <bdi title={model ? `${model.provider} / ${model.model}` : undefined}>{model?.model || "Model ?"}</bdi>;
 }
 
 function Manolo() {
+	const [finish, changeFinish] = useState<Finish>("Jade");
+	const [tiers, setTiers] = useState(new Map<string, Tier>());
+	const reportTier = useCallback(
+		(session: string, tier: Tier) =>
+			setTiers((prev) => {
+				if ((prev.get(session) ?? 0) === tier) return prev;
+				const next = new Map(prev);
+				if (tier) next.set(session, tier);
+				else next.delete(session);
+				return next;
+			}),
+		[],
+	);
 	const [scene, setScene] = useState<Scene>();
 	const onSky = useCallback((sky: Sky | undefined) => {
 		const now = performance.now();
@@ -356,6 +375,9 @@ function Manolo() {
 					<>
 						{tab === "Today" && (
 							<section className={s.hero}>
+								<div className={s.orbitTheme}>
+									<FinishPicker finish={finish} change={changeFinish} />
+								</div>
 								<button
 									className={s.pulse}
 									aria-label="Inspect activity"
@@ -366,6 +388,8 @@ function Manolo() {
 									}}
 								>
 									<Orbit
+										finish={finish}
+										tiers={tiers}
 										scene={currentScene}
 										working={working.length > 0 || taskCounts.running > 0}
 										waiting={waiting > 0}
@@ -377,7 +401,7 @@ function Manolo() {
 										scene={currentScene}
 										model={(s) =>
 											s.session && all.some((row) => row.session === s.session) ? (
-												<Selection session={s.session as SessionId} />
+												<Selection report={reportTier} session={s.session as SessionId} />
 											) : (
 												"Model ?"
 											)

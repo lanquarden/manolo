@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { type Activity, paintOrbit } from "./orbit-painter.ts";
+import { finishes, type Finish, type Tier } from "./satellites.ts";
 import { ManoloIcon } from "./pulse.tsx";
 
 import { letters, symbols, type Scene, type Seat } from "./constellation.ts";
@@ -36,7 +37,28 @@ export function Key({
 		</div>
 	);
 }
-export function Orbit({ working, waiting, blocked, scene }: Activity & { scene?: Scene }) {
+export function FinishPicker({ finish, change }: { finish: Finish; change: (f: Finish) => void }) {
+	return (
+		<select
+			className={s.finish}
+			aria-label="Orbit theme"
+			value={finish}
+			onChange={(e) => change(e.target.value as Finish)}
+		>
+			{Object.keys(finishes).map((f) => (
+				<option key={f}>{f}</option>
+			))}
+		</select>
+	);
+}
+export function Orbit({
+	working,
+	waiting,
+	blocked,
+	scene,
+	finish,
+	tiers,
+}: Activity & { scene?: Scene; finish: Finish; tiers: ReadonlyMap<string, Tier> }) {
 	const ref = useRef<HTMLCanvasElement>(null);
 	const time = useRef(0);
 	const [fallback, setFallback] = useState(false);
@@ -58,7 +80,16 @@ export function Orbit({ working, waiting, blocked, scene }: Activity & { scene?:
 			frame = 0,
 			previous = 0;
 		const draw = () =>
-			paintOrbit(ctx, time.current, activity, dark, scene ?? null, reduced.matches ? Infinity : performance.now());
+			paintOrbit(
+				ctx,
+				time.current,
+				activity,
+				dark,
+				scene ?? null,
+				reduced.matches ? Infinity : performance.now(),
+				finish,
+				tiers,
+			);
 		function tick(now: number) {
 			const elapsed = now - previous;
 			if (elapsed >= 1000 / 25) {
@@ -100,7 +131,7 @@ export function Orbit({ working, waiting, blocked, scene }: Activity & { scene?:
 			for (const query of [reduced, system]) query.removeEventListener("change", refresh);
 			document.removeEventListener("visibilitychange", refresh);
 		};
-	}, [working, waiting, blocked, scene]);
+	}, [working, waiting, blocked, scene, finish, tiers]);
 	if (fallback)
 		return (
 			<span style={{ fontSize: 100 }}>

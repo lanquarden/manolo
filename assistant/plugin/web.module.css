@@ -129,7 +129,13 @@
 	:scope button:is([aria-current], .primary):hover {
 		background: #266072;
 	}
+	:scope .orbitTheme {
+		position: absolute;
+		right: 0;
+		top: 0;
+	}
 	:scope .hero {
+		position: relative;
 		display: grid;
 		justify-items: center;
 		gap: 8px;
