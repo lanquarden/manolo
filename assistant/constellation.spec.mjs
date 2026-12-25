@@ -76,3 +76,13 @@ test('posture alone never lifts a task to the monocle', () => {
   assert.equal(pose(scene('blocked'), 0).open, 0);
   assert.equal(pose(scene('running'), 0.62).y, 31);
 });
+
+test('the glove closes at shoulder height before lifting to the lens', () => {
+  const scene = reconcile(undefined, sky(star(1)), 0);
+  assert.equal(pose(scene, 0.5).pinch, 0);
+  assert.equal(pose(scene, 0.62).reach, 1);
+  const grip = pose(scene, 0.71);
+  assert.equal(grip.pinch, 1);
+  assert.ok(grip.y > 30);
+  assert.equal(pose(scene, 1).pinch, 1);
+});

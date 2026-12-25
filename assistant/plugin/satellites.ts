@@ -120,12 +120,12 @@ export function satellites(
 			// Follow the rim rather than crossing Manolo's face. Blend the shortest signed angle.
 			const elapsed = visit ? (now - scene.flights.find((f) => f.id === star.id)!.start) / 1000 : 0;
 			// Reach a rendezvous off the right shoulder, then ride the palm up to the lens.
-			const reach = Math.min(1, visit / 0.62);
+			const palm = pose(scene, visit);
+			const { reach } = palm;
 			const turns = Math.round((angle - 0.15 * elapsed - 0.32) / tau);
 			const theta = angle + (turns * tau + 0.32 - angle) * reach;
 			const r = 80 - reach * 28;
 			const z = sin(angle);
-			const palm = pose(scene, visit);
 			const x = reach === 1 ? palm.x : r * cos(theta);
 			const y = reach === 1 ? palm.y - 15 : r * sin(theta) * 0.96;
 			return { star, visit, z, theta, x, y };
@@ -134,7 +134,7 @@ export function satellites(
 	for (const { star, visit, z, theta, x, y } of bodies) {
 		ctx.save();
 		ctx.translate(x, y);
-		const scale = 0.94 + z * 0.1 + visit * 0.12;
+		const scale = 0.94 + z * 0.1 + visit * 0.2;
 		ctx.scale(scale, scale);
 		const spin = time * (star.state === "running" ? 1.1 : 0.48) + star.slot * 1.73 + 0.42;
 		gem(ctx, tiers.get(star.session) ?? 0, spin, hue + (star.slot % 2) * 18, dark);
