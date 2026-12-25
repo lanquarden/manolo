@@ -1,3 +1,4 @@
+import { watch } from "./watch.ts";
 import { letters, type Scene } from "./constellation.ts";
 const { sin, cos, PI } = Math;
 const tau = PI * 2;
@@ -11,14 +12,17 @@ export function paintOrbit(
 	now = Infinity,
 ) {
 	const canvas = ctx.canvas;
-	const [paper, ink, accent, amber, red] = dark
+	const palette = dark
 		? ["#101d27", "#def2f3", "#64e3cd", "#ffc176", "#ff917c"]
 		: ["#f5f6ef", "#172e3b", "#006962", "#9a5204", "#b13229"];
+	const [paper, ink, accent, amber, red] = palette;
 	// Model coordinates: +z towards the viewer. Shallow yaw and pitch keep
 	// the hand-ordered surfaces valid; this isn't a general-purpose mesh viewer.
 	function portrait(t: number) {
-		const yaw = 0.17 * sin(t * 0.55),
-			pitch = 0.07 * cos(t * 0.75);
+		const dressed = scene !== undefined;
+		const [paper, ink, accent, amber] = dressed ? ["#f7e3bb", "#101e27", "#187578", "#b46c31"] : palette;
+		const yaw = (dressed ? 0.27 : 0.17) * sin(t * 0.55),
+			pitch = (dressed ? 0.095 : 0.07) * cos(t * 0.75);
 		function project([x, y, z]: number[]): [number, number] {
 			const depth = z * cos(yaw) - x * sin(yaw);
 			const scale = 350 / (350 - depth * cos(pitch) - y * sin(pitch));
@@ -39,13 +43,118 @@ export function paintOrbit(
 			ctx.globalAlpha = 1;
 		}
 		function mesh(rim: number[][], peak: number[], color: string, tint: number) {
-			path(rim, color, 1.9, paper);
+			const cap = dressed && color === accent;
+			path(rim, cap ? "#7cd6cc" : color, 1.9, cap ? "#0c353b" : paper);
 			rim.forEach((v, i) => {
-				path([v, peak, rim[(i + 1) % rim.length]], color, 0.85, color, tint * (1 + (i % 3)));
-				path([v, peak], color, 1, null, 0.55);
+				if (cap) {
+					const fabric = [
+						"#306469",
+						"#3e8584",
+						"#31746f",
+						"#286263",
+						"#1a474f",
+						"#0f353d",
+						"#152c38",
+						"#143942",
+						"#21545b",
+						"#276567",
+					][i];
+					path([v, peak, rim[(i + 1) % rim.length]], fabric, 1, fabric);
+				} else path([v, peak, rim[(i + 1) % rim.length]], color, 0.85, color, tint * (1 + (i % 3)));
+				path([v, peak], cap ? "#a0e3d3" : color, 1, null, cap ? 0.48 : 0.55);
 			});
 		}
 		const sides = [-1, 1];
+		if (dressed) {
+			// Cutaway jacket, pointed starched collar and folded satin bow.
+			for (const d of sides) {
+				const side = (points: number[][], fill: string, edge = "#d8ac6c") =>
+					path(
+						points.map(([x, y, z]) => [d * x, y, z]),
+						edge,
+						1,
+						fill,
+					);
+				side(
+					[
+						[0, 42, 2],
+						[24, 35, 0],
+						[49, 59, -2],
+						[36, 82, 0],
+						[0, 92, 3],
+					],
+					"#112632",
+				);
+				side(
+					[
+						[0, 42, 3],
+						[24, 37, 2],
+						[0, 90, 8],
+					],
+					"#f6e5c4",
+				);
+				side(
+					[
+						[23, 38, 1],
+						[36, 48, 1],
+						[28, 54, 4],
+						[37, 58, 3],
+						[5, 87, 7],
+					],
+					d === 1 ? "#19313b" : "#28505b",
+				);
+				side(
+					[
+						[0, 53, 7],
+						[20, 33, 3],
+						[23, 40, 4],
+						[13, 66, 8],
+					],
+					d === 1 ? "#dbc29f" : "#fff3d4",
+					"#647880",
+				);
+				side(
+					[
+						[0, 61, 15],
+						[16, 53, 12],
+						[19, 55, 11],
+						[18, 69, 11],
+						[14, 71, 10],
+					],
+					"#103139",
+				);
+				side(
+					[
+						[0, 61, 15],
+						[16, 53, 12],
+						[11, 61, 18],
+					],
+					"#3a7276",
+					"#326267",
+				);
+				side(
+					[
+						[0, 61, 15],
+						[11, 61, 18],
+						[16, 69, 12],
+					],
+					"#1b5155",
+					"#1b5155",
+				);
+			}
+			mesh(
+				[
+					[-4, 57, 17],
+					[4, 57, 17],
+					[5, 65, 17],
+					[-5, 65, 17],
+				],
+				[0, 60, 21],
+				amber,
+				0.18,
+			);
+		}
+
 		for (const s of sides) {
 			mesh(
 				[
@@ -82,9 +191,25 @@ export function paintOrbit(
 					cheek = [s * 25, 6, 16],
 					bridge = [0, -14, 22],
 					brow = [s * 18, -21, 18];
-				path([bridge, brow, temple, cheek], accent, 0.85, accent, 0.11);
+				// Broad warm and cool planes meet at the cheekbone. Their projected
+				// area changes with yaw, rather than painting a flat shadow over the face.
+				const shade = s === 1;
+				const facet = (vs: number[][], color: string) => path(vs, color, 0.55, color);
+				const ear = [s * 35, 0, 4],
+					jaw = [s * 16, 42, 6],
+					lip = [s * 10, 26, 21],
+					corner = [s * 30, 25, 4];
+				facet([bridge, brow, temple, cheek], shade ? "#dbb891" : "#fff0ce");
+				facet([temple, ear, cheek], shade ? "#ac7960" : "#e0ad80");
+				facet([cheek, ear, corner], shade ? "#855746" : "#ba8564");
+				facet([cheek, corner, jaw], shade ? "#b27955" : "#e2af7c");
+				facet([cheek, jaw, lip], shade ? "#dfae80" : "#f5d09c");
+				facet([lip, jaw, [0, 35, 19]], shade ? "#c79368" : "#ffebc5");
+				facet([jaw, [0, 35, 19], [0, 43, 17]], shade ? "#ae7457" : "#d69d72");
+				facet([jaw, chin, [s * 17, 51, 2]], shade ? "#845a46" : "#d39869");
+				facet([bridge, cheek, [0, 0, 24]], shade ? "#eec699" : "#ffe6b7");
 				path([temple, brow, bridge, [0, -29, 12], brow], ink, 0.85, null, 0.38);
-				path([cheek, [s * 30, 25, 4], [s * 16, 42, 6], [s * 10, 26, 21]], accent, 0.8, accent, 0.18);
+
 				path(
 					[
 						[s * 33, -7, 4],
@@ -213,7 +338,7 @@ export function paintOrbit(
 			-6 + 12 * sin((i * tau) / 12),
 			22,
 		]);
-		path(lens, accent, 2.7, paper);
+		path(lens, dressed ? "#efbb69" : accent, 2.7, dressed ? "#c6e7dc" : paper);
 		path(lens, accent, 1, accent, 0.11);
 		if (scene !== undefined) {
 			path(
@@ -401,36 +526,17 @@ export function paintOrbit(
 	ctx.clearRect(-105, -105, 210, 210);
 	// Undefined is the archived three-dot study only. Today always passes a scene or null.
 	if (scene !== undefined) {
-		// An engraved navigation dial, not a second set of activity lights.
-		const radius = scene?.seats.length ? 65 : 82;
-		const halo = ctx.createRadialGradient(0, 0, 12, 0, 0, radius + 15);
-		halo.addColorStop(0, accent + "32");
-		halo.addColorStop(0.72, accent + "15");
-		halo.addColorStop(1, accent + "00");
-		ctx.fillStyle = halo;
-		ctx.fillRect(-105, -105, 210, 210);
+		// Reserve the outer annulus for task letters. The watch and sitter share a clip.
+		const occupied = !!scene?.seats.length;
+		const radius = occupied ? 64 : 88;
 		ctx.save();
-		ctx.strokeStyle = accent;
-		ctx.lineWidth = 0.85;
-		for (const r of [radius - 4, radius, radius + 8]) {
-			ctx.globalAlpha = r === radius ? 0.4 : 0.17;
-			ctx.beginPath();
-			ctx.arc(0, 0, r, 0, tau);
-			ctx.stroke();
-		}
-		ctx.globalAlpha = 0.48;
+		ctx.translate(0, occupied ? 0 : 13);
+		watch(ctx, radius, time, dark);
 		ctx.beginPath();
-		for (let i = 0; i < 60; i++) {
-			const a = (i * tau) / 60,
-				len = i % 5 ? 1.7 : 5;
-			ctx.moveTo((radius + 1) * cos(a), (radius + 1) * sin(a));
-			ctx.lineTo((radius + 1 + len) * cos(a), (radius + 1 + len) * sin(a));
-		}
-		ctx.stroke();
-		ctx.restore();
-		ctx.save();
-		if (!scene?.seats.length) ctx.scale(1.21, 1.21);
-		else ctx.scale(0.88, 0.88);
+		ctx.arc(0, 0, radius * 0.75, 0, tau);
+		ctx.clip();
+		ctx.scale(radius / 94, radius / 94);
+		ctx.translate(0, -7);
 		portrait(time);
 		ctx.restore();
 		if (!scene?.seats.length) return;
@@ -471,7 +577,7 @@ export function paintOrbit(
 					ctx.fill();
 				}
 				ctx.globalAlpha = 1;
-				ctx.strokeStyle = paper;
+				ctx.strokeStyle = "#0c1920";
 				ctx.lineWidth = 5;
 				ctx.beginPath();
 				ctx.moveTo(-7, 0);
@@ -480,7 +586,7 @@ export function paintOrbit(
 				ctx.lineTo(5, 0);
 				ctx.lineTo(0, 4);
 				ctx.stroke();
-				ctx.strokeStyle = outward ? amber : accent;
+				ctx.strokeStyle = outward ? "#ffd084" : "#71f4ec";
 				ctx.lineWidth = 2.8;
 				ctx.stroke();
 				ctx.restore();

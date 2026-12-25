@@ -186,7 +186,7 @@ function Demo() {
 		<main data-demo>
 			<header>
 				<span>
-					MANOLO <i>/</i> ORBIT
+					MANOLO <i>✦</i> ATELIER
 				</span>
 				<button
 					onClick={() => {

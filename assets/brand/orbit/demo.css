@@ -1,20 +1,20 @@
 :root {
-	--bg: #faf9f2;
+	--bg: #f6f1e6;
 	--ink: #172e3b;
 	--muted: #415d64;
 	--accent: #006962;
 	--gold: #924506;
-	--paper: #f0f3ea;
+	--paper: #efe7d5;
 	--line: #172e3b27;
 }
 :root[data-color-scheme="dark"] {
 	color-scheme: dark;
-	--bg: #09171f;
+	--bg: #0b151c;
 	--ink: #e0f0ef;
 	--muted: #a1bcc2;
-	--accent: #64e3cd;
-	--gold: #ffc176;
-	--paper: #10252e;
+	--accent: #90d6c7;
+	--gold: #e9c183;
+	--paper: #11242a;
 	--line: #a9e3ed30;
 }
 * {
@@ -45,7 +45,9 @@ header,
 }
 header {
 	padding: 14px 0;
-	font: 600 13px monospace;
+	font:
+		600 14px Georgia,
+		serif;
 	letter-spacing: 2px;
 }
 i {
@@ -54,7 +56,7 @@ i {
 .layout {
 	display: grid;
 	grid-template-columns: 1.35fr 1fr;
-	border: 1px solid var(--line);
+	border: 1px solid color-mix(in srgb, var(--gold) 42%, transparent);
 	border-radius: 22px;
 	overflow: hidden;
 }

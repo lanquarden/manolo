@@ -18,6 +18,12 @@ try {
     page.on('pageerror', (e) => errors.push(e.message));
     await page.evaluate(() => {
       window.costs = [];
+      window.numerals = [];
+      const fillText = CanvasRenderingContext2D.prototype.fillText;
+      CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+        if (text === 'XII') window.numerals.push(this.canvas.clientWidth);
+        return fillText.call(this, text, ...args);
+      };
       // Sample only the packet pass (a short radial translation before its arrowhead).
       window.packets = [];
       const translate = CanvasRenderingContext2D.prototype.translate;
@@ -84,6 +90,8 @@ try {
     await click('Today size');
     await page.waitForTimeout(100);
     assert.equal(await canvas.evaluate((c) => c.width), width === 360 ? 320 : 160);
+    const numerals = await page.evaluate(() => window.numerals);
+    assert.ok(numerals.length > 0 && numerals.every(w => w > 210), 'small cases use hour bars, not tiny numerals');
     await click('Enlarge');
     await page.waitForTimeout(100);
     await page.evaluate(() => (window.costs = []));
