@@ -1,4 +1,4 @@
-# Today · task orbit (assistant 0.16.0)
+# Today · task orbit (assistant 0.18.0)
 
 **Read the letters, not the speed.** Select the portrait to inspect conversations; select a letter's key to inspect that task. The model is the current selection on the session's main conversation, **not** a usage or billing assertion. The key stays still even as the letter moves. A check means a result was reported for review, not that anyone verified it. The existing cards, counts, review and steering controls remain authoritative.
 
