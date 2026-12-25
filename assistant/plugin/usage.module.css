@@ -1,0 +1,87 @@
+.usage,
+.panel {
+	display: grid;
+	gap: 12px;
+	align-content: start;
+	font-variant-numeric: tabular-nums;
+}
+.line,
+.filters {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	align-items: center;
+	justify-content: space-between;
+}
+.filters {
+	justify-content: flex-start;
+}
+.filters label {
+	flex: 1 1 132px;
+	font-size: 13px;
+}
+.filters input {
+	display: block;
+}
+.tiles,
+.columns {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 132px), 1fr));
+	gap: 10px;
+}
+.columns {
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+}
+.panel,
+.tiles > div {
+	padding: 16px;
+	border: 1px solid var(--line);
+	border-radius: 18px;
+}
+.tiles strong {
+	display: block;
+	font-size: clamp(20px, 3vw, 28px);
+}
+.tiles > div:first-child,
+.usage button[aria-pressed="true"] {
+	background: var(--tint);
+	border-color: var(--accent);
+}
+.usage button.project {
+	border-radius: 12px;
+	text-align: left;
+}
+.track {
+	display: block;
+	margin-top: 8px;
+	height: 6px;
+	background: var(--line);
+	border-radius: 6px;
+}
+.usage i {
+	display: block;
+	height: 100%;
+	background: var(--accent);
+	border-radius: 5px;
+}
+.chart {
+	display: flex;
+	height: 90px;
+	gap: 1px;
+	border-bottom: 1px solid var(--line);
+}
+.usage .chart button {
+	flex: 1;
+	display: flex;
+	align-items: end;
+	padding: 0;
+	border: 0;
+	border-radius: 0;
+}
+.chart i {
+	width: 100%;
+	min-height: 1px;
+}
+.usage summary {
+	cursor: pointer;
+}

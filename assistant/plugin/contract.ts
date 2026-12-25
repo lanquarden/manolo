@@ -1,4 +1,5 @@
 import {
+	num,
 	opt,
 	arr,
 	bool,
@@ -70,12 +71,24 @@ const Action = union([
 	obj({ op: lit("snooze"), ...target, until: int() }),
 ]);
 export type Action = Static<typeof Action>;
+const UsageSnapshot = obj({
+	sessions: int(), missing: int(), skipped: int(), unmetered: int(),
+	rows: arr(obj({
+		workspace: str(), project: str(), session: str(), model: str(), day: str(),
+		input: int(), output: int(), cacheRead: int(), cacheWrite: int(), tokens: int(),
+		requests: int(), reported: int(), estimated: num(), billed: num(), estimates: int(), bills: int(),
+		partialCache: int(),
+	})),
+});
+export type UsageSnapshot = Static<typeof UsageSnapshot>;
+
 export const Dashboard = assistant.remote("dashboard", {
-	version: 1,
+	version: 2,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
 	methods: {
+		usage: method(undefined, UsageSnapshot),
 		projects: method(undefined, arr(Project)),
 		createProject: method(obj({ name: str() }), obj({ workspace: str() })),
 		createChannel: method(Channel, obj({ session: str(), configured: bool() })),

@@ -51,6 +51,10 @@ function directory(rows: readonly SelectionRow[]): Group[] {
 }
 
 export async function channels(ctx: Request): Promise<Group[]> {
+	return directory(await channelRows(ctx));
+}
+
+export async function channelRows(ctx: Request) {
 	const selection = await ctx.get(SelectionList, {
 		screen: assistant.id("directory"),
 		selection: ChannelRows.name,
@@ -62,7 +66,7 @@ export async function channels(ctx: Request): Promise<Group[]> {
 	followed.start(async () => {});
 	try {
 		while (selection.list.value.moreAfter) await selection.more(ctx);
-		return directory(selection.list.value.rows);
+		return selection.list.value.rows;
 	} finally {
 		await followed.stop();
 	}
