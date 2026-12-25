@@ -72,10 +72,20 @@ try {
     await page.evaluate(() => (window.packets = []));
     await page.waitForTimeout(160);
     assert.equal(await page.evaluate(() => window.packets.length), 0);
+    await click('Close A');
+    assert.match(await key.innerText(), /B.*idle.*Atlas 4/s);
+    await click('Finish B');
+    assert.match(await key.innerText(), /B.*finished/s);
+    await key.locator('button').first().click();
+    assert.match(await page.locator('aside').innerText(), /Fare comparison.*1 report.*1 reply/s);
     await click('Crowded');
     assert.match(await key.innerText(), /unknown.*38 more/s);
     await fits();
+    await click('Today size');
+    await page.waitForTimeout(100);
     assert.equal(await canvas.evaluate((c) => c.width), width === 360 ? 320 : 160);
+    await click('Enlarge');
+    await page.waitForTimeout(100);
     await page.evaluate(() => (window.costs = []));
     await page.waitForTimeout(1050);
     const costs = await page.evaluate(() => window.costs.filter((n) => n > 0).sort((a, b) => a - b));
@@ -83,17 +93,23 @@ try {
     assert.ok(costs.length && costs[Math.floor(0.95 * costs.length)] < 40);
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.waitForTimeout(150);
-    const light = await snapshot();
-    await click('Dark');
+    const beforeTheme = await snapshot();
+    await click('Light');
     await page.waitForTimeout(150);
-    const dark = await snapshot();
-    assert.ok(light !== dark);
+    const light = await snapshot();
+    assert.ok(beforeTheme !== light);
     await page.waitForTimeout(300);
-    assert.ok(dark === (await snapshot()));
+    assert.ok(light === (await snapshot()));
     await fits();
     if (process.env.ORBIT_SHOT) await page.screenshot({ path: `${process.env.ORBIT_SHOT}-${width}.png` });
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     await page.waitForTimeout(200);
+    await click('▶ Play tour');
+    await page.locator('output').filter({ hasText: 'parallel start' }).waitFor();
+    if (width === 360) {
+      await page.locator('output').filter({ hasText: 'Result ← B' }).waitFor();
+      assert.match(await key.innerText(), /B.*finished.*Atlas 4/s);
+    }
     await page.evaluate(() => {
       Object.defineProperty(document, 'hidden', { value: true, configurable: true });
       document.dispatchEvent(new Event('visibilitychange'));

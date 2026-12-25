@@ -76,6 +76,40 @@ export function paintOrbit(
 			[-35, 0, 4],
 		];
 		path(face, ink, 2, paper);
+		if (scene !== undefined) {
+			for (const s of sides) {
+				const temple = [s * 33, -25, 0],
+					cheek = [s * 25, 6, 16],
+					bridge = [0, -14, 22],
+					brow = [s * 18, -21, 18];
+				path([bridge, brow, temple, cheek], accent, 0.85, accent, 0.11);
+				path([temple, brow, bridge, [0, -29, 12], brow], ink, 0.85, null, 0.38);
+				path([cheek, [s * 30, 25, 4], [s * 16, 42, 6], [s * 10, 26, 21]], accent, 0.8, accent, 0.18);
+				path(
+					[
+						[s * 33, -7, 4],
+						[s * 39, -9, 6],
+						[s * 41, -5, 6],
+						[s * 37, 0, 6],
+					],
+					ink,
+					1.3,
+					null,
+					0.7,
+				);
+				path(
+					[
+						[s * 16, 42, 6],
+						[0, 34, 15],
+						[0, 43, 17],
+					],
+					ink,
+					0.9,
+					null,
+					0.32,
+				);
+			}
+		}
 		for (const s of sides) {
 			const cheek = [s * 25, 6, 16],
 				jaw = [s * 16, 42, 6],
@@ -137,6 +171,42 @@ export function paintOrbit(
 			1,
 			accent,
 		);
+		if (scene !== undefined) {
+			// Brass enamel pin, two seams and a chased edge on the beret.
+			path(
+				[
+					[-36, -31, 2],
+					[-16, -47, 4],
+					[9, -53, 4],
+					[28, -50, 2],
+				],
+				paper,
+				1,
+				null,
+				0.72,
+			);
+			path(
+				[
+					[-32, -24, 7],
+					[-6, -35, 19],
+					[15, -35, 13],
+					[35, -37, 4],
+				],
+				accent,
+				1.1,
+			);
+			mesh(
+				[
+					[-27, -36, 12],
+					[-22, -42, 13],
+					[-17, -36, 14],
+					[-22, -30, 13],
+				],
+				[-22, -36, 19],
+				amber,
+				0.15,
+			);
+		}
 		// Twelve-sided monocle with a small cut of reflected light.
 		const lens = Array.from({ length: 12 }, (_, i) => [
 			18 + 12 * cos((i * tau) / 12),
@@ -145,6 +215,40 @@ export function paintOrbit(
 		]);
 		path(lens, accent, 2.7, paper);
 		path(lens, accent, 1, accent, 0.11);
+		if (scene !== undefined) {
+			path(
+				lens.map(([x, y, z]) => [18 + (x - 18) * 1.23, -6 + (y + 6) * 1.23, z - 1]),
+				amber,
+				1,
+				null,
+				0.85,
+			);
+			path(
+				[
+					[29, -4, 23],
+					[33, -4, 20],
+					[34, 1, 18],
+					[37, 9, 16],
+					[36, 19, 15],
+					[31, 27, 15],
+					[24, 31, 16],
+				],
+				amber,
+				1.35,
+			);
+			const glint = sin(t * 0.72) * 3;
+			path(
+				[
+					[11 + glint, -9, 25],
+					[16 + glint, -14, 25],
+					[20 + glint, -14, 25],
+				],
+				accent,
+				1.6,
+				null,
+				0.85,
+			);
+		}
 		path(
 			[
 				[21, 2, 23],
@@ -154,7 +258,14 @@ export function paintOrbit(
 			1.5,
 		);
 		for (const s of sides) {
-			const x = s * 16;
+			// A tiny gaze shift and a brief blink, independent of packet timing.
+			const x = s * 16 + 1.4 * sin(t * 0.86);
+			const blink = Math.max(0, 1 - Math.abs((t % 4.7) - 2.8) * 11);
+			ctx.save();
+			const [, ey] = project([x, -6, 24]);
+			ctx.translate(0, ey);
+			ctx.scale(1, 1 - blink * 0.96);
+			ctx.translate(0, -ey);
 			path(
 				[
 					[x - 3, -8, 24],
@@ -176,6 +287,7 @@ export function paintOrbit(
 				paper,
 				1.6,
 			);
+			ctx.restore();
 			const curl = [
 				[0, 12, 24],
 				[9 * s, 6, 24],
@@ -289,6 +401,33 @@ export function paintOrbit(
 	ctx.clearRect(-105, -105, 210, 210);
 	// Undefined is the archived three-dot study only. Today always passes a scene or null.
 	if (scene !== undefined) {
+		// An engraved navigation dial, not a second set of activity lights.
+		const radius = scene?.seats.length ? 65 : 82;
+		const halo = ctx.createRadialGradient(0, 0, 12, 0, 0, radius + 15);
+		halo.addColorStop(0, accent + "32");
+		halo.addColorStop(0.72, accent + "15");
+		halo.addColorStop(1, accent + "00");
+		ctx.fillStyle = halo;
+		ctx.fillRect(-105, -105, 210, 210);
+		ctx.save();
+		ctx.strokeStyle = accent;
+		ctx.lineWidth = 0.85;
+		for (const r of [radius - 4, radius, radius + 8]) {
+			ctx.globalAlpha = r === radius ? 0.4 : 0.17;
+			ctx.beginPath();
+			ctx.arc(0, 0, r, 0, tau);
+			ctx.stroke();
+		}
+		ctx.globalAlpha = 0.48;
+		ctx.beginPath();
+		for (let i = 0; i < 60; i++) {
+			const a = (i * tau) / 60,
+				len = i % 5 ? 1.7 : 5;
+			ctx.moveTo((radius + 1) * cos(a), (radius + 1) * sin(a));
+			ctx.lineTo((radius + 1 + len) * cos(a), (radius + 1 + len) * sin(a));
+		}
+		ctx.stroke();
+		ctx.restore();
 		ctx.save();
 		if (!scene?.seats.length) ctx.scale(1.21, 1.21);
 		else ctx.scale(0.88, 0.88);
@@ -312,8 +451,26 @@ export function paintOrbit(
 				if (star.id !== f.id || u < 0 || u >= 1) continue;
 				const outward = f.kind === "dispatch" || f.kind === "steer";
 				ctx.save();
-				ctx.translate(38 + 32 * (outward ? u : 1 - u), outward ? -5 : f.kind === "report" ? 0 : 7);
+				// Only an observed event lights the spoke. Keep opposite directions on separate rails.
+				const lane = outward ? -5 : f.kind === "report" ? 0 : 7;
+				ctx.strokeStyle = outward ? amber : accent;
+				ctx.lineWidth = 1.5;
+				ctx.globalAlpha = 0.4 * sin(PI * u);
+				ctx.beginPath();
+				ctx.moveTo(38, lane);
+				ctx.lineTo(72, lane);
+				ctx.stroke();
+				ctx.globalAlpha = 1;
+				ctx.translate(38 + 32 * (outward ? u : 1 - u), lane);
 				if (!outward) ctx.rotate(PI);
+				ctx.fillStyle = outward ? amber : accent;
+				for (let i = 1; i <= 3; i++) {
+					ctx.globalAlpha = (1 - i * 0.23) * sin(PI * u);
+					ctx.beginPath();
+					ctx.arc(-7 - i * 3, 0, 2 - i * 0.4, 0, tau);
+					ctx.fill();
+				}
+				ctx.globalAlpha = 1;
 				ctx.strokeStyle = paper;
 				ctx.lineWidth = 5;
 				ctx.beginPath();
@@ -330,12 +487,41 @@ export function paintOrbit(
 			}
 			ctx.translate(85, 0);
 			ctx.rotate(-a);
-			ctx.fillStyle = paper;
+			// Each state cuts a different silhouette; the letter remains upright.
+			const edges = { running: 6, waiting: 4, blocked: 8, unknown: 3, idle: 16, finished: 5 }[star.state];
+			const spin = star.state === "running" ? time * 0.7 : star.state === "blocked" ? PI / 8 : 0;
 			ctx.strokeStyle = color;
-			ctx.lineWidth = 2;
-			ctx.beginPath();
-			ctx.arc(0, 0, 14, 0, tau);
+			ctx.fillStyle = paper;
+			ctx.lineWidth = 1.6;
+			if (star.state === "unknown") ctx.setLineDash([3, 3]);
+			const vertices = Array.from({ length: edges }, (_, i) => spin - PI / 2 + (i * tau) / edges);
+			const rim = (r: number) => {
+				ctx.beginPath();
+				for (const v of vertices) ctx.lineTo(r * cos(v), r * sin(v));
+				ctx.closePath();
+			};
+			rim(18);
 			ctx.fill();
+			ctx.stroke();
+			ctx.setLineDash([]);
+			for (const [i, v] of vertices.entries()) {
+				const mid = v + PI / edges;
+				ctx.beginPath();
+				ctx.moveTo(18 * cos(v), 18 * sin(v));
+				ctx.lineTo(10 * cos(mid), 10 * sin(mid));
+				ctx.lineTo(18 * cos(v + tau / edges), 18 * sin(v + tau / edges));
+				ctx.closePath();
+				ctx.globalAlpha = i % 2 ? 0.28 : 0.12;
+				ctx.fillStyle = color;
+				ctx.fill();
+				ctx.stroke();
+			}
+			ctx.globalAlpha = 1;
+			ctx.beginPath();
+			ctx.arc(0, 0, 11, 0, tau);
+			ctx.fillStyle = paper;
+			ctx.fill();
+			ctx.lineWidth = 1.2;
 			ctx.stroke();
 			ctx.font = "bold 16px system-ui";
 			ctx.textAlign = "center";
@@ -344,7 +530,7 @@ export function paintOrbit(
 			ctx.fillText(letters[star.slot], 0, 1);
 			if (star.state === "running") {
 				ctx.beginPath();
-				ctx.arc(0, 0, 18, time * 2, time * 2 + PI);
+				ctx.arc(0, 0, 19, time * 2, time * 2 + PI);
 				ctx.stroke();
 			}
 			ctx.restore();
