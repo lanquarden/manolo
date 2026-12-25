@@ -4,11 +4,13 @@
 
 ## Run locally
 
-Use Linux x86-64, a merged `/usr` layout like Arch's, unprivileged nested user namespaces, bubblewrap, Git, OpenSSH including `sshd`, OpenSSL, and [mise](https://mise.jdx.dev/). Use only disposable data and test identities.
+Use Linux x86-64, a merged `/usr` layout like Arch's, unprivileged nested user namespaces, bubblewrap, Git, OpenSSH including `sshd`, OpenSSL, and [mise](https://mise.jdx.dev/). Use only disposable data and test identities. Install the system libraries required by Chrome Headless Shell (including `libnspr4.so`); mise supplies the browser, not its shared libraries. `--include=dev` keeps the pinned test Node binary and Playwright installed even when npm defaults to production.
+
+Use a private checkout and temporary directory. If Roam refuses a world-writable parent, move the checkout under your home and run `export TMPDIR="$(mktemp -d "$HOME/manolo-test.XXXXXXXX")"` before testing. Remove that disposable directory afterwards. Do not relax Roam's ownership checks.
 
 ```sh
 mise install
-mise exec -- npm ci --ignore-scripts
+mise exec -- npm ci --include=dev --ignore-scripts
 mise exec -- npm run check                 # docs, sign-in, clipboard browser, capabilities, Helm and all nine journeys
 mise exec -- npm run check -- --ci         # same, but only controls and question from the journeys
 mise exec -- npm run roam -- family engineering  # run selected journeys
