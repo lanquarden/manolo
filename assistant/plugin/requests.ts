@@ -17,10 +17,10 @@ export const labels = assistant.messages(
 );
 
 // Shared with the v2 receipt producer; unknown outcomes stay visible for intervention.
-export const prepared = (count: number) => `Prepared ${count} for review on Today. Only Run now starts a task.`;
+export const prepared = (count: number) => `Prepared ${count} for review on Today. Only Approve & Build starts a task.`;
 export const alreadyResolved = "Request already resolved. Check existing handoffs or ask Manolo for a new request.";
 const maxBatch = 12;
-const resolved = new Set([alreadyResolved, ...Array.from({ length: maxBatch }, (_, i) => prepared(i + 1))]);
+const resolved = new Set([alreadyResolved, ...Array.from({ length: maxBatch }, (_, i) => prepared(i + 1)), ...Array.from({ length: maxBatch }, (_, i) => `Prepared ${i+1} for review on Today. Only Run now starts a task.`)]);
 export function needsFollowUp(result?: string) {
 	return !!result && !resolved.has(result);
 }

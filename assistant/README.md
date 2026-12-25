@@ -8,7 +8,7 @@ The Manolo app for stock Pi Roam 1.11.0, shipped as the signed `manolo.assistant
 
 ## One prompt (0.6.0)
 
-Type what you need below the portrait. [Prompt examples and behavior](chat.md) cover chat, reminders, task approvals, steering and reports. The other tabs remain available for inspection.
+Type what you need below the portrait or [active card](plan-stage.md). [Prompt examples and behavior](chat.md) cover chat, reminders, task approvals, steering and reports. The other tabs remain available for inspection.
 
 ## Background updates
 
@@ -32,11 +32,11 @@ When the private coordinator prepares a model request with its main-only status 
 
 ## Coordinator and task sessions
 
-The first chat request creates a private conversation. Check the model and send the retained draft. [Direct chat](chat.md) uses the native conversation and transcript, not a second store. Only Today has the composer. The other tabs link back to Today; the main session link opens the same conversation in Coding. Creating a second project named Manolo does not redirect messages. Opening the composer can start a worker but does not send anything. If a setup does not finish, inspect Coding before intervention; an incomplete binding blocks automatic replacement. Keep the main project and session private. Do not share the coordinator or use it for group chats.
+The first chat request creates a private conversation. A first text send continues once after successful setup; first-use image uploads wait for a second Send. [Direct chat](chat.md) uses the native conversation and transcript, not a second store. Only Today has the composer. The other tabs link back to Today; the main session link opens the same conversation in Coding. Creating a second project named Manolo does not redirect messages. Opening the composer can start a worker but does not send anything. If a setup does not finish, inspect Coding before intervention; an incomplete binding blocks automatic replacement. Keep the main project and session private. Do not share the coordinator or use it for group chats.
 
 The main agent is instructed to answer conversationally, check the task ledger and propose separate sessions for substantial work. This division is **guidance**, not removal of stock tools. Its session-scoped coordinator thing offers `status`, `route` and `propose`, not execution. Status includes scheduled and proposed titles, recent run IDs (sessions), submission states and activity where readable. It does not import task transcripts, guarantee completion or give an agent access to the owner's planner. A coordinator reminder proposal requires owner review before scheduling. [Routing](routing.md) explains the optional Jev classifier and model recommendations.
 
-A proposal appears in **Today**. Review the project, brief, timing and model. Or type a brief starting with **Task:** directly. **Run now** is a real submission to a new private session and may incur costs. **Schedule task** stores a brief for review, not permission to run it. **Schedule** lists saved tasks and recent dispatches separately from reminders. Use the Coding links to check outcomes, steer or stop work. The queue, owner-to-session binding and proposals live in `manolo-tasks.sqlite` under the Pi's private data directory. Protect it as personal data. See [task dispatch](dispatch.md) and [recurrence, missed occurrences and replay safety](queue.md).
+A proposal appears in **Today**. Review the project, brief, timing and model. Or type a brief starting with **Task:** directly. **Approve & Build** is a real submission to a new private session and may incur costs. **Schedule task** stores a brief for review, not permission to run it. **Schedule** lists saved tasks and recent dispatches separately from reminders. Use the Coding links to check outcomes, steer or stop work. The queue, owner-to-session binding and proposals live in `manolo-tasks.sqlite` under the Pi's private data directory. Protect it as personal data. See [task dispatch](dispatch.md) and [recurrence, missed occurrences and replay safety](queue.md).
 
 ### Reference and boundaries
 

@@ -26,7 +26,7 @@ sequenceDiagram
   else unresolved or unlinked
     I-->>O: preference receipt and clarification guidance
   end
-  opt separate owner Run now
+  opt separate owner Approve & Build
     O->>Q: confirm edited brief, target and model
     Q->>Q: claim once and consume proposal
     Q->>T: private setup, bind, submit root input

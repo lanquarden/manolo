@@ -1,6 +1,7 @@
+import { createPortal } from "react-dom";
 import { type ReactNode, useEffect, useEffectEvent, useRef, useState } from "react";
 import { useHeld, useAction } from "@earendil-works/pi-roam/v1/web";
-import { Orchestration, type BoardView, type Command, type Model, type Project } from "./contract.ts";
+import { Orchestration, type BuildPlan, type BoardView, type Command, type Model, type Project } from "./contract.ts";
 import type { Proposal } from "./coordinator.ts";
 import type { ReminderDraft } from "./prompt.ts";
 import { Chat, type Destination } from "./chat.tsx";
@@ -15,6 +16,7 @@ type Editor =
 	| { kind: "review"; proposal: Proposal }
 	| { kind: "run"; item: BoardView["items"][number] };
 type Props = {
+	dock: HTMLDivElement | null;
 	tab: string;
 	projects: Project[];
 	coding: (id: string) => string;
@@ -27,7 +29,19 @@ type Props = {
 	cancel: () => void;
 };
 
-export function Tasks({ tab, projects, coding, onSteer, onCounts, reports, remind, goToday, target, cancel }: Props) {
+export function Tasks({
+	dock,
+	tab,
+	projects,
+	coding,
+	onSteer,
+	onCounts,
+	reports,
+	remind,
+	goToday,
+	target,
+	cancel,
+}: Props) {
 	const hold = useHeld(Orchestration, {}, noRead);
 	const held = hold.kind === "ready" ? hold.held : undefined;
 	const read = useAction(held),
@@ -35,6 +49,7 @@ export function Tasks({ tab, projects, coding, onSteer, onCounts, reports, remin
 	const epoch = useRef(0);
 	const [view, setView] = useState<BoardView>();
 	const [editor, setEditor] = useState<Editor>();
+	const [preparing, prepare] = useState("");
 
 	// Polls and mutation responses are complete snapshots, never append events.
 	const writing = useRef(false);
@@ -42,7 +57,11 @@ export function Tasks({ tab, projects, coding, onSteer, onCounts, reports, remin
 		const proposals = new Map(next.proposals.map((p) => [p.id, p]));
 		setView({ ...next, proposals: [...proposals.values()] });
 		setEditor((open) => {
-			if (open?.kind === "review" && !proposals.has(open.proposal.id)) return undefined;
+			if (
+				open?.kind === "review" &&
+				(!proposals.has(open.proposal.id) || next.plans.some((p) => p.proposal === open.proposal.id))
+			)
+				return undefined;
 			if (open?.kind === "run" && !next.items.some((i) => i.id === open.item.id && i.revision === open.item.revision))
 				return undefined;
 			return open;
@@ -91,6 +110,7 @@ export function Tasks({ tab, projects, coding, onSteer, onCounts, reports, remin
 		onCounts(
 			due +
 				(view?.proposals.length ?? 0) +
+				(view?.plans.filter((p) => !p.item && !p.proposal).length ?? 0) +
 				(view?.guidance.length ?? 0) +
 				(view?.links.filter((l) => l.state === "ready").length ?? 0),
 			(view?.items.length ?? 0) - due,
@@ -114,35 +134,50 @@ export function Tasks({ tab, projects, coding, onSteer, onCounts, reports, remin
 		const answer = await write.run((ctx) => board.plain.act(command, ctx));
 		if (n !== epoch.current) return false;
 		if (answer.kind !== "done") {
-			setMessage("Could not confirm the change. Inspect Schedule and Coding before trying again.");
+			setMessage(
+				command.op === "prepare"
+					? "Plan not confirmed. Check Today, private project access and available models."
+					: "Could not confirm the change. Inspect Schedule and Coding before trying again.",
+			);
 			return false;
 		}
 		reconcile(answer.value);
-		setEditor(undefined);
+		if (command.op === "prepare" || command.op === "schedule") setEditor(undefined);
 		if (command.op === "steer" || command.op === "steerImages") {
 			onSteer(command.id);
 			setMessage("Guidance sent to the task session.");
 		}
 		if (command.op === "schedule") setMessage("Saved in Schedule. You choose when to run it.");
-		if (command.op === "now" || command.op === "run")
-			setMessage("See Tasks for progress and Schedule for the dispatch receipt. Verify submission before retrying.");
+		if (command.op === "approve") {
+			const receipt = answer.value.runs.find((r) => r.id === command.id);
+			setMessage(
+				receipt?.status === "sent"
+					? "See Tasks for progress and Schedule for the dispatch receipt. Verify submission before retrying."
+					: "Submission not confirmed. Inspect the receipt in Schedule and the session in Coding. Do not retry.",
+			);
+		}
 		return true;
 	}
 	if (!held || !view)
 		return <small>{stale || hold.kind === "failed" ? "Task board unavailable." : "Connecting to Manolo…"}</small>;
-	const { main, items, proposals, runs, links, guidance } = view;
-	const rationale = (id: string) => links
-		.filter((l) => l.proposal === id)
-		.map((l) => (
-			<p key={l.source}>
-				Unverified {l.suggestion.relationship} suggestion from{" "}
-				<a href={coding(l.sourceSession)}>{l.sourceTitle}</a> · {l.suggestion.rationale}
-			</p>
-		));
+	const { main, items, plans, runs, links, guidance } = view;
+	const proposals = view.proposals.filter((p) => !plans.some((plan) => plan.proposal === p.id));
+	const rationale = (id: string) =>
+		links
+			.filter((l) => l.proposal === id)
+			.map((l) => (
+				<p key={l.source}>
+					Unverified {l.suggestion.relationship} suggestion from <a href={coding(l.sourceSession)}>{l.sourceTitle}</a> ·{" "}
+					{l.suggestion.rationale}
+				</p>
+			));
 	const busy = stale || write.pending;
 	const today = tab === "Today";
 	const visible = items.filter(
-		(i) => (tab === "Schedule" || (today && i.state === "due")) && !(editor?.kind === "run" && editor.item.id === i.id),
+		(i) =>
+			!plans.some((p) => p.item === i.id) &&
+			(tab === "Schedule" || (today && i.state === "due")) &&
+			!(editor?.kind === "run" && editor.item.id === i.id),
 	);
 	const projectName = (id: string) => projects.find((p) => p.workspace === id)?.name ?? "Unavailable project";
 	return (
@@ -151,39 +186,66 @@ export function Tasks({ tab, projects, coding, onSteer, onCounts, reports, remin
 			{main.state === "incomplete" ? (
 				<p role="alert">Check the private Manolo project in Coding. Setup incomplete.</p>
 			) : (
-				<Chat
-					active={today}
-					reports={reports}
-					session={main.session}
-					href={main.session ? coding(main.session) : ""}
-					busy={busy}
-					setup={() => act({ op: "setup" })}
-					remind={(draft) => {
-						setEditor(undefined);
-						goToday();
-						remind(draft);
-					}}
-					task={(title, brief) => {
-						goToday();
-						setEditor({ kind: "new", title, brief });
-					}}
-					target={target}
-					cancel={cancel}
-					steer={(text, requestId, images) =>
-						target
-							? images
-								? act({ op: "steerImages", id: target.id, revision: target.revision, text, requestId, images })
-								: act({ op: "steer", id: target.id, revision: target.revision, text, requestId })
-							: Promise.resolve(false)
-					}
-					onChat={goToday}
-				/>
+				dock &&
+				createPortal(
+					<Chat
+						active={today}
+						reports={reports}
+						session={main.session}
+						href={main.session ? coding(main.session) : ""}
+						busy={busy}
+						setup={(first, images) => act({ op: "setup", ...(first ? { first } : {}), ...(images ? { images } : {}) })}
+						remind={(draft) => {
+							goToday();
+							remind(draft);
+						}}
+						task={async (title, brief, requestId) => {
+							if (editor) {
+								setMessage("Finish or close the open task editor first.");
+								return false;
+							}
+							const workspace = main.workspace || (projects.length === 1 ? projects[0].workspace : "");
+							if (!workspace) {
+								setEditor({ kind: "new", title, brief });
+								return true;
+							}
+							prepare(title);
+							try {
+								return await act({
+									op: "prepare",
+									title,
+									brief,
+									original: brief,
+									requestId,
+									workspace,
+									provider: "",
+									model: "",
+									proposal: "",
+								});
+							} finally {
+								prepare("");
+							}
+						}}
+						target={target}
+						cancel={cancel}
+						steer={(text, requestId, images) =>
+							target
+								? images
+									? act({ op: "steerImages", id: target.id, revision: target.revision, text, requestId, images })
+									: act({ op: "steer", id: target.id, revision: target.revision, text, requestId })
+								: Promise.resolve(false)
+						}
+						onChat={goToday}
+					/>,
+					dock,
+				)
 			)}
 			{today &&
 				guidance.map((g) => (
 					<form
 						className={s.card}
 						key={g.id}
+						data-card={"guidance:" + g.id}
 						onSubmit={(e) => {
 							e.preventDefault();
 							void act({
@@ -215,6 +277,7 @@ export function Tasks({ tab, projects, coding, onSteer, onCounts, reports, remin
 					.filter((l) => l.state === "ready" || l.state === "linked" || l.state === "scheduled")
 					.map((l) => (
 						<article
+							data-card={"link:" + JSON.stringify([l.source, l.proposal, l.item, l.target, l.suggestion.goal])}
 							key={JSON.stringify([l.source, l.target, l.proposal, l.item, l.suggestion.goal])}
 							className={s.card}
 						>
@@ -230,7 +293,14 @@ export function Tasks({ tab, projects, coding, onSteer, onCounts, reports, remin
 						</article>
 					))}
 			{today && running.length > 0 && (
-				<small role="status">Running · {running.map((run) => run.title).join(" · ")}</small>
+				<small role="status">
+					Running ·{" "}
+					{running.map((run) => (
+						<a key={run.id} href={coding(run.session)}>
+							{run.title} · Inspect or stop in Coding ↗{" "}
+						</a>
+					))}
+				</small>
 			)}
 			{!today && (
 				<div className={s.bar}>
@@ -250,13 +320,26 @@ export function Tasks({ tab, projects, coding, onSteer, onCounts, reports, remin
 					</button>
 				</div>
 			)}
+			{preparing && <p role="status">Preparing local plan · {preparing}</p>}
 			{message && <p role="status">{message}</p>}
 			{write.error && <p role="alert">{write.error}</p>}
 			{tab !== "Conversations" && (
 				<>
 					{tab === "Schedule" && visible.length > 0 && <h2>Task schedule</h2>}
+					{plans
+						.filter((p) => today || (tab === "Schedule" && p.item))
+						.map((plan) => (
+							<Review
+								key={plan.id}
+								plan={plan}
+								projects={projects}
+								act={act}
+								disabled={busy}
+								rationale={rationale(plan.proposal)}
+							/>
+						))}
 					{today && editor?.kind === "new" && main.state === "new" && !projects.length ? (
-						<article className={s.card}>
+						<article data-card="setup" data-present="" className={s.card}>
 							<h3>{editor.title}</h3>
 							<p>{editor.brief}</p>
 							<button
@@ -276,9 +359,7 @@ export function Tasks({ tab, projects, coding, onSteer, onCounts, reports, remin
 						editor &&
 						(editor.kind !== "new" || projects.length > 0) && (
 							<TaskForm
-								key={
-									editor.kind === "new" ? editor.brief : editor.kind === "review" ? editor.proposal.id : editor.item.id
-								}
+								key={editor.kind === "new" ? "new" : editor.kind === "review" ? editor.proposal.id : editor.item.id}
 								editor={editor}
 								projects={projects}
 								general={main.workspace}
@@ -289,34 +370,42 @@ export function Tasks({ tab, projects, coding, onSteer, onCounts, reports, remin
 							/>
 						)}
 					{today &&
-						proposals.filter((p) => editor?.kind !== "review" || editor.proposal.id !== p.id).map((p) => (
-							<article key={p.id} data-manolo-handoff={p.id} tabIndex={-1} className={s.card}>
-								<small>Awaiting handoff review · not started</small>
-								<h3>{p.title}</h3>
-								{rationale(p.id)}
-								<p>{p.brief}</p>
-								<small>
-									{projects.find((row) => row.workspace === p.project)?.name || p.project || "General"} ·{" "}
-									{p.model || "Choose model"} · {p.when ? date(p.when) : "Now"} · {p.repeat}
-								</small>
-								<div className={s.actions}>
-									<button
-										disabled={busy}
-										className={s.primary}
-										onClick={() => setEditor({ kind: "review", proposal: p })}
-									>
-										Review task
-									</button>
-									<button disabled={busy} onClick={() => void act({ op: "decline", id: p.id })}>
-										Decline
-									</button>
-								</div>
-							</article>
-						))}
+						proposals
+							.filter((p) => editor?.kind !== "review" || editor.proposal.id !== p.id)
+							.map((p) => (
+								<article
+									data-card={"proposal:" + p.id}
+									key={p.id}
+									data-manolo-handoff={p.id}
+									tabIndex={-1}
+									className={s.card}
+								>
+									<small>Awaiting handoff review · not started</small>
+									<h3>{p.title}</h3>
+									{rationale(p.id)}
+									<p>{p.brief}</p>
+									<small>
+										{projects.find((row) => row.workspace === p.project)?.name || p.project || "General"} ·{" "}
+										{p.model || "Auto"} · {p.when ? date(p.when) : "Now"} · {p.repeat}
+									</small>
+									<div className={s.actions}>
+										<button
+											disabled={busy}
+											className={s.primary}
+											onClick={() => setEditor({ kind: "review", proposal: p })}
+										>
+											Review task
+										</button>
+										<button disabled={busy} onClick={() => void act({ op: "decline", id: p.id })}>
+											Decline
+										</button>
+									</div>
+								</article>
+							))}
 					{visible.map((item) => {
 						const { id, revision } = item;
 						return (
-							<article className={s.card} key={id}>
+							<article data-card={"due:" + id} className={s.card} key={id}>
 								<small>
 									{projectName(item.workspace)} · {date(item.due)} · {item.repeat}
 								</small>
@@ -378,7 +467,102 @@ export function Tasks({ tab, projects, coding, onSteer, onCounts, reports, remin
 	);
 }
 
+type ReviewProps = {
+	plan: BuildPlan;
+	projects: Project[];
+	act: (cmd: Command) => Promise<boolean>;
+	disabled: boolean;
+	rationale: ReactNode;
+};
+function keyOf({ id, revision, digest }: BuildPlan) {
+	return { id, revision, digest };
+}
+function Review({ plan, projects, act, disabled, rationale }: ReviewProps) {
+	const [editing, edit] = useState<BuildPlan>();
+	const [requestId] = useState(() => crypto.randomUUID());
+	const [seen, mark] = useState(plan.digest);
+	const changed = seen !== plan.digest;
+	const expired = plan.expires <= Date.now();
+	const project = projects.find((p) => p.workspace === plan.workspace);
+	if (editing)
+		return (
+			<TaskForm
+				editor={{ kind: "new", title: editing.title, brief: editing.brief }}
+				projects={projects}
+				general={editing.workspace}
+				rationale={
+					changed ? <p role="alert">Another tab revised the plan. Copy your draft before closing.</p> : rationale
+				}
+				base={editing}
+				disabled={disabled || changed}
+				act={async (cmd) => {
+					const ok = await act(cmd);
+					if (ok) edit(undefined);
+					return ok;
+				}}
+				close={() => edit(undefined)}
+			/>
+		);
+	return (
+		<article data-card={"plan:" + plan.id} data-manolo-handoff={plan.proposal || undefined} className={s.card}>
+			<small>
+				Plan · v{plan.revision} · {project?.name || "Unavailable project"} · Not started
+			</small>
+			<h3>{plan.title}</h3>
+			{rationale}
+			<p>{plan.brief}</p>
+			{plan.context && (
+				<p>
+					<strong>Context</strong> · {plan.context}
+				</p>
+			)}
+			<ol>
+				{plan.steps.map((step) => (
+					<li key={step}>{step}</li>
+				))}
+			</ol>
+			<p>
+				<strong>Risk</strong> · {plan.risk}
+			</p>
+			<details className={s.options}>
+				<summary>Original {plan.proposal ? "proposal" : plan.item ? "schedule" : "prompt"} & context</summary>
+				<p>{plan.original}</p>
+				<small>
+					Local outline only · no files or chat history read. The approved scope and outline go to the session. Project:{" "}
+					{plan.workspace} · {plan.folder} on {plan.machine}. Expires {date(plan.expires)}.
+				</small>
+			</details>
+			<small>
+				{plan.automatic ? "Auto" : "Override"} · {plan.model} · {plan.providerName} ·{" "}
+				{plan.reasoning ? "medium reasoning" : "standard"} · Change via Revise
+			</small>
+			<small>Starts a private session with this project’s tools and permissions. Model charges may apply.</small>
+			{expired && <p role="alert">Expired. Revise to refresh.</p>}
+			<div className={s.actions}>
+				<button disabled={disabled} onClick={() => void act({ op: "abandon", ...keyOf(plan) })}>
+					Cancel plan
+				</button>
+				<button disabled={disabled} onClick={() => edit(plan)}>
+					Revise
+				</button>
+				{changed ? (
+					<button onClick={() => mark(plan.digest)}>Review updated v{plan.revision}</button>
+				) : (
+					<button
+						className={s.primary}
+						disabled={disabled || expired || !project}
+						onClick={() => void act({ op: "approve", ...keyOf(plan), requestId: requestId + ":" + plan.revision })}
+					>
+						Approve &amp; Build
+					</button>
+				)}
+			</div>
+		</article>
+	);
+}
+
 function TaskForm({
+	base,
 	editor,
 	projects,
 	general,
@@ -388,6 +572,7 @@ function TaskForm({
 	close,
 }: {
 	editor: Editor;
+	base?: BuildPlan;
 	projects: Project[];
 	general: string;
 	rationale: ReactNode;
@@ -420,22 +605,25 @@ function TaskForm({
 			if (closed) return;
 			const rows = answer.kind === "done" ? answer.value : [];
 			setCatalog(rows);
-			const suggested = rows.findIndex((m) => m.provider === proposal?.provider && m.model === proposal?.model);
-			setPick(suggested >= 0 ? String(suggested) : proposal?.model ? "" : "default");
+			const preferred = base?.automatic ? undefined : (base ?? proposal);
+			const suggested = rows.findIndex((m) => m.provider === preferred?.provider && m.model === preferred?.model);
+			setPick(suggested >= 0 ? String(suggested) : preferred?.model ? "" : "default");
 		});
 		return () => {
 			closed = true;
 		};
-	}, [held, workspace, overlap, schedule, proposal]);
+	}, [held, workspace, overlap, schedule, proposal, base]);
 	const model = catalog?.[Number.parseInt(pick, 10)];
 	const enabled =
 		!!title.trim() &&
 		!!brief.trim() &&
 		projects.some((p) => p.workspace === workspace) &&
-		(schedule || !!model || pick === "default");
+		(schedule || !!model || (pick === "default" && !!catalog?.length));
 	return (
 		<form
-			data-manolo-handoff={proposal?.id}
+			data-card={base ? "plan:" + base.id : proposal ? "proposal:" + proposal.id : item ? "due:" + item.id : "new-task"}
+			data-present=""
+			data-manolo-handoff={proposal?.id || base?.proposal || undefined}
 			tabIndex={-1}
 			className={s.card}
 			onSubmit={(event) => {
@@ -443,15 +631,12 @@ function TaskForm({
 				if (!enabled || disabled) return;
 				const data = new FormData(event.currentTarget);
 				const selection = { provider: model?.provider ?? "", model: model?.model ?? "", requestId };
-				if (item) {
-					void act({ op: "run", id: item.id, revision: item.revision, ...selection });
-					return;
-				}
 				const input = {
 					title: title.trim(),
-					brief: brief.trim(),
+					brief,
+					...(base ? { base: keyOf(base) } : {}),
 					workspace,
-					proposal: proposal?.id ?? "",
+					proposal: proposal?.id ?? base?.proposal ?? "",
 					requestId,
 				};
 				if (schedule)
@@ -461,16 +646,28 @@ function TaskForm({
 						due: new Date(field(data, "due")).getTime(),
 						repeat: field(data, "repeat") as "once" | "daily" | "weekly",
 					});
-				else void act({ op: "now", ...input, ...selection });
+				else
+					void act({
+						op: "prepare",
+						...input,
+						...selection,
+						original: base?.original ?? original.brief,
+						context: String(data.get("context") ?? ""),
+						...(item
+							? { scheduled: { id: item.id, revision: item.revision } }
+							: base?.item
+								? { scheduled: { id: base.item, revision: base.occurrence } }
+								: {}),
+					});
 			}}
 		>
 			<small>{item ? "Scheduled task" : "Task for approval"} · Not started</small>
 			<h3>{title}</h3>
 			{rationale}
 			{title !== brief && <p>{brief}</p>}
-			<details className={s.options} open={!workspace || !!proposal?.model || schedule}>
+			<details className={s.options} open={!!base || !workspace || !!proposal?.model || schedule}>
 				<summary>{item ? "Execution options" : "Edit task"}</summary>
-				{!item && (
+				{!item && !base?.item && (
 					<>
 						<label>
 							Task title
@@ -482,9 +679,19 @@ function TaskForm({
 						</label>
 					</>
 				)}
+				{!schedule && (
+					<label>
+						Relevant context · optional, shared only after approval
+						<textarea name="context" maxLength={2000} defaultValue={base?.context} />
+					</label>
+				)}
 				<label>
 					Coding project
-					<select value={workspace} disabled={!!item} onChange={(event) => setWorkspace(event.target.value)}>
+					<select
+						value={workspace}
+						disabled={!!item || !!base?.item}
+						onChange={(event) => setWorkspace(event.target.value)}
+					>
 						<option value="">Choose a project</option>
 						{projects.map((p) => (
 							<option key={p.workspace} value={p.workspace}>
@@ -494,7 +701,7 @@ function TaskForm({
 						))}
 					</select>
 				</label>
-				{!item && (
+				{!item && !base?.item && (
 					<label>
 						Start
 						<select
@@ -527,7 +734,7 @@ function TaskForm({
 								<option value="weekly">Every 7 days</option>
 							</select>
 						</label>
-						<small>Choose the execution model and confirm each run when it comes due.</small>
+						<small>Each occurrence waits for plan approval.</small>
 					</>
 				) : (
 					<>
@@ -535,7 +742,7 @@ function TaskForm({
 							Execution model
 							<select required value={pick} onChange={(event) => setPick(event.target.value)}>
 								<option value="">Choose model</option>
-								<option value="default">Project default</option>
+								<option value="default">Auto · recommend for task</option>
 								{catalog?.map((row, i) => (
 									<option key={i} value={i}>
 										{row.model} · {row.providerName}
@@ -557,15 +764,13 @@ function TaskForm({
 					: model
 						? model.model + " · " + model.providerName
 						: pick === "default"
-							? "Project default"
+							? "Auto"
 							: "Choose model"}
 			</small>
-			{!schedule && (
-				<small>Starts a private session with this project’s tools and permissions. Model charges may apply.</small>
-			)}
+			{!schedule && <small>Preparing a plan does not start a session.</small>}
 			<div className={s.actions}>
 				<button className={s.primary} disabled={!enabled || disabled}>
-					{schedule ? "Schedule task" : "Run now"}
+					{schedule ? "Schedule task" : "Prepare plan"}
 				</button>
 				<button type="button" onClick={close}>
 					Close

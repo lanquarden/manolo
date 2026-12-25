@@ -167,7 +167,7 @@ export function TaskTracking({
 					)}
 					{reports && attention?.length === 0 && <p>No reports in the latest 50 tasks.</p>}
 					{attention?.slice(0, reports ? 50 : 4).map((task) => (
-						<article key={task.id} className={s.card}>
+						<article data-card={(reports?"recent:":"attention:")+task.id} key={task.id} className={s.card}>
 							<small>
 								{reports
 									? task.lastReport?.kind

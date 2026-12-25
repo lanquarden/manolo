@@ -1,4 +1,17 @@
-import { bool, arr, int, method, nul, obj, oneOf, Server, type Static, str, union } from "@earendil-works/pi-roam/v1";
+import {
+	opt,
+	bool,
+	arr,
+	int,
+	method,
+	nul,
+	obj,
+	oneOf,
+	Server,
+	type Static,
+	str,
+	union,
+} from "@earendil-works/pi-roam/v1";
 import { assistant } from "./plugin.ts";
 import type { TaskSummary as RecordRow } from "./ledger.ts";
 
@@ -39,7 +52,16 @@ const Detail = obj({
 	links: arr(Dependency),
 	wake: obj({ state: str(), expires: int() }),
 	task: Task,
-	initial: union([obj({ brief: str(), provider: str(), model: str(), thinking: str() }), nul()]),
+	initial: union([
+		obj({
+			approval: opt(obj({ revision: int(), original: str(), context: str(), steps: arr(str()), risk: str() })),
+			brief: str(),
+			provider: str(),
+			model: str(),
+			thinking: str(),
+		}),
+		nul(),
+	]),
 	events: arr(Event),
 	next: int(),
 });
@@ -67,7 +89,7 @@ const Sky = obj({
 export const Inbox = obj({ sky: Sky, counts: Counts, cards: arr(Task) });
 export type Inbox = Static<typeof Inbox>;
 export const Supervision = assistant.remote("supervision", {
-	version: 4,
+	version: 5,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),

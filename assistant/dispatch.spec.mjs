@@ -199,7 +199,7 @@ test(
       }), 'Synthetic result', 'Unrelated later reply'],
     }, context);
     const action = {
-      op: 'now',
+      op: 'prepare', original: draft.brief, context:'Owner supplied context',
       title: 'UI investigation',
       brief: 'Describe the synthetic result',
       workspace,
@@ -214,7 +214,14 @@ test(
     );
     assert.deepEqual(await store.children(workspace, context), []);
     assert.equal((await board.read(context)).proposals[0].id, handoff.id);
-    const result = await board.act(action, context);
+    const prepared = await board.act(action, context);
+    assert.deepEqual(prepared.runs, []);
+    assert.deepEqual(await store.children(workspace, context), []);
+    const [{id:planId, revision, digest}] = prepared.plans;
+    const approval = {op:'approve', id:planId, revision, digest, requestId:'build-once'};
+    await assert.rejects(board.act({...approval,digest:'wrong'},context));
+    const result = await board.act(approval, context);
+    assert.equal(result.runs[0].id,planId);
     assert.deepEqual(result.proposals, []);
     const run = result.runs[0];
     assert.equal(run.status, 'sent');
@@ -224,9 +231,9 @@ test(
     await expectPrivate(run.session, 'pi.sessions.session', workspace);
     await expectThing(run.session, 'manolo.assistant.feedback', 'Manolo feedback');
     await expectThing(run.session, 'pi.prompt.instructions', 'Task instructions');
-    const repeated = await board.act(action, context);
+    const repeated = await board.act(approval, context);
     assert.deepEqual(repeated.runs, [run]);
-    await assert.rejects(board.act({ ...action, requestId: 'another-tab' }, context));
+    await assert.rejects(board.act({ ...approval, requestId: 'another-tab' }, context));
     assert.deepEqual((await board.read(context)).runs, [run]);
     const feed = withTicks(
       await client.get(AgentConversation, { session: run.session, conversation: ROOT_MAIN }, context),
@@ -237,6 +244,8 @@ test(
     const page = await feed.entries({ limit: 30 }, context);
     const inputs = page.items.filter((entry) => entry.kind === 'pi.harness.input');
     assert.equal(inputs.length, 1);
+    assert.match(JSON.stringify(inputs[0]),/Owner supplied context/);
+    assert.match(JSON.stringify(inputs[0]),/Approved plan v1/);
     assert.equal(inputs[0].data.author.kind, 'person');
     assert.equal(inputs[0].data.author.person, person.person);
     assert.match(JSON.stringify(page.items), /Synthetic result/);
@@ -265,6 +274,8 @@ test(
     await dashboard.projects(context);
     const first = await detail();
     assert.equal(first.initial.brief, action.brief);
+    assert.equal(first.initial.approval.original,draft.brief);
+    assert.equal(first.initial.approval.context,action.context);
     assert.equal(first.initial.model, action.model);
     assert.deepEqual(
       first.events.filter((e) => e.kind === 'dispatch').map((e) => e.dispatch),

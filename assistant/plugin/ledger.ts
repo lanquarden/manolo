@@ -17,7 +17,13 @@ export type TaskReport = {
 	at: number;
 };
 export type ReportInput = Omit<TaskReport, "at">;
-export type Initial = { brief: string; provider: string; model: string; thinking: string };
+export type Initial = {
+	approval?: { revision: number; original: string; context: string; steps: string[]; risk: string };
+	brief: string;
+	provider: string;
+	model: string;
+	thinking: string;
+};
 export type TaskSummary = Run & {
 	revision: number;
 	review: "open" | "closed";
@@ -211,6 +217,17 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 			provider: text(initial.provider, 200),
 			model: text(initial.model, 200),
 			thinking: text(initial.thinking, 32),
+			...(initial.approval
+				? {
+						approval: {
+							revision: number(initial.approval.revision, "plan revision", 1),
+							original: text(initial.approval.original, 8000, true),
+							context: text(initial.approval.context, 2000),
+							steps: initial.approval.steps.map((step) => text(step, 500, true)),
+							risk: text(initial.approval.risk, 500, true),
+						},
+					}
+				: {}),
 		});
 		this.atomic(owner, true, () => {
 			const row = this.byRun(owner, runId);
@@ -497,7 +514,11 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 				report: {
 					...(input.turn ? { turn: input.turn } : {}),
 					...(suggestion ? { suggestion } : {}),
-					kind, summary: summaryText, detail, id: reportId, at,
+					kind,
+					summary: summaryText,
+					detail,
+					id: reportId,
+					at,
 				},
 			});
 			this.update(owner, task.id, "lastReport=?", seq);

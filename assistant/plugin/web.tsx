@@ -1,3 +1,4 @@
+import { Stage } from "./stage.tsx";
 import { Usage } from "./usage-web.tsx";
 import { defineFacet, type SessionId, type WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { CodingApp } from "@earendil-works/pi-roam/v1/coding";
@@ -114,6 +115,7 @@ function Manolo() {
 	const links = useLinks();
 	const coding = (id: string) =>
 		links.href({ kind: "workspace", workspace: id as WorkspaceId }, { kind: "app", app: CodingApp });
+	const [dock,setDock]=useState<HTMLDivElement|null>(null);
 	const [tab, show] = useState<(typeof tabs)[number]>("Today");
 	const [projects, setProjects] = useState<Project[]>([]);
 	const [plan, setPlan] = useState<Plan>();
@@ -319,7 +321,7 @@ function Manolo() {
 		));
 	return (
 		<main className={s.page} data-manolo="">
-			<div className={s.shell} data-wide={tab === "Tasks" || tab === "Usage" ? "yes" : undefined}>
+			<div className={s.shell} data-today={tab==="Today"?"":undefined} data-wide={tab === "Tasks" || tab === "Usage" ? "yes" : undefined}>
 				<header>
 					<strong>Manolo</strong>
 					{document.documentElement.dataset.manoloAdmin === "true" && (
@@ -346,6 +348,7 @@ function Manolo() {
 						</button>
 					))}
 				</nav>
+				<Stage today={tab==="Today"}>
 				{offline && <p role="alert">Couldn’t refresh. The last snapshot may be outdated. Retrying…</p>}
 				{tab === "Usage" ? <Usage /> : !plan || !held ? (
 					<p role="status">Connecting…</p>
@@ -410,7 +413,7 @@ function Manolo() {
 								</p>
 							</section>
 						)}
-						<Tasks
+						<Tasks dock={dock}
 							tab={tab}
 							projects={projects}
 							coding={coding}
@@ -481,7 +484,7 @@ function Manolo() {
 								{tab === "Today" &&
 									plan.drafts.map((d) =>
 										editor === "reminder" && draft?.id === d.id ? null : (
-											<article key={d.id} className={s.card}>
+											<article data-card={"draft:"+d.id} key={d.id} className={s.card}>
 												<small>
 													Proposed reminder · {date(d.due)} · {d.repeat}
 												</small>
@@ -509,7 +512,7 @@ function Manolo() {
 								{write.error && <p role="alert">{write.error}</p>}
 								{editor && (
 									<form
-										key={editor === "reminder" ? JSON.stringify(draft) : editor}
+										data-card="editor" data-present="" key={editor === "reminder" ? JSON.stringify(draft) : editor}
 										className={s.card}
 										onSubmit={(event) => {
 											event.preventDefault();
@@ -725,7 +728,7 @@ function Manolo() {
 											const { id, revision } = item;
 											const source = sessions.find((row) => row.session === item.sourceSession);
 											return (
-												<article key={id} className={s.card}>
+												<article data-card={"reminder:"+id+":"+revision} key={id} className={s.card}>
 													<small>
 														{item.state === "due" ? "Due · " : ""}
 														{date(item.due)}
@@ -765,7 +768,7 @@ function Manolo() {
 											);
 										})}
 										{tab === "Today" && failed.length ? (
-											<section className={s.card}>
+											<section data-card="failed" className={s.card}>
 												<h3>Check these sessions</h3>
 												{rows(failed)}
 											</section>
@@ -801,6 +804,8 @@ function Manolo() {
 						)}
 					</>
 				)}
+				</Stage>
+				<div ref={setDock} className={s.dock}/>
 			</div>
 		</main>
 	);
