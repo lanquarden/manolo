@@ -534,7 +534,7 @@ export function paintOrbit(
 		ctx.translate(0, -8);
 		portrait(time);
 		ctx.restore();
-		gloves(ctx,scene,looking,dark);
+		gloves(ctx, scene, looking);
 		if (scene) satellites(ctx, scene, time, now, dark, hue, tiers);
 		return;
 	}

@@ -20,7 +20,7 @@ export function pose(scene: Scene | null, visit: number) {
 		brace: active || presenting ? 1 : reach,
 	};
 }
-export function gloves(ctx: CanvasRenderingContext2D, scene: Scene | null, visit: number, dark: boolean) {
+export function gloves(ctx: CanvasRenderingContext2D, scene: Scene | null, visit: number) {
 	const { x, y, open, brace } = pose(scene, visit);
 	const edge = "#19303b",
 		ivory = "#fff4dc",
@@ -40,42 +40,7 @@ export function gloves(ctx: CanvasRenderingContext2D, scene: Scene | null, visit
 	function hand(side: number, cx: number, cy: number, tilt: number, spread: number) {
 		ctx.save();
 		ctx.scale(side, 1);
-		const cuffX = cx + 10,
-			cuffY = cy + 6;
-		// Tailcoat sleeve bends at a low elbow; the brass button travels with the cuff.
-		const elbow = 34 + visit * (side === 1 ? 10 : 0);
-		plane(
-			[
-				[22, 38],
-				[32, 35],
-				[elbow + 6, 47],
-				[elbow + 3, 56],
-				[26, 55],
-			],
-			"#1b3946",
-			dark ? "#577279" : edge,
-		);
-		plane(
-			[
-				[elbow - 7, 47],
-				[elbow + 3, 56],
-				[cuffX + 6, cuffY],
-				[cuffX - 4, cuffY - 5],
-			],
-			"#112a35",
-			dark ? "#55707b" : edge,
-		);
-		plane(
-			[
-				[elbow + 3, 56],
-				[cuffX + 6, cuffY],
-				[cuffX + 2, cuffY],
-				[elbow, 51],
-			],
-			"#28505b",
-			"#28505b",
-			0.4,
-		);
+		// The wrist ends at the cufflink; neither glove draws a sleeve back to the coat.
 		ctx.translate(cx, cy);
 		ctx.rotate(tilt);
 		plane(
