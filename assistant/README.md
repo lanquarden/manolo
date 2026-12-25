@@ -2,6 +2,10 @@
 
 The Manolo app for stock Pi Roam 1.11.0, shipped as the signed `manolo.assistant` capability with grant `assistant`. Choose **Manolo** in the app switcher or its tile beside Coding on Home (`?app=manolo.assistant.overview`). **Open Coding** stays available; session and project links open the original workspaces. Stock Home draws one plugin tile beside Coding; while Manolo is installed its tile takes that place, and Show me around remains under a new session's composer.
 
+## Usage
+
+[Explore local usage by project, model and session](usage.md) in the Usage tab.
+
 ## One prompt (0.6.0)
 
 Type what you need below the portrait. [Prompt examples and behavior](chat.md) cover chat, reminders, task approvals, steering and reports. The other tabs remain available for inspection.

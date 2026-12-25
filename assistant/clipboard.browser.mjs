@@ -14,7 +14,7 @@ import { SignIns } from '@earendil-works/pi-roam/v1/server/sign-in';
 import { AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
 import { owner, person as makePerson, testServer } from '@earendil-works/pi-roam/v1/testing';
 import { Supervision } from './plugin/supervision.ts';
-import { ClipboardChat, Orchestration } from './plugin/contract.ts';
+import { ClipboardChat, Dashboard, Orchestration } from './plugin/contract.ts';
 
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
@@ -44,7 +44,7 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
       const text = `Local provider response ${requests.length}`;
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       for (const [delta, finish_reason] of [[{ role: 'assistant', content: text }, null], [{}, 'stop']]) {
-        res.write(`data: ${JSON.stringify({ id: 'clipboard-test', object: 'chat.completion.chunk', created: 1,
+        res.write(`data: ${JSON.stringify({ id: 'clipboard-test-' + requests.length, usage: { prompt_tokens: 120, completion_tokens: 40, total_tokens: 160 }, object: 'chat.completion.chunk', created: 1,
           model: body.model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
       }
       res.end('data: [DONE]\n\n');
@@ -228,6 +228,7 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
   const outsider = await server.client(guest, context);
   const { main } = await (await client.get(Orchestration, {}, context)).read(context);
   const target = { session: main.session, conversation: ROOT_MAIN };
+  await assert.rejects(outsider.get(Dashboard, {}, context));
   await assert.rejects(outsider.get(ClipboardChat, {}, context));
   await assert.rejects(outsider.get(AgentConversation, target, context));
   const feed = withTicks(await client.get(AgentConversation, target, context), 'read');
@@ -329,4 +330,24 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
   assert.equal(await check.check(preflight, context), 'ready');
   assert.equal(await check.check({ ...preflight, session: main.session }, context), 'changed');
   assert.equal(await check.check({ ...preflight, task: { ...preflight.task, revision: 0 } }, context), 'changed');
+  for (let i=0; i<100; i++) {
+    const entries = (await worker.entries({limit:30}, context)).items;
+    if (entries.filter(e => e.kind === 'pi.assistant').length >= 2) break;
+    await page.waitForTimeout(100);
+  }
+  await app.getByRole('button', { name: 'Usage', exact: true }).click();
+  const usage = app.locator('[data-usage]');
+  await usage.getByText('Daily tokens').waitFor();
+  await usage.locator('strong').filter({hasText:/^640$/}).waitFor();
+  assert.equal(await usage.getByText(/Session · .*320 tokens/).count(), 2);
+  assert.doesNotMatch(await usage.innerText(), /Research this screenshot|Compare scripted trains/);
+  await usage.getByRole('button', {name:'90 days'}).click();
+  assert.equal(await usage.getByRole('button', {name:/Filter to/}).count(),90);
+  await usage.getByRole('button', {name:'30 days'}).click();
+  for (const width of [390, 1180]) {
+    await page.setViewportSize({width, height: 1600});
+    await page.waitForTimeout(300);
+    assert.ok(await usage.evaluate(el => el.scrollWidth <= el.clientWidth));
+    if (process.env.USAGE_PREVIEW) await app.locator(':scope > div').first().screenshot({path: `assistant/usage-${width}.png`});
+  }
 });

@@ -1,8 +1,9 @@
+import { usage } from "./usage-server.ts";
 import { registerBackground } from "./background.ts";
 import { join } from "node:path";
 import { type Ctx, defineFacet, forbidden, type PiRoamPrincipal } from "@earendil-works/pi-roam/v1";
 import { admitOwner, Http, ServerRuntime, serveSelections } from "@earendil-works/pi-roam/v1/server";
-import { ChannelRows, channels, markChannels, createChannel, createProject } from "./channels.ts";
+import { ChannelRows, channelRows, channels, markChannels, createChannel, createProject } from "./channels.ts";
 import { type Action, Dashboard } from "./contract.ts";
 import { Planner } from "./planner.ts";
 import { registerRequests } from "./requests-server.ts";
@@ -48,6 +49,10 @@ export default defineFacet((host, facet) => {
 				}
 			}
 			return {
+				usage: async (ctx) => {
+					const person = owner(ctx);
+					return usage(runtime.value.dataDir, person, await channelRows(ctx));
+				},
 				projects: async (ctx) => {
 					const person = owner(ctx);
 					const groups = await channels(ctx);

@@ -1,3 +1,4 @@
+import { Usage } from "./usage-web.tsx";
 import { defineFacet, type WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { CodingApp } from "@earendil-works/pi-roam/v1/coding";
 import {
@@ -79,7 +80,7 @@ function ManoloTile({ onTile }: HomeTileProps) {
 }
 
 const noRead = [] as const;
-const tabs = ["Today", "Tasks", "Conversations", "Schedule"] as const;
+const tabs = ["Today", "Tasks", "Conversations", "Schedule", "Usage"] as const;
 const date = (ms: number) => new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 const field = (form: FormData, key: string) => String(form.get(key) ?? "").trim();
 const status = { idle: "Idle", busy: "Working", failed: "Failed", stopped: "Stopped", unknown: "Unknown" };
@@ -282,7 +283,7 @@ function Manolo() {
 		));
 	return (
 		<main className={s.page} data-manolo="">
-			<div className={s.shell} data-wide={tab === "Tasks" ? "yes" : undefined}>
+			<div className={s.shell} data-wide={tab === "Tasks" || tab === "Usage" ? "yes" : undefined}>
 				<header>
 					<strong>Manolo</strong>
 					{document.documentElement.dataset.manoloAdmin === "true" && (
@@ -310,7 +311,7 @@ function Manolo() {
 					))}
 				</nav>
 				{offline && <p role="alert">Couldn’t refresh. The last snapshot may be outdated. Retrying…</p>}
-				{!plan || !held ? (
+				{tab === "Usage" ? <Usage /> : !plan || !held ? (
 					<p role="status">Connecting…</p>
 				) : (
 					<>
