@@ -28,8 +28,8 @@ type Props = {
 	session: string;
 	href: string;
 	busy: boolean;
-	setup: () => Promise<boolean>;
-	task: (title: string, brief: string) => void;
+	setup: (first?: { text: string; requestId: string }, images?: boolean) => Promise<boolean>;
+	task: (title: string, brief: string, requestId: string) => Promise<boolean>;
 	remind: (draft: ReminderDraft) => void;
 	target?: Destination;
 	cancel: () => void;
@@ -177,15 +177,21 @@ function Composer(props: Props) {
 				const intent = pictures.length ? { kind: "chat" as const } : routePrompt(raw);
 				if (intent.kind === "task") {
 					expand(false);
-					props.task(intent.title, intent.brief);
+					if (!(await props.task(intent.title, text, (key.current ||= crypto.randomUUID())))) return;
 				} else if (intent.kind === "reminder") {
 					expand(false);
 					props.remind(intent.draft);
 				} else if (!session) {
-					if (await props.setup()) tell("Your private conversation is ready. Check the model, then send your draft.");
-					return;
+					if (pictures.length) {
+						if (await props.setup(undefined, true))
+							tell("Your private conversation is ready. Send your retained image draft when ready.");
+						return;
+					}
+					if (!(await props.setup({ text, requestId: (key.current ||= crypto.randomUUID()) }))) return tell(uncertain);
+					expand(true);
+					props.onChat();
 				} else if (!send) {
-					tell("Choose a model to send this message.");
+					tell("No active model. Check the available providers in Coding.");
 					return;
 				} else {
 					const failure = await send(raw, (key.current ||= crypto.randomUUID()), pictures);

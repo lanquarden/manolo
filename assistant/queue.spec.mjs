@@ -183,3 +183,55 @@ test('bounded views do not expire deduplication; invalid fields never leave part
     q.close();
   }
 });
+
+const pick = {provider:'fixture',providerName:'Test',model:'test',reasoning:true};
+const prep = {...task,op:'prepare',original:'  Task: Check the options.\n',provider:'',model:'',proposal:'',requestId:'save'};
+const review = ({id,revision,digest})=>({id,revision,digest});
+
+test('only the exact active owner revision can become a run; reload and competing clicks never release a second brief', t=>{
+  const {q,open,restart}=fixture(t);
+  q.prepare('alice',prep,pick,'policy',{machine:'local',folder:'/fixture'});
+  q.prepare('alice',prep,pick,'policy',{machine:'local',folder:'/fixture'});
+  const other=open();
+  const [v1]=other.plans('alice');
+  assert.equal(v1.original,prep.original);
+  assert.equal(other.plans('alice').length,1);
+  assert.deepEqual(other.plans('bob'),[]);
+  assert.throws(()=>other.approve('bob',{...review(v1),requestId:'approve'},'policy'));
+  assert.throws(()=>other.prepare('alice',{...prep,brief:'different'},pick,'policy',{machine:'local',folder:'/fixture'}));
+  other.prepare('alice',{...prep,base:review(v1),brief:'Revised scope',requestId:'revision'},pick,'policy',{machine:'local',folder:'/fixture'});
+  const [v2]=q.plans('alice');
+  assert.equal(v2.id,v1.id);
+  assert.equal(v2.revision,2);
+  assert.equal(v2.original,prep.original);
+  assert.notEqual(v2.digest,v1.digest);
+  const click={...review(v2),requestId:'approve'};
+  assert.throws(()=>q.approve('alice',{...click,...review(v1)},'policy'));
+  assert.throws(()=>q.approve('alice',{...click,digest:v1.digest},'policy'));
+  assert.throws(()=>q.approve('alice',click,'changed policy'));
+  assert.deepEqual(q.read('alice').runs,[]);
+  const claim=q.approve('alice',click,'policy');
+  assert.equal(claim.run.id,v2.id);
+  assert.equal(claim.brief,'Revised scope');
+  assert.throws(()=>other.abandon('alice',v2));
+  assert.throws(()=>other.approve('alice',{...click,requestId:'second'},'policy'));
+  const reopened=restart(other);
+  assert.deepEqual(reopened.approve('alice',click,'policy'),{brief:'',fresh:false,run:claim.run});
+  assert.deepEqual(reopened.plans('alice'),[]);
+});
+
+test('expiry and cancellation fail closed; skipping a due task invalidates its waiting plan',t=>{
+  const {q,clock}=fixture(t);
+  q.prepare('alice',prep,pick,'policy',{machine:'local',folder:'/fixture'});
+  const [v]=q.plans('alice');
+  clock.now=v.expires;
+  assert.throws(()=>q.approve('alice',{...v,requestId:'x'},'policy'),/expired/);
+  q.abandon('alice',v);
+  assert.throws(()=>q.approve('alice',{...v,requestId:'x'},'policy'));
+  const [item]=q.mutate('alice',schedule).items;
+  q.prepare('alice',{...prep,original:item.brief,scheduled:target(item),requestId:'due'},pick,'policy',{machine:'local',folder:'/fixture'});
+  const [due]=q.plans('alice');
+  q.mutate('alice',{...target(item),op:'skip'});
+  assert.throws(()=>q.approve('alice',{...due,requestId:'y'},'policy'));
+  assert.deepEqual(q.read('alice').runs,[]);
+});

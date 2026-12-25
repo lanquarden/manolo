@@ -9,15 +9,15 @@ export type ReminderDraft = {
 export function routePrompt(raw: string, now = Date.now()) {
 	const text = raw.trim();
 	const task =
-		/^(?:task\s*:|(?:please )?(?:create|start|new|add) (?:a )?(?:new )?task(?: to\b|:)?\s+|(?:research|investigate|compare|plan|prepare)\s+)/i.exec(
+		/^(?:task\s*:|(?:please )?(?:create|start|new|add) (?:a )?(?:new )?task(?: to\b|:)?\s+|(?:please )?(?:research|investigate|compare|plan|prepare|build|fix|implement|refactor|debug)\s+)/i.exec(
 			text,
 		);
-	if (task && !text.endsWith("?")) {
+	if (task && (!text.endsWith("?") || /^task\s*:/i.test(text))) {
 		const brief = text
 			.replace(/^(?:task\s*:|(?:please )?(?:create|start|new|add) (?:a )?(?:new )?task(?: to\b|:)?)\s*/i, "")
 			.trim();
-		if (brief && !/[\n]/.test(brief.slice(0, 100)) && !/\b(tomorrow|every|later|at \d)\b/i.test(brief))
-			return { kind: "task" as const, title: Array.from(brief).slice(0, 50).join(""), brief };
+		if (brief && (/^task\s*:/i.test(text) || !/\b(tomorrow|every|later|at \d)\b/i.test(brief)))
+			return { kind: "task" as const, title: Array.from(brief.replace(/\s+/g," ")).slice(0, 50).join(""), brief };
 	}
 	const question = /^(?:decision|question)\s*:\s*([^|]+)\|(.+)$/i.exec(text);
 	if (question) {

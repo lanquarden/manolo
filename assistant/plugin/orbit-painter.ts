@@ -1,3 +1,4 @@
+import { letters, type Scene } from "./constellation.ts";
 const { sin, cos, PI } = Math;
 const tau = PI * 2;
 export type Activity = { working: boolean; waiting: boolean; blocked: boolean };
@@ -6,6 +7,8 @@ export function paintOrbit(
 	time: number,
 	{ working, waiting, blocked }: Activity,
 	dark: boolean,
+	scene?: Scene | null,
+	now = Infinity,
 ) {
 	const canvas = ctx.canvas;
 	const [paper, ink, accent, amber, red] = dark
@@ -284,6 +287,70 @@ export function paintOrbit(
 	ctx.setTransform(scale, 0, 0, scale, canvas.width / 2, canvas.height / 2);
 	ctx.lineJoin = ctx.lineCap = "round";
 	ctx.clearRect(-105, -105, 210, 210);
+	// Undefined is the archived three-dot study only. Today always passes a scene or null.
+	if (scene !== undefined) {
+		ctx.save();
+		if (!scene?.seats.length) ctx.scale(1.21, 1.21);
+		else ctx.scale(0.88, 0.88);
+		portrait(time);
+		ctx.restore();
+		if (!scene?.seats.length) return;
+		ctx.strokeStyle = accent;
+		ctx.globalAlpha = 0.26;
+		ctx.lineWidth = 1.3;
+		ctx.beginPath();
+		ctx.arc(0, 0, 85, 0, tau);
+		ctx.stroke();
+		ctx.globalAlpha = 1;
+		for (const star of scene.seats) {
+			const a = ([0, 2, 1, 3][star.slot] * PI) / 2 - 0.54 + time * 0.135;
+			const color = star.state === "blocked" ? red : star.state === "running" ? amber : accent;
+			ctx.save();
+			ctx.rotate(a);
+			for (const f of scene.flights) {
+				const u = (now - f.start) / 950;
+				if (star.id !== f.id || u < 0 || u >= 1) continue;
+				const outward = f.kind === "dispatch" || f.kind === "steer";
+				ctx.save();
+				ctx.translate(38 + 32 * (outward ? u : 1 - u), outward ? -5 : f.kind === "report" ? 0 : 7);
+				if (!outward) ctx.rotate(PI);
+				ctx.strokeStyle = paper;
+				ctx.lineWidth = 5;
+				ctx.beginPath();
+				ctx.moveTo(-7, 0);
+				ctx.lineTo(5, 0);
+				ctx.moveTo(0, -4);
+				ctx.lineTo(5, 0);
+				ctx.lineTo(0, 4);
+				ctx.stroke();
+				ctx.strokeStyle = outward ? amber : accent;
+				ctx.lineWidth = 2.8;
+				ctx.stroke();
+				ctx.restore();
+			}
+			ctx.translate(85, 0);
+			ctx.rotate(-a);
+			ctx.fillStyle = paper;
+			ctx.strokeStyle = color;
+			ctx.lineWidth = 2;
+			ctx.beginPath();
+			ctx.arc(0, 0, 14, 0, tau);
+			ctx.fill();
+			ctx.stroke();
+			ctx.font = "bold 16px system-ui";
+			ctx.textAlign = "center";
+			ctx.textBaseline = "middle";
+			ctx.fillStyle = ink;
+			ctx.fillText(letters[star.slot], 0, 1);
+			if (star.state === "running") {
+				ctx.beginPath();
+				ctx.arc(0, 0, 18, time * 2, time * 2 + PI);
+				ctx.stroke();
+			}
+			ctx.restore();
+		}
+		return;
+	}
 	orbits(false, time);
 	portrait(time);
 	orbits(true, time);

@@ -1,6 +1,6 @@
 # Task queue
 
-In [Manolo](README.md), a scheduled task is a named brief, a Coding project and a due time. It is not a reminder card or a timer-driven job. A due brief waits for an explicit **Run**; it is never submitted merely because a clock passed, a browser reconnected or a process restarted. **Run now** records an immediate task against the same run ledger without creating a schedule.
+In [Manolo](README.md), a scheduled task is a named brief, a Coding project and a due time. It is not a reminder card or a timer-driven job. A due brief waits for an explicit **Approve & Build**; it is never submitted merely because a clock passed, a browser reconnected or a process restarted. **Approve & Build** records an immediate task against the same run ledger without creating a schedule.
 
 This borrows Infinitary's separation of a visible schedule, saved prompt and project, and distinct run receipts. It deliberately omits its autonomous scheduler, integration events, and approval signals. A scheduled brief does not grant authorization for external actions.
 

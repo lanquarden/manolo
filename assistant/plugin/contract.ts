@@ -72,13 +72,31 @@ const Action = union([
 ]);
 export type Action = Static<typeof Action>;
 const UsageSnapshot = obj({
-	sessions: int(), missing: int(), skipped: int(), unmetered: int(),
-	rows: arr(obj({
-		workspace: str(), project: str(), session: str(), model: str(), day: str(),
-		input: int(), output: int(), cacheRead: int(), cacheWrite: int(), tokens: int(),
-		requests: int(), reported: int(), estimated: num(), billed: num(), estimates: int(), bills: int(),
-		partialCache: int(),
-	})),
+	sessions: int(),
+	missing: int(),
+	skipped: int(),
+	unmetered: int(),
+	rows: arr(
+		obj({
+			workspace: str(),
+			project: str(),
+			session: str(),
+			model: str(),
+			day: str(),
+			input: int(),
+			output: int(),
+			cacheRead: int(),
+			cacheWrite: int(),
+			tokens: int(),
+			requests: int(),
+			reported: int(),
+			estimated: num(),
+			billed: num(),
+			estimates: int(),
+			bills: int(),
+			partialCache: int(),
+		}),
+	),
 });
 export type UsageSnapshot = Static<typeof UsageSnapshot>;
 
@@ -118,7 +136,28 @@ const run = obj({
 	at: int(),
 	status: oneOf("claimed", "bound", "sent", "failed"),
 });
+const review = { ...target, digest: str() };
+const BuildPlan = obj({
+	...review,
+	...task,
+	...pick,
+	proposal: str(),
+	item: str(),
+	occurrence: int(),
+	machine: str(),
+	folder: str(),
+	context: str(),
+	original: str(),
+	steps: arr(str()),
+	risk: str(),
+	reasoning: bool(),
+	automatic: bool(),
+	providerName: str(),
+	expires: int(),
+});
+export type BuildPlan = Static<typeof BuildPlan>;
 const BoardView = obj({
+	plans: arr(BuildPlan),
 	links: arr(Dependency),
 	guidance: arr(Guidance),
 	main: obj({ state: oneOf("new", "ready", "incomplete"), workspace: str(), session: str() }),
@@ -132,21 +171,31 @@ export type Model = Static<typeof Model>;
 const GuidanceImages = obj({ session: str(), model: ModelChoice, files: arr(MentionPart, { min: 1, max: 4 }) });
 export type GuidanceImages = Static<typeof GuidanceImages>;
 const Command = union([
-	obj({ op: lit("setup") }),
+	obj({ op: lit("setup"), images: opt(bool()), first: opt(obj({ ...request, text: str({ min: 1, max: 8000 }) })) }),
 	obj({ op: lit("steerImages"), ...target, ...request, text: str({ max: 8000 }), images: GuidanceImages }),
 	obj({ op: lit("discardGuidance"), id: str() }),
 	obj({ op: lit("steer"), draft: opt(str()), ...target, ...request, text: str({ min: 1, max: 8000 }) }),
 	obj({ op: lit("decline"), id: str() }),
-	obj({ op: lit("now"), ...approval, ...task, ...pick }),
-	obj({ op: lit("schedule"), ...approval, ...task, ...timing }),
-	obj({ op: lit("run"), ...target, ...pick, ...request }),
+	obj({
+		op: lit("prepare"),
+		...approval,
+		...task,
+		...pick,
+		original: str({ max: 8000 }),
+		context: opt(str({ max: 2000 })),
+		base: opt(obj(review)),
+		scheduled: opt(obj(target)),
+	}),
+	obj({ op: lit("approve"), ...review, ...request }),
+	obj({ op: lit("abandon"), ...review }),
+	obj({ op: lit("schedule"), ...approval, ...task, ...timing, base: opt(obj(review)) }),
 	obj({ op: lit("skip"), ...target }),
 	obj({ op: lit("cancel"), ...target }),
 	obj({ op: lit("postpone"), ...target, until: int() }),
 ]);
 export type Command = Static<typeof Command>;
 export const Orchestration = assistant.remote("orchestration", {
-	version: 3,
+	version: 4,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),

@@ -28,3 +28,9 @@ test('explicit work and decisions produce drafts; unclear timing and ordinary ch
   ])
     assert.equal(routePrompt(p, now).kind, 'chat', p);
 });
+
+test('explicit multiline requests and build verbs route locally; ambiguous questions remain chat',()=>{
+  assert.equal(routePrompt(' Task: fix this\nCan we test it? ').kind,'task');
+  assert.equal(routePrompt('Please build a theme').kind,'task');
+  assert.equal(routePrompt('Build a theme?').kind,'chat');
+});

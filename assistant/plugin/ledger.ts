@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
+import type { Star } from "./constellation.ts";
 import { projectTask } from "./supervision.ts";
 import type { Suggestion, Dependency, Turn } from "./reports.ts";
 import type { Run } from "./queue.ts";
@@ -16,7 +17,13 @@ export type TaskReport = {
 	at: number;
 };
 export type ReportInput = Omit<TaskReport, "at">;
-export type Initial = { brief: string; provider: string; model: string; thinking: string };
+export type Initial = {
+	approval?: { revision: number; original: string; context: string; steps: string[]; risk: string };
+	brief: string;
+	provider: string;
+	model: string;
+	thinking: string;
+};
 export type TaskSummary = Run & {
 	revision: number;
 	review: "open" | "closed";
@@ -210,6 +217,17 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 			provider: text(initial.provider, 200),
 			model: text(initial.model, 200),
 			thinking: text(initial.thinking, 32),
+			...(initial.approval
+				? {
+						approval: {
+							revision: number(initial.approval.revision, "plan revision", 1),
+							original: text(initial.approval.original, 8000, true),
+							context: text(initial.approval.context, 2000),
+							steps: initial.approval.steps.map((step) => text(step, 500, true)),
+							risk: text(initial.approval.risk, 500, true),
+						},
+					}
+				: {}),
 		});
 		this.atomic(owner, true, () => {
 			const row = this.byRun(owner, runId);
@@ -496,7 +514,11 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 				report: {
 					...(input.turn ? { turn: input.turn } : {}),
 					...(suggestion ? { suggestion } : {}),
-					kind, summary: summaryText, detail, id: reportId, at,
+					kind,
+					summary: summaryText,
+					detail,
+					id: reportId,
+					at,
 				},
 			});
 			this.update(owner, task.id, "lastReport=?", seq);
@@ -676,12 +698,42 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 			const top: Entry[] = [],
 				cards: Entry[] = [];
 			const compare = (a: Entry, b: Entry) => a.priority - b.priority || b.at - a.at || a.id.localeCompare(b.id);
-			const sql = `${LOAD}, p.revision AS paused,p.untilMs,
+			// Keep the owner-only animation projection separate from coordinator cards and their priority.
+			const stars: Star[] = [];
+			const rank = { running: 0, waiting: 1, blocked: 2, unknown: 3, idle: 4, finished: 5 };
+			let total = 0;
+			const cursor = Number(
+				this.db.prepare("SELECT MAX(seq) AS latest FROM queue_receipts WHERE owner=? AND runId IS NOT NULL").get(owner)
+					?.latest ?? 0,
+			);
+			const sql = `${LOAD}, s.lastReport AS reportSeq, p.revision AS paused,p.untilMs,
  (SELECT json_extract(body,'$.at') FROM supervision_events WHERE owner=q.owner AND runId=q.runId ORDER BY seq DESC LIMIT 1) AS changed
  ${SOURCE} LEFT JOIN supervisor_pauses p ON p.owner=q.owner AND p.runId=q.runId ${OWNED}`;
 			for (const row of this.db.prepare(sql + " AND COALESCE(s.closed,0)=0").iterate(owner)) {
 				const task = projectTask(summary(row));
 				if (row.paused === task.revision && Number(row.untilMs) > now) continue;
+				total++;
+				const state =
+					task.posture === "working"
+						? "running"
+						: task.posture === "review"
+							? task.lastReport?.kind === "completed"
+								? "finished"
+								: "idle"
+							: task.posture === "closed"
+								? "unknown"
+								: task.posture;
+				stars.push({
+					id: task.id,
+					session: task.session,
+					state,
+					sent: task.status === "sent",
+					answeredAt: task.answeredAt,
+					report: Number(row.reportSeq ?? 0),
+					serial: Number(row.seq),
+				});
+				stars.sort((a, b) => rank[a.state] - rank[b.state] || b.serial - a.serial);
+				if (stars.length > 4) stars.pop();
 				const age = now - Math.max(task.at, Number(row.changed ?? 0));
 				let priority = 5;
 				if (task.posture === "waiting") {
@@ -709,6 +761,7 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 			}
 			return {
 				counts,
+				sky: { stars, total, cursor },
 				runs: top.map(({ priority, ...task }) => task),
 				cards: cards.map(({ priority, ...task }) => task),
 			};

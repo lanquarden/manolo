@@ -1,5 +1,6 @@
+import { Stage } from "./stage.tsx";
 import { Usage } from "./usage-web.tsx";
-import { defineFacet, type WorkspaceId } from "@earendil-works/pi-roam/v1";
+import { defineFacet, type SessionId, type WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { CodingApp } from "@earendil-works/pi-roam/v1/coding";
 import {
 	appView,
@@ -12,9 +13,12 @@ import {
 	useMessages,
 } from "@earendil-works/pi-roam/v1/web";
 import { type HomeTileProps, homePart, type PixelGlyph } from "@earendil-works/pi-roam/v1/web/home";
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type Action, Dashboard, Overview, type Plan, type Project } from "./contract.ts";
-import { Orbit } from "./orbit.tsx";
+import { ConversationChoice } from "@earendil-works/pi-roam/v1/sessions";
+import { useMainConversation } from "@earendil-works/pi-roam/v1/web/sessions";
+import { reconcile, steer as sentSteer, type Scene, type Sky } from "./constellation.ts";
+import { Orbit, Key } from "./orbit.tsx";
 import { ManoloIcon } from "./pulse.tsx";
 import { registerRequestViews, RequestCard } from "./requests-web.tsx";
 import { TaskReports } from "./reports.ts";
@@ -85,7 +89,24 @@ const date = (ms: number) => new Date(ms).toLocaleString(undefined, { dateStyle:
 const field = (form: FormData, key: string) => String(form.get(key) ?? "").trim();
 const status = { idle: "Idle", busy: "Working", failed: "Failed", stopped: "Stopped", unknown: "Unknown" };
 
+const modelFields = ["model", "archived"] as const;
+function Selection({ session }: { session: SessionId }) {
+	const main = useMainConversation(session);
+	const choice = useHeld(
+		ConversationChoice,
+		main.kind === "ready" ? { session, conversation: main.main } : undefined,
+		modelFields,
+	);
+	const model = choice.kind === "ready" && !choice.held.data.archived ? choice.held.data.model : null;
+	return <bdi title={model ? `${model.provider} / ${model.model}` : undefined}>{model?.model || "Model ?"}</bdi>;
+}
+
 function Manolo() {
+	const [scene, setScene] = useState<Scene>();
+	const onSky = useCallback((sky: Sky | undefined) => {
+		const now = performance.now();
+		setScene((prev) => (sky ? reconcile(prev, sky, now) : undefined));
+	}, []);
 	const hold = useHeld(Dashboard, {}, noRead);
 	const held = hold.kind === "ready" ? hold.held : undefined;
 	const read = useAction(held);
@@ -94,6 +115,7 @@ function Manolo() {
 	const links = useLinks();
 	const coding = (id: string) =>
 		links.href({ kind: "workspace", workspace: id as WorkspaceId }, { kind: "app", app: CodingApp });
+	const [dock,setDock]=useState<HTMLDivElement|null>(null);
 	const [tab, show] = useState<(typeof tabs)[number]>("Today");
 	const [projects, setProjects] = useState<Project[]>([]);
 	const [plan, setPlan] = useState<Plan>();
@@ -200,6 +222,22 @@ function Manolo() {
 	const sessions = all.filter(conversation);
 	const isBusy = (row: (typeof sessions)[number]) => row.run === "busy" || (row.busy > 0 && row.run !== "failed");
 	const working = sessions.filter(isBusy);
+	// The directory is sampled independently. Do not keep showing a vanished worker as running.
+	const currentScene = useMemo(
+		() =>
+			!offline && scene
+				? {
+						...scene,
+						seats: scene.seats.map((star) => {
+							const row = projects.flatMap((p) => p.sessions).find((r) => r.session === star.session);
+							return (star.state === "running" || star.state === "idle") && (!row || row.run === "unknown")
+								? { ...star, state: "unknown" as const }
+								: star;
+						}),
+					}
+				: undefined,
+		[offline, scene, projects],
+	);
 	const failed = sessions.filter((row) => row.run === "failed");
 	const due = plan?.items.filter((item) => item.state === "due") ?? [];
 	const updateCounts = useCallback(
@@ -283,7 +321,7 @@ function Manolo() {
 		));
 	return (
 		<main className={s.page} data-manolo="">
-			<div className={s.shell} data-wide={tab === "Tasks" || tab === "Usage" ? "yes" : undefined}>
+			<div className={s.shell} data-today={tab==="Today"?"":undefined} data-wide={tab === "Tasks" || tab === "Usage" ? "yes" : undefined}>
 				<header>
 					<strong>Manolo</strong>
 					{document.documentElement.dataset.manoloAdmin === "true" && (
@@ -310,6 +348,7 @@ function Manolo() {
 						</button>
 					))}
 				</nav>
+				<Stage today={tab==="Today"}>
 				{offline && <p role="alert">Couldn’t refresh. The last snapshot may be outdated. Retrying…</p>}
 				{tab === "Usage" ? <Usage /> : !plan || !held ? (
 					<p role="status">Connecting…</p>
@@ -326,8 +365,29 @@ function Manolo() {
 										edit(null);
 									}}
 								>
-									<Orbit working={working.length > 0} waiting={waiting > 0} blocked={failed.length > 0} />
+									<Orbit
+										scene={currentScene}
+										working={working.length > 0 || taskCounts.running > 0}
+										waiting={waiting > 0}
+										blocked={failed.length > 0}
+									/>
 								</button>
+								{currentScene && (
+									<Key
+										scene={currentScene}
+										model={(s) =>
+											s.session && all.some((row) => row.session === s.session) ? (
+												<Selection session={s.session as SessionId} />
+											) : (
+												"Model ?"
+											)
+										}
+										open={(id) => {
+											focus(id);
+											show("Tasks");
+										}}
+									/>
+								)}
 								<h1>
 									{waiting
 										? `${waiting} ${waiting === 1 ? "thing needs" : "things need"} you`
@@ -353,11 +413,15 @@ function Manolo() {
 								</p>
 							</section>
 						)}
-						<Tasks
+						<Tasks dock={dock}
 							tab={tab}
 							projects={projects}
 							coding={coding}
 							onCounts={updateCounts}
+							onSteer={(id) => {
+								const start = performance.now();
+								setScene((prev) => prev && sentSteer(prev, id, start));
+							}}
 							reports={() => {
 								show("Today");
 								showReports(true);
@@ -391,6 +455,7 @@ function Manolo() {
 									input?.scrollIntoView({ block: "center" });
 								});
 							}}
+							onSky={onSky}
 							setAttention={setAttention}
 							goToday={goToday}
 							openTask={(id) => {
@@ -419,7 +484,7 @@ function Manolo() {
 								{tab === "Today" &&
 									plan.drafts.map((d) =>
 										editor === "reminder" && draft?.id === d.id ? null : (
-											<article key={d.id} className={s.card}>
+											<article data-card={"draft:"+d.id} key={d.id} className={s.card}>
 												<small>
 													Proposed reminder · {date(d.due)} · {d.repeat}
 												</small>
@@ -447,7 +512,7 @@ function Manolo() {
 								{write.error && <p role="alert">{write.error}</p>}
 								{editor && (
 									<form
-										key={editor === "reminder" ? JSON.stringify(draft) : editor}
+										data-card="editor" data-present="" key={editor === "reminder" ? JSON.stringify(draft) : editor}
 										className={s.card}
 										onSubmit={(event) => {
 											event.preventDefault();
@@ -663,7 +728,7 @@ function Manolo() {
 											const { id, revision } = item;
 											const source = sessions.find((row) => row.session === item.sourceSession);
 											return (
-												<article key={id} className={s.card}>
+												<article data-card={"reminder:"+id+":"+revision} key={id} className={s.card}>
 													<small>
 														{item.state === "due" ? "Due · " : ""}
 														{date(item.due)}
@@ -703,7 +768,7 @@ function Manolo() {
 											);
 										})}
 										{tab === "Today" && failed.length ? (
-											<section className={s.card}>
+											<section data-card="failed" className={s.card}>
 												<h3>Check these sessions</h3>
 												{rows(failed)}
 											</section>
@@ -739,6 +804,8 @@ function Manolo() {
 						)}
 					</>
 				)}
+				</Stage>
+				<div ref={setDock} className={s.dock}/>
 			</div>
 		</main>
 	);

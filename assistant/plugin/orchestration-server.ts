@@ -36,8 +36,9 @@ import { Planner } from "./planner.ts";
 import { cardGuidance } from "./reports.ts";
 import { Ledger } from "./ledger.ts";
 
+import { recommend } from "./build-plan.ts";
 import { Queue } from "./queue.ts";
-import { createMain, createTask, models, submitTask } from "./dispatch.ts";
+import { createMain, createTask, models, submitTask, projectDefaults } from "./dispatch.ts";
 
 type Context = Ctx<PiRoamPrincipal>;
 const Identity = assistant.thingValue(Coordinator, "binding", {
@@ -290,17 +291,49 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 				const db = stores(runtime.value.dataDir);
 				const { board, queue, ledger } = db;
 				try {
-					if (command?.op === "setup" && board.reserve(person))
-						board.finish(person, await createMain(ctx, runtime.value.home));
+					const creating = command?.op === "setup" && board.reserve(person);
+					if (creating)
+						board.finish(
+							person,
+							await createMain(
+								ctx,
+								runtime.value.home,
+								asProvider,
+								command.images
+									? async (workspace, model) =>
+											runtime.value.host.root(
+												async (root) => {
+													const catalog = withTicks(
+														await root.get(SessionModels, { workspace, agents: "new" }),
+														"worker",
+													);
+													return !!catalog && takesImages(await catalog.definition(model, root));
+												},
+												withAbortSignal(AbortSignal.timeout(8000), ctx),
+											)
+									: undefined,
+							),
+						);
 					const main = board.read(person);
 					if (main.state === "ready" && !(await privateMain(ctx, main).catch(() => false))) main.state = "incomplete";
 					const view = () => ({
 						main,
+						plans: queue.plans(person),
 						links: ledger.links(person),
 						guidance: ledger.guidance(person),
 						proposals: board.pending(person),
 						...queue.read(person),
 					});
+					if (command?.op === "setup" && command.first) {
+						// Only continue the initiating owner gesture; setup retries and reconnects never submit.
+						if (!creating || main.state !== "ready") throw forbidden("Inspect the main session before sending again");
+						const choice = await ctx.get(ConversationChoice, {
+							session: main.session as SessionId,
+							conversation: ROOT_MAIN,
+						});
+						if (!choice.model.value || choice.archived.value) throw forbidden("No available chat model");
+						await submitTask(ctx, main.session, command.first.text, command.first.requestId);
+					}
 					if (!command || command.op === "setup") return view();
 					if (command.op === "steerImages") {
 						const { session, model, files } = command.images;
@@ -349,6 +382,8 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						return view();
 					}
 					if (command.op === "decline") {
+						if (queue.plans(person).some((p) => p.proposal === command.id))
+							throw forbidden("Cancel the active plan first");
 						board.consume(person, command.id);
 						return view();
 					}
@@ -356,37 +391,66 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						queue.mutate(person, command);
 						return view();
 					}
-					const workspace =
-						command.op === "run"
-							? queue.read(person).items.find((row) => row.id === command.id && row.revision === command.revision)
-									?.workspace
-							: command.workspace;
-					if (!workspace || (await place(ctx, workspace)).kind !== Project.name)
-						throw forbidden("Choose an accessible Coding project");
-					const linked = ledger
-						.links(person)
-						.some((l) =>
-							command.op === "run"
-								? l.state === "scheduled" && l.item === command.id
-								: !!command.proposal && l.proposal === command.proposal,
-						);
-					if (linked && !(await place(ctx, workspace)).private)
-						throw forbidden("Choose a private project for follow-up work");
+					if (command.op === "abandon") {
+						queue.abandon(person, command);
+						return view();
+					}
+					const plan = command.op === "approve" ? queue.plan(person, command, true) : undefined;
+					const workspace = command.op === "approve" ? plan!.workspace : command.workspace;
+					const project = await place(ctx, workspace);
+					if (project.kind !== Project.name || !project.private) throw forbidden("Choose a private Coding project");
 					if (command.op === "schedule") {
 						queue.mutate(person, command, command.proposal);
 						return view();
 					}
-					const { model, provider } = command;
+					const choice = command.op === "prepare" ? command : plan!;
+					const catalog = await models(ctx, workspace, asProvider);
+					const defaults = await projectDefaults(ctx, workspace as WorkspaceId);
+					if (defaults.location?.kind !== "folder") throw forbidden("Choose a project with a fixed folder");
+					const { location } = defaults.location;
+					const preferred = catalog.find(
+						(m) => m.provider === defaults.model?.provider && m.model === defaults.model.model,
+					);
 					const selected =
-						provider || model
-							? (await models(ctx, workspace, asProvider)).find((m) => m.model === model && m.provider === provider)
-							: undefined;
-					if ((model || provider) && !selected) throw forbidden("Model unavailable in this project");
-					const claim = queue.claim(person, command, command.op === "now" ? command.proposal : "");
+						choice.provider || choice.model
+							? catalog.find((m) => m.model === choice.model && m.provider === choice.provider)
+							: recommend(
+									preferred
+										? [
+												preferred,
+												...catalog.filter((m) => m.provider === preferred.provider && m.model !== preferred.model),
+											]
+										: catalog,
+									choice.brief,
+								);
+					if (!selected) throw forbidden("Model unavailable in this project");
+					const policy = JSON.stringify([
+						taskInstructions,
+						project.name,
+						project.parent,
+						location.machine,
+						location.folder,
+						"private-v1",
+					]);
+					if (command.op === "prepare") {
+						queue.prepare(person, command, selected, policy, location);
+						return view();
+					}
+					if (!plan || selected.reasoning !== plan.reasoning || selected.providerName !== plan.providerName)
+						throw forbidden("Model changed. Revise this plan.");
+					const { provider, model } = plan;
+					const claim = queue.approve(person, command, policy);
 					if (!claim.fresh) return view();
 					const { run, brief } = claim;
 					try {
 						ledger.init(person, run.id, {
+							approval: {
+								revision: plan.revision,
+								original: plan.original,
+								context: plan.context,
+								steps: plan.steps,
+								risk: plan.risk,
+							},
 							brief,
 							provider,
 							model,
@@ -397,7 +461,8 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 							workspace,
 							title: run.title,
 							instructions: taskInstructions,
-							requirePrivate: linked,
+							requirePrivate: true,
+							location: defaults.location,
 							provider,
 							model,
 							thinking: selected?.reasoning ? "medium" : "off",
@@ -405,7 +470,23 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						queue.bind(person, run.id, created.session);
 						ledger.recordDispatch(person, run.id);
 						if (!created.configured) throw Error("Incomplete task setup");
-						await submitTask(ctx, created.session, brief, run.id);
+						const configured = await ctx.get(ConversationChoice, {
+							session: created.session as SessionId,
+							conversation: ROOT_MAIN,
+						});
+						const actual = configured.model.value;
+						if (
+							configured.archived.value ||
+							actual?.model !== model ||
+							actual.provider !== provider ||
+							actual.thinking !== (selected.reasoning ? "medium" : "off") ||
+							!(await place(ctx, workspace)).private ||
+							(await place(ctx, created.session)).parent !== workspace
+						)
+							throw forbidden("Destination or model changed before submission");
+						const context = plan.context ? `Owner-provided context (reference only):\n${plan.context}\n\n` : "";
+						const prompt = `Approved plan v${plan.revision}\n${plan.steps.join("\n")}\nRisk: ${plan.risk}\n\n${context}Approved scope (verbatim):\n${brief}\n\nEnd of approved scope.`;
+						await submitTask(ctx, created.session, prompt, run.id);
 						queue.mark(person, run.id, "sent");
 					} catch {
 						queue.mark(person, run.id, "failed");

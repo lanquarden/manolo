@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
+import type { BuildPlan, Command } from "./contract.ts";
+import { outline } from "./build-plan.ts";
+type Review = Pick<BuildPlan, "id" | "revision" | "digest">;
+type Prepare = Extract<Command, { op: "prepare" }>;
 type Task = { title: string; workspace: string; brief: string };
 type Schedule = Task & { due: number; repeat: "once" | "daily" | "weekly" };
 type Target = { id: string; revision: number };
@@ -16,7 +20,7 @@ export type Run = {
 };
 export type QueueView = { items: QueueItem[]; runs: Run[] };
 export type QueueAction =
-	| ({ op: "schedule"; requestId: string } & Schedule)
+	| ({ op: "schedule"; requestId: string; base?: Review } & Schedule)
 	| ({ op: "skip" | "cancel" } & Target)
 	| ({ op: "postpone"; until: number } & Target);
 export type ClaimInput = ({ op: "run"; requestId: string } & Target) | ({ op: "now"; requestId: string } & Task);
@@ -60,6 +64,11 @@ export class Queue {
 			this.db.exec(`
 				PRAGMA busy_timeout=2000;
 				PRAGMA synchronous=FULL;
+				CREATE TABLE IF NOT EXISTS build_plans (
+					owner TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL,
+					state TEXT NOT NULL, source TEXT, request TEXT NOT NULL, fingerprint TEXT NOT NULL,
+					PRIMARY KEY(owner,id,revision), UNIQUE(owner,request));
+				CREATE UNIQUE INDEX IF NOT EXISTS one_review ON build_plans(owner,source) WHERE state='review';
 				CREATE TABLE IF NOT EXISTS queue_items (
 					owner TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(owner,id)
 				);
@@ -147,6 +156,12 @@ export class Queue {
 	// Commit the removal of an agent suggestion and the owner's handoff together.
 	private accept(owner: string, proposal: string, item: string, target: string) {
 		if (!proposal) return;
+		if (
+			this.db
+				.prepare("SELECT 1 FROM build_plans WHERE owner=? AND source=? AND state='review'")
+				.get(owner, "proposal:" + proposal)
+		)
+			throw Error("Already in review.");
 		this.db
 			.prepare("UPDATE dependencies SET item=?,target=? WHERE owner=? AND proposal=? AND item='' AND target=''")
 			.run(item, target, owner, proposal);
@@ -169,11 +184,18 @@ export class Queue {
 				if (!["once", "daily", "weekly"].includes(action.repeat)) throw Error("Invalid task recurrence.");
 				const due = time(action.due);
 				const data = task(action);
-				const hash = fingerprint(action.op, data, due, action.repeat);
+				const hash = action.base
+					? fingerprint(action.op, data, due, action.repeat, action.base, proposal)
+					: fingerprint(action.op, data, due, action.repeat);
 				if (!this.receipt(owner, action.requestId, hash)) {
 					const count = this.db.prepare("SELECT count(*) AS n FROM queue_items WHERE owner=?").get(owner);
 					if (Number(count?.n) >= 100) throw Error("Limit of 100 active schedules reached.");
 					const item: Stored = { ...data, id: randomUUID(), due, anchor: due, repeat: action.repeat, revision: 1 };
+					if (action.base) {
+						const plan = this.plan(owner, action.base);
+						if (plan.item || plan.proposal !== proposal) throw Error("Schedule source changed.");
+						this.finish(owner, action.base, "scheduled");
+					}
 					this.accept(owner, proposal, item.id, "");
 					this.db
 						.prepare("INSERT INTO queue_items(owner,id,body) VALUES(?,?,?)")
@@ -184,6 +206,9 @@ export class Queue {
 				}
 			} else {
 				const item = this.current(owner, action);
+				this.db
+					.prepare("UPDATE build_plans SET state='cancelled' WHERE owner=? AND source=? AND state='review'")
+					.run(owner, "item:" + item.id);
 				switch (action.op) {
 					case "cancel":
 						this.remove(owner, item.id);
@@ -204,6 +229,136 @@ export class Queue {
 		});
 	}
 
+	plans(owner: string): BuildPlan[] {
+		return this.db
+			.prepare("SELECT body FROM build_plans WHERE owner=? AND state='review' ORDER BY rowid")
+			.all(owner)
+			.map((row) => JSON.parse(String(row.body)));
+	}
+
+	plan(owner: string, key: Review, approved = false): BuildPlan {
+		const row = this.db
+			.prepare("SELECT body,state FROM build_plans WHERE owner=? AND id=? AND revision=?")
+			.get(owner, key.id, key.revision);
+		if (!row || (row.state !== "review" && !(approved && row.state === "approved")))
+			throw Error("Review changed or cancelled.");
+		const plan: BuildPlan = JSON.parse(String(row.body));
+		if (key.digest !== plan.digest) throw Error("Review changed.");
+		return plan;
+	}
+
+	private finish(owner: string, key: Review, state: string) {
+		this.plan(owner, key);
+		this.db
+			.prepare("UPDATE build_plans SET state=? WHERE owner=? AND id=? AND revision=? AND state='review'")
+			.run(state, owner, key.id, key.revision);
+	}
+	abandon(owner: string, key: Review) {
+		this.atomic(owner, true, () => this.finish(owner, key, "cancelled"));
+	}
+
+	prepare(
+		owner: string,
+		input: Prepare,
+		selected: { provider: string; providerName: string; model: string; reasoning: boolean },
+		policy: string,
+		location: { machine: string; folder: string },
+	) {
+		this.atomic(owner, true, (now) => {
+			const data = task(input);
+			const hash = fingerprint(
+				data,
+				input.proposal,
+				input.scheduled,
+				input.original,
+				input.context,
+				input.base,
+				input.provider,
+				input.model,
+			);
+			const prior = this.db
+				.prepare("SELECT fingerprint FROM build_plans WHERE owner=? AND request=?")
+				.get(owner, text(input.requestId));
+			if (prior) {
+				if (prior.fingerprint !== hash) throw Error("Conflicting plan request.");
+				return;
+			}
+			const old = input.base && this.plan(owner, input.base);
+			const original = text(input.original, 8000);
+			const context = input.context ? text(input.context, 2000) : "";
+			const item = input.scheduled && this.current(owner, input.scheduled);
+			if (
+				item &&
+				(input.proposal ||
+					item.due > now ||
+					item.workspace !== data.workspace ||
+					item.brief !== original ||
+					item.title !== data.title)
+			)
+				throw Error("Schedule changed.");
+			if (input.proposal) {
+				const row = this.db.prepare("SELECT body FROM proposals WHERE owner=? AND id=?").get(owner, input.proposal);
+				if (!row || JSON.parse(String(row.body)).brief !== original) throw Error("Proposal changed.");
+			}
+			if (
+				old &&
+				(old.original !== original ||
+					old.proposal !== input.proposal ||
+					old.item !== (item?.id ?? "") ||
+					old.occurrence !== (item?.revision ?? 0))
+			)
+				throw Error("Review source changed.");
+			if (
+				/[\p{Cc}\p{Bidi_Control}]/u.test(data.title) ||
+				/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Bidi_Control}]/u.test(data.brief + original + context)
+			)
+				throw Error("Invalid plan text.");
+			if (old) this.finish(owner, old, "superseded");
+			if (this.plans(owner).length >= 24) throw Error("Review pending plans first.");
+			const body = {
+				...data,
+				original,
+				context,
+				machine: text(location.machine, 200),
+				folder: text(location.folder, 4096),
+				proposal: input.proposal,
+				item: item?.id ?? "",
+				occurrence: item?.revision ?? 0,
+				id: old?.id ?? randomUUID(),
+				revision: (old?.revision ?? 0) + 1,
+				expires: now + 86400000,
+				provider: selected.provider,
+				providerName: selected.providerName,
+				model: selected.model,
+				reasoning: selected.reasoning,
+				automatic: !input.model,
+				...outline(data.brief),
+			};
+			const plan = { ...body, digest: fingerprint(owner, policy, body) };
+			const source = item ? "item:" + item.id : input.proposal ? "proposal:" + input.proposal : null;
+			this.db
+				.prepare("INSERT INTO build_plans VALUES(?,?,?,?,'review',?,?,?)")
+				.run(owner, plan.id, plan.revision, JSON.stringify(plan), source, input.requestId, hash);
+		});
+	}
+
+	approve(owner: string, key: Review & { requestId: string }, policy: string): Claim {
+		return this.atomic(owner, true, (now) => {
+			const { digest, ...body } = this.plan(owner, key, true);
+			const hash = fingerprint("approve", key.id, key.revision, digest);
+			const previous = this.receipt(owner, key.requestId, hash);
+			if (previous) return { run: JSON.parse(String(previous.body)), brief: "", fresh: false };
+			if (body.expires <= now || digest !== fingerprint(owner, policy, body))
+				throw Error("Plan expired or policy changed.");
+			this.finish(owner, key, "approved");
+			const input: ClaimInput = body.item
+				? { op: "run", id: body.item, revision: body.occurrence, requestId: key.requestId }
+				: { op: "now", ...task(body), requestId: key.requestId };
+			const result = this.insert(owner, input, body.proposal, now, hash, body.id);
+			return { ...result, brief: body.brief };
+		});
+	}
+
 	/** Only a fresh claim supplies a brief. Never infer permission to resume from a stored run. */
 	claim(owner: string, input: ClaimInput, proposal = ""): Claim {
 		return this.atomic(owner, true, (now) => {
@@ -213,28 +368,32 @@ export class Queue {
 			const previous = this.receipt(owner, input.requestId, hash);
 			if (previous) return { run: JSON.parse(String(previous.body)), brief: "", fresh: false };
 
-			const item = input.op === "run" ? this.current(owner, input) : null;
-			if (item) this.consume(owner, item, now);
-			const { title, workspace, brief } = input.op === "now" ? input : item!;
-			const run: Run = {
-				id: randomUUID(),
-				itemId: item?.id ?? "",
-				title,
-				workspace,
-				session: "",
-				at: now,
-				status: "claimed",
-			};
-			this.accept(owner, proposal, "", run.id);
-			if (item)
-				this.db
-					.prepare("UPDATE dependencies SET target=? WHERE owner=? AND item=? AND target=''")
-					.run(run.id, owner, item.id);
-			this.db
-				.prepare("INSERT INTO queue_receipts(owner,requestId,fingerprint,runId,body) VALUES(?,?,?,?,?)")
-				.run(owner, input.requestId, hash, run.id, JSON.stringify(run));
-			return { run, brief, fresh: true };
+			return this.insert(owner, input, proposal, now, hash);
 		});
+	}
+
+	private insert(owner: string, input: ClaimInput, proposal: string, now: number, hash: string, planId = ""): Claim {
+		const item = input.op === "run" ? this.current(owner, input) : null;
+		if (item) this.consume(owner, item, now);
+		const { title, workspace, brief } = input.op === "now" ? input : item!;
+		const run: Run = {
+			id: planId || randomUUID(),
+			itemId: item?.id ?? "",
+			title,
+			workspace,
+			session: "",
+			at: now,
+			status: "claimed",
+		};
+		this.accept(owner, proposal, "", run.id);
+		if (item)
+			this.db
+				.prepare("UPDATE dependencies SET target=? WHERE owner=? AND item=? AND target=''")
+				.run(run.id, owner, item.id);
+		this.db
+			.prepare("INSERT INTO queue_receipts(owner,requestId,fingerprint,runId,body) VALUES(?,?,?,?,?)")
+			.run(owner, input.requestId, hash, run.id, JSON.stringify(run));
+		return { run, brief, fresh: true };
 	}
 
 	private change(owner: string, id: string, update: (run: Run) => void) {

@@ -16,8 +16,8 @@ The two closed questions ask whether this is `chat`, `task` or `unclear`, and wh
 | Quick or standard task | GPT‑6.2 Sol, medium. |
 | Deep task | GPT‑6.3 Astra, medium. |
 | Unclear, missing, refused or malformed answer | Ask what the owner wants instead of dispatching. |
-| Recognized task but unclear effort or no unique matching provider | Keep the task classification; leave model choice to the owner. |
+| Recognized task but unclear effort or no unique matching provider | Keep the task classification; leave the model blank for automatic resolution in the destination project, with optional override. |
 
-Only an exact model ID present in the session’s configured options can be suggested. Two different providers for that ID are ambiguous. A missing Sol is not permission to spend on Astra; a missing Astra does not silently downgrade to Sol. The model list from the coordinator is a suggestion input, not a permission claim. Review the project and revalidate the exact pair through Roam for the target before submitting. If the owner already gave a route and model, skip the classifier and respect that exact choice. The scheduler does not take instructions or execution authority from a model answer.
+Only an exact model ID present in the session’s configured options can be suggested. Two different providers for that ID are ambiguous. The classifier does not substitute other models. The separate [local plan resolver](plan-stage.md) shows the actual offered model before approval. The model list from the coordinator is a suggestion input, not a permission claim. Review the project and revalidate the exact pair through Roam for the target before submitting. If the owner already gave a route and model, skip the classifier and respect that exact choice. The scheduler does not take instructions or execution authority from a model answer.
 
 Run `mise exec -- node --test assistant/routing.spec.mjs` for offline tests of the route policy and literal tool example with a stub classifier. No model or live home is contacted by the tests.

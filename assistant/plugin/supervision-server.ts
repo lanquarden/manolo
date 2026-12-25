@@ -110,8 +110,8 @@ export function registerSupervision(host: FacetHost<PiRoamPrincipal>) {
 				},
 				inbox: async (ctx) =>
 					read(ctx, (ledger, owner) => {
-						const { cards, counts } = ledger.supervisor(owner);
-						return { cards, counts };
+						const { cards, counts, sky } = ledger.supervisor(owner);
+						return { cards, counts, sky };
 					}),
 				pause: async ({ id, revision }, ctx) =>
 					read(ctx, (ledger, owner) => {

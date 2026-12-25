@@ -1,0 +1,30 @@
+.key {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: center;
+	width: min(100%, 560px);
+	gap: 4px;
+}
+.key.key button {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 5px 9px;
+	min-height: 34px;
+	font-size: 13px;
+	min-width: 0;
+	max-width: 100%;
+	white-space: nowrap;
+}
+.key strong {
+	color: var(--accent);
+}
+.key .model {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	max-width: 12em;
+}
+.key button:is(:hover, :focus-visible) .model {
+	white-space: normal;
+	overflow-wrap: anywhere;
+}

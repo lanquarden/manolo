@@ -67,10 +67,11 @@ try {
   const viewer = await server.client(await owner(server, context), context);
   const board = await viewer.get(Orchestration, {}, context);
   const { workspace } = await (await viewer.get(Dashboard, {}, context)).createProject({ name: 'Travel' }, context);
-  const { runs: [run] } = await board.act({
-    op: 'now', title: 'Compare transport', brief: 'Compare the scripted trains', workspace,
+  const { plans: [{id,revision,digest}] } = await board.act({
+    op: 'prepare', original: 'Compare the scripted trains', title: 'Compare transport', brief: 'Compare the scripted trains', workspace,
     provider, model: 'faux-1', requestId: 'approved-example', proposal: '',
   }, context);
+  const { runs: [run] } = await board.act({op:'approve', id, revision, digest, requestId:'report-build'},context);
   const { token } = await server.host.root(
     async (ctx) =>
       (await ctx.get(SignIns, {})).issue(
@@ -135,6 +136,36 @@ try {
     const card = app.locator('article').filter({ hasText: report.summary });
     // The card should be useful before expanding the separately sourced answer.
     await card.getByText('Compare fares before choosing.', { exact: false }).waitFor();
+    // Two independent plans arrive during editing, before the active report in DOM order.
+    const composer=app.getByRole('textbox',{name:'Message'});
+    await composer.fill('Draft in progress');
+    await composer.press('ArrowLeft');
+    const bounds=await composer.boundingBox();
+    for (const n of [1,2]) {
+      const original=`  Task: Build a test view ${n}\n`;
+      const result=await board.act({op:'prepare',original,brief:original,title:`Incoming ${n}`,workspace,
+        model:'',provider:'',proposal:'',requestId:`incoming-${n}`},context);
+      assert.equal(result.plans[n-1].original,original);
+      assert.equal(result.plans[n-1].model,'faux-thinking');
+      assert.equal(result.runs.length,1);
+    }
+    await app.getByText('3 / 3',{exact:true}).waitFor();
+    assert.ok(await card.isVisible());
+    assert.ok(await composer.evaluate(el=>el===document.activeElement && el.selectionStart===16 && el.value==='Draft in progress'));
+    assert.deepEqual(await composer.boundingBox(),bounds);
+    await app.getByRole('button',{name:'Next card'}).click();
+    await app.getByRole('button',{name:'Revise'}).click();
+    await app.getByLabel('Brief to send').fill('Unsent edit');
+    await app.getByRole('button',{name:'Hide all'}).click();
+    await app.getByRole('button',{name:'Inspect activity'}).waitFor();
+    await app.getByRole('button',{name:'↑ Incoming 1'}).click();
+    assert.equal(await app.getByLabel('Brief to send').inputValue(),'Unsent edit');
+    await app.getByRole('button',{name:'Close',exact:true}).click();
+    await app.getByRole('button',{name:'Cancel plan'}).click();
+    await app.getByRole('button',{name:'↑ Incoming 2'}).click();
+    await app.getByRole('button',{name:'Cancel plan'}).click();
+    await app.getByRole('button',{name:'↑ Compare transport'}).click();
+    assert.equal(await composer.inputValue(),'Draft in progress');
     assert.match(await card.innerText(), /direct: 42 min/);
     assert.match(await card.innerText(), /With a transfer: 60 min/);
     assert.equal(await card.locator('code').innerText(), 'times.csv');
@@ -156,7 +187,8 @@ try {
     const reply = card.locator('details[open]');
     const heading = reply.getByRole('heading', { name: 'Full comparison' });
     const prose = reply.locator('p').filter({ hasText: 'First line of the reply.' });
-    await heading.scrollIntoViewIfNeeded();
+    // Keep both drag endpoints visible regardless of the number of task key rows above the card.
+    await heading.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
     await drag(heading, prose);
     await copySelection(/^Full comparison\s+First line of the reply\.\nSecond line of the reply\.$/);
     assert.equal(await reply.count(), 1);
@@ -214,7 +246,7 @@ try {
       await phoneHeading.scrollIntoViewIfNeeded();
       assert.equal(await phoneHeading.evaluate(el => getComputedStyle(el).userSelect), 'text');
       assert.equal(await phoneCard.locator('summary').evaluate(el => getComputedStyle(el).userSelect), 'none');
-      const scroller = phone.locator('[data-manolo]');
+      const scroller = phone.locator('[data-stage]');
       // Chromium desktop emulation does not expose a native mobile selection menu.
       // Check a real touch pan here; long-press handles and Copy need a physical device.
       const touch = await mobile.newCDPSession(phone);
@@ -225,7 +257,7 @@ try {
         await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - distance }] });
       }
       await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-      await phone.waitForFunction(before => document.querySelector('[data-manolo]').scrollTop > before, before);
+      await phone.waitForFunction(before => document.querySelector('[data-stage]').scrollTop > before, before);
       assert.equal(await phoneCard.locator('details[open]').count(), 1);
     } finally {
       await mobile.close();

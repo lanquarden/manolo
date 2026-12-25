@@ -11,8 +11,8 @@ import test from 'node:test';
 import { chromium } from 'playwright-core';
 import { BACKGROUND_CONTEXT as context, SIGN_IN_STORAGE, withTicks } from '@earendil-works/pi-roam/v1';
 import { SignIns } from '@earendil-works/pi-roam/v1/server/sign-in';
-import { AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
-import { owner, person as makePerson, testServer } from '@earendil-works/pi-roam/v1/testing';
+import { AgentKind, AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
+import { owner, person as makePerson, testServer, thingsStore } from '@earendil-works/pi-roam/v1/testing';
 import { Supervision } from './plugin/supervision.ts';
 import { ClipboardChat, Dashboard, Orchestration } from './plugin/contract.ts';
 
@@ -162,7 +162,8 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
   await input.press('Enter'); // first use sets up only, even for an image-only draft
   await chat.getByText(/private conversation is ready/).waitFor();
   await picture.nth(0).waitFor();
-  await choose('Clipboard Text');
+  await chat.getByText('Clipboard Vision',{exact:true}).first().waitFor();
+  await choose('Clipboard Text','Clipboard Vision');
   await page.waitForFunction(() => !document.querySelector('[data-manolo-chat] textarea')?.readOnly);
   await page.evaluate(() => navigator.clipboard.writeText('Research this screenshot'));
   await input.press('ControlOrMeta+V');
@@ -272,14 +273,21 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
   // A new task has its own model, private root and revision. Never reuse the coordinator's uploads.
   await input.fill('Compare transport');
   await send.click();
-  await app.getByText('Edit task', { exact: true }).click();
+  await app.getByRole('button',{name:'Revise'}).click();
   await app.getByLabel('Brief to send').fill('Compare scripted trains');
-  const picker = app.locator('select').filter({ hasText: 'Project default' });
+  const picker = app.locator('select').filter({ hasText: 'Auto · recommend' });
   const option = picker.locator('option').filter({ hasText: 'clipboard-vision' }).first();
   await option.waitFor({ state: 'attached' });
   await picker.selectOption(await option.getAttribute('value'));
-  await app.getByRole('button', { name: 'Run now' }).click();
+  await app.getByRole('button', { name: 'Prepare plan' }).click();
+  await app.getByRole('button',{name:/Review updated v2/}).click();
+  await app.getByRole('button',{name:'Approve & Build'}).click();
   await app.getByText(/See Tasks for progress/).waitFor();
+  const orbitKey = app.getByRole('group', { name: 'Task activity and selected models' });
+  await page.waitForFunction(()=>document.querySelector('[aria-label="Task activity and selected models"]')?.textContent.includes('clipboard-vision'));
+  if (!await orbitKey.isVisible()) await app.getByRole('button',{name:'− Minimize'}).click();
+  await orbitKey.getByText('clipboard-vision', { exact: true }).waitFor();
+  assert.doesNotMatch(await orbitKey.innerText(), /Compare scripted trains/);
   await page.waitForFunction(() => !document.querySelector('[data-manolo-chat] textarea')?.readOnly);
   await paste([{ url: fixtures.green }]);
   await picture.first().waitFor();
@@ -335,6 +343,18 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
     if (entries.filter(e => e.kind === 'pi.assistant').length >= 2) break;
     await page.waitForTimeout(100);
   }
+  // A selected-model change is not a request, a task replacement or a rewrite of historical usage.
+  const store = await thingsStore(server.host, context);
+  const agent = (await store.placesIn(task.session, context)).find(r => r.kind === AgentKind.name);
+  const config = withTicks(await client.get(AgentKind.contract, { workspace: task.session, thing: agent.thing }, context), 'configure');
+  await page.waitForFunction(()=>document.querySelector('[aria-label="Task activity and selected models"]')?.textContent.includes('clipboard-vision'));
+  if (!await orbitKey.isVisible()) await app.getByRole('button',{name:'− Minimize'}).click();
+  await orbitKey.getByText('clipboard-vision', { exact: true }).waitFor();
+  const identity = await orbitKey.locator('strong').innerText();
+  await config.setModel({ conversation: ROOT_MAIN, model: { ...preflight.model, model: 'clipboard-text' } }, context);
+  await orbitKey.getByText('clipboard-text', { exact: true }).waitFor();
+  assert.equal(await orbitKey.locator('strong').innerText(), identity);
+  assert.equal(requests.length, 4);
   await app.getByRole('button', { name: 'Usage', exact: true }).click();
   const usage = app.locator('[data-usage]');
   await usage.getByText('Daily tokens').waitFor();

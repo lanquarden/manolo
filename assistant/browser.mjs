@@ -73,7 +73,7 @@ try {
   await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, (socket) => {
     const upstream = socket.connectToServer();
     socket.onMessage((frame) => {
-      if (frame.includes('Compare the scripted trains')) {
+      if (frame.includes('approve') && frame.includes('digest')) {
         if (drop) {
           interrupted = true;
           drop = false;
@@ -118,8 +118,12 @@ try {
     await app.getByText('Edit details', { exact: true }).click();
     await fill('title', 'Choose a destination');
     await click('Save reminder');
-    await app.getByText('1 thing needs you').waitFor();
-    await app.getByRole('button', { name: 'Inspect activity' }).locator('canvas').waitFor();
+    await app.getByRole('button', {name:'Ghent'}).waitFor();
+    const portrait=app.getByRole('button', { name: 'Inspect activity' }).locator('canvas');
+    assert.equal(await portrait.isVisible(),false);
+    await click('− Minimize');
+    await portrait.waitFor();
+    await click('↑ Choose a destination');
     if (process.env.MANOLO_SHOT) await page.screenshot({ path: process.env.MANOLO_SHOT });
     await page.reload();
     await click('Ghent');
@@ -183,15 +187,6 @@ try {
     await page.setViewportSize({ width: 1280, height: 900 });
     await click('Today');
     await prompt('Synthetic request');
-    await app.getByText(/private conversation is ready/).waitFor();
-    assert.equal(await textbox.inputValue(), 'Synthetic request');
-    await chat.getByText('Choose a model', { exact: true }).click();
-    await page.getByRole('option', { name: 'faux-1 Faux', exact: true }).click();
-    await chat.getByText('faux-1', { exact: true }).first().waitFor();
-    await app.getByRole('button', { name: 'Send', exact: true }).waitFor();
-    await textbox.fill('Synthetic request');
-    await page.waitForFunction(() => !document.querySelector('[data-manolo-chat] button[aria-label=Send]')?.disabled);
-    await textbox.press('Enter');
     await chat.getByText('A local test answer.', { exact: true }).waitFor();
     await click('Hide chat');
     const main = await chat.getByRole('link').getAttribute('href');
@@ -243,9 +238,9 @@ try {
       assert.notEqual(first.id, second.id);
       const handoff = (id) => app.locator(`[data-manolo-handoff="${id}"]`);
       await handoff(first.id).getByText('Review task').click();
-      await handoff(first.id).getByText('Run now').waitFor();
+      await handoff(first.id).getByText('Prepare plan').waitFor();
       assert.equal(await handoff(first.id).count(), 1);
-      assert.equal(await app.getByRole('heading', { name: draft.title }).count(), 2);
+      assert.equal(await app.getByRole('heading', { name: draft.title }).count(), 1);
       assert.deepEqual((await board.read(context)).runs, []);
       await click('Close');
       await handoff(first.id).getByText('Decline').click();
@@ -262,14 +257,14 @@ try {
     assert.equal(await textbox.inputValue(), 'Keep draft');
     assert.equal(await chat.getByRole('link').getAttribute('href'), main);
     await prompt('Task: Review the schedule');
-    await app.getByText('Edit task', { exact: true }).click();
+    await click('Revise');
     await app.getByLabel('Brief to send').fill('Read the test itinerary');
     await app.locator('select[name=start]').selectOption('later');
     await app.getByLabel('First review').fill('2025-01-02T13:00');
     await click('Schedule task');
     await click('Schedule');
     await click('Review run');
-    await app.getByText('Run now', { exact: true }).waitFor();
+    await app.getByText('Prepare plan', { exact: true }).waitFor();
     await click('Close');
     await click('Postpone 1 hour');
     await app.getByText('Review run', { exact: true }).waitFor({ state: 'hidden' });
@@ -310,7 +305,8 @@ try {
       const row = app.locator(`[data-manolo-handoff="${id}"]`);
       await page.reload();
       await row.getByText('Review task').click();
-      const runNow = row.getByRole('button', { name: 'Run now' });
+      await row.getByRole('button',{name:'Prepare plan'}).click();
+      const runNow = row.getByRole('button', { name: 'Approve & Build' });
       await runNow.waitFor();
       assert.equal(await app.getByRole('heading', { name: draft.title }).count(), 1);
       drop = true;
@@ -319,11 +315,6 @@ try {
       assert.ok(interrupted);
       assert.equal((await board.read(context)).proposals[0].id, id);
       assert.deepEqual((await board.read(context)).runs, []);
-      await row.getByText('Edit task', { exact: true }).click();
-      const picker = row.locator('select').filter({ hasText: 'Project default' });
-      const option = picker.locator('option').filter({ hasText: 'faux-1' }).first();
-      await option.waitFor({ state: 'attached' });
-      await picker.selectOption(await option.getAttribute('value'));
       await runNow.evaluate((button) => { button.click(); button.click(); button.form?.requestSubmit(); });
       await app.getByText(/See Tasks for progress/).waitFor();
       await row.waitFor({ state: 'detached' });
@@ -462,7 +453,7 @@ try {
       await review.goto(`${origin}/?app=manolo.assistant.overview`);
       const today = review.locator('[data-manolo]');
       await today.getByText(/Unverified blocking suggestion from/).waitFor();
-      await today.getByText(/home-ops · Choose model/).waitFor();
+      await today.getByText(/home-ops · Auto/).waitFor();
       await today.getByRole('button', { name: 'Review task', exact: true }).click();
       await today.locator('form[data-manolo-handoff]').getByText(/Unverified blocking suggestion from/).waitFor();
       await today.getByText('Edit task', { exact: true }).click();

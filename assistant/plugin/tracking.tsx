@@ -15,6 +15,7 @@ type Props = {
 	dismissReports: () => void;
 	focusTask: string;
 	steer: (t: TaskSummary) => void;
+	onSky: (sky: Inbox["sky"] | undefined) => void;
 	setAttention: (n: number) => void;
 	goToday: (feedback?: string) => void;
 	openTask: (id: string) => void;
@@ -29,6 +30,7 @@ export function TaskTracking({
 	dismissReports,
 	steer,
 	setAttention,
+	onSky,
 	goToday,
 	openTask,
 }: Props) {
@@ -81,11 +83,15 @@ export function TaskTracking({
 			setPage(result.value.list);
 			setDetail(result.value.full);
 			setInbox(result.value.inbox);
+			onSky(result.value.inbox?.sky);
 			if (result.value.inbox) {
 				const { blocked, review, followUp } = result.value.inbox.counts;
 				setAttention(blocked + review + followUp);
 			}
-		} else if (result.kind === "failed") setError(true);
+		} else if (result.kind === "failed") {
+			onSky(undefined);
+			setError(true);
+		}
 	});
 	useEffect(() => {
 		setPage(undefined);
@@ -97,6 +103,11 @@ export function TaskTracking({
 	}, [selected]);
 	useEffect(() => {
 		if (!active || !held) return;
+		const reset = () => {
+			epoch.current++;
+			onSky(undefined);
+		};
+		document.addEventListener("visibilitychange", reset);
 		let closed = false,
 			timer: ReturnType<typeof setTimeout>;
 		async function tick() {
@@ -105,9 +116,10 @@ export function TaskTracking({
 		}
 		void tick();
 		return () => {
+			document.removeEventListener("visibilitychange", reset);
+			reset();
 			closed = true;
 			clearTimeout(timer);
-			epoch.current++;
 		};
 	}, [held, active, tab, selected, pages, eventPages, refreshKey, reports]);
 	async function wake(op: "enable" | "cancel", revision: number) {
@@ -155,7 +167,7 @@ export function TaskTracking({
 					)}
 					{reports && attention?.length === 0 && <p>No reports in the latest 50 tasks.</p>}
 					{attention?.slice(0, reports ? 50 : 4).map((task) => (
-						<article key={task.id} className={s.card}>
+						<article data-card={(reports?"recent:":"attention:")+task.id} key={task.id} className={s.card}>
 							<small>
 								{reports
 									? task.lastReport?.kind

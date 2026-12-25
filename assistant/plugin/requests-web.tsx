@@ -92,7 +92,7 @@ export function RequestCard({ history, session, sessionName, main, continueChat,
 		// Keep a single generation watcher per session, including receipt reads that
 		// resume interrupted handoffs. Only the presentation moves to history.
 		const receipt = (
-			<article className={s.card}>
+			<article data-card={"receipt:"+session} className={s.card}>
 				<a href={href}>
 					Session feedback · <bdi>{sessionName}</bdi> ↗
 				</a>
@@ -122,7 +122,7 @@ export function RequestCard({ history, session, sessionName, main, continueChat,
 	const respond = (index: number, custom?: string) =>
 		void write.run((ctx) => access.respond({ id: card.id, index, ...(custom !== undefined && { custom }) }, ctx));
 	return (
-		<article className={s.card} id={`feedback-${session}`} key={card.id}>
+		<article data-card={"feedback:"+session+":"+card.id} data-present={focus?"":undefined} className={s.card} id={`feedback-${session}`} key={card.id}>
 			<a href={href}>
 				Session feedback · <bdi>{sessionName}</bdi> ↗
 			</a>

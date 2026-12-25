@@ -1,5 +1,7 @@
 import {
 	checkValue,
+	idOf,
+	ThingsList,
 	type Ctx,
 	forbidden,
 	invalid,
@@ -18,7 +20,14 @@ import { ModelChoice } from "@earendil-works/pi-roam/v1/harness";
 import { InstructionsKind } from "@earendil-works/pi-roam/v1/prompt";
 import { ModelProvider, SessionModels } from "@earendil-works/pi-roam/v1/providers";
 import type { InterfaceHolder } from "@earendil-works/pi-roam/v1/server";
-import { AgentConversation, ROOT_MAIN, SessionWorkspace, type SendPart } from "@earendil-works/pi-roam/v1/sessions";
+import {
+	AgentConversation,
+	ROOT_MAIN,
+	SessionWorkspace,
+	SessionDefaultsKind,
+	type LocationChoiceInput,
+	type SendPart,
+} from "@earendil-works/pi-roam/v1/sessions";
 import { createProject } from "./channels.ts";
 import { Coordinator, mainInstructions } from "./coordinator.ts";
 import { TaskReports } from "./reports.ts";
@@ -30,6 +39,7 @@ export type TaskInput = {
 	title: string;
 	instructions: string;
 	requirePrivate?: boolean;
+	location?: LocationChoiceInput;
 	provider: string;
 	model: string;
 	thinking: string;
@@ -87,12 +97,26 @@ export async function models(ctx: Request, workspace: string, asProvider: Interf
 	return choices;
 }
 
+// Read the project's fixed defaults through the caller's read tick. No server-root file access.
+export async function projectDefaults(ctx: Request, workspace: WorkspaceId) {
+	const list = await ctx.get(ThingsList, { workspace, kind: SessionDefaultsKind.name, from: "here" });
+	const watch = await list.list.watch(ctx);
+	const row = watch.value.rows.findLast((row) => !row.hidden);
+	await watch.stop();
+	const thing = row && idOf(SessionDefaultsKind, row);
+	if (!thing) throw forbidden("Project defaults unavailable");
+	const ref = withTicks(await ctx.get(SessionDefaultsKind.contract, { workspace, thing }), "read");
+	if (!ref) throw forbidden("Cannot read project defaults");
+	return ref.defaults.value;
+}
+
 async function projectSession(
 	ctx: Request,
 	workspace: WorkspaceId,
 	title: string,
 	choice?: ModelChoice,
 	requirePrivate = false,
+	location?: LocationChoiceInput,
 ) {
 	const place = withTicks(await ctx.get(Workspace, { workspace }), "present", "make");
 	const info = place?.info.value;
@@ -109,7 +133,7 @@ async function projectSession(
 			{
 				kind: SessionWorkspace.name,
 				name: title,
-				input: { shared: false, ...(choice ? { model: choice } : {}) },
+				input: { shared: false, ...(location ? { location } : {}), ...(choice ? { model: choice } : {}) },
 			},
 			ctx,
 		)
@@ -141,12 +165,36 @@ async function configure(ctx: Request, session: WorkspaceId, instructions: strin
 }
 
 /** Creates a fresh private project and session. Never adopts a project or a session by name. */
-export async function createMain(ctx: Request, home: string) {
+export async function createMain(
+	ctx: Request,
+	home: string,
+	auto: InterfaceHolder<typeof ModelProvider>,
+	vision?: (workspace: WorkspaceId, model: Pick<ModelChoice, "provider" | "model">) => Promise<boolean>,
+) {
 	signedIn(ctx);
 	const { workspace } = await createProject(ctx, "Manolo", home);
 	let session = "";
 	try {
-		session = await projectSession(ctx, workspace, "Manolo", undefined, true);
+		const inherited = (await projectDefaults(ctx, workspace)).model;
+		const offered = !inherited || vision ? await models(ctx, workspace, auto).catch(() => []) : [];
+		// Never cross the configured provider boundary for an implicit chat send.
+		const provider =
+			inherited?.provider ??
+			(new Set(offered.map((row) => row.provider)).size === 1 ? offered[0]?.provider : undefined);
+		const candidates = offered.filter((row) => row.provider === provider);
+		let only = candidates.find((row) => !row.reasoning) ?? candidates.at(0);
+		if (vision) {
+			only = undefined;
+			for (const row of candidates.slice(0, 8)) {
+				const model = { provider: row.provider, model: row.model } as Pick<ModelChoice, "provider" | "model">;
+				if (await vision(workspace, model).catch(() => false)) {
+					only = row;
+					break;
+				}
+			}
+		}
+		const choice = only ? ({ provider: only.provider, model: only.model, thinking: "off" } as ModelChoice) : undefined;
+		session = await projectSession(ctx, workspace, "Manolo", choice, true);
 		await configure(ctx, session as WorkspaceId, mainInstructions, workspace);
 		return { workspace, session, configured: true };
 	} catch {
@@ -169,7 +217,14 @@ export async function createTask(ctx: Request, input: TaskInput) {
 		choice = requested as ModelChoice;
 	}
 	// The session kind validates model availability to new session agents at the native creation commit.
-	const session = await projectSession(ctx, input.workspace as WorkspaceId, title, choice, input.requirePrivate);
+	const session = await projectSession(
+		ctx,
+		input.workspace as WorkspaceId,
+		title,
+		choice,
+		input.requirePrivate,
+		input.location,
+	);
 	try {
 		await configure(ctx, session, instructions);
 		return { session, configured: true };

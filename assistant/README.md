@@ -8,7 +8,7 @@ The Manolo app for stock Pi Roam 1.11.0, shipped as the signed `manolo.assistant
 
 ## One prompt (0.6.0)
 
-Type what you need below the portrait. [Prompt examples and behavior](chat.md) cover chat, reminders, task approvals, steering and reports. The other tabs remain available for inspection.
+Type what you need below the portrait or [active card](plan-stage.md). [Prompt examples and behavior](chat.md) cover chat, reminders, task approvals, steering and reports. The other tabs remain available for inspection.
 
 ## Background updates
 
@@ -32,11 +32,11 @@ When the private coordinator prepares a model request with its main-only status 
 
 ## Coordinator and task sessions
 
-The first chat request creates a private conversation. Check the model and send the retained draft. [Direct chat](chat.md) uses the native conversation and transcript, not a second store. Only Today has the composer. The other tabs link back to Today; the main session link opens the same conversation in Coding. Creating a second project named Manolo does not redirect messages. Opening the composer can start a worker but does not send anything. If a setup does not finish, inspect Coding before intervention; an incomplete binding blocks automatic replacement. Keep the main project and session private. Do not share the coordinator or use it for group chats.
+The first chat request creates a private conversation. A first text send continues once after successful setup; first-use image uploads wait for a second Send. [Direct chat](chat.md) uses the native conversation and transcript, not a second store. Only Today has the composer. The other tabs link back to Today; the main session link opens the same conversation in Coding. Creating a second project named Manolo does not redirect messages. Opening the composer can start a worker but does not send anything. If a setup does not finish, inspect Coding before intervention; an incomplete binding blocks automatic replacement. Keep the main project and session private. Do not share the coordinator or use it for group chats.
 
 The main agent is instructed to answer conversationally, check the task ledger and propose separate sessions for substantial work. This division is **guidance**, not removal of stock tools. Its session-scoped coordinator thing offers `status`, `route` and `propose`, not execution. Status includes scheduled and proposed titles, recent run IDs (sessions), submission states and activity where readable. It does not import task transcripts, guarantee completion or give an agent access to the owner's planner. A coordinator reminder proposal requires owner review before scheduling. [Routing](routing.md) explains the optional Jev classifier and model recommendations.
 
-A proposal appears in **Today**. Review the project, brief, timing and model. Or type a brief starting with **Task:** directly. **Run now** is a real submission to a new private session and may incur costs. **Schedule task** stores a brief for review, not permission to run it. **Schedule** lists saved tasks and recent dispatches separately from reminders. Use the Coding links to check outcomes, steer or stop work. The queue, owner-to-session binding and proposals live in `manolo-tasks.sqlite` under the Pi's private data directory. Protect it as personal data. See [task dispatch](dispatch.md) and [recurrence, missed occurrences and replay safety](queue.md).
+A proposal appears in **Today**. Review the project, brief, timing and model. Or type a brief starting with **Task:** directly. **Approve & Build** is a real submission to a new private session and may incur costs. **Schedule task** stores a brief for review, not permission to run it. **Schedule** lists saved tasks and recent dispatches separately from reminders. Use the Coding links to check outcomes, steer or stop work. The queue, owner-to-session binding and proposals live in `manolo-tasks.sqlite` under the Pi's private data directory. Protect it as personal data. See [task dispatch](dispatch.md) and [recurrence, missed occurrences and replay safety](queue.md).
 
 ### Reference and boundaries
 
@@ -50,7 +50,7 @@ Use a disposable Pi with no messaging, model or workstation credentials. Grant t
 2. In **Today**, type `Decision: Pick one | A | B` and review the card, optionally linking that session. Leave the date blank for an immediate card. Pick a choice or snooze it. Check **Schedule** for upcoming reminders and recent decisions. [Timing, storage and limits](planner.md).
 3. For agent-originated questions, opt into [session feedback](requests.md) in the session’s Settings. This is distinct from your own planner. Neither surface grants permission to execute a task.
 
-The central portrait uses the [Manolo mark](../assets/brand/README.md). In 0.11.0, Today defaults to Orbit: three decorative points drift around a wireframe face. Work accelerates them and turns one amber. A teal ring indicates outstanding feedback or due reminders and a coral diamond flags failures. Both can coexist; motion stops for attention when no work is running. Counts are written below. Reduced motion keeps a static portrait. Select the portrait to inspect the directory. The overview refreshes about every five seconds while visible; it is not a worker health monitor.
+The [Today task orbit](task-orbit.md) surrounds the wireframe [Manolo mark](../assets/brand/README.md) with up to four task letters. Use the key for task status, selected model and inspection. The portrait still opens Conversations. See the guide for the synthetic demo, comparison, signal sources and limitations.
 
 ## Why one plugin?
 

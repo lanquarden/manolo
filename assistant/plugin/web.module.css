@@ -201,3 +201,96 @@
 		margin-top: 10px;
 	}
 }
+.flow {
+	display: contents;
+}
+.shell[data-today] {
+	box-sizing: border-box;
+	height: 100%;
+	padding-block: 10px max(10px, env(safe-area-inset-bottom));
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+.stage {
+	min-height: 0;
+	flex: 1 1 0;
+	overflow: auto;
+	overscroll-behavior: contain;
+	scrollbar-width: thin;
+	padding: 4px 5px 16px;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+.stage > * {
+	flex: none;
+}
+.stage > .hero,
+.stage > [data-front] {
+	margin-block: auto;
+}
+.stage[data-covered] > .hero,
+.stage > [data-card]:not([data-front]) {
+	display: none;
+}
+.stage > [data-front] {
+	background: var(--semantic-color-background-base, Canvas);
+}
+.stage[data-stack] > [data-front] {
+	box-shadow:
+		0 6px 0 -2px var(--tint),
+		0 12px 0 -4px var(--line);
+}
+.deck,
+.rail {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	overflow-x: auto;
+	flex: none;
+}
+.deck {
+	justify-content: center;
+}
+.page :is(.deck, .rail) button {
+	flex: none;
+	padding: 7px 9px;
+	font-size: 13px;
+	white-space: nowrap;
+}
+.page .rail button {
+	text-overflow: ellipsis;
+	overflow: hidden;
+	background: var(--tint);
+}
+.page .dock {
+	flex: none;
+	max-height: 65%;
+	overflow: auto;
+	padding: 3px;
+}
+.dock:empty {
+	display: none;
+}
+@media (max-width: 520px), (max-height: 600px) {
+	.shell[data-today] {
+		padding-inline: 8px;
+		gap: 4px;
+	}
+	.page .stage > .card {
+		padding: 13px;
+		gap: 9px;
+	}
+	.page .deck button {
+		padding: 7px;
+	}
+}
+@media (max-height: 500px) {
+	.shell[data-today] > header {
+		display: none;
+	}
+	.page .dock {
+		max-height: 40%;
+	}
+}

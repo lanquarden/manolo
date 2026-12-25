@@ -409,6 +409,13 @@ function TaskRecord({
 						<p className={s.prose} dir="auto">
 							{initial.brief}
 						</p>
+						{initial.approval && <details>
+							<summary>Approved plan · v{initial.approval.revision}</summary>
+							<p className={s.prose}>Original input · {initial.approval.original}</p>
+							{initial.approval.context && <p className={s.prose}>Context · {initial.approval.context}</p>}
+							<ol>{initial.approval.steps.map(step=><li key={step}>{step}</li>)}</ol>
+							<p className={s.hint}>{initial.approval.risk}</p>
+						</details>}
 					</>
 				) : (
 					<p className={s.hint}>No initial brief or model recorded for this task.</p>

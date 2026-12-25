@@ -1,8 +1,42 @@
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { type Activity, paintOrbit } from "./orbit-painter.ts";
-import { Pulse } from "./pulse.tsx";
+import { ManoloIcon } from "./pulse.tsx";
 
-export function Orbit({ working, waiting, blocked }: Activity) {
+import { letters, symbols, type Scene, type Seat } from "./constellation.ts";
+import s from "./orbit.module.css";
+
+export function Key({
+	scene,
+	model,
+	open,
+}: {
+	scene: Scene;
+	model: (seat: Seat) => ReactNode;
+	open: (id: string) => void;
+}) {
+	if (!scene.seats.length) return null;
+	const extra = scene.sky.total - scene.seats.length;
+	return (
+		<div className={s.key} role="group" aria-label="Task activity and selected models">
+			{scene.seats.map((star) => (
+				<button type="button" key={star.id} onClick={() => open(star.id)}>
+					<strong>{letters[star.slot]}</strong>
+					<span>
+						<span aria-hidden="true">{symbols[star.state]} </span>
+						{star.state}
+					</span>
+					<span className={s.model}>{model(star)}</span>
+				</button>
+			))}
+			{extra > 0 && (
+				<button type="button" onClick={() => open("")}>
+					+{extra} more
+				</button>
+			)}
+		</div>
+	);
+}
+export function Orbit({ working, waiting, blocked, scene }: Activity & { scene?: Scene }) {
 	const ref = useRef<HTMLCanvasElement>(null);
 	const time = useRef(0);
 	const [fallback, setFallback] = useState(false);
@@ -23,11 +57,12 @@ export function Orbit({ working, waiting, blocked }: Activity) {
 			dark = false,
 			frame = 0,
 			previous = 0;
-		const draw = () => paintOrbit(ctx, time.current, activity, dark);
+		const draw = () =>
+			paintOrbit(ctx, time.current, activity, dark, scene ?? null, reduced.matches ? Infinity : performance.now());
 		function tick(now: number) {
 			const elapsed = now - previous;
 			if (elapsed >= 1000 / 25) {
-				time.current += (Math.min(elapsed, 100) / 1000) * (working ? 1 : 0.34);
+				time.current += (Math.min(elapsed, 100) / 1000) * (working ? 1 : 0.23);
 				previous = now;
 				draw();
 			}
@@ -40,7 +75,7 @@ export function Orbit({ working, waiting, blocked }: Activity) {
 			dark = root.dataset.colorScheme ? root.dataset.colorScheme === "dark" : system.matches;
 			draw();
 			previous = performance.now();
-			if (!reduced.matches && (working || !(waiting || blocked))) frame = requestAnimationFrame(tick);
+			if (!reduced.matches) frame = requestAnimationFrame(tick);
 		}
 		const visibility = new IntersectionObserver(([entry]) => {
 			visible = entry.isIntersecting;
@@ -65,9 +100,13 @@ export function Orbit({ working, waiting, blocked }: Activity) {
 			for (const query of [reduced, system]) query.removeEventListener("change", refresh);
 			document.removeEventListener("visibilitychange", refresh);
 		};
-	}, [working, waiting, blocked]);
+	}, [working, waiting, blocked, scene]);
 	if (fallback)
-		return <Pulse working={Number(working)} waiting={Number(waiting)} blocked={Number(blocked)} />;
+		return (
+			<span style={{ fontSize: 100 }}>
+				<ManoloIcon />
+			</span>
+		);
 	return (
 		<canvas
 			aria-hidden="true"
