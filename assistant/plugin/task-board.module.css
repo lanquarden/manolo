@@ -154,13 +154,13 @@
 	color: inherit;
 	font: inherit;
 	text-align: start;
-	cursor: pointer;
 }
-.board[data-task-board] .tile:is(:hover, [aria-pressed="true"]) {
+.board[data-task-board] .tile[data-selected="yes"] {
 	background: var(--task-shade);
-}
-.board[data-task-board] .tile[aria-pressed="true"] {
 	border-color: var(--task-working);
+}
+.board[data-task-board] .tile button {
+	margin-block-start: 4px;
 }
 .board[data-task-board] .tile strong {
 	font: inherit;

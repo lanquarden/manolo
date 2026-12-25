@@ -27,6 +27,7 @@ The [test runner](../trial.mjs) records outcomes and synthetic usage in `.check/
 - [Private home tests](../runtime/home.test.mjs) start the stock server and verify keyed HTTP and WebSocket admission, one-time owner redemption, separate sessions and shutdown.
 - [Browser test](../test/entrypoint.test.mjs) runs Chromium over a local TLS listener against two stock installations. It substitutes signed fixtures for Google and Envoy. It checks denial, the visible composer and Chord connection, reload, account switching, cross-home refusal and native session revocation. No real model is called.
 - [Today and task clipboard browser test](../assistant/clipboard.browser.mjs) verifies native paste, vision gating and retry in stock Roam, plus separate task guidance delivery. A loopback model endpoint checks the actual image bytes; the owner's transcript reopens those images after reload. It does not go through the live gateway or a live provider.
+- [Manolo card selection browser test](../assistant/reports.browser.mjs) checks synthetic plaintext on the native clipboard after dragging through Today reports, expanded replies, task tiles and Home card text, as well as keyboard controls and touch-emulated scrolling. [Physical-device checks](../assistant/report-cards.md#native-selection-and-copy) are separate.
 - [Helm checks](../helm/test.sh) render the workload offline. They cannot establish DNS, OIDC callbacks, cluster networking, persistent storage or a working provider. Follow the [deployment guide](deployment.md) for those checks.
 
 ## What the nine journeys cover

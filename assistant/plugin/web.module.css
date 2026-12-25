@@ -19,6 +19,13 @@
 	font: var(--semantic-typography-ui-primary);
 	font-size: 15px;
 	line-height: 1.5;
+	/* Opt Manolo content back in without changing the Roam shell's reset. */
+	-webkit-user-select: text;
+	user-select: text;
+}
+.page :is(button, summary, select, [role="button"]) {
+	-webkit-user-select: none;
+	user-select: none;
 }
 .shell {
 	width: min(100%, 700px);

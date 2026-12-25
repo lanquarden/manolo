@@ -184,28 +184,30 @@ export function TaskBoard({
 							{rows.length ? (
 								<ul className={s.tiles}>
 									{rows.slice(offset, offset + size).map((task) => (
-										<li key={task.id}>
+										<li key={task.id} className={s.tile} data-selected={selected === task.id ? "yes" : undefined}>
+											<span className={s.state} data-posture={task.posture}>
+												{postureLabel[task.posture]}
+											</span>
+											<strong dir="auto">{task.title}</strong>
+											<span className={s.faint} dir="auto">
+												{projectNames.get(task.workspace) ?? "Unavailable project"}
+											</span>
+											{task.reason && (
+												<span className={s.tileReason} dir="auto">
+													{task.reason}
+												</span>
+											)}
 											<button
 												type="button"
-												className={s.tile}
+												className={s.subtle}
+												aria-label={`Inspect task: ${task.title}`}
 												aria-pressed={selected === task.id}
 												onClick={(event) => {
 													lastTile.current = event.currentTarget;
 													select(task.id);
 												}}
 											>
-												<span className={s.state} data-posture={task.posture}>
-													{postureLabel[task.posture]}
-												</span>
-												<strong dir="auto">{task.title}</strong>
-												<span className={s.faint} dir="auto">
-													{projectNames.get(task.workspace) ?? "Unavailable project"}
-												</span>
-												{task.reason && (
-													<span className={s.tileReason} dir="auto">
-														{task.reason}
-													</span>
-												)}
+												Inspect task
 											</button>
 										</li>
 									))}

@@ -1,7 +1,7 @@
 {
 	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
 	"name": "manolo.home",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"title": "Manolo Home",
 	"description": "Personal work and decisions at a Coding checkpoint."
 }
