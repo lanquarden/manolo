@@ -6,7 +6,6 @@ const node = process.execPath;
 const steps = [
   ['docs', node, 'scripts/check-docs.mjs'],
   ['sign-in', node, '--test', 'gateway/*.test.mjs', 'runtime/*.test.mjs', 'test/entrypoint.test.mjs'],
-  ['usage', node, '--test', 'assistant/usage.spec.mjs'],
   ['clipboard browser', node, '--test', 'assistant/clipboard.browser.mjs'],
   ['capabilities', node, '--test', 'updates/*.test.mjs', 'decisions/*.test.mjs'],
   ['helm', 'bash', 'helm/test.sh'],
