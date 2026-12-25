@@ -16,11 +16,11 @@ mise exec -- bash scripts/check-provider.sh localhost/manolo-home:check
 mise exec -- helm package helm/manolo --destination .check
 ```
 
-The [smoke test](../scripts/check-image.sh) starts both entry points without a network, using read-only filesystems, temporary writable mounts and a disposable key. It checks private owner sign-in and the gateway health probe. The [Helm tests](../helm/test.sh) exercise two homes and rejection paths, not a live API server.
+The [smoke test](../scripts/check-image.sh) starts both entry points without a network, using read-only filesystems, temporary writable mounts and a disposable key. It checks private owner sign-in and the gateway health probe. The [Helm tests](../helm/test.sh) exercise two homes and rejection paths, not a live API server. They check resource labels against the version in `helm/manolo/Chart.yaml`; a version bump needs no test fixture edit.
 
 The [release smoke test](../scripts/check-release.sh) pulls a pinned Distribution image and uses only a disposable local registry, signing keys and home. See [signed capability updates](capabilities.md) for the separate release process. The chart defaults to disabled; the first home follows canary.
 
-After review, [CI](../.github/workflows/ci.yaml) publishes commit-tagged Linux amd64 images on `main` for changed runtime inputs. Use workflow dispatch `images=both` for initial publication or `gateway` or `home` individually. Dispatch `publishChart` for a **new** chart version in `oci://ghcr.io/lanquarden/manolo-roam-charts/manolo`. Verify each pushed digest against the reviewed commit before updating `home-ops`. A local image ID is not a registry digest. Supply pull credentials for private packages. Change only `images.gateway.digest` for a gateway rollout; a home image change replaces the single writer for each personal PVC.
+After review, [CI](../.github/workflows/ci.yaml) publishes commit-tagged Linux amd64 images on `main` for changed runtime inputs. The [gateway file list](../scripts/gateway-files.txt) is both the exact image smoke-test allowlist and the gateway-specific publication filter. Keep it sorted. Editing the list also selects the gateway so deletions are covered. Use workflow dispatch `images=both` for initial publication or `gateway` or `home` individually. Dispatch `publishChart` for a **new** chart version in `oci://ghcr.io/lanquarden/manolo-roam-charts/manolo`. Verify each pushed digest against the reviewed commit before updating `home-ops`. A local image ID is not a registry digest. Supply pull credentials for private packages. Change only `images.gateway.digest` for a gateway rollout; a home image change replaces the single writer for each personal PVC.
 
 ## Operator handoff
 

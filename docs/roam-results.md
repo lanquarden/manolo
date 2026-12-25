@@ -4,11 +4,13 @@
 
 ## Run locally
 
-Use Linux x86-64, a merged `/usr` layout like Arch's, unprivileged nested user namespaces, bubblewrap, Git, OpenSSH including `sshd`, OpenSSL, and [mise](https://mise.jdx.dev/). Use only disposable data and test identities.
+Use Linux x86-64, a merged `/usr` layout like Arch's, unprivileged nested user namespaces, bubblewrap, Git, OpenSSH including `sshd`, OpenSSL, and [mise](https://mise.jdx.dev/). Use only disposable data and test identities. Install the system libraries required by Chrome Headless Shell (including `libnspr4.so`); mise supplies the browser, not its shared libraries. `--include=dev` keeps the pinned test Node binary and Playwright installed even when npm defaults to production.
+
+Use a private checkout and temporary directory. If Roam refuses a world-writable parent, move the checkout under your home and run `export TMPDIR="$(mktemp -d "$HOME/manolo-test.XXXXXXXX")"` before testing. Remove that disposable directory afterwards. Do not relax Roam's ownership checks.
 
 ```sh
 mise install
-mise exec -- npm ci --ignore-scripts
+mise exec -- npm ci --include=dev --ignore-scripts
 mise exec -- npm run check                 # docs, sign-in, clipboard browser, capabilities, Helm and all nine journeys
 mise exec -- npm run check -- --ci         # same, but only controls and question from the journeys
 mise exec -- npm run roam -- family engineering  # run selected journeys
@@ -31,7 +33,7 @@ The [test runner](../trial.mjs) records outcomes and synthetic usage in `.check/
 
 | Command | Evidence and limits |
 | --- | --- |
-| `controls` | [Assistant orchestration and scripted task dispatch](../assistant/README.md), [Home checkpoint](../home/work.spec.mjs), household, [cost](../cost/interface.md), [memory](../memory/README.md) and updater tests. Fake inputs and process-exit controls, not adoption of a lost worker. |
+| `controls` | [Assistant usage accounting](../assistant/usage.spec.mjs) via `assistant/*.spec.mjs`, [Assistant orchestration and scripted task dispatch](../assistant/README.md), [Home checkpoint](../home/work.spec.mjs), household, [cost](../cost/interface.md), [memory](../memory/README.md) and updater tests. Fake inputs and process-exit controls, not adoption of a lost worker. |
 | `pilot` | [Original two-home list](../pilots/roam/README.md): independent sign-ins, catch-up, service restart and a revoked queued edit. Retained as a regression fixture. |
 | `family` | [Home](../home/ui.md) and [Household plugin](../household/plugin/README.md) show cross-device list changes, bounded sharing of free dates and one reconciled fake receipt after a lost reply. Not live calendar access. |
 | `question` | [Pi AI client](../cost/question.mjs) answers a simple question through a metered synthetic provider. Not an installation-wide cap or cost comparison. |

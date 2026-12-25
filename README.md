@@ -6,11 +6,11 @@ One private [Pi Roam](https://pi.dev/roam) installation per person. Open **manol
 
 ## Try it locally
 
-On Linux x86-64, install [mise](https://mise.jdx.dev/), then run:
+Check the [Linux prerequisites and temporary directory requirements](docs/roam-results.md#run-locally), install [mise](https://mise.jdx.dev/), then run:
 
 ```sh
 mise install
-mise exec -- npm ci --ignore-scripts
+mise exec -- npm ci --include=dev --ignore-scripts
 mise exec -- npm run check
 ```
 
