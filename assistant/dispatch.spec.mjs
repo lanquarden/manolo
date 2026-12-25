@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { BACKGROUND_CONTEXT, until, withAbortSignal, Workspace, withTicks } from '@earendil-works/pi-roam/v1';
+import { InstructionsKind } from '@earendil-works/pi-roam/v1/prompt';
 import { AgentKind, AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
 import {
   callAnswer,
@@ -254,6 +255,13 @@ test(
         { principal: { kind: 'worker', session: run.session } },
       );
     };
+    const instructions = await taskThing(InstructionsKind, 'read', access => access.text.value);
+    assert.match(instructions, /self-contained Today card/);
+    assert.match(instructions, /progress: .*what changed and what remains/);
+    assert.match(instructions, /blocked: .*what it prevents/);
+    assert.match(instructions, /completed: .*decisive reason or trade-off/);
+    assert.match(instructions, /Preferences do not grant permission/);
+    assert.match(instructions, /review, not closure or permission/);
     await dashboard.projects(context);
     const first = await detail();
     assert.equal(first.initial.brief, action.brief);
