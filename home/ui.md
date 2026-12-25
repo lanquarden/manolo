@@ -4,7 +4,7 @@ Mount `home/plugin`; the app opens at `/?app=manolo.home.start`.
 It polls `Home.read` every 2 seconds, never submits to a session and only
 mutates from explicit button presses. The status badge, section heading,
 offer and evidence come from the latest server answer; the previous answer
-stays visible while a refresh is failing.
+stays visible while a refresh is failing. Card headings, messages, evidence and code use native browser selection and copy. Buttons remain the only checkpoint actions. See the [selection checks and rollout notes](../assistant/report-cards.md#native-selection-and-copy).
 
 ## Links
 

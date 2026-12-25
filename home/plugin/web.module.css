@@ -10,6 +10,13 @@
 	box-sizing: border-box;
 	font: var(--semantic-typography-ui-primary);
 	color: var(--semantic-color-text-primary);
+	/* Roam's shell disables selection by default. Keep Home card prose copyable. */
+	-webkit-user-select: text;
+	user-select: text;
+}
+.page button {
+	-webkit-user-select: none;
+	user-select: none;
 }
 
 .header {
@@ -259,8 +266,6 @@ code,
 	color: var(--semantic-color-text-code);
 	overflow-wrap: anywhere;
 	word-break: break-word;
-	-webkit-user-select: text;
-	user-select: text;
 }
 
 .checkpoint code,
