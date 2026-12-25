@@ -25,7 +25,7 @@ const { sin, cos, PI } = Math;
 const tau = 2 * PI;
 type Point = [number, number, number];
 // A regular tetrahedron, octahedron and icosahedron inscribed in the same sphere.
-function solid(tier: Tier) {
+function wireframe(tier: Tier) {
 	const points: Point[] = [];
 	const ring = (n: number, y: number, offset: number) => {
 		const r = Math.sqrt(1 - y * y);
@@ -47,17 +47,15 @@ function solid(tier: Tier) {
 		ring(5, -1 / Math.sqrt(5), 0);
 		ring(5, 1 / Math.sqrt(5), PI / 5);
 	}
-	const faces: number[][] = [];
+	const edges: [number, number][] = [];
 	const edge = (a: number, b: number) =>
 		Math.hypot(...points[a].map((x, i) => x - points[b][i])) < [0, 1.64, 1.42, 1.06][tier];
-	for (let a = 0; a < points.length; a++)
-		for (let b = 0; b < a; b++)
-			for (let c = 0; c < b; c++) if (edge(a, b) && edge(b, c) && edge(c, a)) faces.push([a, b, c]);
-	return { points, faces };
+	for (let a = 0; a < points.length; a++) for (let b = 0; b < a; b++) if (edge(a, b)) edges.push([a, b]);
+	return { points, edges };
 }
-export const solids = ([0, 1, 2, 3] as const).map(solid);
-function gem(ctx: CanvasRenderingContext2D, tier: Tier, spin: number, hue: number, dark: boolean) {
-	const { points, faces } = solids[tier];
+export const wireframes = ([0, 1, 2, 3] as const).map(wireframe);
+export function drawWireframe(ctx: CanvasRenderingContext2D, tier: Tier, spin: number, hue: number, dark: boolean) {
+	const { points, edges } = wireframes[tier];
 	const pitch = 0.48 + sin(spin * 0.63) * 0.46;
 	const vertices = points.map(([x, y, z]) => {
 		const depth = z * cos(spin) - x * sin(spin);
@@ -78,19 +76,22 @@ function gem(ctx: CanvasRenderingContext2D, tier: Tier, spin: number, hue: numbe
 		ctx.stroke();
 		return;
 	}
-	const depth = ([a, b, c]: number[]) => vertices[a][2] + vertices[b][2] + vertices[c][2];
-	for (const face of [...faces].sort((a, b) => depth(a) - depth(b))) {
-		const [a, b, c] = face.map((i) => vertices[i]);
-		const light = (a[2] + b[2] + c[2]) * 9 - (a[0] + b[0] + c[0] + a[1] + b[1] + c[1]) * 0.63;
+	// Draw each strut once. Depth cues vary continuously as the cage turns.
+	ctx.lineCap = "round";
+	ctx.strokeStyle = `hsl(${hue} 58% ${dark ? 78 : 24}%)`;
+	const alpha = ctx.globalAlpha;
+	for (const [a, b] of edges) {
+		const [x, y, z] = vertices[a];
+		const [u, v, w] = vertices[b];
+		const near = Math.min(1, Math.max(0, 0.5 + (z + w) * 0.46));
+		ctx.globalAlpha = alpha * (0.32 + 0.68 * near);
+		ctx.lineWidth = 0.88 + 0.94 * near;
 		ctx.beginPath();
-		for (const [x, y] of [a, b, c]) ctx.lineTo(x, y);
-		ctx.closePath();
-		ctx.fillStyle = `hsl(${hue + light * 0.23} 43% ${Math.min(86, Math.max(18, (dark ? 42 : 30) + light))}%)`;
-		ctx.fill();
-		ctx.strokeStyle = dark ? "#efffff99" : "#15253285";
-		ctx.lineWidth = 0.68;
+		ctx.moveTo(x, y);
+		ctx.lineTo(u, v);
 		ctx.stroke();
 	}
+	ctx.globalAlpha = alpha;
 }
 const smooth = (x: number) => {
 	const v = Math.max(0, Math.min(1, x));
@@ -137,7 +138,7 @@ export function satellites(
 		const scale = 0.94 + z * 0.1 + visit * 0.2;
 		ctx.scale(scale, scale);
 		const spin = time * (star.state === "running" ? 1.1 : 0.48) + star.slot * 1.73 + 0.42;
-		gem(ctx, tiers.get(star.session) ?? 0, spin, hue + (star.slot % 2) * 18, dark);
+		drawWireframe(ctx, tiers.get(star.session) ?? 0, spin, hue + (star.slot % 2) * 18, dark);
 		ctx.restore();
 		ctx.font = "600 13px system-ui";
 		ctx.textAlign = "center";

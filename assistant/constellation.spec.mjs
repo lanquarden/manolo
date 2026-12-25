@@ -42,12 +42,12 @@ test('no dispatch on claim, status churn, or when an older task returns from ove
   assert.equal(sent.flights[0].id, pending.id);
 });
 
-import { inspection, solids, visualTier } from './plugin/satellites.ts';
+import { drawWireframe, inspection, wireframes, visualTier } from './plugin/satellites.ts';
 
 test('visual tiers increase mesh complexity and leave unknown selections unranked', () => {
   assert.deepEqual(
-    solids.map((s) => s.faces.length),
-    [0, 4, 8, 20],
+    wireframes.map((s) => s.edges.length),
+    [0, 6, 12, 30],
   );
   assert.deepEqual(
     ['gpt-6-luna', 'gpt-6.2-sol', 'gpt-6.3-astra', 'custom', 'other/gpt-6.3-astra'].map(visualTier),
@@ -85,4 +85,20 @@ test('the glove closes at shoulder height before lifting to the lens', () => {
   assert.equal(grip.pinch, 1);
   assert.ok(grip.y > 30);
   assert.equal(pose(scene, 1).pinch, 1);
+});
+
+
+test('rotating tasks draw each wire once with transparent interiors', () => {
+  for (const tier of [1, 2, 3]) {
+    let strokes = 0;
+    const ctx = {
+      globalAlpha: 1,
+      beginPath() {}, moveTo() {}, lineTo() {},
+      stroke() { strokes++; },
+      fill() { assert.fail('task faces must stay transparent'); },
+    };
+    drawWireframe(ctx, tier, 0.7, 174, true);
+    assert.equal(strokes, wireframes[tier].edges.length);
+    assert.equal(ctx.globalAlpha, 1);
+  }
 });
