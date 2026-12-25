@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { useState, useEffect } from "react";
-import { Key, Orbit } from "../../../assistant/plugin/orbit.tsx";
+import type { Finish, Tier } from "../../../assistant/plugin/satellites.ts";
+import { Key, Orbit, FinishPicker } from "../../../assistant/plugin/orbit.tsx";
 import {
 	reconcile,
 	steer,
@@ -33,11 +34,12 @@ const tour = [
 	"Close A",
 	"Finish B",
 ] as const;
-type Action = (typeof tour)[number] | "Refresh" | "Crowded" | "Reset";
+type Action = (typeof tour)[number] | "Waiting" | "Blocked" | "Refresh" | "Crowded" | "Reset";
 function Demo() {
 	const [scene, set] = useState<Scene>(empty);
 	const [history, record] = useState<string[]>([]);
 	const [model, switchTo] = useState("Nova S");
+	const [finish, changeFinish] = useState<Finish>("Jade");
 	const [dark, toggle] = useState(true);
 	const [step, advance] = useState(-1);
 	const [selected, inspect] = useState("");
@@ -46,6 +48,11 @@ function Demo() {
 	const pair = scene.sky.total === 2;
 	const active = scene.seats.some((s) => s.state === "running");
 	const names = [model, "Atlas 4", "Model ?", "Very-long-selected-model-name-for-small-screens"];
+	const tiers = new Map<string, Tier>([
+		["session-1", model === "Nova S" ? 1 : 3],
+		["session-2", 2],
+		["session-4", 3],
+	]);
 	const focus = scene.seats.find((s) => s.id === selected);
 	function run(action: Action) {
 		const time = performance.now();
@@ -90,6 +97,24 @@ function Demo() {
 					]),
 				);
 				log("Progress reports ← A + B");
+				break;
+			case "Waiting":
+				set(
+					sample([
+						{ ...a, state: "waiting" },
+						{ ...b, state: "idle" },
+					]),
+				);
+				log("A · awaiting your input");
+				break;
+			case "Blocked":
+				set(
+					sample([
+						{ ...a, state: "blocked" },
+						{ ...b, state: "idle" },
+					]),
+				);
+				log("A · blocked");
 				break;
 			case "Attention":
 				set(
@@ -185,9 +210,8 @@ function Demo() {
 	return (
 		<main data-demo>
 			<header>
-				<span>
-					MANOLO <i>✦</i> ATELIER
-				</span>
+				<span>MANOLO</span>
+				<FinishPicker finish={finish} change={changeFinish} />
 				<button
 					onClick={() => {
 						document.documentElement.dataset.colorScheme = dark ? "light" : "dark";
@@ -204,7 +228,7 @@ function Demo() {
 						<button onClick={() => resize(!compact)}>{compact ? "Enlarge" : "Today size"}</button>
 					</div>
 					<div className={compact ? "dial compact" : "dial"}>
-						<Orbit scene={scene} working={active} waiting={false} blocked={false} />
+						<Orbit finish={finish} tiers={tiers} scene={scene} working={active} waiting={false} blocked={false} />
 					</div>
 					<h1>{heading}</h1>
 					<Key
@@ -219,7 +243,8 @@ function Demo() {
 							</b>
 							<br />
 							{focus.report} {focus.report === 1 ? "report" : "reports"} · {focus.answeredAt}{" "}
-							{focus.answeredAt === 1 ? "reply" : "replies"} · {names[focus.serial - 1]}
+							{focus.answeredAt === 1 ? "reply" : "replies"} · {names[focus.serial - 1]} ·{" "}
+							{tiers.get(focus.session) ? `Tier ${tiers.get(focus.session)}` : "Tier unknown"}
 						</aside>
 					) : selected === "more" && scene.sky.total > 4 ? (
 						<aside>38 additional tasks grouped · no hidden traffic drawn</aside>
@@ -248,6 +273,8 @@ function Demo() {
 						{button("Switch model", pair)}
 						{button("Two directions", pair)}
 						{button("Progress", pair)}
+						{button("Waiting", pair)}
+						{button("Blocked", pair)}
 						{button("Attention", pair)}
 						{button("Resume work", pair)}
 						{button("Finish A", pair)}

@@ -18,17 +18,13 @@ try {
     page.on('pageerror', (e) => errors.push(e.message));
     await page.evaluate(() => {
       window.costs = [];
-      window.numerals = [];
-      const fillText = CanvasRenderingContext2D.prototype.fillText;
-      CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
-        if (text === 'XII') window.numerals.push(this.canvas.clientWidth);
-        return fillText.call(this, text, ...args);
-      };
-      // Sample only the packet pass (a short radial translation before its arrowhead).
-      window.packets = [];
+      // Follow the centers of the rotating solids and the raised wrist separately.
+      window.visits = [];
+      window.hands = [];
       const translate = CanvasRenderingContext2D.prototype.translate;
       CanvasRenderingContext2D.prototype.translate = function (x, y) {
-        if (x >= 38 && x <= 70 && [-5, 0, 7].includes(y)) window.packets.push({ x, y });
+        if (x !== 0 && Math.hypot(x, y) > 40) window.visits.push([x, y]);
+        if (x === 45 && y === 3) window.hands.push([x, y]);
         return translate.call(this, x, y);
       };
       const raf = requestAnimationFrame;
@@ -56,28 +52,29 @@ try {
     assert.match(await key.innerText(), /A.*running.*Nova S.*B.*running.*Atlas 4/s);
     await click('Switch model');
     assert.match(await key.innerText(), /A.*Nova XL/s);
-    await page.evaluate(() => (window.packets = []));
+    await page.evaluate(() => {
+      window.visits = [];
+      window.hands = [];
+    });
     await click('Two directions');
-    await page.waitForTimeout(140);
-    const first = await snapshot();
-    await page.waitForTimeout(320);
-    assert.ok(first !== (await snapshot()));
-    const travel = await page.evaluate(() =>
-      [-5, 7].map((lane) => {
-        const samples = window.packets.filter((p) => p.y === lane);
-        return samples.at(-1)?.x - samples[0]?.x;
-      }),
+    await page.waitForTimeout(2280);
+    const near = await page.evaluate(
+      () => window.visits.filter(([x, y]) => Math.abs(x - 44) < 2 && Math.abs(y + 12) < 2).length,
     );
-    assert.ok(travel[0] > 0 && travel[1] < 0, 'steer travels outward, reply inward');
+    assert.ok(near > 2, 'tasks visit the monocle');
+    assert.ok(await page.evaluate(() => window.hands.length > 2), 'glove lifts the task');
     await fits();
     await click('Attention');
     assert.match(await key.innerText(), /waiting.*blocked/s);
     await click('Finish A');
     assert.match(await key.innerText(), /finished.*idle/s);
     await click('Refresh');
-    await page.evaluate(() => (window.packets = []));
+    await page.evaluate(() => {
+      window.visits = [];
+      window.hands = [];
+    });
     await page.waitForTimeout(160);
-    assert.equal(await page.evaluate(() => window.packets.length), 0);
+    assert.equal(await page.evaluate(() => window.hands.length), 0);
     await click('Close A');
     assert.match(await key.innerText(), /B.*idle.*Atlas 4/s);
     await click('Finish B');
@@ -90,8 +87,6 @@ try {
     await click('Today size');
     await page.waitForTimeout(100);
     assert.equal(await canvas.evaluate((c) => c.width), width === 360 ? 320 : 160);
-    const numerals = await page.evaluate(() => window.numerals);
-    assert.ok(numerals.length > 0 && numerals.every(w => w > 210), 'small cases use hour bars, not tiny numerals');
     await click('Enlarge');
     await page.waitForTimeout(100);
     await page.evaluate(() => (window.costs = []));
@@ -101,6 +96,13 @@ try {
     assert.ok(costs.length && costs[Math.floor(0.95 * costs.length)] < 40);
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.waitForTimeout(150);
+    const themes = new Set();
+    for (const value of ['Jade', 'Indigo', 'Copper', 'Minimal']) {
+      await page.getByLabel('Orbit theme').selectOption(value);
+      await page.waitForTimeout(100);
+      themes.add(await snapshot());
+    }
+    assert.equal(themes.size, 4);
     const beforeTheme = await snapshot();
     await click('Light');
     await page.waitForTimeout(150);

@@ -28,3 +28,16 @@
 	white-space: normal;
 	overflow-wrap: anywhere;
 }
+.finish.finish {
+	color: inherit;
+	background: transparent;
+	font: 12px system-ui;
+	border: 1px solid var(--line);
+	border-radius: 16px;
+	padding: 5px 7px;
+	max-width: 84px;
+}
+.finish option {
+	color: CanvasText;
+	background: Canvas;
+}

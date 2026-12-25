@@ -1,5 +1,7 @@
+import { gloves } from "./gloves.ts";
 import { watch } from "./watch.ts";
-import { letters, type Scene } from "./constellation.ts";
+import { finishes, inspection, satellites, type Finish, type Tier } from "./satellites.ts";
+import { type Scene } from "./constellation.ts";
 const { sin, cos, PI } = Math;
 const tau = PI * 2;
 export type Activity = { working: boolean; waiting: boolean; blocked: boolean };
@@ -10,8 +12,12 @@ export function paintOrbit(
 	dark: boolean,
 	scene?: Scene | null,
 	now = Infinity,
+	finish: Finish = "Jade",
+	tiers: ReadonlyMap<string, Tier> = new Map(),
 ) {
 	const canvas = ctx.canvas;
+	const { hue, watch: opacity } = finishes[finish];
+	const looking = scene ? Math.max(0, ...scene.seats.map((s) => inspection(scene, s.id, now))) : 0;
 	const palette = dark
 		? ["#101d27", "#def2f3", "#64e3cd", "#ffc176", "#ff917c"]
 		: ["#f5f6ef", "#172e3b", "#006962", "#9a5204", "#b13229"];
@@ -20,8 +26,8 @@ export function paintOrbit(
 	// the hand-ordered surfaces valid; this isn't a general-purpose mesh viewer.
 	function portrait(t: number) {
 		const dressed = scene !== undefined;
-		const [paper, ink, accent, amber] = dressed ? ["#f7e3bb", "#101e27", "#187578", "#b46c31"] : palette;
-		const yaw = (dressed ? 0.27 : 0.17) * sin(t * 0.55),
+		const [paper, ink, accent, amber] = dressed ? ["#f7e3bb", "#101e27", `hsl(${hue} 57% 28%)`, "#b46c31"] : palette;
+		const yaw = (dressed ? 0.27 : 0.17) * sin(t * 0.55) * (1 - looking) + 0.32 * looking,
 			pitch = (dressed ? 0.095 : 0.07) * cos(t * 0.75);
 		function project([x, y, z]: number[]): [number, number] {
 			const depth = z * cos(yaw) - x * sin(yaw);
@@ -44,21 +50,10 @@ export function paintOrbit(
 		}
 		function mesh(rim: number[][], peak: number[], color: string, tint: number) {
 			const cap = dressed && color === accent;
-			path(rim, cap ? "#7cd6cc" : color, 1.9, cap ? "#0c353b" : paper);
+			path(rim, cap ? `hsl(${hue} 40% 67%)` : color, 1.9, cap ? "#0c353b" : paper);
 			rim.forEach((v, i) => {
 				if (cap) {
-					const fabric = [
-						"#306469",
-						"#3e8584",
-						"#31746f",
-						"#286263",
-						"#1a474f",
-						"#0f353d",
-						"#152c38",
-						"#143942",
-						"#21545b",
-						"#276567",
-					][i];
+					const fabric = `hsl(${hue} 39% ${[29, 37, 32, 28, 21, 15, 12, 16, 22, 27][i]}%)`;
 					path([v, peak, rim[(i + 1) % rim.length]], fabric, 1, fabric);
 				} else path([v, peak, rim[(i + 1) % rim.length]], color, 0.85, color, tint * (1 + (i % 3)));
 				path([v, peak], cap ? "#a0e3d3" : color, 1, null, cap ? 0.48 : 0.55);
@@ -340,6 +335,7 @@ export function paintOrbit(
 		]);
 		path(lens, dressed ? "#efbb69" : accent, 2.7, dressed ? "#c6e7dc" : paper);
 		path(lens, accent, 1, accent, 0.11);
+		if (looking > 0) path(lens, "#fff1c8", 2 + looking, "#fff4d8", looking * 0.38);
 		if (scene !== undefined) {
 			path(
 				lens.map(([x, y, z]) => [18 + (x - 18) * 1.23, -6 + (y + 6) * 1.23, z - 1]),
@@ -384,7 +380,7 @@ export function paintOrbit(
 		);
 		for (const s of sides) {
 			// A tiny gaze shift and a brief blink, independent of packet timing.
-			const x = s * 16 + 1.4 * sin(t * 0.86);
+			const x = s * 16 + 1.4 * sin(t * 0.86) + looking * 2;
 			const blink = Math.max(0, 1 - Math.abs((t % 4.7) - 2.8) * 11);
 			ctx.save();
 			const [, ey] = project([x, -6, 24]);
@@ -526,121 +522,20 @@ export function paintOrbit(
 	ctx.clearRect(-105, -105, 210, 210);
 	// Undefined is the archived three-dot study only. Today always passes a scene or null.
 	if (scene !== undefined) {
-		// Reserve the outer annulus for task letters. The watch and sitter share a clip.
 		const occupied = !!scene?.seats.length;
-		const radius = occupied ? 64 : 88;
+		const radius = occupied ? 61 : 79;
 		ctx.save();
-		ctx.translate(0, occupied ? 0 : 13);
-		watch(ctx, radius, time, dark);
+		ctx.translate(0, occupied ? 0 : 4);
+		watch(ctx, radius, dark, opacity);
 		ctx.beginPath();
-		ctx.arc(0, 0, radius * 0.75, 0, tau);
+		ctx.arc(0, 0, radius * 0.96, 0, tau);
 		ctx.clip();
-		ctx.scale(radius / 94, radius / 94);
-		ctx.translate(0, -7);
+		ctx.scale(radius / 77, radius / 77);
+		ctx.translate(0, -8);
 		portrait(time);
 		ctx.restore();
-		if (!scene?.seats.length) return;
-		ctx.strokeStyle = accent;
-		ctx.globalAlpha = 0.26;
-		ctx.lineWidth = 1.3;
-		ctx.beginPath();
-		ctx.arc(0, 0, 85, 0, tau);
-		ctx.stroke();
-		ctx.globalAlpha = 1;
-		for (const star of scene.seats) {
-			const a = ([0, 2, 1, 3][star.slot] * PI) / 2 - 0.54 + time * 0.135;
-			const color = star.state === "blocked" ? red : star.state === "running" ? amber : accent;
-			ctx.save();
-			ctx.rotate(a);
-			for (const f of scene.flights) {
-				const u = (now - f.start) / 950;
-				if (star.id !== f.id || u < 0 || u >= 1) continue;
-				const outward = f.kind === "dispatch" || f.kind === "steer";
-				ctx.save();
-				// Only an observed event lights the spoke. Keep opposite directions on separate rails.
-				const lane = outward ? -5 : f.kind === "report" ? 0 : 7;
-				ctx.strokeStyle = outward ? amber : accent;
-				ctx.lineWidth = 1.5;
-				ctx.globalAlpha = 0.4 * sin(PI * u);
-				ctx.beginPath();
-				ctx.moveTo(38, lane);
-				ctx.lineTo(72, lane);
-				ctx.stroke();
-				ctx.globalAlpha = 1;
-				ctx.translate(38 + 32 * (outward ? u : 1 - u), lane);
-				if (!outward) ctx.rotate(PI);
-				ctx.fillStyle = outward ? amber : accent;
-				for (let i = 1; i <= 3; i++) {
-					ctx.globalAlpha = (1 - i * 0.23) * sin(PI * u);
-					ctx.beginPath();
-					ctx.arc(-7 - i * 3, 0, 2 - i * 0.4, 0, tau);
-					ctx.fill();
-				}
-				ctx.globalAlpha = 1;
-				ctx.strokeStyle = "#0c1920";
-				ctx.lineWidth = 5;
-				ctx.beginPath();
-				ctx.moveTo(-7, 0);
-				ctx.lineTo(5, 0);
-				ctx.moveTo(0, -4);
-				ctx.lineTo(5, 0);
-				ctx.lineTo(0, 4);
-				ctx.stroke();
-				ctx.strokeStyle = outward ? "#ffd084" : "#71f4ec";
-				ctx.lineWidth = 2.8;
-				ctx.stroke();
-				ctx.restore();
-			}
-			ctx.translate(85, 0);
-			ctx.rotate(-a);
-			// Each state cuts a different silhouette; the letter remains upright.
-			const edges = { running: 6, waiting: 4, blocked: 8, unknown: 3, idle: 16, finished: 5 }[star.state];
-			const spin = star.state === "running" ? time * 0.7 : star.state === "blocked" ? PI / 8 : 0;
-			ctx.strokeStyle = color;
-			ctx.fillStyle = paper;
-			ctx.lineWidth = 1.6;
-			if (star.state === "unknown") ctx.setLineDash([3, 3]);
-			const vertices = Array.from({ length: edges }, (_, i) => spin - PI / 2 + (i * tau) / edges);
-			const rim = (r: number) => {
-				ctx.beginPath();
-				for (const v of vertices) ctx.lineTo(r * cos(v), r * sin(v));
-				ctx.closePath();
-			};
-			rim(18);
-			ctx.fill();
-			ctx.stroke();
-			ctx.setLineDash([]);
-			for (const [i, v] of vertices.entries()) {
-				const mid = v + PI / edges;
-				ctx.beginPath();
-				ctx.moveTo(18 * cos(v), 18 * sin(v));
-				ctx.lineTo(10 * cos(mid), 10 * sin(mid));
-				ctx.lineTo(18 * cos(v + tau / edges), 18 * sin(v + tau / edges));
-				ctx.closePath();
-				ctx.globalAlpha = i % 2 ? 0.28 : 0.12;
-				ctx.fillStyle = color;
-				ctx.fill();
-				ctx.stroke();
-			}
-			ctx.globalAlpha = 1;
-			ctx.beginPath();
-			ctx.arc(0, 0, 11, 0, tau);
-			ctx.fillStyle = paper;
-			ctx.fill();
-			ctx.lineWidth = 1.2;
-			ctx.stroke();
-			ctx.font = "bold 16px system-ui";
-			ctx.textAlign = "center";
-			ctx.textBaseline = "middle";
-			ctx.fillStyle = ink;
-			ctx.fillText(letters[star.slot], 0, 1);
-			if (star.state === "running") {
-				ctx.beginPath();
-				ctx.arc(0, 0, 19, time * 2, time * 2 + PI);
-				ctx.stroke();
-			}
-			ctx.restore();
-		}
+		gloves(ctx,scene,looking,dark);
+		if (scene) satellites(ctx, scene, time, now, dark, hue, tiers);
 		return;
 	}
 	orbits(false, time);
