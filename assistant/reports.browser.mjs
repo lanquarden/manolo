@@ -40,10 +40,10 @@ try {
   }
   const { person, name } = await owner(server, context);
   const report = {
-    requestId: 'trains', kind: 'completed', summary: 'Take the **direct train**.',
+    requestId: 'trains', kind: 'completed', summary: 'The direct train saves 18 minutes on weekdays.',
     detail: [
-      '**Evidence**', '- 42 minutes on [Line A](https://example.org/a)', '- 60 minutes with a transfer', '',
-      '**Caveats** · *Weekdays only.*', '', '**Artifacts** · `times.csv`', '', '**Next action** · Check the fare.',
+      '**Evidence**', '- [Line A](https://example.org/a) direct: 42 min', '- With a transfer: 60 min', '',
+      '**Caveats** · *Weekend service not checked.*', '', '**Artifacts** · `times.csv`', '', '**Next action** · Compare fares before choosing.',
     ].join('\n'),
   };
   const provider = await testModelProvider(server, {
@@ -95,14 +95,21 @@ try {
   await page.goto(`${origin}/?app=manolo.assistant.overview`);
   const app = page.locator('[data-manolo]');
   try {
-    const card = app.locator('article').filter({ hasText: 'Take the direct train' });
+    const card = app.locator('article').filter({ hasText: report.summary });
+    // The card should be useful before expanding the separately sourced answer.
+    await card.getByText('Compare fares before choosing.', { exact: false }).waitFor();
+    assert.match(await card.innerText(), /direct: 42 min/);
+    assert.match(await card.innerText(), /With a transfer: 60 min/);
+    assert.equal(await card.locator('code').innerText(), 'times.csv');
+    assert.equal(await card.getByText('End of comparison').count(), 0);
+    if (process.env.MANOLO_REPORT_SHOT) await card.screenshot({ path: `${process.env.MANOLO_REPORT_SHOT}-overview.png` });
     await card.locator('summary').click();
     await card.getByText('End of comparison', { exact: true }).waitFor();
     assert.equal(await card.count(), 1);
-    assert.equal(await card.locator('strong').first().innerText(), 'direct train');
+    assert.equal(await card.locator('strong').first().innerText(), 'Evidence');
     assert.equal(await card.locator('ul li').count(), 2);
     assert.equal(await card.locator('ol li').count(), 2);
-    assert.equal(await card.locator('em').innerText(), 'Weekdays only.');
+    assert.equal(await card.locator('em').innerText(), 'Weekend service not checked.');
     assert.equal(await card.locator('pre code').evaluate(el => el.textContent.trim().length), 7200);
     assert.equal(await card.locator('img,script,iframe,form,input,a[href^="javascript:"]').count(), 0);
     assert.equal(await card.locator('a[href="https://example.org/a"]').getAttribute('rel'), 'noopener noreferrer');
@@ -125,11 +132,16 @@ try {
     await server.host.root(async ctx => {
       const ref = await ctx.get(TaskReports.contract, { workspace: run.session, thing: target.thing });
       const access = withTicks(ref, 'reportTask');
-      const next = { requestId: 'changed', kind: 'blocked', summary: 'Fare unavailable', detail: 'No estimate' };
+      const next = {
+        requestId: 'changed', kind: 'blocked', summary: 'Missing fares prevent a cost comparison.',
+        detail: 'The direct route still saves 18 min on weekdays.\n\n**Next action** · Obtain the weekday fare sheet.',
+      };
       await access.report(next, ctx);
       await access.report(next, ctx);
     }, context, { principal: { kind: 'worker', session: run.session } });
-    await app.getByText('Fare unavailable', { exact: true }).waitFor();
+    await app.getByText('Missing fares prevent a cost comparison.', { exact: true }).waitFor();
+    await app.getByText(/Obtain the weekday fare sheet/).waitFor();
+    assert.equal(await app.getByText(report.summary).count(), 0);
     assert.equal(await app.getByText('End of comparison').count(), 0);
     assert.equal(await app.locator('article').filter({ hasText: 'Compare transport' }).count(), 1);
     await app.getByText(/No linked response/).waitFor();

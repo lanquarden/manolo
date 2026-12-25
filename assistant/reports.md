@@ -8,12 +8,27 @@ A newly dispatched task has a **Task reports** thing in its private Coding sessi
 return await tools.manolo__assistant__task_reports__report({
   requestId: 'results-v1',
   kind: 'completed',
-  summary: 'Compared three options and recorded the trade-offs.',
-  detail: 'Findings are in the task transcript. The estimates still need the owner’s review.',
+  summary: 'The direct train saves 18 minutes on weekdays.',
+  detail: [
+    '**Evidence**', '- Line A direct: 42 min', '- With a transfer: 60 min', '',
+    '**Caveats** · Weekend service not checked.', '',
+    '**Artifacts** · `times.csv`', '',
+    '**Next action** · Compare fares before choosing.',
+  ].join('\n'),
 });
 ```
 
 The `kind` is `progress`, `blocked` or `completed`. The server validates a nonblank single-line summary (up to 2,000 characters), Markdown details transported as text (up to 4,000 characters, optionally empty), and an ID of 1–128 ASCII letters, digits, underscores or hyphens. Use a fresh ID for each distinct report and reuse that ID only for the identical report. The receipt `{ id }` confirms acceptance into the ledger, not verification of the report. Do not put credentials in any field. Use [session feedback](requests.md) if you need to ask the owner a question.
+
+## Write for the card, not just the transcript
+
+The owner may only read this report. Use a short plain-text outcome that also stands alone in coordinator status. Keep the deciding evidence in the card even if the full answer will explain more. For example, in the synthetic train comparison above:
+
+- **Progress:** “Two of three routes checked; the direct train leads so far.” Give the two timings and identify the remaining route. If the total is unknown, name the milestone instead of guessing a percentage.
+- **Blocked:** “Missing fares prevent a cost comparison.” Keep the useful timing comparison, name the missing weekday fare sheet and say how to unblock the work. Ask for preferences through Feedback, not a pretend approval in the report.
+- **Completed:** State the result with its scope, as above. Distinguish observed timings from assumptions. Include relevant sources, real artifact paths or a next action only when they help. Avoid empty headings and “see session” in place of findings.
+
+Assistant 0.15.1 shares this guidance between new task instructions and the reporting tool. It guides generation, not validation: old reports are not rewritten, existing sessions keep their saved instructions and no transcript is automatically copied. The latest report replaces the previous one on the card, not in the ledger. The owner still controls steering and review.
 
 ## What the receipt does not do
 

@@ -10,6 +10,12 @@
 
 [Desktop card at 1280 px](examples/report-1280.png). These are cropped Playwright screenshots from a disposable Roam server, with the same scripted report on `b118fcf` and this change. The synthetic final answer deliberately contains an unsafe link, an image and a 7,200-character code line. The image is not fetched, the unsafe label stays text and the code scrolls inside the card.
 
+## Self-contained results · assistant 0.15.1
+
+The [report writing guidance](reports.md) asks for the conclusion, the deciding facts and any important limits **before** the owner expands the session. This updated scripted example shows how much time the direct train saves, not just which train to take. The browser test checks the card independently of the final answer and then replaces it with a blocker. It tests the presentation of supplied text, not live model compliance.
+
+![Today comparison before opening the session response](examples/report-overview.png)
+
 ## Comparison and sources
 
 Read the public source archive of `infinitary-labs/infinitary-apps` at the [research pin](../docs/research/sources-2026-12-24.md), not the older fork cited in some guides. No app login, running Infinitary client, private cards, user study or assessment of its current release.
@@ -28,4 +34,4 @@ Read the public source archive of `infinitary-labs/infinitary-apps` at the [rese
 
 ## Reproduce offline
 
-Run `mise exec -- node --test assistant/{dispatch,reports,response}.spec.mjs` and `mise exec -- node assistant/reports.browser.mjs` with a private writable `TMPDIR` and Chromium available. Set `MANOLO_REPORT_SHOT` to a path prefix for the two updated card images. The fixture uses a real session and scripted model, not an external provider. Screens are Chromium viewport sizes, not physical devices or other browsers.
+Run `mise exec -- node --test assistant/{dispatch,reports,response}.spec.mjs` and `mise exec -- node assistant/reports.browser.mjs` with a private writable `TMPDIR` and Chromium available. Set `MANOLO_REPORT_SHOT` to a path prefix for the collapsed overview and two expanded card images. The fixture uses a real session and scripted model, not an external provider. Screens are Chromium viewport sizes, not physical devices or other browsers.
