@@ -93,7 +93,9 @@ JS
 }
 
 check_gateway() {
-  "$engine" exec -i "$id" node --input-type=module - <<'JS'
+  local -a files
+  mapfile -t files < "$(dirname "${BASH_SOURCE[0]}")/gateway-files.txt"
+  "$engine" exec -i "$id" node --input-type=module - "${files[@]}" <<'JS'
 import assert from 'node:assert/strict';
 import { access, readdir, stat, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -116,10 +118,8 @@ for (const path of [
 ]) {
   await assert.rejects(stat(path), { code: 'ENOENT' });
 }
-assert.deepEqual((await readdir('/opt/manolo/gateway')).sort(), [
-  'browser.mjs', 'overview.mjs', 'server.mjs',
-  'whatsapp-admin.mjs', 'whatsapp-pair.mjs', 'whatsapp-web.mjs', 'whatsapp.mjs',
-]);
+const files = (await readdir('/opt/manolo/gateway')).sort();
+assert.deepEqual(files.map(file => `gateway/${file}`), process.argv.slice(2));
 
 const base = 'http://127.0.0.1:8080';
 for (let i = 0; i < 150; i++) {

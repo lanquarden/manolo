@@ -1,0 +1,7 @@
+gateway/browser.mjs
+gateway/overview.mjs
+gateway/server.mjs
+gateway/whatsapp-admin.mjs
+gateway/whatsapp-pair.mjs
+gateway/whatsapp-web.mjs
+gateway/whatsapp.mjs

@@ -22,7 +22,7 @@ Mixed change? Track each path separately. `publish` and `capabilities` both depe
 ## Test a branch without publishing
 
 1. Record branch, full commit and working-tree changes (`git status -sb`, `git rev-parse HEAD`, `git diff --stat origin/main...HEAD`). Use a clean, separate worktree for the exact revision, e.g. `git worktree add --detach ../manolo-preview <reviewed-sha>`; uncommitted changes are not included. Check existing branches and PRs before proposing new work. Never copy a branch into a running home's plugin or skill directories.
-2. From that checkout use disposable identities, temporary storage and synthetic inputs. Run `mise exec -- npm ci --ignore-scripts` with dev dependencies, then `mise exec -- npm run check`. Report environment failures. `mise exec -- npm run check -- --ci` is narrower: only controls and question from the Roam journeys. For assistant UI also run `mise exec -- node assistant/browser.mjs` and `mise exec -- node --test assistant/clipboard.browser.mjs` where available. Confirm the destination and delivery, not just a preview. No live model or external actions.
+2. From that checkout use disposable identities, temporary storage and synthetic inputs. Run `mise exec -- npm ci --include=dev --ignore-scripts`, then `mise exec -- npm run check`. Report environment failures. `mise exec -- npm run check -- --ci` is narrower: only controls and question from the Roam journeys. For assistant UI also run `mise exec -- node assistant/browser.mjs` and `mise exec -- node --test assistant/clipboard.browser.mjs` where available. Confirm the destination and delivery, not just a preview. No live model or external actions.
 3. For an installed-release rehearsal, build the branch's **local** home image and use the disposable registry and keys in `scripts/check-release.sh`. The release smoke test installs `manolo.home` and `manolo-updates`, not `manolo.assistant`. For example:
 
 ```sh
@@ -57,7 +57,7 @@ For automatic publication on a push to `main`, check the workflow's `changes` st
 - `home/plugin/`, `household/plugin/`, `decisions/plugin/`, `assistant/plugin/`, `identity/admin/`, `updates/skills/` and `updates/scripts/publish.mjs` select canary, subject to the release gate.
 - `Dockerfile`, `.dockerignore`, `package.json` and `package-lock.json` select both images.
 - Home only: `runtime/{home,owner-name}.mjs`, `ops/proxy.mjs`, `updates/{controller,install,oci,release,request}.mjs`.
-- Gateway only: `gateway/{browser,overview,server}.mjs`. Other paths may run checks without triggering publication. Confirm the Dockerfile actually packages any new runtime input before requesting a rebuild.
+- Gateway only: `scripts/gateway-files.txt` and the exact paths it lists (including the WhatsApp modules). Other paths may run checks without triggering publication. Confirm the Dockerfile actually packages any new runtime input before requesting a rebuild.
 
 ## Publish a signed update to eligible homes
 

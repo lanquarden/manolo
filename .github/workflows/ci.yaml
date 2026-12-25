@@ -60,7 +60,11 @@ jobs:
           }
           common='^(Dockerfile|\.dockerignore|package(-lock)?\.json)$'
           changed home "$common|^(runtime/(home|owner-name)|ops/proxy|updates/(controller|install|oci|release|request))\.mjs$"
-          changed gateway "$common|^gateway/(browser|overview|server)\.mjs$"
+          if grep -qFx -f scripts/gateway-files.txt "$RUNNER_TEMP/changed"; then
+            echo "gateway=true" >> "$GITHUB_OUTPUT"
+          else
+            changed gateway "$common|^scripts/gateway-files\.txt$"
+          fi
           changed canary '^(home/plugin/|household/plugin/|decisions/plugin/|assistant/plugin/|identity/admin/|updates/skills/|updates/scripts/publish\.mjs$)'
 
   publish:
