@@ -100,7 +100,6 @@ EOF
 render -f "$TMP/two-homes.yaml" >"$TMP/base.out"
 OUT="$TMP/base.out"
 
-assert_contains "$OUT" "helm.sh/chart: manolo-0.6.0"
 assert_contains "$OUT" "name: manolo-gateway"
 assert_contains "$OUT" "name: manolo-alice"
 assert_contains "$OUT" "name: manolo-bob"
@@ -112,7 +111,9 @@ assert_count 2 "$OUT" "kind: NetworkPolicy"
 assert_count 0 "$OUT" "kind: ConfigMap"
 assert_count 10 "$OUT" "  namespace: ai"
 # Chart labels stay on resource metadata, never on pod templates.
-assert_count 10 "$OUT" "helm.sh/chart: manolo-0.6.0"
+version=$(helm show chart "$CHART_DIR" | awk '$1 == "version:" { print $2 }')
+[[ -n $version ]] || fail "missing chart version"
+assert_count 10 "$OUT" "helm.sh/chart: manolo-${version//+/_}"
 
 assert_not_contains "$OUT" 'GIT_'
 awk '/^    secret: manolo-alice$/ { print; print "    gitIdentity: {name: Alice Example, email: alice@example.test}"; next } 1' \

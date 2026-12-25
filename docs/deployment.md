@@ -16,7 +16,7 @@ mise exec -- bash scripts/check-provider.sh localhost/manolo-home:check
 mise exec -- helm package helm/manolo --destination .check
 ```
 
-The [smoke test](../scripts/check-image.sh) starts both entry points without a network, using read-only filesystems, temporary writable mounts and a disposable key. It checks private owner sign-in and the gateway health probe. The [Helm tests](../helm/test.sh) exercise two homes and rejection paths, not a live API server.
+The [smoke test](../scripts/check-image.sh) starts both entry points without a network, using read-only filesystems, temporary writable mounts and a disposable key. It checks private owner sign-in and the gateway health probe. The [Helm tests](../helm/test.sh) exercise two homes and rejection paths, not a live API server. They check resource labels against the version in `helm/manolo/Chart.yaml`; a version bump needs no test fixture edit.
 
 The [release smoke test](../scripts/check-release.sh) pulls a pinned Distribution image and uses only a disposable local registry, signing keys and home. See [signed capability updates](capabilities.md) for the separate release process. The chart defaults to disabled; the first home follows canary.
 
