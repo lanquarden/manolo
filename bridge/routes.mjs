@@ -10,7 +10,7 @@ function requireValid(condition) {
 /**
  * Compile one trusted roster; invalid or overlapping bindings throw at startup.
  * account: linked phone JID. homes: four {home, kind:'adult'|'child', chat,
- * aliases?: JID[]} and one {home, kind:'group', groups:[{chat, participants:JID[]}]}.
+ * aliases?: JID[]} and one {home, kind:'group', groups:[{chat, participants:JID[], requireMention?:boolean}]}.
  * Each participant must be a registered private JID; aliases are NOT expanded
  * in group permissions. verifyChild(home) is an independent, synchronous
  * restricted-policy check, required to return true on each child message,
@@ -43,12 +43,13 @@ export function compileRoutes({ account, homes, verifyChild }) {
   }
   requireValid(household);
   const sharedHome = household.home;
-  for (const { chat, participants } of household.groups) {
+  for (const { chat, participants, requireMention = true } of household.groups) {
+    requireValid(typeof requireMention === 'boolean');
     requireValid(group(chat) && !groups.has(chat) && Array.isArray(participants) && participants.length > 0);
     const allowed = new Set(participants);
     requireValid(allowed.size === participants.length);
     for (const jid of allowed) requireValid(people.has(jid));
-    groups.set(chat, allowed);
+    groups.set(chat, { allowed, requireMention });
   }
 
   return function route(message) {
@@ -57,8 +58,8 @@ export function compileRoutes({ account, homes, verifyChild }) {
     if (!opaque(id) || typeof text !== 'string' || text.length > 4096 || !text.trim()) return null;
     const person = people.get(sender);
     if (!person) return null;
-    const allowed = groups.get(chat);
-    if (allowed ? mentioned !== true || !allowed.has(sender) : chat !== sender) return null;
+    const group = groups.get(chat);
+    if (group ? (group.requireMention && mentioned !== true) || !group.allowed.has(sender) : chat !== sender) return null;
     if (person.kind === 'child') {
       try {
         if (verifyChild?.(person.home) !== true) return null;
@@ -66,6 +67,6 @@ export function compileRoutes({ account, homes, verifyChild }) {
         return null;
       }
     }
-    return allowed ? { home: sharedHome, kind: 'group' } : { ...person };
+    return group ? { home: sharedHome, kind: 'group' } : { ...person };
   };
 }

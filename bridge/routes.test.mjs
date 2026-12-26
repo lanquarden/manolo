@@ -77,3 +77,17 @@ test('ambiguous, incomplete or unclassified rosters fail at startup', () => {
     assert.throws(() => compileRoutes(cfg), /Invalid/);
   }
 });
+
+test('no-mention parity is opt-in per group, never account-wide', () => {
+  const cfg = config();
+  const [family, other] = cfg.homes[4].groups;
+  family.requireMention = false;
+  const route = compileRoutes(cfg);
+  const silent = (chat, sender) => ({ ...event(chat,sender), mentioned:false });
+  assert.equal(route(silent(family.chat, family.participants[0])).home, 'e');
+  assert.equal(route(silent(family.chat, '999@lid')), null);
+  assert.equal(route(silent(other.chat, other.participants[0])), null);
+  assert.equal(route(silent('999@g.us', family.participants[0])), null);
+  family.requireMention = 'false';
+  assert.throws(() => compileRoutes(cfg));
+});
