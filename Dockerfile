@@ -16,8 +16,19 @@ FROM base AS gateway
 COPY --from=deps /opt/manolo/node_modules/jose ./node_modules/jose
 COPY --from=deps /opt/manolo/node_modules/qrcode-generator ./node_modules/qrcode-generator
 COPY gateway/*.mjs ./gateway/
+COPY bridge/wire.mjs ./bridge/
 USER 10001:10001
 CMD ["node", "gateway/server.mjs"]
+
+# Separate private-number adapter. No Pi, gateway token verifier or operator credentials.
+FROM base AS whatsapp
+COPY bridge/package*.json ./bridge/
+RUN npm ci --prefix bridge --ignore-scripts --omit=dev --no-audit --no-fund && npm cache clean --force
+COPY --from=deps /opt/manolo/node_modules/qrcode-generator ./node_modules/qrcode-generator
+COPY gateway/whatsapp-pair.mjs gateway/whatsapp-web.mjs ./gateway/
+COPY bridge/*.mjs ./bridge/
+USER 10001:10001
+CMD ["node", "bridge/service.mjs"]
 
 # Pinned Linux amd64 tools. Verify both releases before extracting anything.
 FROM base AS tools

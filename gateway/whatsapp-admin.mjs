@@ -84,6 +84,29 @@ export function whatsappPanel(drawQR) {
       if (!response.ok) throw Error();
       const snapshot = await response.json();
       device(snapshot.device);
+      if (Array.isArray(snapshot.approvals)) {
+        const nodes = snapshot.approvals.map(({ handle, home, kind, paired }, index) => {
+          const card = element('article', '');
+          const title = `${index + 1}. ${kind === 'group' ? 'Group' : 'DM'} → ${home}`;
+          const button = element('button', paired ? 'Unpair' : 'Pair');
+          button.onclick = async () => {
+            const action = paired ? 'unpair' : 'pair';
+            if (!confirm(`${action} ${title}?`)) return;
+            button.disabled = true;
+            try {
+              const result = await fetch(url, { method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ handle, action }) });
+              if (result.status !== 204) throw Error();
+              notice.textContent = 'Updated ' + title;
+            } catch { notice.textContent = 'Change not confirmed. Check current status.'; }
+            await refresh();
+          };
+          card.append(element('h3', title), element('p', paired ? 'Paired' : 'Not paired'), button);
+          return card;
+        });
+        list.replaceChildren(...nodes);
+        return;
+      }
       const { routes, homes } = snapshot;
       const seen = new Set();
       for (const row of routes) {

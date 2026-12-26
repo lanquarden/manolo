@@ -58,6 +58,7 @@ export function device({ account, vault, pairOnly = false, onReady, make = makeW
   });
   return {
     status: () => phase, stop,
+    pairingStatus: () => phase === 'paired' ? 'linked' : pairing ? pairing.status() : 'offline',
     request: () => {
       if (!pairOnly || stopping) return { status: 409 };
       const answer = pairing.request();
@@ -74,7 +75,7 @@ export function device({ account, vault, pairOnly = false, onReady, make = makeW
 
 // A home only sees its scoped pseudonyms and input. `allowed` must independently
 // validate the current assignment, policy and permission to release each reply.
-export function dispatcher({ roster, ledger, key, allowed, submit, cutoff }) {
+export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, approval }) {
   const route = compileRoutes(roster);
   if (!Buffer.isBuffer(key) || key.length !== 32 || !Number.isSafeInteger(cutoff) || cutoff <= 0 ||
       typeof allowed !== 'function' || typeof submit !== 'function') throw Error('Missing dispatcher controls');
@@ -89,11 +90,14 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff }) {
     const unbind = web.bind(event => {
       const target = route(event);
       if (!target || blocked || !Number.isSafeInteger(event.timestamp) || event.timestamp <= cutoff) return;
+      let grant;
+      try { grant = approval ? approval(event) : true; } catch { blocked = true; return; }
+      if (!grant) return;
       const { chat, sender } = event;
       const revision = revisions.get(chat);
       const current = () => !blocked && web.available() && route(event)?.home === target.home &&
         (target.kind !== 'group' || (web.member(chat) && revisions.get(chat) === revision)) &&
-        allowed({ ...target }) === true;
+        (!approval || approval(event) === grant) && allowed({ ...target }) === true;
       if (pending >= 64) { blocked = true; return; }
       pending++;
       const work = (queues.get(chat) ?? Promise.resolve()).then(async () => {
