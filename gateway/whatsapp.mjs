@@ -33,7 +33,12 @@ export function whatsappRouter({ db, accounts, destinations, socket, pairingSock
     account TEXT NOT NULL, chat TEXT NOT NULL, revision TEXT NOT NULL UNIQUE,
     home TEXT, binding TEXT, PRIMARY KEY(account, chat)
   ) STRICT;
-  CREATE TABLE IF NOT EXISTS wa_seen (event TEXT PRIMARY KEY) STRICT;`);
+  CREATE TABLE IF NOT EXISTS wa_seen (event TEXT PRIMARY KEY) STRICT;
+  CREATE TABLE IF NOT EXISTS wa_outstanding (event TEXT PRIMARY KEY, destination TEXT NOT NULL) STRICT;
+  CREATE INDEX IF NOT EXISTS wa_by_destination ON wa_outstanding(destination);`);
+  const beginSend = db.prepare('INSERT INTO wa_outstanding VALUES(?,?)');
+  const accepted = db.prepare('DELETE FROM wa_outstanding WHERE event=?');
+  const outstanding = db.prepare('SELECT count(*) AS n FROM wa_outstanding WHERE destination=?');
   const list = db.prepare('SELECT * FROM wa_routes ORDER BY account, chat');
   const discover = db.prepare('INSERT OR IGNORE INTO wa_routes(account, chat, revision) VALUES(?,?,?)');
   const route = db.prepare('SELECT * FROM wa_routes WHERE account=? AND chat=?');
@@ -51,6 +56,7 @@ export function whatsappRouter({ db, accounts, destinations, socket, pairingSock
       homes: [...homes.keys()].filter(eligible),
       routes: list.all().filter(row => links.has(row.account)).map(row => ({
         account: row.account, chat: row.chat, revision: row.revision, home: row.home, kind: kind(row.chat),
+        ...(web && { uncertain: outstanding.get(digest([row.account, row.chat])).n }),
         state: !row.home ? 'pending' : active(row) ? 'assigned' : 'blocked',
       })),
     };
@@ -64,6 +70,7 @@ export function whatsappRouter({ db, accounts, destinations, socket, pairingSock
         !instructions.trim() || instructions.length > 3500 || instructions.includes('\0')) return 400;
     const row = route.get(account, chat);
     if (!row || row.revision !== revision || (action === 'assign') !== (row.home === null) || row.home === home) return 409;
+    if (target && web && group(chat) && !web.member(chat)) return 409;
     const next = randomUUID();
     // Fence the old session before any asynchronous work. During setup, drop messages.
     if (!update.run(home, target?.binding ?? null, next, account, chat, revision, row.home).changes) return 409;
@@ -75,37 +82,52 @@ export function whatsappRouter({ db, accounts, destinations, socket, pairingSock
       if (!authorized()) return 403;
       if (!current()) return 409;
       if (typeof receive !== 'function') return 502;
-      sessions.set(next, { receive, tail: Promise.resolve() });
+      sessions.set(next, { receive, depth: 0, tail: Promise.resolve() });
       return 204;
     } catch { return 502; } // blocked until explicit operator action, never retry provisioning
   }
   function receiver(account) {
     const link = links.get(account);
     if (!link) throw Error('Unknown fixture account');
-    return function inbound({ chat, sender, id, text, fromMe }) {
+    return function inbound({ chat, sender, id, text, fromMe, mentioned }) {
       if (fromMe !== false || !dm(sender) || sender === account ||
           !(dm(chat) ? chat === sender : group(chat)) || !opaque(id)) return false;
-      if (!claim.run(digest([account, chat, id])).changes) return false;
+      const event = digest([account, chat, id]);
+      if (!claim.run(event).changes) return false;
+      if (group(chat) && web && !web.member(chat)) return false;
       // Discovery is metadata-only, even for an unknown sender or unsupported attachment.
       discover.run(account, chat, randomUUID());
+      if (group(chat) && mentioned !== true) return false;
       if (!link.senders.has(sender) || typeof text !== 'string' || !text.trim() || text.length > 4096) return false;
       const row = route.get(account, chat);
       const receive = active(row);
       if (!receive) return false;
       const session = sessions.get(row.revision);
+      if (session.depth >= 16) return false;
       const current = () => active(row) === receive && route.get(account, chat)?.revision === row.revision;
       let used = false;
       function reply(body) {
         if (used || typeof body !== 'string' || !body.trim() || body.length > 4096 || !current()) return false;
         used = true;
-        const sent = link.send({ account, chat, inReplyTo: id, text: body });
-        return web ? Promise.resolve(sent).then(value => !!value) : sent !== false;
+        const outgoing = { account, chat, inReplyTo: id, text: body };
+        if (!web) return link.send(outgoing) !== false;
+        // Commit before crossing the socket boundary. Never replay an uncertain send.
+        beginSend.run(event, digest([account, chat]));
+        return link.send(outgoing).then(ok => {
+          if (ok && !closed) accepted.run(event);
+          else sessions.delete(row.revision);
+          return ok;
+        }).catch(() => {
+          sessions.delete(row.revision);
+          return false;
+        });
       }
       const message = { conversation: row.revision, kind: kind(chat), text,
         sender: digest([row.revision, sender]), requestId: digest([row.revision, id]) };
+      session.depth++;
       session.tail = session.tail.then(() => current() && receive(message, reply)).catch(() => {
         sessions.delete(row.revision); // uncertain submission: stop, do not replay
-      });
+      }).finally(() => { session.depth--; });
       return true;
     };
   }

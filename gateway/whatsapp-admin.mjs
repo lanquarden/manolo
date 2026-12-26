@@ -87,7 +87,7 @@ export function whatsappPanel(drawQR) {
       const { routes, homes } = snapshot;
       const seen = new Set();
       for (const row of routes) {
-        const key = JSON.stringify([row.revision, row.state, homes]);
+        const key = JSON.stringify([row.revision, row.state, row.uncertain, homes]);
         seen.add(key);
         if (cards.has(key)) continue; // keep unsaved instructions while polling
         const card = element('article', '');
@@ -123,6 +123,7 @@ export function whatsappPanel(drawQR) {
         assign.onclick = () => change(row.home ? 'reassign' : 'assign');
         card.append(element('h3', row.kind + ' · ' + row.chat), element('p', row.state + (row.home ? ' · ' + row.home : '')),
           select, instructions, assign);
+        if (row.uncertain) card.append(element('p', `Unconfirmed sends: ${row.uncertain}. Reconcile before assigning; do not resend.`));
         if (row.home) {
           const remove = element('button', 'Unpair');
           remove.onclick = () => change('unpair');
