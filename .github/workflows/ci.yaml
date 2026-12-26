@@ -42,6 +42,7 @@ jobs:
           fetch-depth: 0
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
       - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm ci --prefix bridge --ignore-scripts --no-audit --no-fund && npm test --prefix bridge
       - run: npm run check -- --ci
       - name: Check both independent runtime images
         run: |

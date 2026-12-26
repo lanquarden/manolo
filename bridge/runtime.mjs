@@ -1,0 +1,131 @@
+import makeWASocket from 'baileys';
+import pino from 'pino';
+import { createHmac } from 'node:crypto';
+import { devicePairing } from '../gateway/whatsapp-pair.mjs';
+import { whatsappWeb } from '../gateway/whatsapp-web.mjs';
+import { compileRoutes } from './routes.mjs';
+
+// No network on construction. Pair-only and message handling are separate lifetimes.
+export function device({ account, vault, pairOnly = false, onReady, make = makeWASocket }) {
+  const linked = () => vault.state.creds.me?.id?.replace(/:\d+@s\.whatsapp\.net$/, '@s.whatsapp.net') === account;
+  if (!/^[1-9]\d{6,14}@s\.whatsapp\.net$/.test(account) ||
+      (pairOnly ? vault.state.creds.me || vault.state.creds.registered : !linked() || typeof onReady !== 'function')) {
+    throw Error('Invalid device mode or identity');
+  }
+  let phase = 'idle', detach, stopping, shown = false;
+  const socket = make({ auth: vault.state, autoConnect: false, logger: pino({ level: 'silent' }),
+    syncFullHistory: false, shouldSyncHistoryMessage: () => false, autoImportGroupHistory: false,
+    markOnlineOnConnect: false, emitOwnEvents: false, enableRecentMessageCache: false,
+    reconnect: ({ attempt, statusCode }) => !stopping && linked() && attempt <= 6 && [408, 428, 503, 515].includes(statusCode)
+      ? Math.min(30000, 1000 * 2 ** (attempt - 1)) : false });
+  const pairing = pairOnly && devicePairing(socket, account, () => { if (!linked()) stop(); });
+  function disconnect() {
+    const release = detach;
+    detach = undefined;
+    release?.();
+  }
+  function stop() {
+    if (!stopping) {
+      phase = 'stopped';
+      stopping = Promise.resolve().then(() => socket.destroy());
+      pairing?.stop?.();
+      disconnect();
+    }
+    return stopping;
+  }
+  function fail() { void stop().catch(() => { phase = 'stop-failed'; }); }
+  socket.ev.on('creds.update', () => {
+    if (stopping) return;
+    if (vault.state.creds.me && (!linked() || (pairOnly && !shown))) return fail();
+    vault.saveCreds().catch(fail);
+  });
+  socket.ev.on('connection.update', ({ connection, qr }) => {
+    if (stopping) return;
+    if (qr && (!pairOnly || linked())) return fail();
+    if (connection === 'close') {
+      phase = 'offline';
+      disconnect();
+    } else if (connection === 'open') {
+      if (!linked() || detach || (pairOnly && !shown)) return fail();
+      try {
+        if (!pairOnly) {
+          detach = onReady(socket);
+          if (typeof detach !== 'function') return fail();
+        }
+        phase = pairOnly ? 'paired' : 'online';
+      } catch { fail(); }
+    }
+  });
+  return {
+    status: () => phase, stop,
+    request: () => {
+      if (!pairOnly || stopping) return { status: 409 };
+      const answer = pairing.request();
+      if (answer.status === 200) shown = true;
+      return answer;
+    },
+    async start() {
+      if (phase !== 'idle') throw Error('Device already started');
+      phase = 'connecting';
+      try { await socket.connect(); } catch { fail(); throw Error('Device connection failed'); }
+    },
+  };
+}
+
+// A home only sees its scoped pseudonyms and input. `allowed` must independently
+// validate the current assignment, policy and permission to release each reply.
+export function dispatcher({ roster, ledger, key, allowed, submit, cutoff }) {
+  const route = compileRoutes(roster);
+  if (!Buffer.isBuffer(key) || key.length !== 32 || !Number.isSafeInteger(cutoff) || cutoff <= 0 ||
+      typeof allowed !== 'function' || typeof submit !== 'function') throw Error('Missing dispatcher controls');
+  const digest = (...parts) => createHmac('sha256', key).update(JSON.stringify(parts)).digest('hex');
+  const queues = new Map();
+  let active = false, blocked = false, pending = 0;
+  function bind(socket) {
+    if (active || blocked || ledger.unresolved() !== 0 || pending !== 0) throw Error('Dispatcher unavailable');
+    const web = whatsappWeb(socket, roster.account);
+    active = true;
+    const revisions = new Map();
+    const unbind = web.bind(event => {
+      const target = route(event);
+      if (!target || blocked || !Number.isSafeInteger(event.timestamp) || event.timestamp <= cutoff) return;
+      const { chat, sender } = event;
+      const revision = revisions.get(chat);
+      const current = () => !blocked && web.available() && route(event)?.home === target.home &&
+        (target.kind !== 'group' || (web.member(chat) && revisions.get(chat) === revision)) &&
+        allowed({ ...target }) === true;
+      if (pending >= 64) { blocked = true; return; }
+      pending++;
+      const work = (queues.get(chat) ?? Promise.resolve()).then(async () => {
+        if (!current()) { blocked = true; return; }
+        const ticket = ledger.claim(event);
+        if (!ticket) return;
+        try {
+          if (!ledger.mark(ticket, 'submitted')) throw Error();
+          const answer = await submit(target.home, { kind: target.kind, requestId: ticket,
+            conversation: digest('chat', target.home, chat), sender: digest('sender', target.home, chat, sender), text: event.text });
+          if (answer === '[NO_REPLY]') return ledger.mark(ticket, 'noReply');
+          if (typeof answer !== 'string' || !answer.trim() || answer.length > 4096 || !current()) throw Error();
+          const result = await socket.sendMessage(chat, { text: answer });
+          const ack = result?.key;
+          if (ack?.fromMe !== true || ack.remoteJid !== chat || typeof ack.id !== 'string' || !ack.id) throw Error();
+          if (!ledger.mark(ticket, 'sent', ack.id)) throw Error();
+        } catch { blocked = true; ledger.mark(ticket, 'uncertain'); }
+      }).catch(() => { blocked = true; }).finally(() => {
+        pending--;
+        if (queues.get(chat) === work) queues.delete(chat);
+      });
+      queues.set(chat, work);
+    }, chat => revisions.set(chat, (revisions.get(chat) ?? 0) + 1));
+    function receipts(updates) {
+      try {
+        for (const { key, update } of updates) {
+          if (web.available() && key?.fromMe === true && [3, 4, 5].includes(update?.status)) ledger.receipt(key.remoteJid, key.id);
+        }
+      } catch { blocked = true; }
+    }
+    socket.ev.on('messages.update', receipts);
+    return () => { active = false; unbind(); socket.ev.off('messages.update', receipts); };
+  }
+  return { bind, drain: () => Promise.all([...queues.values()]), status: () => ({ active, pending, blocked }) };
+}
