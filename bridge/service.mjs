@@ -15,11 +15,23 @@ function key(value) {
 }
 const dns = name => typeof name === 'string' && /^[a-z][a-z0-9-]{0,40}$/.test(name);
 
+// A separate deployment policy pins the only shared destination and its one exact
+// group. A changed roster must never turn a private endpoint into a group endpoint.
+export function familyScope({ homes }, policy) {
+  check(dns(policy?.sharedHome) && typeof policy.familyGroup === 'string' &&
+    /^[1-9][0-9]{0,24}(-[0-9]{1,20})?@g\.us$/.test(policy.familyGroup));
+  const shared = homes.filter(h => h.kind === 'group');
+  check(shared.length === 1 && shared[0].home === policy.sharedHome && shared[0].groups?.length === 1 &&
+    shared[0].groups[0].chat === policy.familyGroup && !shared[0].chat && !shared[0].aliases &&
+    homes.every(h => h.kind === 'group' || (h.home !== policy.sharedHome && !h.groups)));
+}
+
 // The three modes have different capabilities. Staging never opens a provider
 // socket. Pairing has no inbound dispatcher. Serving cannot bootstrap a device.
 export function controller({ config, dir, tls, permitted, make, exchange = post }) {
   const { mode, revision, account, homes, keys, cutoff } = config;
   check(['stage', 'pair', 'serve'].includes(mode));
+  familyScope(config, config.scope);
   check(Array.isArray(homes) && homes.every(h => dns(h.home)) && typeof permitted === 'function');
   check(mode === 'stage' || config.handoffConfirmed === true);
   const roster = { account, homes, verifyChild: home => permitted(home, 'child', revision) };
@@ -83,6 +95,8 @@ export async function serve({ root = '/run/whatsapp', dir = '/state', host = '0.
   const permitted = (home, kind, revision) => {
     try {
       const p = JSON.parse(read('policy.json'));
+      if (config.mode !== 'receiver') familyScope(config, p.scope);
+      if (!dns(p.sharedHome) || (kind === 'group') !== (home === p.sharedHome)) return false;
       return p.revision === revision && Object.hasOwn(p.homes, home) && p.homes[home] === kind && p.enabled === true;
     } catch { return false; }
   };

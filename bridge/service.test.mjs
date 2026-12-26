@@ -15,7 +15,7 @@ function fixture(t) {
   const homes = ['adult','adult','child','child'].map((kind,i) => ({ kind, home: `h${i}`, chat: `${i+1}@s.whatsapp.net` }));
   homes.push({ home: 'shared', kind: 'group', groups: [{ chat: '9@g.us', participants: [homes[0].chat] }] });
   const keys = { assignments: secret(), auth: secret(), ledger: secret(), pseudonyms: secret(), homes: Object.fromEntries(homes.map(h => [h.home,secret()])) };
-  const config = { mode: 'stage', revision: 'r1', account: `${10**6}@s.whatsapp.net`, homes, keys, cutoff: 100 };
+  const config = { mode: 'stage', scope: { sharedHome:'shared', familyGroup:'9@g.us' }, revision: 'r1', account: `${10**6}@s.whatsapp.net`, homes, keys, cutoff: 100 };
   const opts = { config, dir, permitted: () => true, make: () => { throw Error('unexpected connection'); } };
   return opts;
 }
@@ -60,4 +60,19 @@ test('staged approvals survive restart, signed home replies stay in chat and re-
   assert.deepEqual(sent,[{chat,body:{text:'safe'}}]);
   assert.equal(calls,2); assert.equal(c.status().blocked,true);
   await c.stop();
+});
+
+test('reject group substitution, extra groups, private destinations and DM entry on shared home', t => {
+  for (const edit of [
+    c => c.homes[4].groups[0].chat = '8@g.us',
+    c => c.homes[4].groups.push({ chat:'8@g.us', participants:[c.homes[0].chat] }),
+    c => c.scope.sharedHome = c.homes[0].home,
+    c => c.homes[4].chat = c.homes[0].chat,
+    c => c.scope.familyGroup = '*',
+    c => delete c.scope,
+  ]) {
+    const opts = fixture(t);
+    edit(opts.config);
+    assert.throws(() => controller(opts), /rejected/);
+  }
 });
