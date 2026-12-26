@@ -43,3 +43,9 @@ The [bridge runtime](../bridge/runtime.mjs) pins Baileys separately from the gat
 - [Ledger](../bridge/ledger.mjs): separate stable random key and protected persistent path per identity. The dispatcher takes a Unix-seconds cutoff, serializes admitted text per chat and stops on saturation or ambiguous sends. A blocked dispatcher is not healthy. Stop the device and await drain before closing storage. Startup refuses unresolved claims. Receipt updates are not guaranteed and socket acceptance is not delivery. Do not retry unknown outcomes or erase the ledger.
 
 No production launcher, roster, secrets, home receiver, admin pairing integration or network deployment is supplied by these modules. Pending input is memory-only; a crash, saturation, missing membership evidence, second-resolution handoff boundary or provider replay can lose events. A durable inbox, reconciliation, real provider tests and a drain/rollback rehearsal remain necessary. Do not use this as a cutover switch.
+
+## Pairing-only operator (offline harness)
+
+Passing an enrolled `whatsappSubject` distinct from `adminSubject` to `createGateway` restricts the device and conversation APIs to that person. The separate `/__manolo/whatsapp` view does not probe homes, issue sessions, or grant family overview or delegated access. The existing trial admin fallback applies only if no separate operator is supplied; require an explicit operator for live integration.
+
+Supply `approvedRoutes` in the fixture as exact account/chat/home triples from trusted policy. Missing entries are invisible and cannot be assigned. The operator can confirm or remove a binding, not change its destination, grant access, or inject session instructions. Unpairing a chat is separate from unlinking the phone. This control does not yet provision child or headless destinations or connect the production bridge. Do not mount a pairing identity as a platform administrator.

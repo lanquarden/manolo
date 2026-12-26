@@ -99,6 +99,13 @@ export function whatsappPanel(drawQR) {
         instructions.placeholder = 'Instructions for this WhatsApp chat';
         instructions.maxLength = 3500;
         instructions.rows = 4;
+        if (row.allowed) {
+          select.add(new Option(row.allowed, row.allowed));
+          select.value = row.allowed;
+          select.disabled = true;
+          instructions.hidden = true;
+          instructions.value = 'Use the approved home policy for this conversation.';
+        }
         const result = element('p', '');
         async function change(action) {
           if (action !== 'unpair' && (!select.value || !instructions.value.trim())) {
@@ -120,6 +127,7 @@ export function whatsappPanel(drawQR) {
           await refresh();
         }
         const assign = element('button', row.home ? 'Reassign' : 'Assign');
+        if (row.allowed && row.home) assign.hidden = true;
         assign.onclick = () => change(row.home ? 'reassign' : 'assign');
         card.append(element('h3', row.kind + ' · ' + row.chat), element('p', row.state + (row.home ? ' · ' + row.home : '')),
           select, instructions, assign);
