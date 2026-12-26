@@ -138,6 +138,9 @@ try {
     assert.equal(await chat.count(), 0);
     const directory = await server.client(await owner(server, context), context);
     try {
+      const pi = (await thingsStore(server.host, context)).pi;
+      const root = withTicks(await directory.get(Workspace, { workspace: pi }, context), 'make');
+      await root.makeWorkspace({ kind: 'pi.coding.project', name: 'manolo', input: { folder: aliases, private: false } }, context);
       const projects = await (await directory.get(Dashboard, {}, context)).projects(context);
       const workspace = projects.find((p) => p.name === 'Telegram').workspace;
       const place = withTicks(await directory.get(Workspace, { workspace }, context), 'make');
@@ -219,7 +222,7 @@ try {
       assert.deepEqual((await board.read(context)).proposals, []);
       assert.deepEqual((await board.read(context)).runs, []);
       await click('Tasks');
-      const draft = { title: 'Review only', brief: 'Check the itinerary', project: '', provider: '', model: '', when: 0, repeat: 'once' };
+      const draft = { title: 'Review only', brief: 'Check the itinerary', project: 'manolo', provider: '', model: '', when: 0, repeat: 'once' };
       await asCoordinator(Feedback, 'askFeedback', (access, ctx) => access.ask({
         question: 'Which draft?', choices: ['Itinerary', 'Not sure'],
         handoff: { requestId: 'itinerary', batches: [[draft, { ...draft, brief: 'Another itinerary' }], []] },
@@ -238,7 +241,11 @@ try {
       assert.notEqual(first.id, second.id);
       const handoff = (id) => app.locator(`[data-manolo-handoff="${id}"]`);
       await handoff(first.id).getByText('Review task').click();
-      await handoff(first.id).getByText('Prepare plan').waitFor();
+      await handoff(first.id).getByText(/Could not verify this project/).waitFor();
+      const prepare = handoff(first.id).getByText('Prepare plan');
+      assert.ok(await prepare.isDisabled());
+      await handoff(first.id).getByLabel('Coding project').selectOption((await board.read(context)).main.workspace);
+      await handoff(first.id).locator('button:enabled').filter({ hasText: 'Prepare plan' }).waitFor();
       assert.equal(await handoff(first.id).count(), 1);
       assert.equal(await app.getByRole('heading', { name: draft.title }).count(), 1);
       assert.deepEqual((await board.read(context)).runs, []);

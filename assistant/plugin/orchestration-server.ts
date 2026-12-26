@@ -2,6 +2,7 @@ import { join } from "node:path";
 import {
 	checkValue,
 	callerKeyOf,
+	mayMake,
 	type Ctx,
 	type FacetHost,
 	forbidden,
@@ -56,6 +57,14 @@ async function place(ctx: Context, id: string) {
 	const ref = withTicks(await ctx.get(Workspace, { workspace: id as WorkspaceId }), "present");
 	if (!ref?.info.value.present) throw forbidden("Workspace unavailable");
 	return ref.info.value;
+}
+// A visible directory entry (or an inherited model) does not imply a private task destination.
+async function taskProject(ctx: Context, workspace: string) {
+	const ref = withTicks(await ctx.get(Workspace, { workspace: workspace as WorkspaceId }), "present", "make");
+	const info = ref?.info.value;
+	if (!ref || !info?.present || info.kind !== Project.name || !info.private || !mayMake(ref.makes.value, SessionWorkspace))
+		throw forbidden("Choose a private Coding project where you can create sessions");
+	return info;
 }
 export async function privateMain(ctx: Context, main: Pick<BoardView["main"], "workspace" | "session">) {
 	const p = await place(ctx, main.workspace),
@@ -397,8 +406,7 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 					}
 					const plan = command.op === "approve" ? queue.plan(person, command, true) : undefined;
 					const workspace = command.op === "approve" ? plan!.workspace : command.workspace;
-					const project = await place(ctx, workspace);
-					if (project.kind !== Project.name || !project.private) throw forbidden("Choose a private Coding project");
+					const project = await taskProject(ctx, workspace);
 					if (command.op === "schedule") {
 						queue.mutate(person, command, command.proposal);
 						return view();
@@ -500,8 +508,9 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 			return {
 				read: (ctx) => request(ctx),
 				act: (command, ctx) => request(ctx, command),
-				models: ({ workspace }, ctx) => {
+				models: async ({ workspace }, ctx) => {
 					owner(ctx);
+					await taskProject(ctx, workspace);
 					return models(ctx, workspace, asProvider);
 				},
 			};
