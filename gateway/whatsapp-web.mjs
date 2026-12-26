@@ -8,8 +8,14 @@ export function whatsappWeb(socket, account) {
   if (!connected()) throw Error('Wrong linked WhatsApp identity');
   const lid = socket.user?.lid?.replace(/:[0-9]+@lid$/, '@lid');
   let open = true;
+  const groups = new Set();
   const available = () => open && connected();
-  function bind(inbound, membership) {
+  function bind(inbound, notify) {
+    function membership(chat, joined) {
+      if (joined) groups.add(chat);
+      else groups.delete(chat);
+      notify(chat, joined);
+    }
     const ours = member => member?.id === account || member?.phoneNumber === account ||
       (lid && (member?.id === lid || member?.lid === lid));
     const handlers = {
@@ -31,7 +37,9 @@ export function whatsappWeb(socket, account) {
           if (typeof chat !== 'string') continue;
           const sender = chat.endsWith('@g.us') ? key.participant : chat;
           if (lid && sender === lid) continue;
-          inbound({ chat, sender,
+          const mentions = message.extendedTextMessage?.contextInfo?.mentionedJid;
+          const mentioned = Array.isArray(mentions) && mentions.some(id => id === account || (lid && id === lid));
+          inbound({ chat, sender, mentioned,
             id: key.id, fromMe: key.fromMe, text: message.conversation ?? message.extendedTextMessage?.text });
         }
       },
@@ -51,9 +59,11 @@ export function whatsappWeb(socket, account) {
     }
     return stop;
   }
-  function send({ chat, text }) {
+  async function send({ chat, text }) {
     if (!open || !connected()) return false;
-    return socket.sendMessage(chat, { text });
+    const result = await socket.sendMessage(chat, { text });
+    const key = result?.key;
+    return key?.remoteJid === chat && key.fromMe === true && typeof key.id === 'string' && key.id.length > 0;
   }
-  return { bind, send, available };
+  return { bind, send, available, member: chat => groups.has(chat) };
 }

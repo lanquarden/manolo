@@ -399,7 +399,7 @@ test('WhatsApp Web: one identity, metadata discovery on add, session instruction
   const { SessionControl } = await import('@earendil-works/pi-roam/v1/sessions');
   const sent = [], created = [], inputs = [], instructions = [];
   const socket = { user: { id: '101:3@s.whatsapp.net' }, ev: new EventEmitter(),
-    async sendMessage(chat, body) { sent.push({ chat, body }); return { key: {} }; } };
+    async sendMessage(chat, body) { sent.push({ chat, body }); return { key: { remoteJid: chat, fromMe: true, id: `out${sent.length}` } }; } };
   const root = {
     get(type, { workspace, session }) {
       if (type === Workspace) return {
@@ -428,7 +428,7 @@ test('WhatsApp Web: one identity, metadata discovery on add, session instruction
   assert.equal((await call('/__manolo/admin', bob)).status, 403);
   const review = async () => JSON.parse((await call(panel)).body).routes;
   const emit = (chat, id, type = 'notify') => socket.ev.emit('messages.upsert', { type, messages: [
-    { key: { remoteJid: chat, fromMe: false, participant: peer, id }, message: { conversation: 'untrusted' } },
+    { key: { remoteJid: chat, fromMe: false, participant: peer, id }, message: { extendedTextMessage: { text: 'untrusted', contextInfo: { mentionedJid: [account] } } } },
   ] });
   const membership = action => socket.ev.emit('group-participants.update', { id: group, action, participants: [{ id: account }] });
   emit(peer, 'history', 'append');
@@ -577,4 +577,77 @@ test('WhatsApp QR rejects expired challenges, wrong phone and revoked admin', as
   assert.equal(socket.ev.listenerCount('messages.upsert'), 0);
   server.revoke('one');
   assert.equal((await pair()).status, 403);
+});
+
+test('WhatsApp Web requires current group membership and an explicit account mention', async t => {
+  const socket = { user: { id: account }, ev: new EventEmitter() };
+  const received = [];
+  const { call } = await fixture(t, 'one', 'garden', { socket, db: new DatabaseSync(':memory:'),
+    accounts: [{ account, senders: [peer] }], destinations: [{ id: 'a', subject: 'one', policy: 'adult',
+      provision: () => msg => received.push(msg.text) }] });
+  const emit = (id, mentionedJid) => socket.ev.emit('messages.upsert', { type: 'notify', messages: [{
+    key: { remoteJid: group, participant: peer, fromMe: false, id },
+    message: { extendedTextMessage: { text: id, contextInfo: { mentionedJid } } },
+  }] });
+  const routes = async () => JSON.parse((await call(panel)).body).routes;
+  emit('before', [account]);
+  assert.deepEqual(await routes(), []);
+  socket.ev.emit('group-participants.update', { id: group, participants: [{ id: account }], action: 'add' });
+  assert.equal((await call(panel, alice, { origin, 'content-type': 'application/json' }, 'POST',
+    JSON.stringify({ ...(await routes())[0], home: 'a', action: 'assign', instructions: 'Group' }))).status, 204);
+  emit('before', [account]); emit('silent'); emit('wrong', [other]); emit('yes', [account]);
+  await new Promise(setImmediate);
+  assert.deepEqual(received, ['yes']);
+});
+
+test('WhatsApp uncertain socket send fences queued work and survives disk reopen without replay', async t => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const dir = mkdtempSync((await import('node:os')).tmpdir() + '/wa-test-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { whatsappRouter } = await import('./whatsapp.mjs');
+  const attempts = [];
+  function start() {
+    const db = new DatabaseSync(dir + '/ledger');
+    const socket = { user: { id: account }, ev: new EventEmitter(), async sendMessage(chat, { text }) {
+      attempts.push(text);
+      return { key: { remoteJid: attempts.length === 1 ? group : chat, fromMe: true, id: 'reply' } };
+    } };
+    const router = whatsappRouter({ db, socket, accounts: [{ account, senders: [peer] }],
+      destinations: [{ id: 'a', subject: 'one', policy: 'adult', provision: () => (msg, reply) => reply(msg.text) }],
+    }, () => true);
+    const row = () => router.review().routes[0];
+    return { row, emit: id => socket.ev.emit('messages.upsert', { type: 'notify', messages: [{
+      key: { remoteJid: peer, fromMe: false, id }, message: { conversation: id } }] }),
+      change: action => router.change({ ...row(), action, instructions: 'DM', home: action === 'unpair' ? null : 'a' }, () => true),
+      close() { router.close(); db.close(); } };
+  }
+  const first = start();
+  first.emit('discover');
+  assert.equal(await first.change('assign'), 204);
+  first.emit('uncertain'); first.emit('queued');
+  await new Promise(setImmediate);
+  assert.deepEqual(attempts, ['uncertain']);
+  assert.equal(first.row().state, 'blocked');
+  first.close();
+  const next = start();
+  assert.equal(next.row().uncertain, 1);
+  assert.equal(next.row().state, 'blocked');
+  assert.equal(await next.change('unpair'), 204);
+  assert.equal(await next.change('assign'), 204);
+  next.emit('uncertain'); next.emit('queued'); next.emit('fresh');
+  await new Promise(setImmediate);
+  assert.deepEqual(attempts, ['uncertain', 'fresh']);
+  assert.equal(next.row().uncertain, 1);
+  next.close();
+});
+
+test('WhatsApp burst is bounded per assignment; overflow is not replayed', async t => {
+  const { receive, change, review, a } = await whatsapp(t);
+  receive(event);
+  assert.equal(await change((await review()).routes[0], 'assign', 'a'), 204);
+  for (let i = 0; i < 17; i++) assert.equal(receive({ ...event, id: `burst${i}` }), i < 16);
+  await new Promise(setImmediate);
+  assert.equal(a.length, 16);
+  assert.equal(receive({ ...event, id: 'burst16' }), false);
+  assert.equal(receive({ ...event, id: 'after' }), true);
 });
