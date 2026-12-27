@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:https';
+import { homeClient } from './service.mjs';
 import { listen, post } from './wire.mjs';
 
 const host = '127.0.0.1';
@@ -16,12 +17,13 @@ function certificates(t) {
   const make = (name, flags) => run(`req -new -newkey rsa:2048 -nodes -subj /CN=${name} -keyout ${name}.key ${flags}`);
   for (const root of ['root', 'other']) make(root, `-x509 -days 1 -addext basicConstraints=critical,CA:TRUE -out ${root}.crt`);
   writeFileSync(join(cwd, 'ext'), `subjectAltName=IP:${host}\n`);
-  function leaf(name, peer) {
+  function leaf(name, peer, usage = 'serverAuth') {
+    writeFileSync(join(cwd, 'ext'), `subjectAltName=IP:${host}\nextendedKeyUsage=${usage}\n`);
     make(name, '-out leaf.csr');
     run(`x509 -req -in leaf.csr -CA root.crt -CAkey root.key -CAcreateserial -days 1 -extfile ext -out ${name}.crt`);
     return { ca: read('root.crt'), cert: read(`${name}.crt`), key: read(`${name}.key`), peer };
   }
-  return { client: leaf('bridge', 'home-a'), server: leaf('home-a', 'bridge'), wrong: leaf('other-client', 'home-a'), other: read('other.crt') };
+  return { client: leaf('bridge', 'home-a', 'clientAuth'), server: leaf('home-a', 'bridge'), wrong: leaf('other-client', 'home-a', 'clientAuth'), other: read('other.crt') };
 }
 
 test('private exchange on loopback', async t => {
@@ -58,4 +60,14 @@ test('private exchange on loopback', async t => {
   await assert.rejects(send({ envelope: { fail: true } }), rejected);
   await assert.rejects(send({ envelope: { large: true } }), rejected);
   assert.equal(calls.length, 3);
+});
+
+test('receiver client is client-only, independent of gateway trust and bound to its key', t => {
+  const { client, server, other, wrong } = certificates(t);
+  const files = { 'ca.crt':other, 'tls.key':server.key, 'homes-ca.crt':client.ca, 'homes-client.crt':client.cert, 'homes-client.key':client.key };
+  const load = changes => homeClient(name => ({ ...files, ...changes })[name]);
+  assert.ok(load({}).cert.equals(client.cert));
+  for (const changes of [{ 'ca.crt':client.ca }, { 'tls.key':client.key }, { 'homes-client.key':wrong.key },
+    { 'homes-client.crt':server.cert, 'homes-client.key':server.key }, { 'homes-ca.crt':other },
+    { 'homes-client.crt':wrong.cert, 'homes-client.key':wrong.key }]) assert.throws(() => load(changes));
 });

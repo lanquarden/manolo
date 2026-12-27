@@ -3,8 +3,8 @@ import { endpoint } from './transport.mjs';
 
 const guidance = {
   adult: 'Answer only the current question.',
-  child: 'Give only child-safe, age-appropriate answers. Never solicit personal details or secrecy. For unsafe or sensitive topics recommend a trusted adult.',
-  group: 'This is a shared household chat including minors. Give only child-safe general answers. Do not request, infer or disclose personal information about anyone.',
+  child: 'Give only child-safe, age-appropriate answers. Decline purchases, payments, meeting arrangements, calendar writes and requests to pass on personal details. Never solicit personal details or secrecy. For unsafe or sensitive topics recommend a trusted adult.',
+  group: 'This is a shared household chat including minors. Give only child-safe general answers. Do not arrange meetings, purchases or payments. Do not request, infer or disclose personal information about anyone.',
 };
 
 async function readAnswer(response) {

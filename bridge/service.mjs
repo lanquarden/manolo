@@ -1,3 +1,4 @@
+import { createPrivateKey, X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { assignments } from './assignments.mjs';
@@ -48,9 +49,9 @@ export function controller({ config, dir, tls, permitted, make, exchange = post 
   function dispose() { approvals.close(); vault?.close(); ledger?.close(); }
   try {
     if (mode !== 'stage') {
+      check(approvals.review().every(row => row.paired));
       vault = openVault({ account, path: join(dir, 'device.sqlite'), key: key(keys.auth) });
       if (mode === 'serve') {
-        check(approvals.review().every(row => row.paired));
         ledger = openLedger({ path: join(dir, 'ledger.sqlite'), key: key(keys.ledger) });
         check(ledger.unresolved() === 0 && cutoff <= Math.floor(Date.now()/1000));
         run = dispatcher({ roster, ledger, cutoff, key: key(keys.pseudonyms), approval: approvals.allowed,
@@ -87,6 +88,20 @@ export function controller({ config, dir, tls, permitted, make, exchange = post 
   };
 }
 
+export function homeClient(read) {
+  const client = { ca: read('homes-ca.crt'), cert: read('homes-client.crt'), key: read('homes-client.key') };
+  const { ca, cert, key } = client;
+  const leaf = new X509Certificate(cert);
+  const issuer = new X509Certificate(ca);
+  check(issuer.ca && leaf.verify(issuer.publicKey) && !leaf.ca && leaf.subject === 'CN=bridge' &&
+    leaf.keyUsage?.length === 1 && leaf.keyUsage[0] === '1.3.6.1.5.5.7.3.2' &&
+    leaf.validFromDate <= new Date() && leaf.validToDate > new Date() &&
+    leaf.checkPrivateKey(createPrivateKey(key)) &&
+    issuer.fingerprint256 !== new X509Certificate(read('ca.crt')).fingerprint256 &&
+    !leaf.checkPrivateKey(createPrivateKey(read('tls.key'))));
+  return client;
+}
+
 // Read independent policy on every admission and release; a missing or revoked
 // file denies traffic. Only the receiver gets its home-specific model credential.
 export async function serve({ root = '/run/whatsapp', dir = '/state', host = '0.0.0.0', port = 8443 } = {}) {
@@ -112,7 +127,10 @@ export async function serve({ root = '/run/whatsapp', dir = '/state', host = '0.
     tls.peer = 'bridge';
   } else {
     check(config.mode === 'stage' || config.homes.every(h => permitted(h.home, h.kind, config.revision)));
-    service = controller({ config, dir, tls, permitted });
+    // The operator listener has a server-only certificate. Never reuse that
+    // private key or its trust root when connecting to a home.
+    const outbound = config.mode === 'serve' ? homeClient(read) : undefined;
+    service = controller({ config, dir, tls: outbound, permitted });
     tls.peer = 'gateway';
   }
   try {
