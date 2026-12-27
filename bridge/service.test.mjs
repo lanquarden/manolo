@@ -76,3 +76,13 @@ test('reject group substitution, extra groups, private destinations and DM entry
     assert.throws(() => controller(opts), /rejected/);
   }
 });
+
+test('pair-only mode refuses missing operator grants before opening provider state', t => {
+  const opts = fixture(t);
+  opts.config.mode = 'pair';
+  opts.config.handoffConfirmed = true;
+  let constructed = false;
+  opts.make = () => { constructed = true; throw Error(); };
+  assert.throws(() => controller(opts), /refused/);
+  assert.equal(constructed, false);
+});
