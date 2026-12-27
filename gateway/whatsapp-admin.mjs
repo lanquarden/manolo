@@ -84,6 +84,29 @@ export function whatsappPanel(drawQR) {
       if (!response.ok) throw Error();
       const snapshot = await response.json();
       device(snapshot.device);
+      if (Array.isArray(snapshot.approvals)) {
+        const nodes = snapshot.approvals.map(({ handle, home, kind, paired }, index) => {
+          const card = element('article', '');
+          const title = `${index + 1}. ${kind === 'group' ? 'Group' : 'DM'} → ${home}`;
+          const button = element('button', paired ? 'Unpair' : 'Pair');
+          button.onclick = async () => {
+            const action = paired ? 'unpair' : 'pair';
+            if (!confirm(`${action} ${title}?`)) return;
+            button.disabled = true;
+            try {
+              const result = await fetch(url, { method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ handle, action }) });
+              if (result.status !== 204) throw Error();
+              notice.textContent = 'Updated ' + title;
+            } catch { notice.textContent = 'Change not confirmed. Check current status.'; }
+            await refresh();
+          };
+          card.append(element('h3', title), element('p', paired ? 'Paired' : 'Not paired'), button);
+          return card;
+        });
+        list.replaceChildren(...nodes);
+        return;
+      }
       const { routes, homes } = snapshot;
       const seen = new Set();
       for (const row of routes) {
@@ -99,6 +122,13 @@ export function whatsappPanel(drawQR) {
         instructions.placeholder = 'Instructions for this WhatsApp chat';
         instructions.maxLength = 3500;
         instructions.rows = 4;
+        if (row.allowed) {
+          select.add(new Option(row.allowed, row.allowed));
+          select.value = row.allowed;
+          select.disabled = true;
+          instructions.hidden = true;
+          instructions.value = 'Use the approved home policy for this conversation.';
+        }
         const result = element('p', '');
         async function change(action) {
           if (action !== 'unpair' && (!select.value || !instructions.value.trim())) {
@@ -120,6 +150,7 @@ export function whatsappPanel(drawQR) {
           await refresh();
         }
         const assign = element('button', row.home ? 'Reassign' : 'Assign');
+        if (row.allowed && row.home) assign.hidden = true;
         assign.onclick = () => change(row.home ? 'reassign' : 'assign');
         card.append(element('h3', row.kind + ' · ' + row.chat), element('p', row.state + (row.home ? ' · ' + row.home : '')),
           select, instructions, assign);

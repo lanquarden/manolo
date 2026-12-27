@@ -89,7 +89,7 @@ async function mint(home, host, delegated) {
   return token;
 }
 
-export function createGateway({ origin, clientId, homes, adminSubject, whatsappFixtures, jwks = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs')) }) {
+export function createGateway({ origin, clientId, homes, adminSubject, whatsappSubject, whatsappFixtures, whatsappControl, jwks = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs')) }) {
   const { host, protocol, origin: canonical } = new URL(origin);
   if (protocol !== 'https:' || canonical !== origin || typeof clientId !== 'string' || !clientId.trim()) throw Error('Invalid origin or client ID');
   const configured = configure(homes);
@@ -103,7 +103,22 @@ export function createGateway({ origin, clientId, homes, adminSubject, whatsappF
     if (configured.has(adminSubject) && home.subject !== adminSubject) home.adminHost = address;
   }
   // Test harness only: no environment switch, network ingress or live credentials.
-  const whatsapp = whatsappFixtures && whatsappRouter(whatsappFixtures, subject => configured.has(subject));
+  if (whatsappControl && (whatsappFixtures || !whatsappSubject || typeof whatsappControl !== 'function')) throw Error('Invalid WhatsApp controls');
+  const whatsapp = whatsappControl ? { pair: () => whatsappControl({ op: 'qr' }) }
+    : whatsappFixtures && whatsappRouter(whatsappFixtures, subject => configured.has(subject));
+  // A separate operator may only confirm a preapproved destination, never select another home.
+  const scoped = whatsappSubject !== undefined;
+  if (scoped && (!configured.has(whatsappSubject) || whatsappSubject === adminSubject)) throw Error('Invalid WhatsApp operator');
+  const operator = scoped ? whatsappSubject : adminSubject;
+  const approved = new Map();
+  for (const { account, chat, home } of whatsappFixtures?.approvedRoutes ?? []) {
+    const key = JSON.stringify([account, chat]);
+    if (!account || !chat || !home || [account, chat, home].some(s => typeof s !== 'string' || s.includes('*')) || approved.has(key)) {
+      throw Error('Invalid WhatsApp approval');
+    }
+    approved.set(key, home);
+  }
+  const destination = row => approved.get(JSON.stringify([row.account, row.chat]));
   const started = new Date().toISOString();
   const links = new Set();
   const signingOut = new Set();
@@ -160,7 +175,7 @@ export function createGateway({ origin, clientId, homes, adminSubject, whatsappF
     }
     const path = pathOf(req.url);
     if (!delegated && whatsapp && req.url === '/__manolo/admin/whatsapp/pair') {
-      if (home.subject !== adminSubject) return res.writeHead(403).end();
+      if (home.subject !== operator) return res.writeHead(403).end();
       if (req.method !== 'POST') fail(405);
       if (req.headers['x-manolo-pair'] !== '1' || req.headers['transfer-encoding'] ||
           Number(req.headers['content-length'] ?? 0) !== 0) fail(400);
@@ -173,10 +188,20 @@ export function createGateway({ origin, clientId, homes, adminSubject, whatsappF
       return res.end(JSON.stringify({ rows: result.rows, displayMs: result.displayMs }));
     }
     if (!delegated && whatsapp && req.url === '/__manolo/admin/whatsapp') {
-      if (home.subject !== adminSubject) return res.writeHead(403).end();
+      if (home.subject !== operator) return res.writeHead(403).end();
       if (req.method === 'GET') {
+        const snapshot = whatsappControl ? await whatsappControl({ op: 'review' }) : whatsapp.review();
+        if (expires <= Date.now() || !configured.has(actor)) fail(403);
         res.writeHead(200, { 'content-type': 'application/json', 'x-content-type-options': 'nosniff' });
-        return res.end(JSON.stringify(whatsapp.review()));
+        if (scoped && !whatsappControl) {
+          snapshot.routes = snapshot.routes.flatMap(row => {
+            const allowed = destination(row);
+            if (!allowed || (row.home && row.home !== allowed) || !snapshot.homes.includes(allowed)) return [];
+            return [{ ...row, allowed }];
+          });
+          snapshot.homes = [];
+        }
+        return res.end(JSON.stringify(snapshot));
       }
       if (req.method !== 'POST') fail(405);
       if (req.headers['content-type'] !== 'application/json') fail(415);
@@ -188,15 +213,30 @@ export function createGateway({ origin, clientId, homes, adminSubject, whatsappF
       let input;
       try { input = JSON.parse(raw); } catch { fail(400); }
       if (expires <= Date.now() || !configured.has(home.subject)) fail(403);
+      if (whatsappControl) {
+        if (!input || Object.keys(input).length !== 2 || !['pair','unpair'].includes(input.action) ||
+            typeof input.handle !== 'string' || !/^[a-f0-9]{64}$/.test(input.handle)) fail(400);
+        const result = await whatsappControl({ op: 'change', input, expires: Math.min(expires, Date.now() + 5000) });
+        return res.writeHead(result.changed === true ? 204 : 409).end();
+      }
+      if (scoped) {
+        const allowed = input && destination(input);
+        if (typeof input?.account !== "string" || typeof input?.chat !== "string" || !allowed || !['assign', 'unpair'].includes(input.action) ||
+            (input.action === 'assign' ? input.home !== allowed : input.home !== null)) fail(403);
+        const row = whatsapp.review().routes.find(r => r.account === input.account && r.chat === input.chat);
+        if (!row || (row.home && row.home !== allowed)) fail(403);
+        input.instructions = 'Use the approved home policy for this conversation.';
+      }
       return res.writeHead(await whatsapp.change(input, () => expires > Date.now() && configured.has(home.subject))).end();
     }
-    if (!delegated && req.url === '/__manolo/admin') {
+    const pairingPage = scoped && whatsapp && req.url === '/__manolo/whatsapp';
+    if (!delegated && (pairingPage || req.url === '/__manolo/admin')) {
       // A denied dashboard visit must not clear a regular owner's Roam storage.
-      if (home.subject !== adminSubject) return res.writeHead(403).end();
+      if (home.subject !== (pairingPage ? operator : adminSubject)) return res.writeHead(403).end();
       if (req.method !== 'GET') fail(405);
-      const homes = [...configured.values()];
-      const { nonce, html } = await overview(homes, started, !!whatsapp);
-      if (expires <= Date.now() || homes.some(item => !configured.has(item.subject))) fail(403);
+      const homes = pairingPage ? [] : [...configured.values()];
+      const { nonce, html } = await overview(homes, started, !!whatsapp && (!scoped || !!pairingPage), !!pairingPage);
+      if (expires <= Date.now() || !configured.has(actor) || homes.some(item => !configured.has(item.subject))) fail(403);
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'x-content-type-options': 'nosniff',
         'content-security-policy': `default-src 'none'; ${whatsapp ? "connect-src 'self'; " : ''}style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'` });
       return res.end(html);
@@ -337,7 +377,7 @@ export function createGateway({ origin, clientId, homes, adminSubject, whatsappF
     socket.on('error', () => socket.destroy());
     upgrade(req, socket, head).catch(error => socket.end(`HTTP/1.1 ${error.status ?? 502} Refused\r\nConnection: close\r\n\r\n`));
   });
-  if (whatsapp) {
+  if (whatsappFixtures) {
     server.once('close', whatsapp.close);
     if (!whatsappFixtures.socket && !whatsappFixtures.pairingSocket) server.whatsappReceiver = whatsapp.receiver;
   }
@@ -356,7 +396,16 @@ export function createGateway({ origin, clientId, homes, adminSubject, whatsappF
 if (import.meta.main) {
   const { MANOLO_ORIGIN, GOOGLE_CLIENT_ID, MANOLO_HOMES } = process.env;
   try {
-    const server = createGateway({ origin: MANOLO_ORIGIN, clientId: GOOGLE_CLIENT_ID, adminSubject: process.env.MANOLO_ADMIN_SUBJECT, homes: JSON.parse(MANOLO_HOMES) });
+    let whatsappControl, whatsappSubject;
+    if (process.env.MANOLO_WHATSAPP_CONTROL === 'enabled') {
+      const { readFileSync } = await import('node:fs');
+      const { post } = await import('../bridge/wire.mjs');
+      const read = name => readFileSync('/run/whatsapp/' + name);
+      whatsappSubject = read('subject').toString();
+      const tls = { ca: read('ca.crt'), cert: read('tls.crt'), key: read('tls.key'), peer: 'bridge' };
+      whatsappControl = envelope => post({ tls, url: 'https://manolo-whatsapp:8443/exchange', envelope });
+    }
+    const server = createGateway({ whatsappControl, whatsappSubject, origin: MANOLO_ORIGIN, clientId: GOOGLE_CLIENT_ID, adminSubject: process.env.MANOLO_ADMIN_SUBJECT, homes: JSON.parse(MANOLO_HOMES) });
     server.listen(8080, '0.0.0.0');
     process.once('SIGTERM', server.shutdown);
     process.once('SIGINT', server.shutdown);

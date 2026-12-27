@@ -19,7 +19,7 @@ const sign = (sub, claims = {}, key = privateKey) => new SignJWT({
 }).setProtectedHeader({ alg: 'RS256' }).sign(key);
 const alice = await sign('one'), bob = await sign('two');
 
-async function fixture(t, adminSubject, adminId, whatsappFixtures) {
+async function fixture(t, adminSubject, adminId, whatsappFixtures, whatsappSubject, whatsappControl) {
   const requests = [], homes = [];
   async function listen(server) {
     server.listen(0, '127.0.0.1');
@@ -56,7 +56,7 @@ async function fixture(t, adminSubject, adminId, whatsappFixtures) {
     });
     homes.push({ subject, adminId: subject === 'two' ? adminId : undefined, upstream: await listen(home), secret: subject.repeat(12) });
   }
-  const options = { origin, adminSubject, whatsappFixtures, clientId: 'test', homes, jwks };
+  const options = { origin, adminSubject, whatsappSubject, whatsappFixtures, whatsappControl, clientId: 'test', homes, jwks };
   const server = createGateway(options);
   const url = await listen(server);
   function call(path, jwt = alice, headers = {}, method = 'GET', data) {
@@ -650,4 +650,73 @@ test('WhatsApp burst is bounded per assignment; overflow is not replayed', async
   assert.equal(a.length, 16);
   assert.equal(receive({ ...event, id: 'burst16' }), false);
   assert.equal(receive({ ...event, id: 'after' }), true);
+});
+
+test('WhatsApp-only operator can pair only preapproved chats, never open another home or configure instructions', async t => {
+  const provisioned = [];
+  const { call, server, requests } = await fixture(t, 'two', undefined, {
+    db: new DatabaseSync(':memory:'), accounts: [{ account, senders: [peer], send: () => true }],
+    approvedRoutes: [{ account, chat: peer, home: 'a' }],
+    destinations: ['a','b'].map((id, i) => ({ id, subject: i ? 'two' : 'one', policy: 'adult',
+      provision: options => { provisioned.push(options); return () => {}; } })),
+  }, 'one');
+  const receive = server.whatsappReceiver(account);
+  receive({ ...event, chat: peer, sender: peer });
+  receive({ ...event, chat: group, sender: peer });
+  const page = await call('/__manolo/whatsapp');
+  assert.equal(page.status, 200);
+  assert.match(page.body, /WhatsApp pairing/);
+  assert.doesNotMatch(page.body, /Family assistants|Open as admin|HTTP requests/);
+  assert.equal((await call('/__manolo/admin')).status, 403);
+  assert.equal((await call(panel, bob)).status, 403);
+  assert.equal((await call('/__manolo/whatsapp', bob)).status, 403);
+  const { routes, homes } = JSON.parse((await call(panel)).body);
+  assert.deepEqual(homes, []);
+  assert.deepEqual(routes.map(r => [r.chat, r.allowed]), [[peer,'a']]);
+  const change = patch => call(panel, alice, { origin, 'content-type': 'application/json' }, 'POST',
+    JSON.stringify({ ...routes[0], action: 'assign', home: 'a', instructions: 'override', ...patch }));
+  for (const patch of [{ home: 'b' }, { chat: group }, { action: 'reassign' }]) assert.equal((await change(patch)).status, 403);
+  assert.equal((await change({})).status, 204);
+  assert.equal(provisioned.length, 1);
+  assert.notEqual(provisioned[0].instructions, 'override');
+  const row = JSON.parse((await call(panel)).body).routes[0];
+  assert.equal((await change({ revision: row.revision, action: 'unpair', home: null })).status, 204);
+  assert.deepEqual(requests, []);
+  server.revoke('one');
+  assert.equal((await call(panel)).status, 403);
+});
+
+test('WhatsApp-only operator, not platform admin, can request a device challenge; revocation wins', async t => {
+  const socket = { ev: new EventEmitter() };
+  const { call, server } = await fixture(t, 'two', undefined, {
+    db: new DatabaseSync(':memory:'), pairingSocket: socket, accounts: [{ account: `${10**6}@s.whatsapp.net`, senders: [] }], destinations: [],
+  }, 'one');
+  socket.ev.emit('connection.update', { qr: 'synthetic-only' });
+  const post = jwt => call(panel + '/pair', jwt, { origin, 'x-manolo-pair': '1' }, 'POST');
+  assert.equal((await post(bob)).status, 403);
+  assert.equal((await post(alice)).status, 200);
+  server.revoke('one');
+  assert.equal((await post(alice)).status, 403);
+});
+
+test('remote pairing controls require the verified operator, deny overrides and never create home sessions', async t => {
+  const calls = [];
+  const handle = 'a'.repeat(64);
+  const { call, requests } = await fixture(t, undefined, undefined, undefined, 'one', async event => {
+    calls.push(event);
+    if (event.op === 'review') return { approvals: [], device: 'offline' };
+    if (event.op === 'qr') return { status: 409 };
+    return { changed: true };
+  });
+  assert.equal((await call(panel, bob)).status, 403);
+  assert.equal((await call(panel + '/pair', bob, { origin, 'x-manolo-pair': '1' }, 'POST')).status, 403);
+  assert.equal((await call('/__manolo/admin')).status, 403);
+  assert.equal((await call('/__manolo/whatsapp')).status, 200);
+  const change = data => call(panel, alice, { origin, 'content-type': 'application/json' }, 'POST', JSON.stringify(data));
+  assert.equal((await change({ action: 'pair', handle, home: 'other' })).status, 400);
+  assert.equal((await call(panel)).status, 200);
+  assert.equal((await change({ action: 'pair', handle })).status, 204);
+  assert.equal((await call(panel + '/pair', alice, { origin, 'x-manolo-pair': '1' }, 'POST')).status, 409);
+  assert.deepEqual(calls.map(c => c.op), ['review', 'change', 'qr']);
+  assert.deepEqual(requests, []);
 });

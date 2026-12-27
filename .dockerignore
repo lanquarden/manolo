@@ -1,6 +1,8 @@
 *
 !package*.json
 !gateway/*.mjs
+!bridge/*.mjs
+!bridge/package*.json
 !runtime/*.mjs
 !ops/proxy.mjs
 !updates/*.mjs

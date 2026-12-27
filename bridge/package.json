@@ -1,0 +1,1 @@
+{"name":"manolo-private-bridge","private":true,"type":"module","scripts":{"test":"node --test *.test.mjs"},"dependencies":{"baileys":"7.3.0","pino":"10.4.0"}}

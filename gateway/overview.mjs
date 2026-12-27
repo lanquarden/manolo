@@ -38,7 +38,7 @@ function capabilities(versions) {
   return items.join('<br>');
 }
 
-export async function overview(homes, started, whatsapp = false) {
+export async function overview(homes, started, whatsapp = false, pairingOnly = false) {
   const rows = await Promise.all(homes.map(async (home, index) => {
     const [health, metrics] = await Promise.all([probe(home, false), probe(home, true)]);
     const update = metrics?.lastOK === true ? 'Succeeded' : metrics?.lastOK === false ? 'Failed' : missing;
@@ -55,7 +55,7 @@ export async function overview(homes, started, whatsapp = false) {
   }));
   const nonce = randomBytes(18).toString('base64');
   return { nonce, html: `<!doctype html><html lang="en"><meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1"><title>Family assistants · Manolo</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1"><title>${pairingOnly ? 'WhatsApp pairing' : 'Family assistants'} · Manolo</title>
     <style nonce="${nonce}">
     body{font:1rem/1.5 system-ui;background:#f4f6f7;color:#182934;margin:3vw auto;padding:1rem;max-width:72rem}
     a{color:#075b67;font-weight:600}nav{display:flex;justify-content:space-between}h1,h2{line-height:1.2;margin-bottom:.5rem}
@@ -65,11 +65,11 @@ export async function overview(homes, started, whatsapp = false) {
     dt{margin-top:.7rem;border-top:1px solid #e6eaed;padding-top:.45rem;color:#526471}dd{margin:0;font-weight:600}
     #wa-qr{max-width:100%;height:auto;image-rendering:pixelated}
     #whatsapp textarea{display:block;width:100%;margin:.6rem 0}#whatsapp button{margin-right:.5rem}
-    </style><body><main><nav><a href="/">My assistant</a><a href="/__manolo/admin">Refresh status</a></nav>
+    </style><body><main>${pairingOnly ? '<h1>WhatsApp pairing</h1><p>Only approved conversations and destinations are shown.</p>' : `<nav><a href="/">My assistant</a><a href="/__manolo/admin">Refresh status</a></nav>
     <h1>Family assistants</h1><b>${rows.filter(r => r.health === 'Ready').length} of ${rows.length} ready</b>
     <p>Read-only snapshot · ${new Date().toISOString()}</p><section>${rows.map(r => r.html).join('')}</section>
     <p>Ready checks the Roam listener. Managed versions come from the last active update receipt, not a live plugin test.
-    Counts cover proxied HTTP responses on this gateway since ${started}, excluding WebSockets. Unavailable does not mean zero.</p>
+    Counts cover proxied HTTP responses on this gateway since ${started}, excluding WebSockets. Unavailable does not mean zero.</p>`}
     ${whatsapp ? `<h2>WhatsApp device</h2><article>
       <p id="wa-state" role="status">Checking device…</p>
       <button id="wa-pair" disabled>Pair device · Show QR</button>

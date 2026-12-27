@@ -31,7 +31,7 @@ export function whatsappWeb(socket, account) {
       },
       'messages.upsert': ({ type, messages, requestId }) => {
         if (type !== 'notify' || requestId !== undefined) return;
-        for (const { key, message } of messages) {
+        for (const { key, message, messageTimestamp } of messages) {
           if (!key || !message || message.protocolMessage) continue;
           const chat = key.remoteJid;
           if (typeof chat !== 'string') continue;
@@ -39,7 +39,7 @@ export function whatsappWeb(socket, account) {
           if (lid && sender === lid) continue;
           const mentions = message.extendedTextMessage?.contextInfo?.mentionedJid;
           const mentioned = Array.isArray(mentions) && mentions.some(id => id === account || (lid && id === lid));
-          inbound({ chat, sender, mentioned,
+          inbound({ chat, sender, mentioned, timestamp: Number(messageTimestamp),
             id: key.id, fromMe: key.fromMe, text: message.conversation ?? message.extendedTextMessage?.text });
         }
       },

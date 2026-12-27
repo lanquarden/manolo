@@ -1,0 +1,139 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { assignments } from './assignments.mjs';
+import { homeReceiver } from './home.mjs';
+import { openVault } from './vault.mjs';
+import { openLedger } from './ledger.mjs';
+import { device, dispatcher } from './runtime.mjs';
+import { endpoint } from './transport.mjs';
+import { listen, post } from './wire.mjs';
+
+function check(ok) { if (!ok) throw Error('Bridge configuration rejected'); }
+function key(value) {
+  check(typeof value === 'string' && /^[a-f0-9]{64}$/.test(value));
+  return Buffer.from(value, 'hex');
+}
+const dns = name => typeof name === 'string' && /^[a-z][a-z0-9-]{0,40}$/.test(name);
+
+// A separate deployment policy pins the only shared destination and its one exact
+// group. A changed roster must never turn a private endpoint into a group endpoint.
+export function familyScope({ homes }, policy) {
+  check(dns(policy?.sharedHome) && typeof policy.familyGroup === 'string' &&
+    /^[1-9][0-9]{0,24}(-[0-9]{1,20})?@g\.us$/.test(policy.familyGroup));
+  const shared = homes.filter(h => h.kind === 'group');
+  check(shared.length === 1 && shared[0].home === policy.sharedHome && shared[0].groups?.length === 1 &&
+    shared[0].groups[0].chat === policy.familyGroup && !shared[0].chat && !shared[0].aliases &&
+    homes.every(h => h.kind === 'group' || (h.home !== policy.sharedHome && !h.groups)));
+}
+
+// The three modes have different capabilities. Staging never opens a provider
+// socket. Pairing has no inbound dispatcher. Serving cannot bootstrap a device.
+export function controller({ config, dir, tls, permitted, make, exchange = post }) {
+  const { mode, revision, account, homes, keys, cutoff } = config;
+  check(['stage', 'pair', 'serve'].includes(mode));
+  familyScope(config, config.scope);
+  check(Array.isArray(homes) && homes.every(h => dns(h.home)) && typeof permitted === 'function');
+  check(mode === 'stage' || config.handoffConfirmed === true);
+  const roster = { account, homes, verifyChild: home => permitted(home, 'child', revision) };
+  const clients = new Map();
+  const secrets = [keys.assignments, keys.auth, keys.ledger, keys.pseudonyms];
+  for (const { home, kind } of homes) {
+    const secret = keys.homes[home];
+    secrets.push(secret);
+    clients.set(home, endpoint({ home, kind, revision, key: key(secret) }));
+  }
+  check(secrets.every(v => key(v).length === 32) && new Set(secrets).size === secrets.length);
+  const approvals = assignments({ roster, revision, key: key(keys.assignments), path: join(dir, 'assignments.sqlite') });
+  let vault, ledger, run, phone, closed = false;
+  function dispose() { approvals.close(); vault?.close(); ledger?.close(); }
+  try {
+    if (mode !== 'stage') {
+      vault = openVault({ account, path: join(dir, 'device.sqlite'), key: key(keys.auth) });
+      if (mode === 'serve') {
+        check(approvals.review().every(row => row.paired));
+        ledger = openLedger({ path: join(dir, 'ledger.sqlite'), key: key(keys.ledger) });
+        check(ledger.unresolved() === 0 && cutoff <= Math.floor(Date.now()/1000));
+        run = dispatcher({ roster, ledger, cutoff, key: key(keys.pseudonyms), approval: approvals.allowed,
+          allowed: ({ home, kind }) => !closed && permitted(home, kind, revision) === true,
+          submit: (home, input) => clients.get(home).send(input, envelope => exchange({
+            url: `https://manolo-wa-${home}:8443/exchange`, tls: { ...tls, peer: `home-${home}` }, envelope,
+          })) });
+      }
+      phone = device({ account, vault, make, pairOnly: mode === 'pair', onReady: run?.bind });
+    }
+  } catch { dispose(); throw Error('Bridge initialization refused'); }
+  return {
+    async start() { check(!closed); await phone?.start(); },
+    handle(input) {
+      check(!closed);
+      if (input?.op === 'review') {
+        const status = run?.status();
+        const state = mode === 'serve' ? (status.active && !status.blocked ? 'linked' : 'offline') : phone?.pairingStatus();
+        return { approvals: approvals.review(), device: state ?? 'offline' };
+      }
+      if (input?.op === 'qr') return mode === 'pair' ? phone.request() : { status: 409 };
+      if (input?.op === 'change' && Number.isSafeInteger(input.expires) && input.expires > Date.now() && input.expires <= Date.now()+10000) {
+        return { changed: approvals.change(input.input) };
+      }
+      throw Error('Unknown or expired operation');
+    },
+    status: () => ({ mode, phase: phone?.status() ?? 'inactive', ...run?.status() }),
+    async stop() {
+      closed = true;
+      await phone?.stop();
+      await run?.drain();
+      dispose();
+    },
+  };
+}
+
+// Read independent policy on every admission and release; a missing or revoked
+// file denies traffic. Only the receiver gets its home-specific model credential.
+export async function serve({ root = '/run/whatsapp', dir = '/state', host = '0.0.0.0', port = 8443 } = {}) {
+  const read = name => readFileSync(join(root, name));
+  const config = JSON.parse(read('config.json'));
+  const permitted = (home, kind, revision) => {
+    try {
+      const p = JSON.parse(read('policy.json'));
+      if (config.mode !== 'receiver') familyScope(config, p.scope);
+      if (!dns(p.sharedHome) || (kind === 'group') !== (home === p.sharedHome)) return false;
+      return p.revision === revision && Object.hasOwn(p.homes, home) && p.homes[home] === kind && p.enabled === true;
+    } catch { return false; }
+  };
+  const tls = { ca: read('ca.crt'), cert: read('tls.crt'), key: read('tls.key') };
+  let service, listener;
+  if (config.mode === 'receiver') {
+    const { home, kind, revision, model } = config;
+    check(dns(home));
+    const receiver = homeReceiver({ home, kind, revision, model, key: key(config.key), path: join(dir, 'claims.sqlite'),
+      baseUrl: 'http://model-proxy.ai.svc.cluster.local:8317/v1', apiKey: readFileSync('/etc/manolo-model/api-key', 'utf8').trim(),
+      permitted: (role, rev) => permitted(home, role, rev) });
+    service = { handle: receiver.receive, stop: receiver.close };
+    tls.peer = 'bridge';
+  } else {
+    check(config.mode === 'stage' || config.homes.every(h => permitted(h.home, h.kind, config.revision)));
+    service = controller({ config, dir, tls, permitted });
+    tls.peer = 'gateway';
+  }
+  try {
+    listener = await listen({ tls, host, port, handle: service.handle });
+    const stop = async () => {
+      listener.close();
+      listener.closeAllConnections();
+      await service.stop();
+    };
+    process.once('SIGTERM', () => stop().then(() => process.exit(0), () => process.exit(1)));
+    await service.start?.();
+    return { listener, stop };
+  } catch {
+    listener?.close();
+    await service.stop();
+    throw Error('Service startup failed');
+  }
+}
+if (import.meta.main) {
+  process.umask(0o077);
+  process.on('uncaughtException', () => process.exit(1));
+  process.on('unhandledRejection', () => process.exit(1));
+  serve().catch(() => { console.error('WhatsApp service unavailable'); process.exit(1); });
+}
