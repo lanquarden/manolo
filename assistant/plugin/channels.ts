@@ -50,8 +50,23 @@ function directory(rows: readonly SelectionRow[]): Group[] {
 	return [...groups.values()].sort(byName);
 }
 
+export async function taskAccess(ctx: Request, workspace: string): Promise<Group["task"]> {
+	const ref = withTicks(
+		await ctx.get(Workspace, { workspace: workspace as WorkspaceId }),
+		"present",
+		"make",
+	);
+	const info = ref?.info.value;
+	if (!ref || !info?.present || info.kind !== Project.name) return "unavailable";
+	if (!info.private) return "shared";
+	if (!mayMake(ref.makes.value, SessionWorkspace)) return "no-access";
+	return "ready";
+}
+
 export async function channels(ctx: Request): Promise<Group[]> {
-	return directory(await channelRows(ctx));
+	const groups = directory(await channelRows(ctx));
+	// The owner-only directory carries action eligibility; shared projects remain visible for context.
+	return Promise.all(groups.map(async (group) => ({ ...group, task: await taskAccess(ctx, group.workspace) })));
 }
 
 export async function channelRows(ctx: Request) {

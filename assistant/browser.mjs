@@ -241,7 +241,7 @@ try {
       assert.notEqual(first.id, second.id);
       const handoff = (id) => app.locator(`[data-manolo-handoff="${id}"]`);
       await handoff(first.id).getByText('Review task').click();
-      await handoff(first.id).getByText(/Could not verify this project/).waitFor();
+      await handoff(first.id).getByText(/is shared, not private/).waitFor();
       const prepare = handoff(first.id).getByText('Prepare plan');
       assert.ok(await prepare.isDisabled());
       await handoff(first.id).getByLabel('Coding project').selectOption((await board.read(context)).general);

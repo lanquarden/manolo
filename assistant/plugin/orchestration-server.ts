@@ -2,7 +2,6 @@ import { join } from "node:path";
 import {
 	checkValue,
 	callerKeyOf,
-	mayMake,
 	type Ctx,
 	type FacetHost,
 	forbidden,
@@ -31,7 +30,7 @@ import { Project } from "@earendil-works/pi-roam/v1/coding";
 import { assistant } from "./plugin.ts";
 import { Coordinator } from "./coordinator.ts";
 import { ClipboardChat, Orchestration, type BoardView, type Command } from "./contract.ts";
-import { createProject, channels } from "./channels.ts";
+import { createProject, channels, taskAccess } from "./channels.ts";
 import { organize } from "./organize.ts";
 import { Board } from "./board.ts";
 import { takesImages } from "./clipboard.ts";
@@ -39,7 +38,7 @@ import { Planner } from "./planner.ts";
 import { cardGuidance } from "./reports.ts";
 import { Ledger } from "./ledger.ts";
 
-import { recommend } from "./build-plan.ts";
+import { recommend, taskAccessProblem } from "./build-plan.ts";
 import { Queue } from "./queue.ts";
 import { createMain, createTask, models, submitTask, projectDefaults } from "./dispatch.ts";
 
@@ -62,12 +61,11 @@ async function place(ctx: Context, id: string) {
 }
 // A visible directory entry (or an inherited model) does not imply a private task destination.
 async function taskProject(ctx: Context, workspace: string) {
-	const ref = withTicks(await ctx.get(Workspace, { workspace: workspace as WorkspaceId }), "present", "make");
-	const info = ref?.info.value;
-	if (!ref || !info?.present || info.kind !== Project.name || !info.private || !mayMake(ref.makes.value, SessionWorkspace))
-		throw forbidden("Choose a private Coding project where you can create sessions");
-	return info;
+	const state = await taskAccess(ctx, workspace);
+	if (state !== "ready") throw forbidden(taskAccessProblem(state));
+	return place(ctx, workspace);
 }
+const reserved = "Manolo is reserved for conversations. Choose general or another project.";
 export async function privateMain(ctx: Context, main: Pick<BoardView["main"], "workspace" | "session">) {
 	const p = await place(ctx, main.workspace),
 		s = await place(ctx, main.session);
@@ -422,7 +420,7 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 					}
 					const plan = command.op === "approve" ? queue.plan(person, command, true) : undefined;
 					const workspace = command.op === "approve" ? plan!.workspace : command.workspace;
-					if (workspace === main.workspace) throw forbidden("Manolo is reserved for conversations. Choose general or another project.");
+					if (workspace === main.workspace) throw forbidden(reserved);
 					const project = await taskProject(ctx, workspace);
 					if (command.op === "schedule") {
 						queue.mutate(person, command, command.proposal);
@@ -526,7 +524,14 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 				read: (ctx) => request(ctx),
 				act: (command, ctx) => request(ctx, command),
 				models: async ({ workspace }, ctx) => {
-					owner(ctx);
+					const person = owner(ctx);
+					const board = new Board(join(runtime.value.dataDir, "manolo-tasks.sqlite"));
+					try {
+						const main = board.read(person);
+						if (main.workspace && workspace === main.workspace) throw forbidden(reserved);
+					} finally {
+						board.close();
+					}
 					await taskProject(ctx, workspace);
 					return models(ctx, workspace, asProvider);
 				},

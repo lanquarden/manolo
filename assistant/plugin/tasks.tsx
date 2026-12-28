@@ -2,7 +2,7 @@ import { createPortal } from "react-dom";
 import { type ReactNode, useEffect, useEffectEvent, useRef, useState } from "react";
 import { useHeld, useAction } from "@earendil-works/pi-roam/v1/web";
 import { Orchestration, type BuildPlan, type BoardView, type Command, type Model, type Project } from "./contract.ts";
-import { taskTarget } from "./build-plan.ts";
+import { taskTargetState, taskAccessLabel, taskAccessProblem, targetReasonText, type TaskReason } from "./build-plan.ts";
 import type { Proposal } from "./coordinator.ts";
 import type { ReminderDraft } from "./prompt.ts";
 import { Chat, type Destination } from "./chat.tsx";
@@ -135,9 +135,10 @@ export function Tasks({
 		const answer = await write.run((ctx) => board.plain.act(command, ctx));
 		if (n !== epoch.current) return false;
 		if (answer.kind !== "done") {
+			const detail = answer.kind === "failed" && answer.error ? ` ${answer.error}` : "";
 			setMessage(
 				command.op === "prepare"
-					? "Plan not confirmed. Check Today for an existing plan. Otherwise reopen this task and choose a private Coding project and available model."
+					? `Plan not confirmed.${detail} Check Today for an existing plan. Otherwise reopen this task and choose a private Coding project and available model.`
 					: "Could not confirm the change. Inspect Schedule and Coding before trying again.",
 			);
 			return false;
@@ -163,13 +164,23 @@ export function Tasks({
 		return <small>{stale || hold.kind === "failed" ? "Task board unavailable." : "Connecting to Manolo…"}</small>;
 	const { main, items, plans, runs, links, guidance } = view;
 	const targets = projects.filter((p) => p.workspace !== main.workspace);
-	const resolve = (hint: string) => taskTarget(projects, hint, view.general, main.workspace);
-	const general = resolve("");
+	const resolve = (hint: string) => taskTargetState(projects, hint, view.general, main.workspace);
+	const general = resolve("").workspace;
 	const proposalProject = (hint: string) => {
-		const workspace = resolve(hint);
-		if (!workspace) return hint ? `${hint} · Choose project` : "Choose project";
-		return projects.find((p) => p.workspace === workspace)?.name || workspace;
+		const state = resolve(hint);
+		if (state.reason === "ok") return state.project?.name || state.workspace;
+		if (state.reason === "ambiguous") return `${hint} · matches multiple projects`;
+		if (!hint && state.reason === "empty") return "Choose project";
+		if (state.reason === "missing") return `${hint} · project unavailable`;
+		return `${state.project?.name || hint} · ${state.reason === "reserved" ? "reserved for conversations" : taskAccessLabel[state.reason]}`;
 	};
+	const targetState = !editor
+		? undefined
+		: editor.kind === "review"
+			? resolve(editor.proposal.project)
+			: editor.kind === "run"
+				? resolve(editor.item.workspace)
+				: resolve("");
 	const proposals = view.proposals.filter((p) => !plans.some((plan) => plan.proposal === p.id));
 	const rationale = (id: string) =>
 		links
@@ -342,6 +353,7 @@ export function Tasks({
 								plan={plan}
 								projects={targets}
 								general={general}
+								resolve={resolve}
 								act={act}
 								disabled={busy}
 								rationale={rationale(plan.proposal)}
@@ -372,7 +384,9 @@ export function Tasks({
 								editor={editor}
 								projects={targets}
 								general={general}
-								target={editor.kind === "review" ? resolve(editor.proposal.project) : general}
+								target={targetState?.workspace || ""}
+								targetReason={targetState?.reason || "empty"}
+								targetProjectName={targetState?.project?.name}
 								rationale={editor.kind === "review" && rationale(editor.proposal.id)}
 								disabled={busy}
 								act={act}
@@ -477,10 +491,12 @@ export function Tasks({
 	);
 }
 
+type TargetState = ReturnType<typeof taskTargetState>;
 type ReviewProps = {
 	plan: BuildPlan;
 	general: string;
 	projects: Project[];
+	resolve: (hint: string) => TargetState;
 	act: (cmd: Command) => Promise<boolean>;
 	disabled: boolean;
 	rationale: ReactNode;
@@ -488,20 +504,24 @@ type ReviewProps = {
 function keyOf({ id, revision, digest }: BuildPlan) {
 	return { id, revision, digest };
 }
-function Review({ plan, general, projects, act, disabled, rationale }: ReviewProps) {
+function Review({ plan, general, projects, resolve, act, disabled, rationale }: ReviewProps) {
 	const [editing, edit] = useState<BuildPlan>();
 	const [requestId] = useState(() => crypto.randomUUID());
 	const [seen, mark] = useState(plan.digest);
 	const changed = seen !== plan.digest;
 	const expired = plan.expires <= Date.now();
-	const project = projects.find((p) => p.workspace === plan.workspace);
-	if (editing)
+	const state = resolve(plan.workspace);
+	const project = state.project;
+	if (editing) {
+		const target = resolve(editing.workspace);
 		return (
 			<TaskForm
 				editor={{ kind: "new", title: editing.title, brief: editing.brief }}
 				projects={projects}
 				general={general}
-				target={editing.workspace}
+				target={target.workspace}
+				targetReason={target.reason}
+				targetProjectName={target.project?.name}
 				rationale={
 					changed ? <p role="alert">Another tab revised the plan. Copy your draft before closing.</p> : rationale
 				}
@@ -515,10 +535,12 @@ function Review({ plan, general, projects, act, disabled, rationale }: ReviewPro
 				close={() => edit(undefined)}
 			/>
 		);
+	}
 	return (
 		<article data-card={"plan:" + plan.id} data-manolo-handoff={plan.proposal || undefined} className={s.card}>
 			<small>
-				Plan · v{plan.revision} · {project?.name || "Unavailable project"} · Not started
+				Plan · v{plan.revision} · {project?.name || "Unavailable project"} ·{" "}
+				{state.reason === "ok" ? "Not started" : "Project unavailable for tasks"}
 			</small>
 			<h3>{plan.title}</h3>
 			{rationale}
@@ -549,6 +571,7 @@ function Review({ plan, general, projects, act, disabled, rationale }: ReviewPro
 				{plan.reasoning ? "medium reasoning" : "standard"} · Change via Revise
 			</small>
 			<small>Starts a private session with this project’s tools and permissions. Model charges may apply.</small>
+			{state.reason !== "ok" && <p role="alert">{targetReasonText(state.reason, project?.name)}</p>}
 			{expired && <p role="alert">Expired. Revise to refresh.</p>}
 			<div className={s.actions}>
 				<button disabled={disabled} onClick={() => void act({ op: "abandon", ...keyOf(plan) })}>
@@ -562,7 +585,7 @@ function Review({ plan, general, projects, act, disabled, rationale }: ReviewPro
 				) : (
 					<button
 						className={s.primary}
-						disabled={disabled || expired || !project}
+						disabled={disabled || expired || !state.workspace}
 						onClick={() => void act({ op: "approve", ...keyOf(plan), requestId: requestId + ":" + plan.revision })}
 					>
 						Approve &amp; Build
@@ -573,12 +596,20 @@ function Review({ plan, general, projects, act, disabled, rationale }: ReviewPro
 	);
 }
 
+function modelCheckError(error?: string) {
+	const text = error ?? "";
+	if (/shared, not private|cannot create sessions|reserved for conversations|Project unavailable|Choose a private Coding project/i.test(text))
+		return text;
+	return "Could not check this project’s models right now. Try again, or check project access in Coding.";
+}
 function TaskForm({
 	base,
 	editor,
 	projects,
 	general,
 	target,
+	targetReason,
+	targetProjectName,
 	rationale,
 	disabled,
 	act,
@@ -589,6 +620,8 @@ function TaskForm({
 	projects: Project[];
 	general: string;
 	target: string;
+	targetReason: TaskReason;
+	targetProjectName?: string;
 	rationale: ReactNode;
 	disabled: boolean;
 	act: (cmd: Command) => Promise<boolean>;
@@ -605,14 +638,32 @@ function TaskForm({
 	const destination = item?.workspace ?? target;
 	// Never silently retarget an open draft after a rename, duplicate or directory refresh.
 	const [initial] = useState(destination);
+	const [initialReason] = useState(targetReason);
+	const [initialProjectName] = useState(targetProjectName);
 	const [explicit, setWorkspace] = useState<string>();
 	const selected = explicit ?? (initial === destination ? initial : "");
-	const workspace = projects.some((p) => p.workspace === selected) ? selected : "";
+	const chosen = projects.find((p) => p.workspace === selected);
+	const access = chosen?.task ?? "ready";
+	const workspace = chosen && access === "ready" ? chosen.workspace : "";
+	const problem = chosen
+		? access === "ready"
+			? ""
+			: taskAccessProblem(access, chosen.name)
+		: explicit
+			? "Project unavailable. Choose another private Coding project where you can create sessions."
+			: (initial === destination ? initialReason : targetReason) === "ok"
+				? "Choose a private Coding project where you can create sessions."
+				: targetReasonText(
+						initial === destination ? initialReason : targetReason,
+						initial === destination ? initialProjectName : targetProjectName,
+					) || "Choose a private Coding project where you can create sessions.";
 	const [schedule, setSchedule] = useState(Boolean(proposal?.when || (proposal && proposal.repeat !== "once")));
-	const [result, setResult] = useState<{ workspace: string; rows?: Model[] }>();
+	const [result, setResult] = useState<{ workspace: string; rows?: Model[]; error?: string }>();
+	const [attempt, setAttempt] = useState(0);
 	const current = result?.workspace === workspace ? result : undefined;
 	const catalog = current?.rows;
-	const unavailable = !!current && !catalog;
+	const failure = current?.error;
+	const checking = !!workspace && !current && !schedule;
 	const [pick, setPick] = useState("");
 	const [requestId] = useState(() => crypto.randomUUID());
 	useEffect(() => {
@@ -623,7 +674,7 @@ function TaskForm({
 		void overlap((ctx) => held.plain.models({ workspace }, ctx)).then((answer) => {
 			if (closed) return;
 			if (answer.kind !== "done") {
-				setResult({ workspace });
+				setResult({ workspace, error: modelCheckError(answer.kind === "failed" ? answer.error : "") });
 				return;
 			}
 			const rows = answer.value;
@@ -635,7 +686,12 @@ function TaskForm({
 		return () => {
 			closed = true;
 		};
-	}, [held, workspace, overlap, schedule, proposal?.provider, proposal?.model, base]);
+	}, [held, workspace, overlap, schedule, proposal?.provider, proposal?.model, base, attempt]);
+	const retry = () => {
+		setResult(undefined);
+		setPick("");
+		setAttempt((n) => n + 1);
+	};
 	const model = catalog?.[Number.parseInt(pick, 10)];
 	const enabled =
 		!!title.trim() &&
@@ -688,15 +744,33 @@ function TaskForm({
 			<h3>{title}</h3>
 			{rationale}
 			{title !== brief && <p>{brief}</p>}
-			{(unavailable || !workspace) && (
+			{problem && (
 				<p role="alert">
-					{unavailable ? "Could not verify this project and its models. " : "No unique project selected. "}
-					{item || base?.item
-						? "Check private project access in Coding, then reopen this run."
-						: "Choose a private Coding project where you can create sessions. Check the ID suffix, then select a model on this card."}
+					{problem}
+					{item || base?.item ? " Check private project access in Coding, then reopen this run." : ""}
 				</p>
 			)}
-			<details className={s.options} open={!!base || !workspace || unavailable || !!proposal?.model || schedule}>
+			{checking && <p role="status">Checking this project’s available models…</p>}
+			{failure && (
+				<div role="alert">
+					<p>{failure}</p>
+					<button type="button" disabled={disabled} onClick={retry}>
+						Check again
+					</button>
+				</div>
+			)}
+			{workspace && current && !failure && catalog && !catalog.length && (
+				<div role="alert">
+					<p>No models are available for this project. Check the provider in Coding, then check again.</p>
+					<button type="button" disabled={disabled} onClick={retry}>
+						Check again
+					</button>
+				</div>
+			)}
+			<details
+				className={s.options}
+				open={!!base || !workspace || !!problem || checking || !!failure || (!!catalog && !catalog.length) || !!proposal?.model || schedule}
+			>
 				<summary>{item ? "Execution options" : "Edit task"}</summary>
 				{!item && !base?.item && (
 					<>
@@ -725,9 +799,10 @@ function TaskForm({
 					>
 						<option value="">Choose a project</option>
 						{projects.map((p) => (
-							<option key={p.workspace} value={p.workspace}>
+							<option key={p.workspace} value={p.workspace} disabled={(p.task ?? "ready") !== "ready"}>
 								{p.name}
 								{p.workspace === general ? " · General" : ""} · {p.workspace.slice(-6)}
+								{(p.task ?? "ready") === "ready" ? "" : ` · ${taskAccessLabel[p.task ?? "unavailable"]}`}
 							</option>
 						))}
 					</select>
@@ -782,9 +857,7 @@ function TaskForm({
 								))}
 							</select>
 						</label>
-						{workspace && catalog && !catalog.length && (
-							<small>No explicit model listed. Check your provider in Coding.</small>
-						)}
+
 					</>
 				)}
 			</details>
