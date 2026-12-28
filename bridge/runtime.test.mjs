@@ -131,3 +131,30 @@ test('private probe confines fresh traffic to a single approved PN and corrobora
   assert.deepEqual(received.map(([home]) => home), [probe.home]);
   assert.deepEqual(sent, [[pn,{ text:'¡Buenas! Prueba de WhatsApp recibida. — Manolo' }]]);
 });
+
+test('probe matches real pinned Baileys reverse mapping with primary device suffix', async t => {
+  const { LIDMappingStore } = await import('./node_modules/baileys/lib/Signal/lid-mapping.js');
+  const probe = people[0], pn = probe.chat, lid = '123@lid';
+  const records = { '1':'123', '123_reverse':'1' };
+  const store = new LIDMappingStore({ get:async (_, ids) => Object.fromEntries(ids.map(id=>[id,records[id]])) },
+    { trace(){}, debug(){}, warn(){} });
+  t.after(() => store.close());
+  assert.equal(await store.getPNForLID(lid), '1:0@s.whatsapp.net');
+  const { ev, socket, run, sent } = fixture(t, { probe });
+  socket.signalRepository = { lidMapping:store };
+  const send = (remoteJid,remoteJidAlt,id) => ev.emit('messages.upsert', {type:'notify',messages:[{
+    key:{ remoteJid,remoteJidAlt,id,fromMe:false },messageTimestamp:Math.floor(Date.now()/1000)+1,
+    message:{conversation:'Buenas Manolo'} }]});
+  send(lid,pn,'primary');
+  await new Promise(resolve=>setImmediate(resolve));
+  await run.drain();
+  assert.deepEqual(sent.map(([chat])=>chat),[pn]);
+  for (const bad of ['1:1@s.whatsapp.net','2:0@s.whatsapp.net','1:0@hosted','1:00@s.whatsapp.net']) {
+    socket.signalRepository.lidMapping = { getPNForLID:async()=>bad, getLIDForPN:async()=>lid };
+    send(lid,pn,`bad${sent.length}`);
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  await run.drain();
+  assert.deepEqual(run.status().checks,{ candidates:5, verified:1, admitted:1 });
+  assert.equal(sent.length,1);
+});

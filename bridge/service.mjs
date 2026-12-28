@@ -103,7 +103,7 @@ export function controller({ config, dir, tls, permitted, make, exchange = post 
       if (input?.op === 'review') {
         const status = run?.status();
         const state = dispatch ? (status.active && !status.blocked ? 'linked' : 'offline') : pairingState();
-        return { approvals: approvals.review(), device: state ?? 'offline' };
+        return { approvals: approvals.review(), device: state ?? 'offline', ...(probe ? { checks: status.checks } : {}) };
       }
       if (input?.op === 'qr') return mode === 'pair' ? requestQR() : { status: 409 };
       if (input?.op === 'change' && Number.isSafeInteger(input.expires) && input.expires > Date.now() && input.expires <= Date.now()+10000) {
