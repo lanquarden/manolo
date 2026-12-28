@@ -64,6 +64,7 @@ export class Queue {
 			this.db.exec(`
 				PRAGMA busy_timeout=2000;
 				PRAGMA synchronous=FULL;
+				CREATE TABLE IF NOT EXISTS task_moves(owner TEXT, session TEXT, runId TEXT, source TEXT, destination TEXT, done INTEGER DEFAULT 0, PRIMARY KEY(owner, session));
 				CREATE TABLE IF NOT EXISTS build_plans (
 					owner TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL,
 					state TEXT NOT NULL, source TEXT, request TEXT NOT NULL, fingerprint TEXT NOT NULL,
@@ -116,11 +117,15 @@ export class Queue {
 			.sort((a, b) => a.due - b.due || a.id.localeCompare(b.id));
 		const runs = this.db
 			.prepare(
-				`SELECT body FROM queue_receipts WHERE owner=? AND runId IS NOT NULL
-			ORDER BY seq DESC LIMIT 100`,
+				`SELECT q.body, m.destination FROM queue_receipts q LEFT JOIN task_moves m
+			ON m.owner=q.owner AND m.runId=q.runId AND m.session=q.session AND m.done=1
+			WHERE q.owner=? AND q.runId IS NOT NULL ORDER BY q.seq DESC LIMIT 100`,
 			)
 			.all(owner)
-			.map(({ body }): Run => JSON.parse(String(body)));
+			.map(({ body, destination }): Run => {
+				const run: Run = JSON.parse(String(body));
+				return destination ? { ...run, workspace: String(destination) } : run;
+			});
 		return { items, runs };
 	}
 

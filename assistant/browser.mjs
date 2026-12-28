@@ -244,7 +244,7 @@ try {
       await handoff(first.id).getByText(/Could not verify this project/).waitFor();
       const prepare = handoff(first.id).getByText('Prepare plan');
       assert.ok(await prepare.isDisabled());
-      await handoff(first.id).getByLabel('Coding project').selectOption((await board.read(context)).main.workspace);
+      await handoff(first.id).getByLabel('Coding project').selectOption((await board.read(context)).general);
       await handoff(first.id).locator('button:enabled').filter({ hasText: 'Prepare plan' }).waitFor();
       assert.equal(await handoff(first.id).count(), 1);
       assert.equal(await app.getByRole('heading', { name: draft.title }).count(), 1);

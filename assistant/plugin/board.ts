@@ -10,6 +10,7 @@ export class Board {
 		this.db = new DatabaseSync(path);
 		this.db.exec(`PRAGMA busy_timeout=2000;
    CREATE TABLE IF NOT EXISTS mailbox(owner TEXT PRIMARY KEY, workspace TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '', configured INTEGER NOT NULL DEFAULT 0);
+   CREATE TABLE IF NOT EXISTS task_projects(owner TEXT PRIMARY KEY, workspace TEXT NOT NULL DEFAULT '');
    CREATE TABLE IF NOT EXISTS feedback_reviews(owner TEXT, session TEXT, request TEXT, card TEXT, ids TEXT NOT NULL,
      PRIMARY KEY(owner, session, request));
    CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY,owner TEXT NOT NULL,body TEXT NOT NULL);`);
@@ -24,6 +25,21 @@ export class Board {
 			workspace: String(row?.workspace ?? ""),
 			session: String(row?.session ?? ""),
 		};
+	}
+	general(owner: string) {
+		return String(this.db.prepare("SELECT workspace FROM task_projects WHERE owner=?").get(owner)?.workspace ?? "");
+	}
+	reserveGeneral(owner: string) {
+		return this.db.prepare("INSERT OR IGNORE INTO task_projects(owner) VALUES(?)").run(owner).changes === 1;
+	}
+	bindGeneral(owner: string, workspace: string) {
+		if (
+			!workspace ||
+			workspace === this.read(owner).workspace ||
+			!this.db.prepare("UPDATE task_projects SET workspace=? WHERE owner=? AND workspace=''").run(workspace, owner)
+				.changes
+		)
+			throw Error("Invalid general project binding");
 	}
 	reserve(owner: string) {
 		return this.db.prepare("INSERT OR IGNORE INTO mailbox(owner) VALUES(?)").run(owner).changes === 1;
@@ -70,15 +86,20 @@ export class Board {
 		this.forAgent(owner, session);
 		this.db.exec("BEGIN IMMEDIATE");
 		try {
-			const prior = this.db.prepare("SELECT card,ids FROM feedback_reviews WHERE owner=? AND session=? AND request=?")
+			const prior = this.db
+				.prepare("SELECT card,ids FROM feedback_reviews WHERE owner=? AND session=? AND request=?")
 				.get(owner, session, request);
 			if (prior && prior.card !== card) {
 				this.db.exec("ROLLBACK");
 				return null;
 			}
-			const ids: string[] = prior ? JSON.parse(String(prior.ids)) : drafts.map((draft) => this.propose(owner, draft).id);
-			if (!prior) this.db.prepare("INSERT INTO feedback_reviews VALUES(?,?,?,?,?)")
-				.run(owner, session, request, card, JSON.stringify(ids));
+			const ids: string[] = prior
+				? JSON.parse(String(prior.ids))
+				: drafts.map((draft) => this.propose(owner, draft).id);
+			if (!prior)
+				this.db
+					.prepare("INSERT INTO feedback_reviews VALUES(?,?,?,?,?)")
+					.run(owner, session, request, card, JSON.stringify(ids));
 			this.db.exec("COMMIT");
 			return ids;
 		} catch (error) {

@@ -53,7 +53,7 @@ test(
     const choices = await board.models({ workspace }, context);
     assert.ok(choices.some((row) => row.provider === provider && row.model === 'faux-1'));
     assert.equal((await board.read(context)).main.state, 'new');
-    const { main } = await board.act({ op: 'setup' }, context);
+    const { main, general } = await board.act({ op: 'setup' }, context);
     assert.equal(main.state, 'ready');
     const expectPrivate = async (id, kind, parent) => {
       const { info } = withTicks(await client.get(Workspace, { workspace: id }, context), 'present');
@@ -61,6 +61,9 @@ test(
       assert.equal(info.value.kind, kind);
       if (parent) assert.equal(info.value.parent, parent);
     };
+    assert.notEqual(general, main.workspace);
+    await expectPrivate(general, 'pi.coding.project');
+    assert.equal((await board.read(context)).general, general);
     await expectPrivate(main.workspace, 'pi.coding.project');
     await expectPrivate(main.session, 'pi.sessions.session', main.workspace);
     const expectThing = async (session, kind, name) => {
@@ -124,7 +127,8 @@ test(
     await assert.rejects(board.models(shared, context), /private Coding project/);
     await assert.rejects(board.act(attempt, context), /private Coding project/);
     assert.equal((await board.read(context)).proposals[0].id, hinted.id);
-    const recovery = await board.act({ ...attempt, workspace: main.workspace }, context);
+    await assert.rejects(board.act({ ...attempt, workspace: main.workspace }, context), /reserved for conversations/);
+    const recovery = await board.act({ ...attempt, workspace: general }, context);
     assert.deepEqual(recovery.runs, []);
     const [review] = recovery.plans;
     assert.equal(review.proposal, hinted.id);

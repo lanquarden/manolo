@@ -162,6 +162,14 @@ export function Tasks({
 	if (!held || !view)
 		return <small>{stale || hold.kind === "failed" ? "Task board unavailable." : "Connecting to Manolo…"}</small>;
 	const { main, items, plans, runs, links, guidance } = view;
+	const targets = projects.filter((p) => p.workspace !== main.workspace);
+	const resolve = (hint: string) => taskTarget(projects, hint, view.general, main.workspace);
+	const general = resolve("");
+	const proposalProject = (hint: string) => {
+		const workspace = resolve(hint);
+		if (!workspace) return hint ? `${hint} · Choose project` : "Choose project";
+		return projects.find((p) => p.workspace === workspace)?.name || workspace;
+	};
 	const proposals = view.proposals.filter((p) => !plans.some((plan) => plan.proposal === p.id));
 	const rationale = (id: string) =>
 		links
@@ -205,8 +213,7 @@ export function Tasks({
 								setMessage("Finish or close the open task editor first.");
 								return false;
 							}
-							const workspace = main.workspace || (projects.length === 1 ? projects[0].workspace : "");
-							if (!workspace) {
+							if (!general) {
 								setEditor({ kind: "new", title, brief });
 								return true;
 							}
@@ -218,7 +225,7 @@ export function Tasks({
 									brief,
 									original: brief,
 									requestId,
-									workspace,
+									workspace: general,
 									provider: "",
 									model: "",
 									proposal: "",
@@ -333,13 +340,14 @@ export function Tasks({
 							<Review
 								key={plan.id}
 								plan={plan}
-								projects={projects}
+								projects={targets}
+								general={general}
 								act={act}
 								disabled={busy}
 								rationale={rationale(plan.proposal)}
 							/>
 						))}
-					{today && editor?.kind === "new" && main.state === "new" && !projects.length ? (
+					{today && editor?.kind === "new" && main.state === "new" && !targets.length ? (
 						<article data-card="setup" data-present="" className={s.card}>
 							<h3>{editor.title}</h3>
 							<p>{editor.brief}</p>
@@ -351,19 +359,20 @@ export function Tasks({
 									})
 								}
 							>
-								Create private project for review
+								Set up Manolo and General for review
 							</button>
 							<button onClick={() => setEditor(undefined)}>Cancel</button>
 						</article>
 					) : null}
 					{(today || (tab === "Schedule" && editor?.kind === "run")) &&
 						editor &&
-						(editor.kind !== "new" || projects.length > 0) && (
+						(editor.kind !== "new" || main.state !== "new" || targets.length > 0) && (
 							<TaskForm
 								key={editor.kind === "new" ? "new" : editor.kind === "review" ? editor.proposal.id : editor.item.id}
 								editor={editor}
-								projects={projects}
-								general={main.workspace}
+								projects={targets}
+								general={general}
+								target={editor.kind === "review" ? resolve(editor.proposal.project) : general}
 								rationale={editor.kind === "review" && rationale(editor.proposal.id)}
 								disabled={busy}
 								act={act}
@@ -386,7 +395,7 @@ export function Tasks({
 									{rationale(p.id)}
 									<p>{p.brief}</p>
 									<small>
-										{projects.find((row) => row.workspace === p.project)?.name || p.project || "General"} ·{" "}
+										{proposalProject(p.project)} ·{" "}
 										{p.model || "Auto"} · {p.when ? date(p.when) : "Now"} · {p.repeat}
 									</small>
 									<div className={s.actions}>
@@ -470,6 +479,7 @@ export function Tasks({
 
 type ReviewProps = {
 	plan: BuildPlan;
+	general: string;
 	projects: Project[];
 	act: (cmd: Command) => Promise<boolean>;
 	disabled: boolean;
@@ -478,7 +488,7 @@ type ReviewProps = {
 function keyOf({ id, revision, digest }: BuildPlan) {
 	return { id, revision, digest };
 }
-function Review({ plan, projects, act, disabled, rationale }: ReviewProps) {
+function Review({ plan, general, projects, act, disabled, rationale }: ReviewProps) {
 	const [editing, edit] = useState<BuildPlan>();
 	const [requestId] = useState(() => crypto.randomUUID());
 	const [seen, mark] = useState(plan.digest);
@@ -490,7 +500,8 @@ function Review({ plan, projects, act, disabled, rationale }: ReviewProps) {
 			<TaskForm
 				editor={{ kind: "new", title: editing.title, brief: editing.brief }}
 				projects={projects}
-				general={editing.workspace}
+				general={general}
+				target={editing.workspace}
 				rationale={
 					changed ? <p role="alert">Another tab revised the plan. Copy your draft before closing.</p> : rationale
 				}
@@ -567,6 +578,7 @@ function TaskForm({
 	editor,
 	projects,
 	general,
+	target,
 	rationale,
 	disabled,
 	act,
@@ -576,6 +588,7 @@ function TaskForm({
 	base?: BuildPlan;
 	projects: Project[];
 	general: string;
+	target: string;
 	rationale: ReactNode;
 	disabled: boolean;
 	act: (cmd: Command) => Promise<boolean>;
@@ -589,11 +602,11 @@ function TaskForm({
 	const [title, rename] = useState(original.title),
 		[brief, revise] = useState(original.brief);
 	const item = editor.kind === "run" ? editor.item : undefined;
-	const target = item?.workspace ?? taskTarget(projects, proposal?.project ?? "", general);
+	const destination = item?.workspace ?? target;
 	// Never silently retarget an open draft after a rename, duplicate or directory refresh.
-	const [initial] = useState(target);
+	const [initial] = useState(destination);
 	const [explicit, setWorkspace] = useState<string>();
-	const selected = explicit ?? (initial === target ? initial : "");
+	const selected = explicit ?? (initial === destination ? initial : "");
 	const workspace = projects.some((p) => p.workspace === selected) ? selected : "";
 	const [schedule, setSchedule] = useState(Boolean(proposal?.when || (proposal && proposal.repeat !== "once")));
 	const [result, setResult] = useState<{ workspace: string; rows?: Model[] }>();

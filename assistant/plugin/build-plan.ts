@@ -1,10 +1,10 @@
 import type { Model, Project } from "./contract.ts";
 
 // Match across the entire visible directory, including name/ID collisions. Never redirect a hint to General.
-export function taskTarget(projects: Project[], hint: string, general: string) {
-	if (!hint) return general;
-	const matches = projects.filter((p) => p.workspace === hint || p.name === hint);
-	return matches.length === 1 ? matches[0].workspace : "";
+export function taskTarget(projects: Project[], hint: string, general: string, mainWorkspace = "") {
+	// Keep the coordinator in collision checks, but never offer it as a task destination.
+	const matches = projects.filter((p) => (hint ? p.workspace === hint || p.name === hint : p.workspace === general));
+	return matches.length === 1 && matches[0].workspace !== mainWorkspace ? matches[0].workspace : "";
 }
 
 // Only use capabilities returned by the caller's catalog. Never guess price or quality from a model name.

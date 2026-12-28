@@ -157,6 +157,7 @@ const BuildPlan = obj({
 });
 export type BuildPlan = Static<typeof BuildPlan>;
 const BoardView = obj({
+	general: str(),
 	plans: arr(BuildPlan),
 	links: arr(Dependency),
 	guidance: arr(Guidance),
@@ -195,7 +196,7 @@ const Command = union([
 ]);
 export type Command = Static<typeof Command>;
 export const Orchestration = assistant.remote("orchestration", {
-	version: 4,
+	version: 5,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
