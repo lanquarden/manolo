@@ -330,7 +330,8 @@ function TaskRecord({
 								? "Suggested"
 								: "Suggested by"}{" "}
 						{session ? <a href={coding(session)}>{name}</a> : name} ·{" "}
-						{l.state === "ready" ? "Ready for reassessment (unverified)" : l.state}
+						{l.state === "cycle" ? "Circular dependency · not applied; review with the source task" :
+							l.state === "ready" ? "Ready for reassessment (unverified)" : l.state}
 						<br />
 						Proposed project: {l.suggestion.project} · {l.suggestion.rationale}
 					</p>

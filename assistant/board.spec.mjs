@@ -1,3 +1,6 @@
+import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -90,4 +93,38 @@ test('direct proposal retries survive restart, capacity and consumption without 
   assert.equal(db.pending('me').length, 11);
   const last = add(11);
   assert.equal(db.pending('me').at(-1).id, last.id);
+});
+
+test('lost receipt write rolls back the card; concurrent retries through independent writers converge', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'proposal-race-'));
+  const file = join(dir, 'board.sqlite');
+  const db = new Board(file), sql = new DatabaseSync(file);
+  t.after(() => { db.close(); sql.close(); rmSync(dir, {recursive:true,force:true}); });
+  const input = {...proposal, proposalId:'race'};
+  sql.exec(`CREATE TRIGGER fault BEFORE INSERT ON direct_reviews BEGIN SELECT RAISE(ABORT,'receipt fault'); END;`);
+  assert.throws(() => db.propose('me', input), /receipt fault/);
+  assert.deepEqual(db.pending('me'),[]);
+  const receipts = () => sql.prepare('SELECT COUNT(*) AS n FROM direct_reviews').get().n;
+  assert.equal(receipts(),0);
+  sql.exec('DROP TRIGGER fault');
+  const url = new URL('./plugin/board.ts', import.meta.url).href;
+  const code = `import {parentPort,workerData} from 'node:worker_threads';
+    import {Board} from '${url}';
+    const db = new Board(workerData.file);
+    parentPort.once('message', () => {
+      const result = db.propose('me',workerData.input);
+      db.close(); parentPort.postMessage(result);
+    });
+    parentPort.postMessage('ready');`;
+  const workers = [1,2].map(() => new Worker(new URL('data:text/javascript,'+encodeURIComponent(code)),{workerData:{file,input}}));
+  t.after(() => Promise.all(workers.map(w => w.terminate())));
+  await Promise.all(workers.map(w => once(w,'message')));
+  const results = Promise.all(workers.map(w => once(w,'message')));
+  workers.forEach(w => w.postMessage('start'));
+  const [[a],[b]] = await results;
+  assert.deepEqual(a,b);
+  assert.deepEqual(db.pending('me'),[{...proposal,...a}]);
+  assert.equal(receipts(),1);
+  for (const change of [{brief:'Different'},{project:'elsewhere'}])
+    assert.throws(() => db.propose('me',{...input,...change}),/different handoff/);
 });

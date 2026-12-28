@@ -279,6 +279,15 @@ test(
     assert.deepEqual(repeated.runs, [run]);
     await assert.rejects(board.act({ ...approval, requestId: 'another-tab' }, context));
     assert.deepEqual((await board.read(context)).runs, [run]);
+    assert.deepEqual(await propose('handoff'), handoff);
+    const parallel = await board.act({ ...action, requestId: 'overlap', proposal: '' }, context);
+    assert.deepEqual(parallel.proposals, []);
+    assert.equal(parallel.overlaps[0].run, run.id);
+    assert.equal(parallel.overlaps[0].match, 'folder');
+    assert.equal(parallel.overlaps[0].status, 'sent');
+    assert.deepEqual(parallel.runs, [run]);
+    const [next] = parallel.plans;
+    await board.act({ op: 'abandon', id: next.id, revision: next.revision, digest: next.digest }, context);
     const feed = withTicks(
       await client.get(AgentConversation, { session: run.session, conversation: ROOT_MAIN }, context),
       'read',

@@ -89,7 +89,7 @@ const Sky = obj({
 export const Inbox = obj({ sky: Sky, counts: Counts, cards: arr(Task) });
 export type Inbox = Static<typeof Inbox>;
 export const Supervision = assistant.remote("supervision", {
-	version: 5,
+	version: 6,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),

@@ -20,7 +20,7 @@ export const Dependency = obj({
 	item: str(),
 	workspace: str(),
 	suggestion: Suggestion,
-	state: oneOf("pending", "scheduled", "linked", "dismissed", "ready"),
+	state: oneOf("pending", "scheduled", "linked", "dismissed", "ready", "cycle"),
 });
 export type Dependency = Static<typeof Dependency>;
 export const Guidance = obj({ id: str(), run: str(), revision: int(), title: str(), text: str() });
