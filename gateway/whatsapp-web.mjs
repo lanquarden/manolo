@@ -39,7 +39,7 @@ export function whatsappWeb(socket, account) {
           if (lid && sender === lid) continue;
           const mentions = message.extendedTextMessage?.contextInfo?.mentionedJid;
           const mentioned = Array.isArray(mentions) && mentions.some(id => id === account || (lid && id === lid));
-          inbound({ chat, sender, mentioned, timestamp: Number(messageTimestamp),
+          inbound({ chat, sender, mentioned, alternate: key.remoteJidAlt, timestamp: Number(messageTimestamp),
             id: key.id, fromMe: key.fromMe, text: message.conversation ?? message.extendedTextMessage?.text });
         }
       },

@@ -122,3 +122,32 @@ test('pair on demand: approval review never connects, expired attempt can be ret
   assert.equal((await qr()).status, 200);
   assert.equal(sockets.length, 2);
 });
+
+test('linked probe uses approved adult receiver only, survives duplicate across incoming events', {timeout:3000}, async t => {
+  const opts = fixture(t), { config, dir } = opts;
+  const owner = config.homes[0];
+  owner.chat = `${10**6+1}@s.whatsapp.net`;
+  config.homes[4].groups[0].participants = [owner.chat];
+  const stage = controller(opts);
+  for (const row of stage.handle({ op:'review' }).approvals) change(stage,row.handle,'pair');
+  await stage.stop();
+  const vault = openVault({ path:join(dir,'device.sqlite'), key:Buffer.from(config.keys.auth,'hex'), account:config.account });
+  vault.state.creds.me = { id:config.account };
+  await vault.saveCreds(); vault.close();
+  const ev = new EventEmitter(), sent = [];
+  const rx = homeReceiver({ home:owner.home, kind:'adult', revision:config.revision, probe:true,
+    key:Buffer.from(config.keys.homes[owner.home],'hex'), path:join(dir,'claims.sqlite'),
+    permitted:()=>true, model:'unused', apiKey:'unused', baseUrl:'http://unused.invalid' });
+  t.after(rx.close);
+  const c = controller({ ...opts,config:{ ...config, mode:'probe', handoffConfirmed:true,probeHome:owner.home },
+    make:()=>({ev,user:{id:config.account},connect:async()=>ev.emit('connection.update',{connection:'open'}),destroy:async()=>{},
+      sendMessage:async(chat,body)=>{sent.push(chat);return {key:{fromMe:true,remoteJid:chat,id:'response'}};} }),
+    exchange:({envelope})=>rx.receive(envelope) });
+  await c.start();
+  const message = remoteJid => ({key:{remoteJid,fromMe:false,id:'fresh'},message:{conversation:'Buenas Manolo'},
+    messageTimestamp:Math.floor(Date.now()/1000)+1});
+  ev.emit('messages.upsert',{type:'notify',messages:[...config.homes.slice(0,4).map(h=>message(h.chat)),message(owner.chat)]});
+  await new Promise(resolve=>setImmediate(resolve));
+  await c.stop();
+  assert.deepEqual(sent,[owner.chat]);
+});
