@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { PI_WORKSPACE, SelectionList, Workspace } from '@earendil-works/pi-roam/v1';
-import { ChannelRows, channels, markChannels, createChannel, createProject } from './plugin/channels.ts';
+import { ChannelRows, channels, markChannels, createChannel, createProject, taskAccess } from './plugin/channels.ts';
 
 const project = 'pi.coding.project';
 const session = 'pi.sessions.session';
@@ -38,6 +38,14 @@ test('one caller Selection, full window, no agent holds, no transcript or failur
   let watching = false;
   const ctx = {
     get(type, params) {
+      if (type === Workspace) {
+        assert.ok(['tg', 'wa'].includes(params.workspace));
+        return {
+          granted,
+          makes: { value: [session] },
+          info: { value: { present: true, kind: project, private: true } },
+        };
+      }
       assert.equal(type, SelectionList);
       assert.equal(params.selection, ChannelRows.name);
       assert.equal(params.workspace, PI_WORKSPACE);
@@ -64,12 +72,13 @@ test('one caller Selection, full window, no agent holds, no transcript or failur
     {
       workspace: 'tg',
       name: 'Telegram',
+      task: 'ready',
       sessions: [
         { session: 'two', name: 'Family', run: 'unknown', busy: 0, answeredAt: 0 },
         { session: 'one', name: 'Renamed', run: 'failed', busy: 1, answeredAt: 123 },
       ],
     },
-    { workspace: 'wa', name: 'WhatsApp', sessions: [] },
+    { workspace: 'wa', name: 'WhatsApp', task: 'ready', sessions: [] },
   ]);
   assert.equal(watching, false);
 });
@@ -223,4 +232,21 @@ test('directory tags both channel scopes and legacy labels without losing intern
     sessions.map(({ session, name }) => ({ session, name })),
     original,
   );
+});
+
+
+test('project task eligibility reports shared, missing session permission and unavailable projects', async () => {
+  const states = {
+    ready: { granted, makes: { value: [session] }, info: { value: { present: true, kind: project, private: true } } },
+    shared: { granted, makes: { value: [session] }, info: { value: { present: true, kind: project, private: false } } },
+    deny: { granted, makes: { value: [] }, info: { value: { present: true, kind: project, private: true } } },
+    gone: { granted, info: { value: { present: false } } },
+    workspace: { granted, info: { value: { present: true, kind: session, private: true } } },
+  };
+  const ctx = { get: (_type, { workspace }) => states[workspace] };
+  assert.equal(await taskAccess(ctx, 'ready'), 'ready');
+  assert.equal(await taskAccess(ctx, 'shared'), 'shared');
+  assert.equal(await taskAccess(ctx, 'deny'), 'no-access');
+  assert.equal(await taskAccess(ctx, 'gone'), 'unavailable');
+  assert.equal(await taskAccess(ctx, 'workspace'), 'unavailable');
 });

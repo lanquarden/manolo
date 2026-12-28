@@ -121,12 +121,16 @@ test(
     const shared = await root.makeWorkspace({ kind: 'pi.coding.project', name: 'manolo', input: { folder: dir, private: false } }, context);
     const directory = await dashboard.projects(context);
     assert.equal(directory.find(p => p.name === 'manolo').workspace, shared.workspace);
+    assert.equal(directory.find(p => p.name === 'manolo').task, 'shared');
+    assert.equal(directory.find(p => p.name === 'Manolo').task, 'ready');
+    assert.equal(directory.find(p => p.name === 'general').task, 'ready');
     const hinted = await inMain((access, ctx) => access.propose({ ...draft, project: 'manolo' }, ctx));
     const attempt = { op: 'prepare', title: draft.title, brief: draft.brief, original: draft.brief,
       provider, model: 'faux-1', requestId: 'hint-test', proposal: hinted.id, workspace: shared.workspace };
-    await assert.rejects(board.models(shared, context), /private Coding project/);
-    await assert.rejects(board.act(attempt, context), /private Coding project/);
+    await assert.rejects(board.models(shared, context), /shared, not private/);
+    await assert.rejects(board.act(attempt, context), /shared, not private/);
     assert.equal((await board.read(context)).proposals[0].id, hinted.id);
+    await assert.rejects(board.models({ workspace: main.workspace }, context), /reserved for conversations/);
     await assert.rejects(board.act({ ...attempt, workspace: main.workspace }, context), /reserved for conversations/);
     const recovery = await board.act({ ...attempt, workspace: general }, context);
     assert.deepEqual(recovery.runs, []);
@@ -444,6 +448,53 @@ test(
     await board.act({ op: 'decline', id: pending.proposals[0].id }, context);
     await suggest('home-ops');
     assert.equal((await board.read(context)).proposals.length, 0);
+    // A linked follow-up can inherit the coordinator workspace ID; retarget the same card instead of recreating it.
+    await taskThing(TaskReports, 'reportTask', (access, ctx) =>
+      access.report(
+        {
+          requestId: 'linked-main',
+          kind: 'blocked',
+          summary: 'Linked follow-up for the reserved workspace',
+          detail: '',
+          suggestion: {
+            goal: 'Linked follow-up on reserved workspace',
+            project: main.workspace,
+            relationship: 'optional',
+            rationale: 'Repoint the same linked card to a private task project',
+          },
+        },
+        ctx,
+      ),
+    );
+    const linkedPending = await board.read(context);
+    const linkedCard = linkedPending.proposals.find((p) => p.title === 'Linked follow-up on reserved workspace');
+    assert.ok(linked);
+    assert.equal(linkedCard.project, main.workspace);
+    assert.ok(linkedPending.links.some((l) => l.proposal === linkedCard.id));
+    await assert.rejects(board.models({ workspace: main.workspace }, context), /reserved for conversations/);
+    const linkedRuns = (await board.read(context)).runs.length;
+    const linkedPlan = await board.act(
+      {
+        op: 'prepare',
+        title: linkedCard.title,
+        brief: linkedCard.brief,
+        original: linkedCard.brief,
+        workspace: general,
+        provider,
+        model: 'faux-1',
+        requestId: 'linked-retarget',
+        proposal: linkedCard.id,
+      },
+      context,
+    );
+    const linkedReview = linkedPlan.plans.find((p) => p.proposal === linkedCard.id);
+    assert.ok(review);
+    assert.equal(linkedReview.workspace, general);
+    assert.equal(linkedPlan.runs.length, linkedRuns);
+    assert.ok(!linkedPlan.runs.some((r) => r.id === linkedReview.id));
+    assert.ok(linkedPlan.links.some((l) => l.proposal === linkedCard.id));
+    await board.act({ op: 'abandon', id: linkedReview.id, revision: linkedReview.revision, digest: linkedReview.digest }, context);
+    await board.act({ op: 'decline', id: linkedCard.id }, context);
     const draftGuide = await inMain((access, ctx) =>
       access.guide({ run: run.id, text: 'Consider direct routes' }, ctx),
     );

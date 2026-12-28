@@ -65,9 +65,10 @@ After the [local setup](../docs/roam-results.md), run:
 ```sh
 mise exec -- node --test assistant/*.spec.mjs
 mise exec -- node assistant/browser.mjs
+mise exec -- node assistant/task-form.browser.mjs
 mise exec -- node --test assistant/clipboard.browser.mjs
 ```
 
-The browser journey needs a working `CHROMIUM_BIN` and a private temporary directory (set `TMPDIR` to a mode-700 directory if needed). It starts a disposable loopback test server via Roam's testing API, signs in a test owner, checks guest refusal and reduced motion, exercises the planner, creates a project and conversation, answers a test worker’s feedback request and follows the Coding link. It tests chat, reload, task submission, the timeline, owner review, coordinator hint and snooze with a scripted local model. No real inference is used. Set `MANOLO_SHOT` to a local PNG path to save the synthetic phone view. The browser journey is separate from the unit tests in `npm run roam -- controls`.
+The browser journey needs a working `CHROMIUM_BIN` and a private temporary directory (set `TMPDIR` to a mode-700 directory if needed). It starts a disposable loopback test server via Roam's testing API, signs in a test owner, checks guest refusal and reduced motion, exercises the planner, creates a project and conversation, answers a test worker’s feedback request and follows the Coding link. It tests chat, reload, task submission, the timeline, owner review, coordinator hint and snooze with a scripted local model. No real inference is used. Set `MANOLO_SHOT` to a local PNG path to save the synthetic phone view. The browser journey is separate from the unit tests in `npm run roam -- controls`. The task form journey checks reserved/shared destinations, retargeting and reload, delayed model responses, empty-model recovery, explicit model choice and no preapproval dispatch.
 
 The [Today clipboard browser test](chat.md#rollout-and-verification) verifies real image bytes through the stock upload, worker and OpenAI-compatible request path, without live inference.

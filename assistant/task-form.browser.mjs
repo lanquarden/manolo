@@ -1,0 +1,213 @@
+// A real app and owner sign-in for project eligibility, retargeting and model discovery.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { cpSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { chromium } from 'playwright-core';
+import { withTicks } from '@earendil-works/pi-roam/v1';
+import { BACKGROUND_CONTEXT as context, SIGN_IN_STORAGE } from '@earendil-works/pi-roam/v1';
+import { SignIns } from '@earendil-works/pi-roam/v1/server/sign-in';
+import {
+  owner,
+  testServer,
+  thingsStore,
+  TEST_MODEL_PROVIDER,
+  testModelProvider,
+} from '@earendil-works/pi-roam/v1/testing';
+import { Coordinator } from './plugin/coordinator.ts';
+import { Dashboard, Orchestration } from './plugin/contract.ts';
+
+const aliases = mkdtempSync(join(tmpdir(), 'manolo-task-form-'));
+const installed = join(aliases, 'manolo.assistant');
+cpSync(join(import.meta.dirname, 'plugin'), installed, { recursive: true });
+const server = await testServer({ plugins: [installed, TEST_MODEL_PROVIDER] }, context);
+let browser;
+try {
+  const principal = await owner(server, context);
+  const { person, name } = principal;
+  const store = await thingsStore(server.host, context);
+  const provider = await testModelProvider(
+    server,
+    { workspace: store.pi, by: { kind: 'person', person, name }, script: ['ok'] },
+    context,
+  );
+  const { token } = await server.host.root(
+    async (ctx) =>
+      (await ctx.get(SignIns, {})).issue(
+        { person, name, provider: 'test', subject: person, label: 'test', kind: 'browser' },
+        ctx,
+      ),
+    context,
+  );
+  const client = await server.client(principal, context);
+  const board = await client.get(Orchestration, {}, context);
+  const dashboard = await client.get(Dashboard, {}, context);
+  const { main, general } = await board.act({ op: 'setup' }, context);
+  const shared = (await dashboard.createProject({ name: 'manolo' }, context)).workspace;
+  await store.setPrivate({ workspace: shared, private: false }, context);
+  const quiet = (await dashboard.createProject({ name: 'quiet' }, context)).workspace;
+  const hideProvider = (shown) =>
+    store.setSwitch({ workspace: quiet, item: { kind: 'thing', thing: provider }, shown }, context);
+  await hideProvider(false);
+  const sessionCount = async () =>
+    (await dashboard.projects(context)).find((p) => p.workspace === general)?.sessions.length ?? 0;
+  const coordinatorThing = async () =>
+    (await store.placesIn(main.session, context)).find((row) => row.kind === Coordinator.name).thing;
+  const propose = async (draft) => {
+    const thing = await coordinatorThing();
+    return server.host.root(
+      async (ctx) => {
+        const ref = await ctx.get(Coordinator.contract, { workspace: main.session, thing });
+        return withTicks(ref, 'coordinate').propose(draft, ctx);
+      },
+      context,
+      { principal: { kind: 'worker', session: main.session } },
+    );
+  };
+  const base = { provider: '', model: '', when: 0, repeat: 'once' };
+  const linked = await propose({ ...base, title: 'Linked follow-up', brief: 'Do the linked work', project: main.workspace });
+  const sharedHint = await propose({ ...base, title: 'Shared destination', brief: 'Do the shared work', project: 'manolo' });
+  const normal = await propose({ ...base, title: 'Normal follow-up', brief: 'Do the normal work', project: '' });
+  const directory = await dashboard.projects(context);
+  assert.equal(directory.find((p) => p.name === 'manolo').task, 'shared');
+  assert.equal(directory.find((p) => p.workspace === quiet).task, 'ready');
+  assert.equal(directory.find((p) => p.workspace === general).task, 'ready');
+  // The same server validation the card calls enforces privacy and the reserved coordinator project.
+  await assert.rejects(board.models({ workspace: main.workspace }, context), /reserved for conversations/);
+  await assert.rejects(board.models({ workspace: shared }, context), /shared, not private/);
+  assert.deepEqual((await board.read(context)).runs, []);
+
+  browser = await chromium.launch({
+    executablePath: execFileSync('which', [process.env.CHROMIUM_BIN ?? 'chrome-headless-shell'], { encoding: 'utf8' }).trim(),
+  });
+  const browserContext = await browser.newContext({ viewport: { width: 1280, height: 1000 } });
+  const page = await browserContext.newPage();
+  page.setDefaultTimeout(20000);
+  let delayWorkspace = '', delayed = 0;
+  await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, (socket) => {
+    const upstream = socket.connectToServer();
+    socket.onMessage((frame) => {
+      const text = Buffer.isBuffer(frame) ? frame.toString('latin1') : String(frame);
+      if (delayWorkspace && text.includes(`"workspace":"${delayWorkspace}"`)) {
+        delayed++;
+        setTimeout(() => upstream.send(frame), 600);
+        return;
+      }
+      upstream.send(frame);
+    });
+  });
+  const origin = `http://127.0.0.1:${server.port}`;
+  await page.goto(`${origin}/_pi-roam/signed-in`);
+  await page.evaluate(([key, value]) => localStorage.setItem(key, value), [SIGN_IN_STORAGE, token]);
+  await page.goto(`${origin}/?app=manolo.assistant.overview`);
+  const app = page.locator('[data-manolo]');
+  const handoff = (id) => app.locator(`[data-manolo-handoff="${id}"]`);
+  const optionTexts = (select) => select.locator('option').evaluateAll((els) => els.map((el) => el.textContent));
+  const show = async (id) => {
+    for (let i = 0; i < 8 && !(await handoff(id).isVisible()); i++)
+      await app.getByRole('button', { name: 'Next card' }).click();
+    await handoff(id).waitFor();
+  };
+  try {
+    await app.getByText('Linked follow-up', { exact: true }).waitFor();
+    assert.match(await handoff(linked.id).innerText(), /Manolo · reserved for conversations/);
+    assert.match(await handoff(sharedHint.id).innerText(), /manolo · shared — cannot start tasks/);
+    assert.match(await handoff(normal.id).innerText(), /general ·/);
+
+    // A linked card keeps its identity while an invalid stored workspace is explained and retargeted.
+    await handoff(linked.id).getByText('Review task').click();
+    await handoff(linked.id).getByText(/Manolo is reserved for conversations/).waitFor();
+    assert.ok(await handoff(linked.id).getByRole('button', { name: 'Prepare plan' }).isDisabled());
+    await handoff(linked.id).getByLabel('Coding project').selectOption(general);
+    const modelSelect = () => handoff(linked.id).getByLabel('Execution model');
+    await handoff(linked.id).locator('select').nth(2).locator('option', { hasText: 'faux-1 · Faux' }).waitFor({ state: 'attached' });
+    assert.match((await optionTexts(handoff(linked.id).getByLabel('Execution model'))).join('|'), /faux-1 · Faux/);
+    assert.equal(await handoff(linked.id).getByRole('button', { name: 'Prepare plan' }).isEnabled(), true);
+    assert.equal(await handoff(linked.id).count(), 1);
+    assert.deepEqual((await board.read(context)).plans, []);
+
+    // Reload keeps the pending card once and restores server state, not the unsaved retarget.
+    await page.reload();
+    await app.getByText('Linked follow-up', { exact: true }).waitFor();
+    assert.equal(await app.getByText('Linked follow-up', { exact: true }).count(), 1);
+    assert.equal(await app.locator('[data-manolo-handoff]').count(), 3);
+    await handoff(linked.id).getByText('Review task').click();
+    await handoff(linked.id).getByText(/Manolo is reserved for conversations/).waitFor();
+    await handoff(linked.id).getByLabel('Coding project').selectOption(general);
+    await handoff(linked.id).locator('select').nth(2).locator('option', { hasText: 'faux-1 · Faux' }).waitFor({ state: 'attached' });
+
+    // A delayed empty model list for one project cannot overwrite a newer choice's models.
+    await handoff(linked.id).getByText('Edit task', { exact: true }).click();
+    delayWorkspace = quiet;
+    delayed = 0;
+    await handoff(linked.id).getByLabel('Coding project').selectOption(quiet);
+    for (let i = 0; i < 100 && delayed === 0; i++) await page.waitForTimeout(20);
+    assert.equal(delayed, 1);
+    await handoff(linked.id).getByLabel('Coding project').selectOption(general);
+    await page.waitForTimeout(1200);
+    delayWorkspace = '';
+    assert.equal(await handoff(linked.id).getByText(/No models are available/).count(), 0);
+    assert.match((await optionTexts(handoff(linked.id).getByLabel('Execution model'))).join('|'), /faux-1 · Faux/);
+    assert.equal(await handoff(linked.id).getByRole('button', { name: 'Prepare plan' }).isEnabled(), true);
+
+    // With no offered models the card explains why and Check again recovers after the provider returns.
+    await handoff(linked.id).getByText('Edit task', { exact: true }).click();
+    await handoff(linked.id).getByLabel('Coding project').selectOption(quiet);
+    await handoff(linked.id).getByText(/No models are available for this project/).waitFor();
+    assert.ok(await handoff(linked.id).getByRole('button', { name: 'Prepare plan' }).isDisabled());
+    await hideProvider(true);
+    await handoff(linked.id).getByRole('button', { name: 'Check again' }).click();
+    await handoff(linked.id).locator('option', { hasText: 'faux-1 · Faux' }).waitFor({ state: 'attached' });
+    assert.equal(await handoff(linked.id).getByRole('button', { name: 'Prepare plan' }).isEnabled(), true);
+
+    // Preserve an explicit model choice and the proposal identity; preparing creates no session or run.
+    await handoff(linked.id).getByText('Edit task', { exact: true }).click();
+    await handoff(linked.id).getByLabel('Coding project').selectOption(general);
+    await handoff(linked.id).locator('select').nth(2).locator('option', { hasText: 'faux-1 · Faux' }).waitFor({ state: 'attached' });
+    await handoff(linked.id).getByText('Edit task', { exact: true }).click();
+    await handoff(linked.id).getByLabel('Execution model').selectOption({ label: 'faux-1 · Faux' });
+    const before = await sessionCount();
+    await handoff(linked.id).getByRole('button', { name: 'Prepare plan' }).click();
+    await app.getByRole('button', { name: 'Approve & Build' }).waitFor();
+    const after = await board.read(context);
+    const plan = after.plans.find((p) => p.proposal === linked.id);
+    assert.ok(plan);
+    assert.equal(plan.workspace, general);
+    assert.equal(plan.model, 'faux-1');
+    assert.equal(plan.automatic, false);
+    assert.deepEqual(after.runs, []);
+    assert.equal(await sessionCount(), before);
+
+    // A removed-access destination is explained rather than leaving an unexplained empty picker.
+    await show(sharedHint.id);
+    await handoff(sharedHint.id).getByText('Review task').click();
+    await handoff(sharedHint.id).getByText(/manolo is shared, not private/).waitFor();
+    assert.ok(await handoff(sharedHint.id).getByRole('button', { name: 'Prepare plan' }).isDisabled());
+    const sharedOption = handoff(sharedHint.id).getByLabel('Coding project').locator('option').filter({ hasText: 'manolo' });
+    assert.equal(await sharedOption.evaluate((el) => el.disabled), true);
+    assert.match(await sharedOption.innerText(), /shared — cannot start tasks/);
+    await handoff(sharedHint.id).getByRole('button', { name: 'Close' }).click();
+    await handoff(sharedHint.id).getByText('Decline').click();
+    await handoff(sharedHint.id).waitFor({ state: 'detached' });
+
+    // A normal proposal with an empty hint still defaults to General and offers Auto.
+    await show(normal.id);
+    await handoff(normal.id).getByText('Review task').click();
+    assert.equal(await handoff(normal.id).getByLabel('Coding project').inputValue(), general);
+    await handoff(normal.id).locator('select').nth(2).locator('option', { hasText: 'faux-1 · Faux' }).waitFor({ state: 'attached' });
+    assert.equal(await handoff(normal.id).getByLabel('Execution model').inputValue(), 'default');
+    assert.equal(await handoff(normal.id).getByRole('button', { name: 'Prepare plan' }).isEnabled(), true);
+    await handoff(normal.id).getByRole('button', { name: 'Close' }).click();
+    await handoff(normal.id).getByText('Decline').click();
+    await handoff(normal.id).waitFor({ state: 'detached' });
+    console.log('PASS guarded task destinations, retarget and reload, stale model response, no-model recovery, explicit model and no preapproval dispatch');
+  } catch (error) {
+    if (!page.isClosed() && (await app.count())) console.error((await app.innerText()).slice(0, 1200));
+    throw error;
+  }
+} finally {
+  await browser?.close();
+  await server.close(context);
+  rmSync(aliases, { recursive: true, force: true });
+}

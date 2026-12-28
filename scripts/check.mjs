@@ -8,6 +8,7 @@ const steps = [
   ['sign-in', node, '--test', 'gateway/*.test.mjs', 'runtime/*.test.mjs', 'test/entrypoint.test.mjs'],
   ['orbit browser', node, 'assets/brand/orbit/browser.mjs'],
   ['card selection browser', node, 'assistant/reports.browser.mjs'],
+  ['task form browser', node, 'assistant/task-form.browser.mjs'],
   ['clipboard browser', node, '--test', 'assistant/clipboard.browser.mjs'],
   ['capabilities', node, '--test', 'updates/*.test.mjs', 'decisions/*.test.mjs'],
   ['helm', 'bash', 'helm/test.sh'],

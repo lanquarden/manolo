@@ -21,6 +21,7 @@ export const Overview = assistant.app("overview");
 const Project = obj({
 	workspace: str(),
 	name: str(),
+	task: oneOf("ready", "shared", "no-access", "unavailable"),
 	sessions: arr(
 		obj({
 			session: str(),
@@ -101,7 +102,7 @@ const UsageSnapshot = obj({
 export type UsageSnapshot = Static<typeof UsageSnapshot>;
 
 export const Dashboard = assistant.remote("dashboard", {
-	version: 2,
+	version: 3,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
