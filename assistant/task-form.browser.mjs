@@ -119,9 +119,9 @@ try {
     await handoff(linked.id).getByText('Review task').click();
     await handoff(linked.id).getByText(/Manolo is reserved for conversations/).waitFor();
     assert.ok(await handoff(linked.id).getByRole('button', { name: 'Prepare plan' }).isDisabled());
-    await handoff(linked.id).getByLabel('Coding project').selectOption(general);
+    await handoff(linked.id).getByLabel('Coding project').selectOption(shared);
+    await handoff(linked.id).getByText(/administrators can read/).waitFor();
     const modelSelect = () => handoff(linked.id).getByLabel('Execution model');
-    assert.equal(await handoff(linked.id).getByLabel('Coding project').locator(`option[value="${shared}"]`).evaluate(el => el.disabled), false);
     await handoff(linked.id).locator('select').nth(2).locator('option', { hasText: 'faux-1 · Faux' }).waitFor({ state: 'attached' });
     assert.equal(await modelSelect().isVisible(), true, 'model discovery must not collapse Edit task');
     assert.match((await optionTexts(modelSelect())).join('|'), /faux-1 · Faux/);
