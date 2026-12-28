@@ -75,8 +75,10 @@ export function device({ account, vault, pairOnly = false, onReady, make = makeW
 
 // A home only sees its scoped pseudonyms and input. `allowed` must independently
 // validate the current assignment, policy and permission to release each reply.
-export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, approval, probe }) {
+export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, approval, probe, privateChat = false }) {
   const route = compileRoutes(roster);
+  if (privateChat && (!probe || probe.kind !== 'adult' || !roster.homes.includes(probe) || probe.aliases?.length))
+    throw Error('Expected single private adult');
   if (!Buffer.isBuffer(key) || key.length !== 32 || !Number.isSafeInteger(cutoff) || cutoff <= 0 ||
       typeof allowed !== 'function' || typeof submit !== 'function') throw Error('Missing dispatcher controls');
   const digest = (...parts) => createHmac('sha256', key).update(JSON.stringify(parts)).digest('hex');
@@ -111,10 +113,10 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
           if (!ledger.mark(ticket, 'submitted')) throw Error();
           const answer = await submit(target.home, { kind: target.kind, requestId: ticket,
             conversation: digest('chat', target.home, chat), sender: digest('sender', target.home, chat, sender), text: event.text });
-          if (probe && answer !== '¡Buenas! Prueba de WhatsApp recibida. — Manolo') throw Error();
+          if (probe && !privateChat && answer !== '¡Buenas! Prueba de WhatsApp recibida. — Manolo') throw Error();
           if (answer === '[NO_REPLY]') return ledger.mark(ticket, 'noReply');
           if (typeof answer !== 'string' || !answer.trim() || answer.length > 4096 || !current()) throw Error();
-          const result = await socket.sendMessage(chat, { text: answer });
+          const result = await socket.sendMessage(chat, privateChat ? { text: answer, linkPreview: null } : { text: answer });
           const ack = result?.key;
           if (ack?.fromMe !== true || ack.remoteJid !== chat || typeof ack.id !== 'string' || !ack.id) throw Error();
           if (!ledger.mark(ticket, 'sent', ack.id)) throw Error();
@@ -125,10 +127,11 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
       });
       queues.set(chat, work);
     }
-    let checking = false;
+    let checking = 0, verification = Promise.resolve();
     const unbind = web.bind(event => {
       if (!probe) return accept(event);
-      if (checking || event.fromMe !== false || event.chat !== event.sender || event.text !== 'Buenas Manolo' ||
+      if (checking >= 64 || event.fromMe !== false || event.chat !== event.sender ||
+          (!privateChat && event.text !== 'Buenas Manolo') ||
           !Number.isSafeInteger(event.timestamp) || event.timestamp <= since ||
           Math.abs(event.timestamp - Math.floor(Date.now()/1000)) > 60) return;
       const pn = probe.chat;
@@ -144,8 +147,8 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
       if (typeof lid !== 'string' || !/^[1-9]\d{0,19}@lid$/.test(lid)) return;
       const store = socket.signalRepository?.lidMapping;
       if (!store) return;
-      checking = true;
-      void (async () => {
+      checking++;
+      verification = verification.then(async () => {
         // Baileys 7.3 returns the primary device as user:0, even for a bare LID.
         // Accept only that exact spelling or the configured phone JID.
         const reverse = await store.getPNForLID(lid);
@@ -154,7 +157,7 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
             !web.available() || !active) return;
         checks.verified++;
         accept({ ...event, chat: pn, sender: pn });
-      })().catch(() => {}).finally(() => { checking = false; });
+      }).catch(() => {}).finally(() => { checking--; });
     }, chat => revisions.set(chat, (revisions.get(chat) ?? 0) + 1));
     function receipts(updates) {
       try {

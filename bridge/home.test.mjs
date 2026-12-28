@@ -93,3 +93,26 @@ test('private probe rechecks exact input and adult role without using a model', 
     assert.equal(calls, 0);
   }
 });
+
+test('private adult: no model for probe, no tools or history, failures bounded without retries', async t => {
+  const { config, message, send } = fixture(t);
+  const calls = [];
+  const options = { ...config, probe:true, privateChat:true, fetchImpl:async (_,init) => {
+    calls.push(JSON.parse(init.body));
+    if (calls.length > 1) throw Error('private failure');
+    return reply('Buenos días');
+  } };
+  for (const edit of [{kind:'child'}, {kind:'group'}, {probe:false}, {apiKey:'disabled-no-model-access'}])
+    assert.throws(()=>homeReceiver({...options,...edit}));
+  const rx = homeReceiver(options);
+  t.after(rx.close);
+  message.text='Buenas Manolo';
+  assert.match(await send(rx), /Prueba/);
+  message.text='Hola'; message.requestId='e'.repeat(64);
+  assert.equal(await send(rx),'Buenos días');
+  await assert.rejects(send(rx));
+  message.text='next'; message.requestId='f'.repeat(64);
+  assert.match(await send(rx), /try again later/);
+  assert.deepEqual(calls.map(c=>c.messages.slice(1)),['Hola','next'].map(content=>[{role:'user',content}]));
+  assert.ok(calls.every(c=>!c.tools && c.messages[0].content.includes('Manolo')));
+});

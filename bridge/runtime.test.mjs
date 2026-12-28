@@ -158,3 +158,21 @@ test('probe matches real pinned Baileys reverse mapping with primary device suff
   assert.deepEqual(run.status().checks,{ candidates:5, verified:1, admitted:1 });
   assert.equal(sent.length,1);
 });
+
+test('private chat confines model replies to a single verified DM and queues rapid alternate messages', async t => {
+  const probe = people[0], pn=probe.chat, lid='123@lid';
+  const received=[];
+  const { ev, socket, run, sent } = fixture(t, { probe, privateChat:true, submit:async (home,data)=>{
+    received.push([home,data.text]); return 'answer';
+  } });
+  socket.signalRepository={lidMapping:{getPNForLID:async()=>pn,getLIDForPN:async()=>lid}};
+  const msg=(remoteJid,id,remoteJidAlt)=>({key:{remoteJid,id,remoteJidAlt,fromMe:false,participant:pn},
+    message:{conversation:'text '+id},messageTimestamp:Math.floor(Date.now()/1000)+1});
+  ev.emit('messages.upsert',{type:'notify',messages:[msg(group,'g'),msg(people[1].chat,'other'),msg(people[2].chat,'minor'),
+    msg(lid,'a',pn),msg(lid,'a',pn),msg(lid,'b',pn),msg(lid,'mismatch',people[1].chat)]});
+  await new Promise(resolve=>setImmediate(resolve));
+  await run.drain();
+  assert.deepEqual(received,[[probe.home,'text a'],[probe.home,'text b']]);
+  assert.deepEqual(sent,Array(2).fill([pn,{text:'answer',linkPreview:null}]));
+  assert.equal(run.status().blocked,false);
+});
