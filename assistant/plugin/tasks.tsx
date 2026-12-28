@@ -693,6 +693,12 @@ function TaskForm({
 	const catalog = current?.rows;
 	const failure = current?.error;
 	const checking = !!workspace && !current && !schedule;
+	// Model discovery must not collapse the editor while the owner is choosing a project.
+	const [expanded, setExpanded] = useState(!!base || !workspace || !!proposal?.model || schedule);
+	const unavailable = !workspace ? "Choose a project first"
+		: checking ? "Checking models…"
+		: failure ? "Model check failed"
+		: !catalog?.length ? "No models available" : "";
 	const [pick, setPick] = useState("");
 	const [requestId] = useState(() => crypto.randomUUID());
 	useEffect(() => {
@@ -799,7 +805,8 @@ function TaskForm({
 			)}
 			<details
 				className={s.options}
-				open={!!base || !workspace || !!problem || checking || !!failure || (!!catalog && !catalog.length) || !!proposal?.model || schedule}
+				open={expanded}
+				onToggle={(event) => setExpanded(event.currentTarget.open)}
 			>
 				<summary>{item ? "Execution options" : "Edit task"}</summary>
 				{!item && !base?.item && (
@@ -876,9 +883,9 @@ function TaskForm({
 					<>
 						<label>
 							Execution model
-							<select required value={pick} onChange={(event) => setPick(event.target.value)}>
-								<option value="">Choose model</option>
-								<option value="default">Auto · recommend for task</option>
+							<select required disabled={!!unavailable} value={pick} onChange={(event) => setPick(event.target.value)}>
+								<option value="">{unavailable || "Choose model"}</option>
+								{!unavailable && <option value="default">Auto · recommend for task</option>}
 								{catalog?.map((row, i) => (
 									<option key={i} value={i}>
 										{row.model} · {row.providerName}
@@ -899,7 +906,7 @@ function TaskForm({
 						? model.model + " · " + model.providerName
 						: pick === "default"
 							? "Auto"
-							: "Choose model"}
+							: unavailable || "Choose model"}
 			</small>
 			{!schedule && <small>Preparing a plan does not start a session.</small>}
 			<div className={s.actions}>

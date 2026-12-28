@@ -473,6 +473,10 @@ try {
       await today.locator('button:enabled').filter({ hasText: 'Prepare plan' }).waitFor();
       if (!(await today.getByLabel('Coding project').isVisible())) await today.getByText('Edit task', { exact: true }).click();
       assert.equal(await today.getByLabel('Coding project').inputValue(), ops.workspace);
+      const models = today.getByLabel('Execution model');
+      await models.locator('option[value="default"]').waitFor({ state: 'attached' });
+      assert.equal(await models.isVisible(), true);
+      assert.equal(await models.isEnabled(), true);
       await today.getByLabel('Brief to send').fill('Edited for review only');
       await today.getByRole('button', { name: 'Close', exact: true }).click();
       await today.getByRole('button', { name: 'Decline', exact: true }).click();

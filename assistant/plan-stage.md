@@ -17,6 +17,8 @@ Today explains why a stored or selected destination cannot run a task and keeps 
 
 If **Plan not confirmed** appeared, reload Today and check for an existing plan first. On the same pending card use **Review task → Edit task → Coding project**. Pick an eligible private or shared project, select an available model and **Prepare plan**. Verify the project, machine and folder in the review before doing anything else. Preparation does not start work. If no suitable project is available, leave the card pending; do not recreate it or change sharing.
 
+**Edit task** stays open while project models load. The model picker is disabled until a destination returns at least one model; **Auto** recommends from that list, never bypasses it.
+
 ## Shared projects
 
 On the existing card select **Review task → Edit task → Coding project** and check the ID suffix. Lowercase `manolo` can be a shared checkout; the bound coordinator `Manolo` remains reserved. Select an offered model or Auto and **Prepare plan**. Nothing runs yet. If another card is in front, use **Next card** to find the plan.
