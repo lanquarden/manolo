@@ -34,6 +34,7 @@ import { createProject, channels, taskAccess } from "./channels.ts";
 import { organize } from "./organize.ts";
 import { Board } from "./board.ts";
 import { takesImages } from "./clipboard.ts";
+import { dependencyGroups } from "./dependencies.ts";
 import { Planner } from "./planner.ts";
 import { cardGuidance } from "./reports.ts";
 import { Ledger } from "./ledger.ts";
@@ -238,7 +239,7 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						return {
 							...ledger.supervisor(owner).counts,
 							dependencies: links.filter((l) => l.state !== "dismissed").length,
-							ready: links.filter((l) => l.state === "ready").length,
+							ready: dependencyGroups(links).filter((g) => g.ready).length,
 						};
 					}),
 				propose: async (input, ctx) => access(ctx, (owner, { board }) => board.propose(owner, input)),
@@ -338,15 +339,19 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						}
 					}
 					if (general && !(await taskProject(ctx, general).catch(() => null))?.private) general = "";
-					const view = () => ({
-						general,
-						main,
-						plans: queue.plans(person),
-						links: ledger.links(person),
-						guidance: ledger.guidance(person),
-						proposals: board.pending(person),
-						...queue.read(person),
-					});
+					const view = () => {
+						const plans = queue.plans(person);
+						return {
+							general,
+							main,
+							plans,
+							overlaps: ledger.overlaps(person, plans),
+							links: ledger.links(person),
+							guidance: ledger.guidance(person),
+							proposals: board.pending(person),
+							...queue.read(person),
+						};
+					};
 					if (command?.op === "setup" && command.first) {
 						// Only continue the initiating owner gesture; setup retries and reconnects never submit.
 						if (!creating || main.state !== "ready") throw forbidden("Inspect the main session before sending again");

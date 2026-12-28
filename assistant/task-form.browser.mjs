@@ -15,6 +15,7 @@ import {
   TEST_MODEL_PROVIDER,
   testModelProvider,
 } from '@earendil-works/pi-roam/v1/testing';
+import { Queue } from './plugin/queue.ts';
 import { Coordinator } from './plugin/coordinator.ts';
 import { Dashboard, Orchestration } from './plugin/contract.ts';
 
@@ -222,6 +223,15 @@ try {
     await handoff(normal.id).getByRole('button', { name: 'Close' }).click();
     await handoff(normal.id).getByText('Decline').click();
     await handoff(normal.id).waitFor({ state: 'detached' });
+    // A legacy claim has no approved machine/folder. Warn, but do not grant, block or repeat approval.
+    const queue = new Queue(join(server.dataDir, 'manolo-tasks.sqlite'));
+    try {
+      queue.claim(person, { op:'now', requestId:'old', workspace:general, title:'Earlier work', brief:'Fixture only' });
+    } finally { queue.close(); }
+    await handoff(linked.id).getByText(/previous folder unknown/).waitFor();
+    assert.match(await handoff(linked.id).innerText(), /Claimed · no session recorded/);
+    assert.ok(await handoff(linked.id).getByRole('button', {name:'Approve & Build'}).isEnabled());
+    assert.equal(await sessionCount(), before);
     console.log('PASS shared consent and revision reset, guarded task destinations, retarget and reload, stale model response, no-model recovery, explicit model and no preapproval dispatch');
   } catch (error) {
     if (!page.isClosed() && (await app.count())) console.error((await app.innerText()).slice(0, 1200));

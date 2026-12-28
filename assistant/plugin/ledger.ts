@@ -1,8 +1,10 @@
+import { circularLinks } from "./dependencies.ts";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import type { Star } from "./constellation.ts";
 import { projectTask } from "./supervision.ts";
 import type { Suggestion, Dependency, Turn } from "./reports.ts";
+import type { BuildPlan, Overlap } from "./contract.ts";
 import type { Run } from "./queue.ts";
 
 export type Activity = "idle" | "busy" | "failed" | "stopped" | "unknown";
@@ -372,10 +374,33 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 			if (!removed.changes) throw Error("Guidance no longer pending");
 		});
 	}
+	// Do not infer a historical folder from current project defaults. Approved plan IDs are run IDs.
+	overlaps(owner: string, plans: Pick<BuildPlan, "id" | "machine" | "folder" | "workspace">[]): Overlap[] {
+		if (!plans.length) return [];
+		const result: Overlap[] = [];
+		const sql = `${LOAD}, json_extract(p.body,'$.machine') AS machine, json_extract(p.body,'$.folder') AS folder
+			${SOURCE} LEFT JOIN build_plans p ON p.owner=q.owner AND p.id=q.runId AND p.state='approved'
+			${OWNED} AND COALESCE(s.closed,0)=0 ORDER BY q.seq DESC`;
+		for (const row of this.db.prepare(sql).iterate(owner)) {
+			const task = projectTask(summary(row));
+			for (const plan of plans) {
+				const known = row.machine && row.folder && !row.moved;
+				const sameFolder = known && plan.machine === row.machine && plan.folder === row.folder;
+				if (!sameFolder && plan.workspace !== task.workspace) continue;
+				result.push({
+					plan: plan.id, run: task.id, title: task.title, session: task.session,
+					match: sameFolder ? "folder" : known ? "project" : "unknown",
+					status: task.status, posture: task.posture,
+				});
+			}
+		}
+		return result;
+	}
+
 	links(owner: string, run = ""): Dependency[] {
 		const rows = this.db
 			.prepare(
-				`SELECT d.*,a.body AS src,b.body AS dst,s.closed AS sourceClosed,t.closed AS targetClosed,e.body AS latest,p.id AS pending,i.id AS scheduled
+				`SELECT d.rowid AS edge,d.*,a.body AS src,b.body AS dst,s.closed AS sourceClosed,t.closed AS targetClosed,e.body AS latest,p.id AS pending,i.id AS scheduled
  FROM dependencies d JOIN queue_receipts a ON a.owner=d.owner AND a.runId=d.source
  LEFT JOIN supervision_tasks s ON s.owner=d.owner AND s.runId=d.source
  LEFT JOIN queue_receipts b ON b.owner=d.owner AND b.runId=d.target
@@ -383,11 +408,16 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
  LEFT JOIN supervision_events e ON e.seq=t.lastReport
  LEFT JOIN proposals p ON p.owner=d.owner AND p.id=d.proposal
  LEFT JOIN queue_items i ON i.owner=d.owner AND i.id=d.item
- WHERE d.owner=? AND CASE WHEN ?='' THEN (COALESCE(s.closed,0)=0 OR p.id IS NOT NULL OR i.id IS NOT NULL)
- ELSE (d.source=? OR d.target=?) END ORDER BY d.rowid DESC`,
+ WHERE d.owner=? AND (COALESCE(s.closed,0)=0 OR p.id IS NOT NULL OR i.id IS NOT NULL
+ OR (?<>'' AND (d.source=? OR d.target=?))) ORDER BY d.rowid`,
 			)
 			.all(owner, run, run, run);
-		return rows.map((r): Dependency => {
+		// Even a single-task detail or wake must see paths through other tasks.
+		const conflicts = circularLinks(rows.flatMap((r) =>
+			!r.sourceClosed && !r.targetClosed && r.dst && decode<Suggestion>(r.suggestion).relationship === "blocking"
+				? [{ source: String(r.source), target: String(r.target), key: Number(r.edge) }] : [],
+		));
+		return rows.reverse().filter((r) => !run || r.source === run || r.target === run).map((r): Dependency => {
 			const from = decode<Run>(r.src),
 				to = r.dst ? decode<Run>(r.dst) : null,
 				suggestion = decode<Suggestion>(r.suggestion);
@@ -406,7 +436,7 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 				proposal: String(r.proposal),
 				item: String(r.item),
 				suggestion,
-				state: to ? (ready ? "ready" : "linked") : r.scheduled ? "scheduled" : r.pending ? "pending" : "dismissed",
+				state: conflicts.has(Number(r.edge)) ? "cycle" : to ? (ready ? "ready" : "linked") : r.scheduled ? "scheduled" : r.pending ? "pending" : "dismissed",
 			};
 		});
 	}
@@ -428,7 +458,7 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 		for (const row of this.db.prepare(RECORD + " AND COALESCE(s.closed,0)=0 ORDER BY q.seq DESC").iterate(owner)) {
 			const run = decode<Run>(row.body);
 			if ((row.moved ?? run.workspace) === workspace && normalize(run.title) === key) {
-				if (run.id === task.id) throw Error("Cannot suggest self");
+				if (run.id === task.id && relationship === "optional") throw Error("Cannot suggest self");
 				target = run.id;
 				break;
 			}
@@ -454,7 +484,7 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 					break;
 				}
 			}
-			if (target === task.id) throw Error("Cannot suggest self");
+			if (target === task.id && relationship === "optional") throw Error("Cannot suggest self");
 		}
 		const pending = this.db.prepare("SELECT id,body FROM proposals WHERE owner=?").all(owner);
 		if (!target && !item)
@@ -486,11 +516,9 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 			)
 			.get(owner, task.id, workspace, key, target || item || proposal);
 		if (previous) {
-			if (relationship === "blocking" && decode<Suggestion>(previous.suggestion).relationship === "optional")
-				this.db
-					.prepare("UPDATE dependencies SET suggestion=? WHERE rowid=?")
-					.run(JSON.stringify(suggestion), previous.rowid!);
-			return;
+			if (relationship !== "blocking" || decode<Suggestion>(previous.suggestion).relationship !== "optional") return;
+			// An upgrade is a new blocking request. It must not displace earlier prerequisites.
+			this.db.prepare("DELETE FROM dependencies WHERE owner=? AND rowid=?").run(owner, previous.rowid!);
 		}
 		this.db
 			.prepare("INSERT INTO dependencies VALUES(?,?,?,?,?,?,?,?)")

@@ -65,3 +65,7 @@ Manolo can draft guidance with `manolo__assistant__coordinator__guide({run, text
 Offline tests: `mise exec -- node --test assistant/{dispatch,ledger,reports}.spec.mjs` covers the scripted cross-project path, a plugin-authored notice, invalid senders and destinations, restart and duplicate handling, confirmation, blocker reassessment and owner-reviewed steering.
 
 For the 0.13.0 assistant update, reload open tabs: orchestration is now RPC version 3 and supervision, coordinator and task reports are version 2. Existing session bindings are unchanged.
+
+Today groups linked and scheduled work by source task. One or more completed prerequisites give that task one reassessment notice, not permission to resume. Check each row: other prerequisites may still be outstanding. Pending drafts retain their own approval cards.
+
+Each read rebuilds the open blocking graph in request order from the current run IDs, including newly approved proposals and confirmed schedules. Optional links never block; upgrading one counts as a new blocking request. A self-loop or a request that would close a cycle stays visible as **Circular dependency** instead of becoming an active prerequisite. The underlying worker report stays in the timeline. Inspect both sessions and clarify the order with the workers. Closing or reopening a task changes the graph; no prompt is automatically sent.

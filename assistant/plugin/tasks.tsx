@@ -1,3 +1,4 @@
+import { dependencyGroups } from "./dependencies.ts";
 import { createPortal } from "react-dom";
 import { type ReactNode, useEffect, useEffectEvent, useRef, useState } from "react";
 import { useHeld, useAction } from "@earendil-works/pi-roam/v1/web";
@@ -106,6 +107,7 @@ export function Tasks({
 				(row) => row.session === run.session && (row.run === "busy" || (row.busy > 0 && row.run !== "failed")),
 			),
 	);
+	const groups = dependencyGroups(view?.links ?? []);
 	const due = view?.items.filter((task) => task.state === "due").length ?? 0;
 	useEffect(() => {
 		onCounts(
@@ -113,7 +115,7 @@ export function Tasks({
 				(view?.proposals.length ?? 0) +
 				(view?.plans.filter((p) => !p.item && !p.proposal).length ?? 0) +
 				(view?.guidance.length ?? 0) +
-				(view?.links.filter((l) => l.state === "ready").length ?? 0),
+				groups.filter((g) => g.ready || g.cycle).length,
 			(view?.items.length ?? 0) - due,
 			view?.main.state === "ready" ? view.main.session : "",
 			running.length,
@@ -293,26 +295,20 @@ export function Tasks({
 						</div>
 					</form>
 				))}
-			{today &&
-				links
-					.filter((l) => l.state === "ready" || l.state === "linked" || l.state === "scheduled")
-					.map((l) => (
-						<article
-							data-card={"link:" + JSON.stringify([l.source, l.proposal, l.item, l.target, l.suggestion.goal])}
-							key={JSON.stringify([l.source, l.target, l.proposal, l.item, l.suggestion.goal])}
-							className={s.card}
-						>
-							{l.state === "ready" && (
-								<strong role="status">Blocker ready for reassessment · verify before steering</strong>
-							)}
-							<p>
-								<a href={coding(l.sourceSession)}>{l.sourceTitle}</a>{" "}
-								{l.suggestion.relationship === "blocking" ? "depends on" : "suggested"}{" "}
-								{l.targetSession ? <a href={coding(l.targetSession)}>{l.targetTitle}</a> : l.targetTitle} · {l.state}
-							</p>
-							<small>Task rationale (unverified) · {l.suggestion.rationale}</small>
-						</article>
+			{today && groups.map(({ source, rows, ready, cycle }) => (
+				<article data-card={"link:" + source} key={source} className={s.card}>
+					<h3><a href={coding(rows[0].sourceSession)}>{rows[0].sourceTitle}</a></h3>
+					{cycle && <strong role="alert">Circular dependency not applied. Review the tasks and clarify the order before steering.</strong>}
+					{ready && <strong role="status">Ready to reassess · verify each prerequisite. No work resumed automatically.</strong>}
+					{rows.map((l) => (
+						<p key={JSON.stringify([l.target, l.proposal, l.item, l.suggestion.goal])}>
+							{l.state === "cycle" ? "Circular request" : l.suggestion.relationship === "blocking" ? "Prerequisite" : "Optional"} · {" "}
+							{l.targetSession ? <a href={coding(l.targetSession)}>{l.targetTitle}</a> : l.targetTitle} · {l.state}
+							<br /><small>Task rationale (unverified) · {l.suggestion.rationale}</small>
+						</p>
 					))}
+				</article>
+			))}
 			{today && running.length > 0 && (
 				<small role="status">
 					Running ·{" "}
@@ -353,6 +349,8 @@ export function Tasks({
 							<Review
 								key={plan.id}
 								plan={plan}
+								overlaps={view.overlaps.filter((o) => o.plan === plan.id)}
+								coding={coding}
 								projects={targets}
 								general={general}
 								resolve={resolve}
@@ -495,6 +493,8 @@ export function Tasks({
 
 type TargetState = ReturnType<typeof taskTargetState>;
 type ReviewProps = {
+	overlaps: BoardView["overlaps"];
+	coding: Props["coding"];
 	plan: BuildPlan;
 	general: string;
 	projects: Project[];
@@ -515,7 +515,7 @@ function SharedNotice() {
 	);
 }
 
-function Review({ plan, general, projects, resolve, act, disabled, rationale }: ReviewProps) {
+function Review({ plan, overlaps, coding, general, projects, resolve, act, disabled, rationale }: ReviewProps) {
 	const [editing, edit] = useState<BuildPlan>();
 	const [requestId] = useState(() => crypto.randomUUID());
 	const [seen, mark] = useState(plan.digest);
@@ -585,6 +585,22 @@ function Review({ plan, general, projects, resolve, act, disabled, rationale }: 
 				{plan.reasoning ? "medium reasoning" : "standard"} · Change via Revise
 			</small>
 			<small>Starts a private session with this project’s tools and permissions. Model charges may apply.</small>
+			{overlaps.length > 0 && (
+				<section role="status">
+					<strong>Check for overlapping work before approval</strong>
+					<ul>{overlaps.map((o) => (
+						<li key={o.run}>
+							{o.session ? <a href={coding(o.session)}>{o.title} · Inspect in Coding ↗</a> : <strong>{o.title}</strong>}
+							{ " · " }{o.match === "folder" ? "Same machine and folder" : o.match === "unknown"
+								? "Same project, previous folder unknown" : "Same project, different destination"}
+							{ " · " }{o.status === "sent" ? `Submitted · ${o.posture}` : o.status === "claimed"
+								? "Claimed · no session recorded; inspect setup in Schedule"
+								: `${o.status === "bound" ? "Bound" : "Failed"} · submission uncertain; inspect before retrying`}
+						</li>
+					))}</ul>
+					<small>Blocked tasks may still share files. If both tasks could edit them, minimize this plan and wait. Approval remains your choice.</small>
+				</section>
+			)}
 			{state.reason !== "ok" && <p role="alert">{targetReasonText(state.reason, project?.name)}</p>}
 			{sharingChanged && <p role="alert">Project sharing changed. Revise this plan before approval.</p>}
 			{plan.shared && !sharingChanged && (

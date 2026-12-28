@@ -158,7 +158,15 @@ const BuildPlan = obj({
 	expires: int(),
 });
 export type BuildPlan = Static<typeof BuildPlan>;
+const Overlap = obj({
+	plan: str(), run: str(), title: str(), session: str(),
+	match: oneOf("folder", "project", "unknown"),
+	status: oneOf("claimed", "bound", "sent", "failed"),
+	posture: str(),
+});
+export type Overlap = Static<typeof Overlap>;
 const BoardView = obj({
+	overlaps: arr(Overlap),
 	general: str(),
 	plans: arr(BuildPlan),
 	links: arr(Dependency),
@@ -198,7 +206,7 @@ const Command = union([
 ]);
 export type Command = Static<typeof Command>;
 export const Orchestration = assistant.remote("orchestration", {
-	version: 6,
+	version: 7,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),

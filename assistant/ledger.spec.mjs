@@ -1,3 +1,4 @@
+import { dependencyGroups } from "./plugin/dependencies.ts";
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -499,6 +500,13 @@ test('legacy wake excludes progress suggestions; scheduled follow-ups wait for c
   const { run } = queue.claim(owner, { op: 'run', id, revision, requestId: 'confirmed' });
   assert.equal(ledger.links(owner, source.run)[0].target, run.id);
   assert.equal(ledger.links(owner, run.id)[0].source, source.run);
+  queue.bind(owner,run.id,'scheduled-session');
+  queue.mark(owner,run.id,'sent');
+  ledger.report(owner,'scheduled-session',{
+    ...report, suggestion:{...input.suggestion,goal:'Task 1',project:'Work'},
+  },{workspace:'private-project',name:'Work'});
+  assert.equal(ledger.links(owner,source.run).find(l => l.source === run.id).state,'cycle');
+  assert.equal(ledger.find(owner,'scheduled-session').lastReport.id,report.id);
 });
 
 test('progress supersedes progress, not a blocker; replay and reload preserve the timeline', (t) => {
@@ -542,4 +550,90 @@ test('Today sky is bounded, owner-scoped and body-free; idle answers are not com
   assert.equal(sky().stars[0].state, 'running');
   ledger.feedback(owner, session, { generation: 1, pending: true });
   assert.equal(sky().stars[0].state, 'waiting');
+});
+
+test('blocking graph excludes cycles, including upgrades and self requests, without losing reports', (t) => {
+  const { dispatch, ledger, path, queue } = wakes(t);
+  const [a,b,c] = [dispatch(),dispatch(),dispatch()];
+  const project = { workspace: 'private-project', name: 'Work' };
+  const link = (source, n, relationship = 'blocking') => ledger.report(owner, source.session, {
+    ...report, id: `${relationship}-${n}`, suggestion: {
+      goal: `Task ${n}`, project: project.name, rationale: 'Check this', relationship,
+    },
+  }, project);
+  link(c, 1, 'optional');
+  link(a, 2);
+  link(b, 3);
+  assert.ok(ledger.links(owner).every(l => l.state === 'linked'));
+  link(c, 1);
+  link(c, 1);
+  assert.equal(ledger.find(owner,c.session).lastReport.id, 'blocking-1');
+  assert.equal(ledger.links(owner,a.run).find(l => l.source === c.run).state, 'cycle');
+  link(a, 1);
+  const reopened = new Ledger(path);
+  t.after(() => reopened.close());
+  assert.equal(reopened.links(owner).filter(l => l.state === 'cycle').length, 2);
+  assert.deepEqual(reopened.links('other'), []);
+  ledger.report(owner,a.session,{...report, id:'done', kind:'completed'});
+  assert.equal(ledger.links(owner,c.run).find(l => l.source === c.run).state, 'cycle');
+  assert.equal(queue.read(owner).runs.length, 3);
+});
+
+test('two results group under the same source; corrections withdraw only their own signal', (t) => {
+  const { dispatch, ledger } = wakes(t);
+  const a = dispatch(), b = dispatch(), c = dispatch();
+  const project = { workspace: 'private-project', name: 'Work' };
+  for (const n of [2,3]) ledger.report(owner, a.session, {
+    ...report, id: `link-${n}`, suggestion: { goal:`Task ${n}`, rationale:'Wait', project:'Work', relationship:'blocking' },
+  }, project);
+  for (const task of [b,c]) ledger.report(owner,task.session,{...report,kind:'completed'});
+  const groups = () => dependencyGroups(ledger.links(owner));
+  assert.equal(groups().length,1);
+  assert.equal(groups()[0].source,a.run);
+  assert.equal(groups()[0].rows.filter(l => l.state === 'ready').length,2);
+  ledger.report(owner,b.session,{...report,id:'correction'});
+  assert.equal(groups()[0].ready,true);
+  ledger.report(owner,c.session,{...report,id:'correction'});
+  assert.equal(groups()[0].ready,false);
+});
+
+test('preflight joins approved destinations across projects and includes uncertain and blocked work without dispatch', (t) => {
+  const { queue, ledger, dispatch } = fixture(t);
+  const location = {machine:'local',folder:'/work'};
+  const input = {op:'prepare',title:'Changes',workspace:'p',brief:'Edit',original:'Edit',provider:'',model:'',proposal:'',requestId:'save'};
+  queue.prepare(owner,input,{provider:'fixture',providerName:'Test',model:'test',reasoning:true},'policy',location);
+  const [approved] = queue.plans(owner);
+  const {run} = queue.approve(owner,{...approved,requestId:'go'},'policy');
+  const plan = {...location,id:'new',workspace:'other'};
+  const check = () => ledger.overlaps(owner,[plan]);
+  assert.deepEqual(check(),[{plan:'new',run:run.id,title:input.title,session:'',match:'folder',status:'claimed',posture:'unknown'}]);
+  assert.deepEqual(ledger.overlaps('another',[plan]),[]);
+  assert.deepEqual(ledger.overlaps(owner,[{...plan,machine:'remote'},{...plan,folder:'/else'}]),[]);
+  assert.equal(ledger.overlaps(owner,[{...plan,folder:'/else',workspace:'p'}])[0].match,'project');
+  queue.bind(owner,run.id,'coding');
+  assert.equal(check()[0].status,'bound');
+  queue.mark(owner,run.id,'sent');
+  ledger.observe(owner,'coding',signal);
+  assert.equal(check()[0].posture,'working');
+  ledger.report(owner,'coding',{...report,kind:'blocked'});
+  assert.equal(check()[0].posture,'blocked');
+  const legacy = dispatch();
+  const [old] = ledger.overlaps(owner,[{...plan,workspace:'private-project',folder:'/else'}]);
+  assert.equal(old.run,legacy.run);
+  assert.equal(old.match,'unknown');
+  assert.equal(check().length,1);
+  ledger.observe(owner,'coding',{...signal,run:'idle',busy:0});
+  ledger.review(owner,run.id,{op:'close',note:'',revision:ledger.find(owner,'coding').revision});
+  assert.deepEqual(check(),[]);
+  assert.equal(queue.read(owner).runs.length,2);
+});
+
+test('failed legacy dispatch remains uncertain even outside the recent receipt page', (t) => {
+  const { queue, ledger, claim } = fixture(t);
+  const failed = claim();
+  queue.mark(owner,failed,'failed');
+  for (let i=0;i<100;i++) claim();
+  assert.ok(!queue.read(owner).runs.some(r => r.id === failed));
+  const warnings = ledger.overlaps(owner,[{id:'review',workspace:'private-project',machine:'here',folder:'/tmp'}]);
+  assert.equal(warnings.find(o => o.run === failed).status,'failed');
 });
