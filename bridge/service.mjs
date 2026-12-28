@@ -1,5 +1,6 @@
 import { createPrivateKey, X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { setTimeout as wait } from 'node:timers/promises';
 import { join } from 'node:path';
 import { assignments } from './assignments.mjs';
 import { homeReceiver } from './home.mjs';
@@ -60,19 +61,47 @@ export function controller({ config, dir, tls, permitted, make, exchange = post 
             url: `https://manolo-wa-${home}:8443/exchange`, tls: { ...tls, peer: `home-${home}` }, envelope,
           })) });
       }
-      phone = device({ account, vault, make, pairOnly: mode === 'pair', onReady: run?.bind });
+      if (mode === 'serve') phone = device({ account, vault, make, onReady: run.bind });
     }
   } catch { dispose(); throw Error('Bridge initialization refused'); }
+  // connect() resolves only after scanning. Do not spend the finite set of
+  // provider challenges at startup or block the control listener waiting for it.
+  let requesting = false;
+  const unlinked = () => !vault.state.creds.me && !vault.state.creds.registered;
+  function pairingState() {
+    if (mode !== 'pair') return 'offline';
+    const state = phone?.status() === 'stopped' ? 'offline' : phone?.pairingStatus() ?? 'offline';
+    if (unlinked() && (state === 'offline' || state === 'starting')) return 'ready';
+    return state;
+  }
+  const approved = () => !closed && approvals.review().every(row => row.paired) &&
+    homes.every(h => permitted(h.home, h.kind, revision) === true);
+  async function requestQR() {
+    if (requesting || !approved() || !unlinked()) return { status: 409 };
+    requesting = true;
+    try {
+      if (!phone || phone.status() === 'stopped' || phone.pairingStatus() === 'offline') {
+        await phone?.stop();
+        if (!approved() || !unlinked()) return { status: 409 };
+        const attempt = device({ account, vault, make, pairOnly: true });
+        phone = attempt;
+        void attempt.start().catch(() => attempt.stop()).catch(() => {});
+      }
+      for (let i = 0; i < 75 && !closed && phone.pairingStatus() === 'starting'; i++) await wait(100);
+      if (!approved() || !unlinked()) return { status: 409 };
+      return phone.request();
+    } finally { requesting = false; }
+  }
   return {
     async start() { check(!closed); await phone?.start(); },
     handle(input) {
       check(!closed);
       if (input?.op === 'review') {
         const status = run?.status();
-        const state = mode === 'serve' ? (status.active && !status.blocked ? 'linked' : 'offline') : phone?.pairingStatus();
+        const state = mode === 'serve' ? (status.active && !status.blocked ? 'linked' : 'offline') : pairingState();
         return { approvals: approvals.review(), device: state ?? 'offline' };
       }
-      if (input?.op === 'qr') return mode === 'pair' ? phone.request() : { status: 409 };
+      if (input?.op === 'qr') return mode === 'pair' ? requestQR() : { status: 409 };
       if (input?.op === 'change' && Number.isSafeInteger(input.expires) && input.expires > Date.now() && input.expires <= Date.now()+10000) {
         return { changed: approvals.change(input.input) };
       }

@@ -65,3 +65,5 @@ The bridge requires `scope.sharedHome` and `scope.familyGroup` in its encrypted 
 ### Receiver transport boundary
 
 The operator certificate is server-only. `serve` requires separate `homes-ca.crt`, `homes-client.crt` and `homes-client.key` mounts, issued independently from gateway control TLS. The client must be valid, client-only, match its private key and have the expected bridge identity. Never distribute it to receivers. Give each receiver a unique server certificate with its Service DNS name and its own per-home envelope key. The pairing gate checks all operator grants before constructing the provider socket, even for device linking. A successful mutual TLS handshake does not prove a home is safe to enable.
+
+In pair mode the control listener stays available while idle. “Not linked” means the operator can request a challenge; review does not open a provider connection. Only an authenticated QR request starts a socket. The request waits up to 7.5 seconds for a challenge, not for the phone to scan it. After provider expiry the operator can retry without restarting the deployment. Never re-pair a registered device.
