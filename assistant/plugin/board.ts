@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
-import { randomUUID } from "node:crypto";
-import type { Proposal, ProposalInput } from "./coordinator.ts";
+import { createHash, randomUUID } from "node:crypto";
+import type { DirectProposal, Proposal, ProposalInput } from "./coordinator.ts";
 
 type Binding = { workspace: string; session: string; configured: boolean };
 // One permanent mailbox per person. Never identify it by a mutable project/session title.
@@ -13,6 +13,8 @@ export class Board {
    CREATE TABLE IF NOT EXISTS task_projects(owner TEXT PRIMARY KEY, workspace TEXT NOT NULL DEFAULT '');
    CREATE TABLE IF NOT EXISTS feedback_reviews(owner TEXT, session TEXT, request TEXT, card TEXT, ids TEXT NOT NULL,
      PRIMARY KEY(owner, session, request));
+   CREATE TABLE IF NOT EXISTS direct_reviews(owner TEXT NOT NULL, proposal_key TEXT NOT NULL, digest TEXT NOT NULL, id TEXT NOT NULL,
+     PRIMARY KEY(owner, proposal_key));
    CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY,owner TEXT NOT NULL,body TEXT NOT NULL);`);
 	}
 	close() {
@@ -72,14 +74,34 @@ export class Board {
 		)
 			throw Error("Invalid brief");
 	}
-	propose(owner: string, input: ProposalInput) {
+	// Mailboxes are permanent per owner. Keep only a fingerprint and the original card ID after consumption.
+	propose(owner: string, { proposalId, title, brief, project, provider, model, when, repeat }: DirectProposal) {
+		if (typeof proposalId !== "string" || !/^[a-zA-Z0-9._:-]{1,100}$/.test(proposalId))
+			throw Error("Invalid proposal ID");
+		const draft = { title, brief, project, provider, model, when, repeat };
+		const digest = createHash("sha256").update(JSON.stringify(draft)).digest("hex");
+		this.db.exec("BEGIN IMMEDIATE");
+		try {
+			const prior = this.db.prepare("SELECT digest,id FROM direct_reviews WHERE owner=? AND proposal_key=?")
+				.get(owner, proposalId);
+			if (prior && prior.digest !== digest) throw Error("Proposal ID already used for a different handoff");
+			const id = prior ? String(prior.id) : this.insert(owner, draft);
+			if (!prior) this.db.prepare("INSERT INTO direct_reviews VALUES(?,?,?,?)").run(owner, proposalId, digest, id);
+			this.db.exec("COMMIT");
+			return { id };
+		} catch (error) {
+			this.db.exec("ROLLBACK");
+			throw error;
+		}
+	}
+	private insert(owner: string, input: ProposalInput) {
 		Board.validate(input);
 		const id = randomUUID();
 		const result = this.db
 			.prepare("INSERT INTO proposals SELECT ?,?,? WHERE (SELECT COUNT(*) FROM proposals WHERE owner=?)<12")
 			.run(id, owner, JSON.stringify(input), owner);
 		if (!result.changes) throw Error("Review pending handoffs first");
-		return { id };
+		return id;
 	}
 	// Keep the receipt even when the owner consumes every proposal. Never replay a declined handoff.
 	prepare(owner: string, session: string, request: string, card: string, drafts: ProposalInput[]) {
@@ -95,7 +117,7 @@ export class Board {
 			}
 			const ids: string[] = prior
 				? JSON.parse(String(prior.ids))
-				: drafts.map((draft) => this.propose(owner, draft).id);
+				: drafts.map((draft) => this.insert(owner, draft));
 			if (!prior)
 				this.db
 					.prepare("INSERT INTO feedback_reviews VALUES(?,?,?,?,?)")

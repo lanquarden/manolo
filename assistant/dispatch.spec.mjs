@@ -125,7 +125,7 @@ test(
     assert.equal(directory.find(p => p.name === 'manolo').task, 'shared');
     assert.equal(directory.find(p => p.name === 'Manolo').task, 'ready');
     assert.equal(directory.find(p => p.name === 'general').task, 'ready');
-    const hinted = await inMain((access, ctx) => access.propose({ ...draft, project: 'manolo' }, ctx));
+    const hinted = await inMain((access, ctx) => access.propose({ ...draft, proposalId: 'hinted', project: 'manolo' }, ctx));
     const attempt = { op: 'prepare', title: draft.title, brief: draft.brief, original: draft.brief,
       provider, model: 'faux-1', requestId: 'hint-test', proposal: hinted.id, workspace: shared.workspace };
     assert.ok((await board.models(shared, context)).some(m => m.provider === provider));
@@ -195,7 +195,8 @@ test(
     assert.match((await answers.receipt(context)).result, /already resolved/);
     assert.deepEqual((await board.read(context)).proposals, []);
     // Insufficient capacity cannot leave a partial batch. Receipt recovery uses the stored answer.
-    const filler = await inMain((access, ctx) => access.propose(draft, ctx));
+    const propose = (proposalId) => inMain((access, ctx) => access.propose({ ...draft, proposalId }, ctx));
+    const filler = await propose('filler');
     const many = Array.from({ length: 12 }, (_, i) => ({ ...selected, title: `Task ${i}` }));
     const full = await askMain({ ...question, handoff: { requestId: 'batch', batches: [many, []] } });
     await answers.respond({ ...full, index: -1, custom: 'Astra' }, context);
@@ -203,9 +204,11 @@ test(
     assert.equal((await board.read(context)).proposals.length, 1);
     await assert.rejects(askMain(question));
     await board.act({ op: 'decline', id: filler.id }, context);
+    assert.deepEqual(await propose('filler'), filler);
     assert.match((await answers.receipt(context)).result, /Prepared 12/);
     for (const { id } of (await board.read(context)).proposals) await board.act({ op: 'decline', id }, context);
-    const { id } = await inMain((access, ctx) => access.propose(draft, ctx));
+    const { id } = await propose('direct');
+    assert.deepEqual(await propose('direct'), { id });
     assert.deepEqual((await board.read(context)).proposals, [{ ...draft, id }]);
     assert.deepEqual((await inMain((access, ctx) => access.status(ctx))).pending, [{ id, title: draft.title }]);
     const schedule = {
@@ -220,10 +223,12 @@ test(
     };
     const queued = await board.act(schedule, context);
     assert.equal(queued.proposals.length, 0);
+    assert.deepEqual(await propose('direct'), { id });
+    assert.deepEqual((await board.read(context)).proposals, []);
     assert.equal(queued.items.length, 1);
     await assert.rejects(board.act({ ...schedule, requestId: 'different' }, context));
     assert.equal((await board.read(context)).items.length, 1);
-    const handoff = await inMain((access, ctx) => access.propose(draft, ctx));
+    const handoff = await propose('handoff');
     const report = {
       requestId: 'report1', kind: 'completed', summary: 'Two options found', detail: 'Private evidence here',
     };

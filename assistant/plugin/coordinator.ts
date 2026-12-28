@@ -1,4 +1,4 @@
-import { cadence, ProposalInput } from "./proposal.ts";
+import { cadence, proposalFields } from "./proposal.ts";
 import { admin, opt, arr, editor, int, method, obj, type Static, str } from "@earendil-works/pi-roam/v1";
 import { assistant } from "./plugin.ts";
 import { Dependency } from "./reports.ts";
@@ -17,6 +17,8 @@ export const ReminderInput = obj({
 	repeat: cadence,
 });
 export { cadence, ProposalInput, Proposal, proposalFields } from "./proposal.ts";
+export const DirectProposal = obj({ ...proposalFields, proposalId: str({ min: 1, max: 100 }) });
+export type DirectProposal = Static<typeof DirectProposal>;
 export const Proposed = obj({ id: str() });
 export const Guide = obj({ run: str({ min: 1, max: 128 }), text: str({ min: 1, max: 4000 }) });
 export const Status = obj({
@@ -40,7 +42,7 @@ export const Status = obj({
 	),
 });
 export const Coordinator = assistant.thing("coordinator", {
-	version: 2,
+	version: 3,
 	override: true,
 	placeAtLeast: admin,
 	make: { for: "people", atLeast: admin },
@@ -58,7 +60,7 @@ export const Coordinator = assistant.thing("coordinator", {
 			}),
 		),
 		guide: method(Guide, Proposed),
-		propose: method(ProposalInput, Proposed),
+		propose: method(DirectProposal, Proposed),
 		status: method(undefined, Status),
 	},
 	ticks: {

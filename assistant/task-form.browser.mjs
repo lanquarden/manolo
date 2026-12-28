@@ -66,9 +66,9 @@ try {
     );
   };
   const base = { provider: '', model: '', when: 0, repeat: 'once' };
-  const linked = await propose({ ...base, title: 'Linked follow-up', brief: 'Do the linked work', project: main.workspace });
-  const sharedHint = await propose({ ...base, title: 'Shared destination', brief: 'Do the shared work', project: 'manolo' });
-  const normal = await propose({ ...base, title: 'Normal follow-up', brief: 'Do the normal work', project: '' });
+  const linked = await propose({ ...base, proposalId: 'linked', title: 'Linked follow-up', brief: 'Do the linked work', project: main.workspace });
+  const sharedHint = await propose({ ...base, proposalId: 'shared', title: 'Shared destination', brief: 'Do the shared work', project: 'manolo' });
+  const normal = await propose({ ...base, proposalId: 'normal', title: 'Normal follow-up', brief: 'Do the normal work', project: '' });
   const directory = await dashboard.projects(context);
   assert.equal(directory.find((p) => p.name === 'manolo').task, 'shared');
   assert.equal(directory.find((p) => p.workspace === quiet).task, 'ready');
