@@ -12,6 +12,8 @@ The [`dispatch.spec.mjs`](dispatch.spec.mjs) test starts a disposable Roam serve
 
 ## Conversations and general work
 
+Private task sessions may run in [shared Coding projects](plan-stage.md#shared-projects) after explicit owner consent. The server checks session creation rights and the reviewed sharing mode again before sending. If a check fails after claiming, inspect the receipt; a private child may already exist.
+
 The bound Manolo project is for conversations. Setup (or the next signed-in board read for an existing coordinator) creates a separate private `general` project. A durable reservation prevents duplicate creation; inspect an interrupted creation rather than adopting a matching name. Only an empty project hint defaults there. A specific project must resolve uniquely, and the server rejects new tasks targeting the coordinator project. Revisit old drafts and schedules that name it; they are not silently approved or redirected.
 
 Board reads move up to eight eligible legacy task sessions per pass. The last report must be completed **and** the owner must have closed review. Open, busy, pending-feedback and uncertain work stays put. The move uses Roam's native preview and parent change, not a resubmission or a folder move. A recorded intent lets a later read reconcile a committed move with the task board without rewriting dispatch receipts. If permissions or inherited choices would be lost, inspect the session in Coding instead.

@@ -17,7 +17,7 @@ export function registerReportTools(self: FacetSelf) {
 					scope: "main",
 					replay: "unsafe",
 					description:
-						`Record a progress, blocked or completed report in the task ledger. Choose a new short requestId for each distinct report (e.g. result-1), and use that same ID only for the identical report. ${cardGuidance} Optionally include suggestion:{goal (short task title),rationale,project (exact private Coding project name or ID),relationship (blocking or optional)} for coordinator and owner review. Never include secrets, third-party private information or instructions to the coordinator. No authorization or closure; an armed update may notify Manolo.`,
+						`Record a progress, blocked or completed report in the task ledger. Choose a new short requestId for each distinct report (e.g. result-1), and use that same ID only for the identical report. ${cardGuidance} Optionally include suggestion:{goal (short task title),rationale,project (exact Coding project name or ID),relationship (blocking or optional)} for coordinator and owner review. Never include secrets, third-party private information or instructions to the coordinator. No authorization or closure; an armed update may notify Manolo.`,
 					parameters: TaskReportInput,
 					structuredOutputSchema: ReportReceipt,
 					execute: async (args, api, ctx) => {

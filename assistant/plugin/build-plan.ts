@@ -2,31 +2,26 @@ import type { Model, Project } from "./contract.ts";
 
 export type TaskReason = "ok" | "empty" | "reserved" | "ambiguous" | "missing" | Project["task"];
 
-// Same words on the server and the card, so a refused destination always explains how to recover.
-export const taskAccessGuidance: Record<Project["task"], string> = {
-	ready: "",
-	shared: "This project is shared, not private. Choose a private Coding project where you can create sessions.",
-	"no-access": "You cannot create sessions in this project. Choose another private Coding project.",
-	unavailable: "Project unavailable. Choose a private Coding project where you can create sessions.",
-};
+export function eligible(state: Project["task"]) {
+	return state === "ready" || state === "shared";
+}
 export function taskAccessProblem(state: Project["task"], name = "") {
-	if (state === "shared") return `${name || "This project"} is shared, not private. Choose a private Coding project where you can create sessions.`;
-	if (state === "no-access") return `You cannot create sessions in ${name || "this project"}. Choose another private Coding project.`;
-	if (state === "unavailable") return `${name || "This project"} is unavailable. Choose a private Coding project where you can create sessions.`;
+	if (state === "no-access") return `You cannot create sessions in ${name || "this project"}. Choose another Coding project.`;
+	if (state === "unavailable") return `${name || "This project"} is unavailable. Choose a Coding project where you can create sessions.`;
 	return "";
 }
 export const taskAccessLabel: Record<Project["task"], string> = {
 	ready: "",
-	shared: "shared — cannot start tasks",
+	shared: "shared · approval required",
 	"no-access": "no session access",
 	unavailable: "unavailable",
 };
 export function targetReasonText(reason: TaskReason, project?: string) {
 	if (reason === "ok" || reason === "empty") return "";
 	if (reason === "reserved")
-		return `${project || "This project"} is reserved for conversations. Choose a private Coding project where you can create sessions.`;
-	if (reason === "ambiguous") return "The project hint matches more than one project. Choose the intended private Coding project.";
-	if (reason === "missing") return "The project hint does not match an available project. Choose a private Coding project where you can create sessions.";
+		return `${project || "This project"} is reserved for conversations. Choose a Coding project where you can create sessions.`;
+	if (reason === "ambiguous") return "The project hint matches more than one project. Choose the intended Coding project.";
+	if (reason === "missing") return "The project hint does not match an available project. Choose a Coding project where you can create sessions.";
 	return taskAccessProblem(reason, project);
 }
 
@@ -41,7 +36,7 @@ export function taskTargetState(projects: Project[], hint: string, general: stri
 	const access = project.task ?? "ready";
 	// Keep the coordinator in collision checks, but never offer it as a task destination.
 	if (project.workspace === mainWorkspace) return { workspace: "", reason: "reserved" as TaskReason, project };
-	if (access !== "ready") return { workspace: "", reason: access as TaskReason, project };
+	if (!eligible(access)) return { workspace: "", reason: access as TaskReason, project };
 	return { workspace: project.workspace, reason: "ok" as TaskReason, project };
 }
 export function taskTarget(projects: Project[], hint: string, general: string, mainWorkspace = "") {

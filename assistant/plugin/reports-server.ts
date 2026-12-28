@@ -4,7 +4,6 @@ import {
 	type FacetHost,
 	forbidden,
 	invalid,
-	mayMake,
 	obj,
 	PersonId,
 	type PiRoamPrincipal,
@@ -16,7 +15,7 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import { OwnerAccess, ServerRuntime, thingServer } from "@earendil-works/pi-roam/v1/server";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
-import { Project } from "@earendil-works/pi-roam/v1/coding";
+import { eligible } from "./build-plan.ts";
 import { channels } from "./channels.ts";
 import { assistant } from "./plugin.ts";
 import { type TaskReport, TaskReports } from "./reports.ts";
@@ -104,21 +103,7 @@ export function registerReports(host: FacetHost<PiRoamPrincipal>, onReport: Repo
 									(p) => p.workspace === suggestion.project || p.name === suggestion.project,
 								);
 								const target = matches.length === 1 ? matches[0] : undefined;
-								if (!target) throw forbidden("Unavailable suggestion project");
-								const ref = withTicks(
-									await person.get(Workspace, { workspace: target.workspace as WorkspaceId }),
-									"present",
-									"make",
-								);
-								const info = ref?.info.value;
-								if (
-									!ref ||
-									!info?.present ||
-									!info.private ||
-									info.kind !== Project.name ||
-									!mayMake(ref.makes.value, SessionWorkspace)
-								)
-									throw forbidden("Unavailable suggestion project");
+								if (!target || !eligible(target.task)) throw forbidden("Unavailable suggestion project");
 								await onReport(
 									{
 										dataDir: runtime.value.dataDir,

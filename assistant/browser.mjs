@@ -241,9 +241,10 @@ try {
       assert.notEqual(first.id, second.id);
       const handoff = (id) => app.locator(`[data-manolo-handoff="${id}"]`);
       await handoff(first.id).getByText('Review task').click();
-      await handoff(first.id).getByText(/is shared, not private/).waitFor();
-      const prepare = handoff(first.id).getByText('Prepare plan');
-      assert.ok(await prepare.isDisabled());
+      await handoff(first.id).getByText(/Shared project\./).waitFor();
+      const projectPicker = handoff(first.id).getByLabel('Coding project');
+      await handoff(first.id).locator('button:enabled').filter({ hasText: 'Prepare plan' }).waitFor();
+      if (!(await projectPicker.isVisible())) await handoff(first.id).getByText('Edit task', { exact: true }).click();
       await handoff(first.id).getByLabel('Coding project').selectOption((await board.read(context)).general);
       await handoff(first.id).locator('button:enabled').filter({ hasText: 'Prepare plan' }).waitFor();
       assert.equal(await handoff(first.id).count(), 1);
@@ -411,6 +412,7 @@ try {
       const snapshot = await (await background.get(Orchestration, {}, context)).read(context);
       const run = snapshot.runs[0];
       const ops = await (await background.get(Dashboard, {}, context)).createProject({ name: 'home-ops' }, context);
+      await (await thingsStore(server.host, context)).setPrivate({ workspace: ops.workspace, private: false }, context);
       const target = (await (await thingsStore(server.host, context)).placesIn(run.session, context)).find(
         (row) => row.kind === TaskReports.name,
       );
@@ -459,12 +461,22 @@ try {
       review.setDefaultTimeout(20000);
       await review.goto(`${origin}/?app=manolo.assistant.overview`);
       const today = review.locator('[data-manolo]');
-      await today.getByText(/Unverified blocking suggestion from/).waitFor();
-      await today.getByText(/home-ops · Auto/).waitFor();
+      const suggestion = today.getByText(/Unverified blocking suggestion from/);
+      await suggestion.waitFor({ state: 'attached' });
+      for (let i = 0; i < 8 && !(await suggestion.isVisible()); i++)
+        await today.getByRole('button', { name: 'Next card' }).click();
+      await suggestion.waitFor();
+      await today.getByText(/home-ops · shared · Auto/).waitFor();
       await today.getByRole('button', { name: 'Review task', exact: true }).click();
       await today.locator('form[data-manolo-handoff]').getByText(/Unverified blocking suggestion from/).waitFor();
-      await today.getByText('Edit task', { exact: true }).click();
+      await today.getByText(/Shared project\./).waitFor();
+      await today.locator('button:enabled').filter({ hasText: 'Prepare plan' }).waitFor();
+      if (!(await today.getByLabel('Coding project').isVisible())) await today.getByText('Edit task', { exact: true }).click();
       assert.equal(await today.getByLabel('Coding project').inputValue(), ops.workspace);
+      const models = today.getByLabel('Execution model');
+      await models.locator('option[value="default"]').waitFor({ state: 'attached' });
+      assert.equal(await models.isVisible(), true);
+      assert.equal(await models.isEnabled(), true);
       await today.getByLabel('Brief to send').fill('Edited for review only');
       await today.getByRole('button', { name: 'Close', exact: true }).click();
       await today.getByRole('button', { name: 'Decline', exact: true }).click();

@@ -147,6 +147,7 @@ const BuildPlan = obj({
 	occurrence: int(),
 	machine: str(),
 	folder: str(),
+	shared: opt(bool()),
 	context: str(),
 	original: str(),
 	steps: arr(str()),
@@ -188,7 +189,7 @@ const Command = union([
 		base: opt(obj(review)),
 		scheduled: opt(obj(target)),
 	}),
-	obj({ op: lit("approve"), ...review, ...request }),
+	obj({ op: lit("approve"), ...review, ...request, acceptShared: opt(bool()) }),
 	obj({ op: lit("abandon"), ...review }),
 	obj({ op: lit("schedule"), ...approval, ...task, ...timing, base: opt(obj(review)) }),
 	obj({ op: lit("skip"), ...target }),
@@ -197,7 +198,7 @@ const Command = union([
 ]);
 export type Command = Static<typeof Command>;
 export const Orchestration = assistant.remote("orchestration", {
-	version: 5,
+	version: 6,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),

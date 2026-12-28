@@ -2,7 +2,7 @@ import { createPortal } from "react-dom";
 import { type ReactNode, useEffect, useEffectEvent, useRef, useState } from "react";
 import { useHeld, useAction } from "@earendil-works/pi-roam/v1/web";
 import { Orchestration, type BuildPlan, type BoardView, type Command, type Model, type Project } from "./contract.ts";
-import { taskTargetState, taskAccessLabel, taskAccessProblem, targetReasonText, type TaskReason } from "./build-plan.ts";
+import { eligible, taskTargetState, taskAccessLabel, taskAccessProblem, targetReasonText, type TaskReason } from "./build-plan.ts";
 import type { Proposal } from "./coordinator.ts";
 import type { ReminderDraft } from "./prompt.ts";
 import { Chat, type Destination } from "./chat.tsx";
@@ -138,8 +138,10 @@ export function Tasks({
 			const detail = answer.kind === "failed" && answer.error ? ` ${answer.error}` : "";
 			setMessage(
 				command.op === "prepare"
-					? `Plan not confirmed.${detail} Check Today for an existing plan. Otherwise reopen this task and choose a private Coding project and available model.`
-					: "Could not confirm the change. Inspect Schedule and Coding before trying again.",
+					? `Plan not confirmed.${detail} Check Today for an existing plan. Otherwise reopen this task and choose a Coding project and available model.`
+					: command.op === "approve" && /Project sharing changed/.test(detail)
+						? "Project sharing changed. Reload Today and revise this plan."
+						: "Could not confirm the change. Inspect Schedule and Coding before trying again.",
 			);
 			return false;
 		}
@@ -168,7 +170,7 @@ export function Tasks({
 	const general = resolve("").workspace;
 	const proposalProject = (hint: string) => {
 		const state = resolve(hint);
-		if (state.reason === "ok") return state.project?.name || state.workspace;
+		if (state.reason === "ok") return `${state.project?.name || state.workspace}${state.project?.task === "shared" ? " · shared" : ""}`;
 		if (state.reason === "ambiguous") return `${hint} · matches multiple projects`;
 		if (!hint && state.reason === "empty") return "Choose project";
 		if (state.reason === "missing") return `${hint} · project unavailable`;
@@ -504,6 +506,15 @@ type ReviewProps = {
 function keyOf({ id, revision, digest }: BuildPlan) {
 	return { id, revision, digest };
 }
+function SharedNotice() {
+	return (
+		<p>
+			<strong>Shared project.</strong> The session is private, but administrators can read it. Collaborators may
+			change files, tools and inherited instructions. Keep sensitive information out of this task.
+		</p>
+	);
+}
+
 function Review({ plan, general, projects, resolve, act, disabled, rationale }: ReviewProps) {
 	const [editing, edit] = useState<BuildPlan>();
 	const [requestId] = useState(() => crypto.randomUUID());
@@ -512,6 +523,9 @@ function Review({ plan, general, projects, resolve, act, disabled, rationale }: 
 	const expired = plan.expires <= Date.now();
 	const state = resolve(plan.workspace);
 	const project = state.project;
+	const [accepted, accept] = useState("");
+	const sharingChanged = state.reason === "ok" && !!plan.shared !== (project?.task === "shared");
+	const confirmed = accepted === plan.digest;
 	if (editing) {
 		const target = resolve(editing.workspace);
 		return (
@@ -572,12 +586,24 @@ function Review({ plan, general, projects, resolve, act, disabled, rationale }: 
 			</small>
 			<small>Starts a private session with this project’s tools and permissions. Model charges may apply.</small>
 			{state.reason !== "ok" && <p role="alert">{targetReasonText(state.reason, project?.name)}</p>}
+			{sharingChanged && <p role="alert">Project sharing changed. Revise this plan before approval.</p>}
+			{plan.shared && !sharingChanged && (
+				<>
+					<SharedNotice />
+					<small>{plan.workspace} · {plan.folder} on {plan.machine}</small>
+					<label className={s.consent}>
+						<input type="checkbox" checked={confirmed} disabled={disabled || changed || expired || !state.workspace}
+							onChange={(event) => accept(event.target.checked ? plan.digest : "")} />
+						I agree to run this plan in the shared project.
+					</label>
+				</>
+			)}
 			{expired && <p role="alert">Expired. Revise to refresh.</p>}
 			<div className={s.actions}>
 				<button disabled={disabled} onClick={() => void act({ op: "abandon", ...keyOf(plan) })}>
 					Cancel plan
 				</button>
-				<button disabled={disabled} onClick={() => edit(plan)}>
+				<button disabled={disabled} onClick={() => { accept(""); edit(plan); }}>
 					Revise
 				</button>
 				{changed ? (
@@ -585,8 +611,11 @@ function Review({ plan, general, projects, resolve, act, disabled, rationale }: 
 				) : (
 					<button
 						className={s.primary}
-						disabled={disabled || expired || !state.workspace}
-						onClick={() => void act({ op: "approve", ...keyOf(plan), requestId: requestId + ":" + plan.revision })}
+						disabled={disabled || expired || !state.workspace || sharingChanged || (!!plan.shared && !confirmed)}
+						onClick={() => void act({
+							op: "approve", ...keyOf(plan), requestId: requestId + ":" + plan.revision,
+							...(plan.shared ? { acceptShared: confirmed } : {}),
+						})}
 					>
 						Approve &amp; Build
 					</button>
@@ -598,7 +627,7 @@ function Review({ plan, general, projects, resolve, act, disabled, rationale }: 
 
 function modelCheckError(error?: string) {
 	const text = error ?? "";
-	if (/shared, not private|cannot create sessions|reserved for conversations|Project unavailable|Choose a private Coding project/i.test(text))
+	if (/cannot create sessions|reserved for conversations|Project unavailable|Choose a Coding project/i.test(text))
 		return text;
 	return "Could not check this project’s models right now. Try again, or check project access in Coding.";
 }
@@ -644,19 +673,19 @@ function TaskForm({
 	const selected = explicit ?? (initial === destination ? initial : "");
 	const chosen = projects.find((p) => p.workspace === selected);
 	const access = chosen?.task ?? "ready";
-	const workspace = chosen && access === "ready" ? chosen.workspace : "";
+	const workspace = chosen && eligible(access) ? chosen.workspace : "";
 	const problem = chosen
-		? access === "ready"
+		? eligible(access)
 			? ""
 			: taskAccessProblem(access, chosen.name)
 		: explicit
-			? "Project unavailable. Choose another private Coding project where you can create sessions."
+			? "Project unavailable. Choose another Coding project where you can create sessions."
 			: (initial === destination ? initialReason : targetReason) === "ok"
-				? "Choose a private Coding project where you can create sessions."
+				? "Choose a Coding project where you can create sessions."
 				: targetReasonText(
 						initial === destination ? initialReason : targetReason,
 						initial === destination ? initialProjectName : targetProjectName,
-					) || "Choose a private Coding project where you can create sessions.";
+					) || "Choose a Coding project where you can create sessions.";
 	const [schedule, setSchedule] = useState(Boolean(proposal?.when || (proposal && proposal.repeat !== "once")));
 	const [result, setResult] = useState<{ workspace: string; rows?: Model[]; error?: string }>();
 	const [attempt, setAttempt] = useState(0);
@@ -664,6 +693,12 @@ function TaskForm({
 	const catalog = current?.rows;
 	const failure = current?.error;
 	const checking = !!workspace && !current && !schedule;
+	// Model discovery must not collapse the editor while the owner is choosing a project.
+	const [expanded, setExpanded] = useState(!!base || !workspace || !!proposal?.model || schedule);
+	const unavailable = !workspace ? "Choose a project first"
+		: checking ? "Checking models…"
+		: failure ? "Model check failed"
+		: !catalog?.length ? "No models available" : "";
 	const [pick, setPick] = useState("");
 	const [requestId] = useState(() => crypto.randomUUID());
 	useEffect(() => {
@@ -747,9 +782,10 @@ function TaskForm({
 			{problem && (
 				<p role="alert">
 					{problem}
-					{item || base?.item ? " Check private project access in Coding, then reopen this run." : ""}
+					{item || base?.item ? " Check project access in Coding, then reopen this run." : ""}
 				</p>
 			)}
+			{access === "shared" && <SharedNotice />}
 			{checking && <p role="status">Checking this project’s available models…</p>}
 			{failure && (
 				<div role="alert">
@@ -769,7 +805,8 @@ function TaskForm({
 			)}
 			<details
 				className={s.options}
-				open={!!base || !workspace || !!problem || checking || !!failure || (!!catalog && !catalog.length) || !!proposal?.model || schedule}
+				open={expanded}
+				onToggle={(event) => setExpanded(event.currentTarget.open)}
 			>
 				<summary>{item ? "Execution options" : "Edit task"}</summary>
 				{!item && !base?.item && (
@@ -799,7 +836,7 @@ function TaskForm({
 					>
 						<option value="">Choose a project</option>
 						{projects.map((p) => (
-							<option key={p.workspace} value={p.workspace} disabled={(p.task ?? "ready") !== "ready"}>
+							<option key={p.workspace} value={p.workspace} disabled={!eligible(p.task)}>
 								{p.name}
 								{p.workspace === general ? " · General" : ""} · {p.workspace.slice(-6)}
 								{(p.task ?? "ready") === "ready" ? "" : ` · ${taskAccessLabel[p.task ?? "unavailable"]}`}
@@ -846,9 +883,9 @@ function TaskForm({
 					<>
 						<label>
 							Execution model
-							<select required value={pick} onChange={(event) => setPick(event.target.value)}>
-								<option value="">Choose model</option>
-								<option value="default">Auto · recommend for task</option>
+							<select required disabled={!!unavailable} value={pick} onChange={(event) => setPick(event.target.value)}>
+								<option value="">{unavailable || "Choose model"}</option>
+								{!unavailable && <option value="default">Auto · recommend for task</option>}
 								{catalog?.map((row, i) => (
 									<option key={i} value={i}>
 										{row.model} · {row.providerName}
@@ -869,7 +906,7 @@ function TaskForm({
 						? model.model + " · " + model.providerName
 						: pick === "default"
 							? "Auto"
-							: "Choose model"}
+							: unavailable || "Choose model"}
 			</small>
 			{!schedule && <small>Preparing a plan does not start a session.</small>}
 			<div className={s.actions}>

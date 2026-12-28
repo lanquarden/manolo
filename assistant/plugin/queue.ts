@@ -268,6 +268,7 @@ export class Queue {
 		selected: { provider: string; providerName: string; model: string; reasoning: boolean },
 		policy: string,
 		location: { machine: string; folder: string },
+		shared = false,
 	) {
 		this.atomic(owner, true, (now) => {
 			const data = task(input);
@@ -326,6 +327,7 @@ export class Queue {
 				context,
 				machine: text(location.machine, 200),
 				folder: text(location.folder, 4096),
+				...(shared ? { shared: true } : {}),
 				proposal: input.proposal,
 				item: item?.id ?? "",
 				occurrence: item?.revision ?? 0,

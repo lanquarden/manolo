@@ -16,7 +16,7 @@ On Pi Roam 1.11.0, `Dashboard.projects()` follows a single registered `Selection
 
 The snapshot exposes the main conversation’s `run` state, the foreground conversation count `busy`, and `answeredAt` (latest final answer time in epoch milliseconds, zero if none). These are the last published Coding row facts, not a worker health check. Without a valid summary the state is `unknown` and both numbers are zero. No failure details are returned. The full directory is read on each refresh; it targets personal homes, not installations with unbounded numbers of projects.
 
-Each project also carries `task`: `ready` only when the caller can read it as a Coding project, it is private and the caller may make a session inside it; otherwise `shared`, `no-access` or `unavailable`. This is the owner-only directory’s action hint, not a permission grant. Task model discovery and preparation repeat the same checks on the server and never trust a client-supplied name or stale eligibility.
+Each project also carries `task`: `ready` (private) and `shared` both require a visible Coding project and permission to create sessions. `no-access` and `unavailable` are not selectable. Shared projects require [explicit consent at approval](plan-stage.md#shared-projects). This is the owner-only directory’s action hint, not a permission grant. Task model discovery and preparation repeat the same checks on the server and never trust a client-supplied name or stale eligibility.
 
 ## What creation writes
 

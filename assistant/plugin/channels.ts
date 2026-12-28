@@ -58,14 +58,13 @@ export async function taskAccess(ctx: Request, workspace: string): Promise<Group
 	);
 	const info = ref?.info.value;
 	if (!ref || !info?.present || info.kind !== Project.name) return "unavailable";
-	if (!info.private) return "shared";
 	if (!mayMake(ref.makes.value, SessionWorkspace)) return "no-access";
-	return "ready";
+	return info.private ? "ready" : "shared";
 }
 
 export async function channels(ctx: Request): Promise<Group[]> {
 	const groups = directory(await channelRows(ctx));
-	// The owner-only directory carries action eligibility; shared projects remain visible for context.
+	// The owner-only directory carries action eligibility; shared parents still require session creation rights.
 	return Promise.all(groups.map(async (group) => ({ ...group, task: await taskAccess(ctx, group.workspace) })));
 }
 
