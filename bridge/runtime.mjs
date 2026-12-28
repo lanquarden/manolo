@@ -82,6 +82,7 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
   const digest = (...parts) => createHmac('sha256', key).update(JSON.stringify(parts)).digest('hex');
   const queues = new Map();
   let active = false, blocked = false, pending = 0;
+  const checks = { candidates:0, verified:0, admitted:0 };
   function bind(socket) {
     if (active || blocked || ledger.unresolved() !== 0 || pending !== 0) throw Error('Dispatcher unavailable');
     const web = whatsappWeb(socket, roster.account);
@@ -94,6 +95,7 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
       let grant;
       try { grant = approval ? approval(event) : true; } catch { blocked = true; return; }
       if (!grant) return;
+      if (probe) checks.admitted++;
       const { chat, sender } = event;
       const revision = revisions.get(chat);
       const current = () => !blocked && web.available() && route(event)?.home === target.home &&
@@ -130,17 +132,27 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
           !Number.isSafeInteger(event.timestamp) || event.timestamp <= since ||
           Math.abs(event.timestamp - Math.floor(Date.now()/1000)) > 60) return;
       const pn = probe.chat;
-      if (event.chat === pn && event.alternate == null) return accept(event);
+      if (event.chat !== pn && event.alternate !== pn) return;
+      checks.candidates++;
+      if (event.chat === pn && event.alternate == null) {
+        checks.verified++;
+        return accept(event);
+      }
       // Only provider-supplied pairs, corroborated in both directions. No lookups
       // for strangers, learned aliases, group senders or number substitutions.
       const lid = event.chat === pn ? event.alternate : event.chat;
-      if ((event.chat !== pn && event.alternate !== pn) || typeof lid !== 'string' || !/^[1-9]\d{0,19}@lid$/.test(lid)) return;
+      if (typeof lid !== 'string' || !/^[1-9]\d{0,19}@lid$/.test(lid)) return;
       const store = socket.signalRepository?.lidMapping;
       if (!store) return;
       checking = true;
       void (async () => {
-        if (await store.getPNForLID(lid) !== pn || await store.getLIDForPN(pn, { useUSync:false }) !== lid ||
+        // Baileys 7.3 returns the primary device as user:0, even for a bare LID.
+        // Accept only that exact spelling or the configured phone JID.
+        const reverse = await store.getPNForLID(lid);
+        if ((reverse !== pn && reverse !== pn.replace('@', ':0@')) ||
+            await store.getLIDForPN(pn, { useUSync:false }) !== lid ||
             !web.available() || !active) return;
+        checks.verified++;
         accept({ ...event, chat: pn, sender: pn });
       })().catch(() => {}).finally(() => { checking = false; });
     }, chat => revisions.set(chat, (revisions.get(chat) ?? 0) + 1));
@@ -154,5 +166,5 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
     socket.ev.on('messages.update', receipts);
     return () => { active = false; unbind(); socket.ev.off('messages.update', receipts); };
   }
-  return { bind, drain: () => Promise.all([...queues.values()]), status: () => ({ active, pending, blocked }) };
+  return { bind, drain: () => Promise.all([...queues.values()]), status: () => ({ active, pending, blocked, ...(probe ? { checks:{ ...checks } } : {}) }) };
 }
