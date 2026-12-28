@@ -77,3 +77,19 @@ test('proxy failures are opaque, bounded and never retried', async t => {
     } finally { home.close(); }
   }
 });
+
+test('private probe rechecks exact input and adult role without using a model', async t => {
+  for (const kind of ['adult','child','group']) {
+    const { config, message, send } = fixture(t, kind);
+    let calls = 0;
+    const rx = homeReceiver({ ...config, probe:true, fetchImpl:async () => { calls++; throw Error(); } });
+    t.after(rx.close);
+    await assert.rejects(send(rx));
+    message.requestId = 'd'.repeat(64);
+    message.text = 'Buenas Manolo';
+    if (kind === 'adult') assert.match(await send(rx), /Prueba/);
+    else await assert.rejects(send(rx));
+    await assert.rejects(send(rx));
+    assert.equal(calls, 0);
+  }
+});

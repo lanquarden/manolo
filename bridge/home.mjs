@@ -34,7 +34,7 @@ async function readAnswer(response) {
  * Prompt guidance is not moderation. The proxy sees current text; its retention,
  * model safety and access controls must be evaluated separately before use.
  */
-export function homeReceiver({ home, kind, key, revision, path, model, apiKey, baseUrl, permitted, fetchImpl = fetch }) {
+export function homeReceiver({ home, kind, key, revision, path, model, apiKey, baseUrl, permitted, probe = false, fetchImpl = fetch }) {
   const peer = endpoint({ home, kind, key, revision });
   if (![path, model, apiKey, baseUrl].every(x => typeof x === 'string' && x.trim()) ||
       path === ':memory:' || /^file:/i.test(path) || typeof fetchImpl !== 'function') throw Error('Invalid home configuration');
@@ -57,6 +57,10 @@ export function homeReceiver({ home, kind, key, revision, path, model, apiKey, b
     permitted: (role, rev) => !closed && permitted?.(role, rev) === true,
     claim: id => insert.run(id).changes === 1,
     async answer({ text }) {
+      if (probe) {
+        if (kind !== 'adult' || text !== 'Buenas Manolo') throw Error();
+        return '¡Buenas! Prueba de WhatsApp recibida. — Manolo';
+      }
       const response = await fetchImpl(target, {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
         headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },

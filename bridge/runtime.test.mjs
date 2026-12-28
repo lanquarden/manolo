@@ -21,7 +21,7 @@ function fixture(t, options = {}) {
     return { key: { remoteJid: chat, fromMe: true, id: `out${sent.length}` } };
   } };
   const run = dispatcher({ roster, key, ledger, allowed: () => true, cutoff: 100,
-    submit: async (home, data) => { received.push([home, data]); return 'reply'; }, ...options });
+    submit: async (home, data) => { received.push([home, data]); return options.probe ? '¡Buenas! Prueba de WhatsApp recibida. — Manolo' : 'reply'; }, ...options });
   const detach = run.bind(socket);
   function input(remoteJid, id, participant, messageTimestamp = 101) {
     ev.emit('messages.upsert', { type: 'notify', messages: [{ messageTimestamp,
@@ -105,4 +105,29 @@ test('restart cannot activate over an unresolved submission', t => {
   detach();
   ledger.claim({ chat: 'test', sender: 'synthetic', id: 'one' });
   assert.throws(() => run.bind(socket), /unavailable/);
+});
+
+test('private probe confines fresh traffic to a single approved PN and corroborated provider pair', async t => {
+  const probe = people[0];
+  const { ev, socket, run, received, sent } = fixture(t, { probe });
+  const pn = probe.chat, lid = '123@lid', now = Math.floor(Date.now()/1000);
+  const input = (remoteJid,id,remoteJidAlt,text='Buenas Manolo',timestamp=now+1) => ev.emit('messages.upsert', {
+    type:'notify', messages:[{ key:{ remoteJid,remoteJidAlt,fromMe:false,id,participant:pn },
+      message:{ conversation:text }, messageTimestamp:timestamp }] });
+  input(pn,'old',undefined,'Buenas Manolo',now);
+  input(pn,'wrong',undefined,'Buenas');
+  input(group,'group',pn);
+  for (const h of people.slice(1)) input(h.chat,'other',pn);
+  input(lid,'missing'); input(lid,'unknown',pn);
+  const mapping = { getPNForLID:async () => pn, getLIDForPN:async () => '456@lid' };
+  socket.signalRepository = { lidMapping:mapping };
+  input(lid,'conflict',pn);
+  await new Promise(resolve => setImmediate(resolve));
+  mapping.getLIDForPN = async (_,options) => options.useUSync === false ? lid : null;
+  input(lid,'fresh',pn);
+  await new Promise(resolve => setImmediate(resolve));
+  input(pn,'fresh');
+  await run.drain();
+  assert.deepEqual(received.map(([home]) => home), [probe.home]);
+  assert.deepEqual(sent, [[pn,{ text:'¡Buenas! Prueba de WhatsApp recibida. — Manolo' }]]);
 });

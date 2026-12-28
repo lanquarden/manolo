@@ -75,7 +75,7 @@ export function device({ account, vault, pairOnly = false, onReady, make = makeW
 
 // A home only sees its scoped pseudonyms and input. `allowed` must independently
 // validate the current assignment, policy and permission to release each reply.
-export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, approval }) {
+export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, approval, probe }) {
   const route = compileRoutes(roster);
   if (!Buffer.isBuffer(key) || key.length !== 32 || !Number.isSafeInteger(cutoff) || cutoff <= 0 ||
       typeof allowed !== 'function' || typeof submit !== 'function') throw Error('Missing dispatcher controls');
@@ -87,9 +87,10 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
     const web = whatsappWeb(socket, roster.account);
     active = true;
     const revisions = new Map();
-    const unbind = web.bind(event => {
+    const since = probe ? Math.max(cutoff, Math.floor(Date.now()/1000)) : cutoff;
+    function accept(event) {
       const target = route(event);
-      if (!target || blocked || !Number.isSafeInteger(event.timestamp) || event.timestamp <= cutoff) return;
+      if (!target || blocked || !Number.isSafeInteger(event.timestamp) || event.timestamp <= since) return;
       let grant;
       try { grant = approval ? approval(event) : true; } catch { blocked = true; return; }
       if (!grant) return;
@@ -108,6 +109,7 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
           if (!ledger.mark(ticket, 'submitted')) throw Error();
           const answer = await submit(target.home, { kind: target.kind, requestId: ticket,
             conversation: digest('chat', target.home, chat), sender: digest('sender', target.home, chat, sender), text: event.text });
+          if (probe && answer !== '¡Buenas! Prueba de WhatsApp recibida. — Manolo') throw Error();
           if (answer === '[NO_REPLY]') return ledger.mark(ticket, 'noReply');
           if (typeof answer !== 'string' || !answer.trim() || answer.length > 4096 || !current()) throw Error();
           const result = await socket.sendMessage(chat, { text: answer });
@@ -120,6 +122,27 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
         if (queues.get(chat) === work) queues.delete(chat);
       });
       queues.set(chat, work);
+    }
+    let checking = false;
+    const unbind = web.bind(event => {
+      if (!probe) return accept(event);
+      if (checking || event.fromMe !== false || event.chat !== event.sender || event.text !== 'Buenas Manolo' ||
+          !Number.isSafeInteger(event.timestamp) || event.timestamp <= since ||
+          Math.abs(event.timestamp - Math.floor(Date.now()/1000)) > 60) return;
+      const pn = probe.chat;
+      if (event.chat === pn && event.alternate == null) return accept(event);
+      // Only provider-supplied pairs, corroborated in both directions. No lookups
+      // for strangers, learned aliases, group senders or number substitutions.
+      const lid = event.chat === pn ? event.alternate : event.chat;
+      if ((event.chat !== pn && event.alternate !== pn) || typeof lid !== 'string' || !/^[1-9]\d{0,19}@lid$/.test(lid)) return;
+      const store = socket.signalRepository?.lidMapping;
+      if (!store) return;
+      checking = true;
+      void (async () => {
+        if (await store.getPNForLID(lid) !== pn || await store.getLIDForPN(pn, { useUSync:false }) !== lid ||
+            !web.available() || !active) return;
+        accept({ ...event, chat: pn, sender: pn });
+      })().catch(() => {}).finally(() => { checking = false; });
     }, chat => revisions.set(chat, (revisions.get(chat) ?? 0) + 1));
     function receipts(updates) {
       try {
