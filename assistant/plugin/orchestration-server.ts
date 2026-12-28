@@ -31,6 +31,8 @@ import { Project } from "@earendil-works/pi-roam/v1/coding";
 import { assistant } from "./plugin.ts";
 import { Coordinator } from "./coordinator.ts";
 import { ClipboardChat, Orchestration, type BoardView, type Command } from "./contract.ts";
+import { createProject, channels } from "./channels.ts";
+import { organize } from "./organize.ts";
 import { Board } from "./board.ts";
 import { takesImages } from "./clipboard.ts";
 import { Planner } from "./planner.ts";
@@ -325,7 +327,21 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						);
 					const main = board.read(person);
 					if (main.state === "ready" && !(await privateMain(ctx, main).catch(() => false))) main.state = "incomplete";
+					let general = board.general(person);
+					if (main.state === "ready" && (!command || command.op === "setup")) {
+						if (!general && board.reserveGeneral(person)) {
+							// Never adopt a project by its title, or retry an ambiguous native commit.
+							const created = await createProject(ctx, "general", runtime.value.home);
+							board.bindGeneral(person, created.workspace);
+							general = created.workspace;
+						}
+						if (general && !command && ledger.hasLegacy(person, main.workspace)) {
+							await organize(ctx, person, main, general, ledger, await channels(ctx));
+						}
+					}
+					if (general && !(await taskProject(ctx, general).catch(() => null))) general = "";
 					const view = () => ({
+						general,
 						main,
 						plans: queue.plans(person),
 						links: ledger.links(person),
@@ -406,6 +422,7 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 					}
 					const plan = command.op === "approve" ? queue.plan(person, command, true) : undefined;
 					const workspace = command.op === "approve" ? plan!.workspace : command.workspace;
+					if (workspace === main.workspace) throw forbidden("Manolo is reserved for conversations. Choose general or another project.");
 					const project = await taskProject(ctx, workspace);
 					if (command.op === "schedule") {
 						queue.mutate(person, command, command.proposal);

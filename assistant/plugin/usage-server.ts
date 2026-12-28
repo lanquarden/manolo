@@ -137,7 +137,7 @@ export async function usage(dir: string, owner: string, directory: readonly Sele
 				path = join(folder, "store.sqlite");
 			if (!(await lstat(folder)).isDirectory() || !(await lstat(path)).isFile()) throw Error();
 			const workspace = projects.has(parent) ? parent : "";
-			const project = !workspace ? "Unattributed" : workspace === mailbox ? "General · Manolo" : projects.get(parent)!;
+			const project = !workspace ? "Unattributed" : workspace === mailbox ? "Manolo" : projects.get(parent)!;
 			const data = scan(path, session, workspace, project, Date.parse(dayOf(now)) - 89 * DAY, now);
 			for (const row of data.rows.values()) result.rows.push(row);
 			result.skipped += data.skipped;

@@ -359,7 +359,11 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
   const usage = app.locator('[data-usage]');
   await usage.getByText('Daily tokens').waitFor();
   await usage.locator('strong').filter({hasText:/^640$/}).waitFor();
-  assert.equal(await usage.getByText(/Session · .*320 tokens/).count(), 2);
+  for (const [name, session] of [['Manolo', main.session], ['general', task.session]]) {
+    await usage.getByRole("button", {name: new RegExp(`^${name}.*320`)}).click();
+    await usage.getByText(`Session · ${session.slice(-8)} — 320 tokens`, {exact:true}).waitFor();
+    assert.equal(await usage.getByText(/Session · .*320 tokens/).count(), 1);
+  }
   const models = usage.locator('[data-model-ranking]');
   assert.match(await models.innerText(), /clipboard-vision — 640 tokens · 100.0%/);
   await usage.getByText(/Session · .*320 tokens/).first().click();

@@ -59,7 +59,7 @@ const MAX_TIME = 253402300799999;
 const DISPATCH_REV = { claimed: 0, bound: 1, sent: 2, failed: 3 } as const;
 // Only look back through the session timeline for a progress update. Keep
 // lastReport unchanged: the latest event still controls background wake eligibility.
-const LOAD = `SELECT q.seq, q.body, s.revision, s.closed, s.activity, s.busy, s.answeredAt, s.feedback,
+const LOAD = `SELECT q.seq, q.body, m.destination AS moved, s.revision, s.closed, s.activity, s.busy, s.answeredAt, s.feedback,
     s.feedbackGeneration, s.dispatched, s.initial, e.body AS lastReportEvent,
     CASE WHEN json_extract(e.body,'$.report.kind')='progress' THEN (
       SELECT CASE WHEN json_extract(body,'$.report.kind')='blocked' THEN json_extract(body,'$.report.summary') END
@@ -68,6 +68,7 @@ const LOAD = `SELECT q.seq, q.body, s.revision, s.closed, s.activity, s.busy, s.
     ) END AS priorBlocker`;
 const SOURCE = `
   FROM queue_receipts q
+  LEFT JOIN task_moves m ON m.owner=q.owner AND m.session=q.session AND m.runId=q.runId AND m.done=1
   LEFT JOIN supervision_tasks s ON s.owner=q.owner AND s.runId=q.runId
   LEFT JOIN supervision_events e ON e.seq=s.lastReport`;
 const OWNED = ` WHERE q.owner=? AND q.runId IS NOT NULL`;
@@ -104,6 +105,7 @@ function summary(row: Row): TaskSummary {
 	const run = decode<Run>(row.body);
 	return {
 		...run,
+		workspace: String(row.moved ?? run.workspace),
 		// Queue changes commit in a separate connection. Include their monotonic dispatch stage even if
 		// the process disappeared before explicitly recording its newest dispatch event.
 		revision: 1 + Number(row.revision ?? 0) * 4 + DISPATCH_REV[run.status],
@@ -127,6 +129,7 @@ export class Ledger {
 			this.db.exec(`
 				PRAGMA busy_timeout=2000;
 				PRAGMA synchronous=FULL;
+				CREATE TABLE IF NOT EXISTS task_moves(owner TEXT, session TEXT, runId TEXT, source TEXT, destination TEXT, done INTEGER DEFAULT 0, PRIMARY KEY(owner, session));
 				CREATE TABLE IF NOT EXISTS guidance(id TEXT PRIMARY KEY, owner TEXT NOT NULL, run TEXT NOT NULL, revision INTEGER NOT NULL,title TEXT NOT NULL, text TEXT NOT NULL, UNIQUE(owner,run));
 				CREATE TABLE IF NOT EXISTS supervision_tasks (
 					owner TEXT NOT NULL, runId TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
@@ -237,6 +240,40 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 			}
 			if (decode<Run>(row.body).status !== "claimed") throw Error("Initial metadata requires a fresh claim.");
 			this.update(owner, runId, "initial=?", body);
+		});
+	}
+	hasLegacy(owner: string, source: string) {
+		return !!this.db
+			.prepare(
+				`${RECORD} AND m.destination IS NULL AND s.closed=1
+			AND json_extract(q.body,'$.workspace')=? AND json_extract(e.body,'$.report.kind')='completed' LIMIT 1`,
+			)
+			.get(owner, source);
+	}
+	move(owner: string, session: string, source: string, destination: string, phase: "reserve" | "finish") {
+		return this.atomic(owner, true, () => {
+			const row = this.bySession(owner, session);
+			if (!row || source === destination || row.moved) return false;
+			const task = summary(row);
+			if (task.workspace !== source || task.session !== session || task.status !== "sent") return false;
+			if (phase === "finish")
+				return (
+					this.db
+						.prepare(
+							`UPDATE task_moves SET done=1 WHERE owner=? AND session=? AND runId=? AND source=? AND destination=? AND done=0`,
+						)
+						.run(owner, session, task.id, source, destination).changes === 1
+				);
+			if (task.review !== "closed" || task.lastReport?.kind !== "completed" || task.feedback === "pending" || task.busy)
+				return false;
+			this.db
+				.prepare("INSERT OR IGNORE INTO task_moves(owner,session,runId,source,destination) VALUES(?,?,?,?,?)")
+				.run(owner, session, task.id, source, destination);
+			return !!this.db
+				.prepare(
+					"SELECT 1 FROM task_moves WHERE owner=? AND session=? AND runId=? AND source=? AND destination=? AND done=0",
+				)
+				.get(owner, session, task.id, source, destination);
 		});
 	}
 	find(owner: string, session: string): TaskSummary | null {
@@ -390,7 +427,7 @@ CREATE INDEX IF NOT EXISTS supervision_timeline ON supervision_events(owner,runI
 			proposal = "";
 		for (const row of this.db.prepare(RECORD + " AND COALESCE(s.closed,0)=0 ORDER BY q.seq DESC").iterate(owner)) {
 			const run = decode<Run>(row.body);
-			if (run.workspace === workspace && normalize(run.title) === key) {
+			if ((row.moved ?? run.workspace) === workspace && normalize(run.title) === key) {
 				if (run.id === task.id) throw Error("Cannot suggest self");
 				target = run.id;
 				break;
