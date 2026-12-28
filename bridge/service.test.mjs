@@ -86,3 +86,39 @@ test('pair-only mode refuses missing operator grants before opening provider sta
   assert.throws(() => controller(opts), /refused/);
   assert.equal(constructed, false);
 });
+
+test('pair on demand: approval review never connects, expired attempt can be retried without a process restart', { timeout: 3000 }, async t => {
+  const opts = fixture(t);
+  const stage = controller(opts);
+  for (const row of stage.handle({ op:'review' }).approvals) change(stage,row.handle,'pair');
+  await stage.stop();
+  const sockets = [];
+  const c = controller({ ...opts, config: { ...opts.config, mode:'pair', handoffConfirmed:true }, make: () => {
+    const ev = new EventEmitter();
+    let reject;
+    const pending = new Promise((_, no) => { reject = no; });
+    const expire = () => { ev.emit('connection.update', { connection:'close' }); reject(Error('expired')); };
+    sockets.push({ ev, expire });
+    return { ev, connect: () => { setImmediate(() => ev.emit('connection.update',{ qr:'synthetic' })); return pending; },
+      destroy: async () => { reject(Error('closed')); } };
+  } });
+  t.after(() => c.stop());
+  await c.start();
+  const review = () => c.handle({ op:'review' }).device;
+  assert.equal(review(), 'ready');
+  assert.equal(sockets.length, 0);
+  const qr = () => c.handle({ op:'qr' });
+  const row = c.handle({ op:'review' }).approvals[0];
+  assert.ok(change(c,row.handle,'unpair'));
+  assert.equal((await qr()).status, 409);
+  assert.equal(sockets.length, 0);
+  assert.ok(change(c,c.handle({ op:'review' }).approvals[0].handle,'pair'));
+  const first = qr();
+  assert.equal((await qr()).status, 409);
+  assert.equal((await first).status, 200);
+  sockets[0].expire();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(review(), 'ready');
+  assert.equal((await qr()).status, 200);
+  assert.equal(sockets.length, 2);
+});
