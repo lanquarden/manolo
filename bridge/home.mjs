@@ -34,7 +34,8 @@ async function readAnswer(response) {
  * Prompt guidance is not moderation. The proxy sees current text; its retention,
  * model safety and access controls must be evaluated separately before use.
  */
-export function homeReceiver({ home, kind, key, revision, path, model, apiKey, baseUrl, permitted, probe = false, fetchImpl = fetch }) {
+export function homeReceiver({ home, kind, key, revision, path, model, apiKey, baseUrl, permitted, probe = false, privateChat = false, fetchImpl = fetch }) {
+  if (privateChat && (!probe || kind !== 'adult' || apiKey === 'disabled-no-model-access')) throw Error('Private receiver unavailable');
   const peer = endpoint({ home, kind, key, revision });
   if (![path, model, apiKey, baseUrl].every(x => typeof x === 'string' && x.trim()) ||
       path === ':memory:' || /^file:/i.test(path) || typeof fetchImpl !== 'function') throw Error('Invalid home configuration');
@@ -42,7 +43,7 @@ export function homeReceiver({ home, kind, key, revision, path, model, apiKey, b
   if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
       !['/', '/v1', '/v1/'].includes(url.pathname)) throw Error('Invalid proxy URL');
   const target = `${url.origin}/v1/chat/completions`;
-  const system = `${guidance[kind]} Reply briefly in plain text. You have no tools, private history or ability to take actions. Never claim otherwise.`;
+  const system = `${privateChat ? 'You are Manolo, a private WhatsApp assistant. Reply in the language of the current message. ' : ''}${guidance[kind]} Reply briefly in plain text. You have no tools, private history or ability to take actions. Never claim otherwise.`;
   const db = new DatabaseSync(path);
   let closed = false, insert;
   try {
@@ -57,18 +58,26 @@ export function homeReceiver({ home, kind, key, revision, path, model, apiKey, b
     permitted: (role, rev) => !closed && permitted?.(role, rev) === true,
     claim: id => insert.run(id).changes === 1,
     async answer({ text }) {
-      if (probe) {
+      if (probe && (!privateChat || text === 'Buenas Manolo')) {
         if (kind !== 'adult' || text !== 'Buenas Manolo') throw Error();
         return '¡Buenas! Prueba de WhatsApp recibida. — Manolo';
       }
-      const response = await fetchImpl(target, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
-        headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ model, stream: false, max_tokens: 512, messages: [
-          { role: 'system', content: system }, { role: 'user', content: text },
-        ] }),
-      });
-      return readAnswer(response);
+      const complete = async () => {
+        const response = await fetchImpl(target, {
+          method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
+          headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ model, stream: false, max_tokens: 512, messages: [
+            { role: 'system', content: system }, { role: 'user', content: text },
+          ] }),
+        });
+        return readAnswer(response);
+      };
+      if (!privateChat) return complete();
+      try {
+        const answer = await complete();
+        if (typeof answer === 'string' && answer.trim() && answer.length <= 4096) return answer;
+      } catch { /* No retry, error detail or partial model output. */ }
+      return 'Manolo: I couldn’t complete that reply. Please try again later.';
     },
   };
   return {
