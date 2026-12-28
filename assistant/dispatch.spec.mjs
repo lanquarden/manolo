@@ -8,6 +8,7 @@ import { AgentKind, AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam
 import {
   callAnswer,
   owner,
+  person as makePerson,
   TEST_MODEL_PROVIDER,
   testModelProvider,
   testServer,
@@ -127,12 +128,21 @@ test(
     const hinted = await inMain((access, ctx) => access.propose({ ...draft, project: 'manolo' }, ctx));
     const attempt = { op: 'prepare', title: draft.title, brief: draft.brief, original: draft.brief,
       provider, model: 'faux-1', requestId: 'hint-test', proposal: hinted.id, workspace: shared.workspace };
-    await assert.rejects(board.models(shared, context), /shared, not private/);
-    await assert.rejects(board.act(attempt, context), /shared, not private/);
+    assert.ok((await board.models(shared, context)).some(m => m.provider === provider));
+    const [sharedPlan] = (await board.act(attempt, context)).plans;
+    assert.equal(sharedPlan.shared, true);
+    const keyShared = { id: sharedPlan.id, revision: sharedPlan.revision, digest: sharedPlan.digest };
+    const approveShared = { op: 'approve', ...keyShared, requestId: 'shared-once' };
+    await assert.rejects(board.act(approveShared, context), /Confirm the shared project/);
+    await store.setPrivate({ ...shared, private: true }, context);
+    await assert.rejects(board.act({ ...approveShared, acceptShared: true }, context), /sharing changed/);
+    await store.setPrivate({ ...shared, private: false }, context);
+    assert.deepEqual(await store.children(shared.workspace, context), []);
+    await board.act({ op: 'abandon', ...keyShared }, context);
     assert.equal((await board.read(context)).proposals[0].id, hinted.id);
     await assert.rejects(board.models({ workspace: main.workspace }, context), /reserved for conversations/);
     await assert.rejects(board.act({ ...attempt, workspace: main.workspace }, context), /reserved for conversations/);
-    const recovery = await board.act({ ...attempt, workspace: general }, context);
+    const recovery = await board.act({ ...attempt, requestId: 'private-recovery', workspace: general }, context);
     assert.deepEqual(recovery.runs, []);
     const [review] = recovery.plans;
     assert.equal(review.proposal, hinted.id);
@@ -243,6 +253,10 @@ test(
     assert.deepEqual(prepared.runs, []);
     assert.deepEqual(await store.children(workspace, context), []);
     const [{id:planId, revision, digest}] = prepared.plans;
+    await store.setPrivate({ workspace, private: false }, context);
+    await assert.rejects(board.act({ op: 'approve', id: planId, revision, digest, requestId: 'drift', acceptShared: true }, context), /sharing changed/);
+    assert.deepEqual(await store.children(workspace, context), []);
+    await store.setPrivate({ workspace, private: true }, context);
     const approval = {op:'approve', id:planId, revision, digest, requestId:'build-once'};
     await assert.rejects(board.act({...approval,digest:'wrong'},context));
     const result = await board.act(approval, context);
@@ -416,8 +430,7 @@ test(
     await assert.rejects(suggest('unknown-project'));
     await assert.rejects(suggest(run.session));
     await store.setPrivate({ workspace: ops.workspace, private: false }, context);
-    await assert.rejects(suggest('home-ops'));
-    await store.setPrivate({ workspace: ops.workspace, private: true }, context);
+    // Shared suggestion is still only a pending handoff.
     await suggest('home-ops');
     await suggest('home-ops');
     const replaced = await detail();
@@ -468,7 +481,7 @@ test(
     );
     const linkedPending = await board.read(context);
     const linkedCard = linkedPending.proposals.find((p) => p.title === 'Linked follow-up on reserved workspace');
-    assert.ok(linked);
+    assert.ok(linkedCard);
     assert.equal(linkedCard.project, main.workspace);
     assert.ok(linkedPending.links.some((l) => l.proposal === linkedCard.id));
     await assert.rejects(board.models({ workspace: main.workspace }, context), /reserved for conversations/);
@@ -479,7 +492,7 @@ test(
         title: linkedCard.title,
         brief: linkedCard.brief,
         original: linkedCard.brief,
-        workspace: general,
+        workspace: shared.workspace,
         provider,
         model: 'faux-1',
         requestId: 'linked-retarget',
@@ -488,8 +501,8 @@ test(
       context,
     );
     const linkedReview = linkedPlan.plans.find((p) => p.proposal === linkedCard.id);
-    assert.ok(review);
-    assert.equal(linkedReview.workspace, general);
+    assert.ok(linkedReview.shared);
+    assert.equal(linkedReview.workspace, shared.workspace);
     assert.equal(linkedPlan.runs.length, linkedRuns);
     assert.ok(!linkedPlan.runs.some((r) => r.id === linkedReview.id));
     assert.ok(linkedPlan.links.some((l) => l.proposal === linkedCard.id));
@@ -520,5 +533,28 @@ test(
       ).length,
       1,
     );
+    // Real owner approval, private child of a shared project; no role or sharing changes.
+    const sharedAction = { ...attempt, proposal: '', requestId: 'shared-plan' };
+    const [targetPlan] = (await board.act(sharedAction, context)).plans;
+    const allow = { op: 'approve', id: targetPlan.id, revision: targetPlan.revision, digest: targetPlan.digest,
+      requestId: 'shared-build', acceptShared: true };
+    const sent = (await board.act(allow, context)).runs.find(r => r.id === targetPlan.id);
+    assert.equal(sent.status, 'sent');
+    await expectPrivate(sent.session, 'pi.sessions.session', shared.workspace);
+    await board.act(allow, context);
+    assert.equal((await store.children(shared.workspace, context)).length, 1);
+    assert.equal(withTicks(await client.get(Workspace, shared, context), 'present').info.value.private, false);
+    for (const role of ['viewer', 'editor', 'admin']) {
+      const other = await makePerson(server, { name: role, role, in: [shared.workspace] }, context);
+      const peer = await server.client(other, context);
+      try {
+        const read = async () => {
+          const ref = await peer.get(AgentConversation, { session: sent.session, conversation: ROOT_MAIN }, context);
+          return withTicks(ref, 'read')?.entries({ limit: 1 }, context);
+        };
+        if (role === 'admin') assert.ok(await read());
+        else assert.equal(await read().catch(e => { if (e.code !== 'forbidden') throw e; }), undefined);
+      } finally { await peer.close(context); }
+    }
   },
 );

@@ -38,7 +38,7 @@ export type TaskInput = {
 	workspace: string;
 	title: string;
 	instructions: string;
-	requirePrivate?: boolean;
+	privateProject: boolean;
 	location?: LocationChoiceInput;
 	provider: string;
 	model: string;
@@ -115,7 +115,7 @@ async function projectSession(
 	workspace: WorkspaceId,
 	title: string,
 	choice?: ModelChoice,
-	requirePrivate = false,
+	privateProject = true,
 	location?: LocationChoiceInput,
 ) {
 	const place = withTicks(await ctx.get(Workspace, { workspace }), "present", "make");
@@ -124,7 +124,7 @@ async function projectSession(
 		!place ||
 		!info?.present ||
 		info.kind !== Project.name ||
-		(requirePrivate && !info.private) ||
+		info.private !== privateProject ||
 		!mayMake(place.makes.value, SessionWorkspace)
 	)
 		throw forbidden("Choose an accessible Coding project");
@@ -222,7 +222,7 @@ export async function createTask(ctx: Request, input: TaskInput) {
 		input.workspace as WorkspaceId,
 		title,
 		choice,
-		input.requirePrivate,
+		input.privateProject,
 		input.location,
 	);
 	try {

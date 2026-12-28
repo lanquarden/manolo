@@ -40,7 +40,7 @@ Roam grants the report capability to the session agent at the thing's place. The
 
 `mise exec -- node --test assistant/reports.spec.mjs` verifies the native thing and worker facet against a disposable Roam kind server. It covers opt-in, invalid input, wrong-worker and non-owner refusal, rechecking privacy, and reporting through a test sink. It does not call a model. The real dispatch and ledger wiring is exercised separately in `assistant/dispatch.spec.mjs`.
 
-## Suggest work across private projects
+## Suggest work across Coding projects
 
 A report may carry one structured suggestion, independent of its kind. For example, from a UI investigation:
 
@@ -54,7 +54,7 @@ return await tools.manolo__assistant__task_reports__report({
 });
 ```
 
-Use a short single-line goal (100 characters), plain-text rationale (2,000), exact private Coding project name or workspace ID (100), and `blocking` or `optional`. The source is always the authenticated, submitted task. The owner must have a private Manolo coordinator and be able to create sessions in the target. Unknown, shared, ambiguous and non-project destinations fail the whole report. If the project is uncertain, report without a suggestion. Never include secrets. No project directory, recipient choice, prompt, approval or model selection is returned to the worker.
+Use a short single-line goal (100 characters), plain-text rationale (2,000), exact Coding project name or workspace ID (100), and `blocking` or `optional`. The source is always the authenticated, submitted task. The owner must have a private Manolo coordinator and be able to create sessions in the target. Unknown, ambiguous and non-project destinations fail the whole report. A shared destination can be suggested, but requires [separate consent](plan-stage.md#shared-projects) on every plan. If the project is uncertain, report without a suggestion. Never include secrets. No project directory, recipient choice, prompt, approval or model selection is returned to the worker.
 
 The report, dependency and any new draft commit together. Within an owner and workspace, matching uses the goal and open task title (Unicode normalization, ignoring case and whitespace differences), then existing links, schedules and pending proposals. This is not semantic matching. Repeated receipts do not recreate declined work. An unmatched goal becomes an editable **Today** handoff, subject to the 12-card limit. The rationale is displayed separately, not forwarded as a brief. Review the project, tools, title, brief and model before running, scheduling or declining. Scheduling still requires confirmation; the first confirmed run takes the link.
 

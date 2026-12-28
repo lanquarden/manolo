@@ -247,6 +247,8 @@ test('project task eligibility reports shared, missing session permission and un
   assert.equal(await taskAccess(ctx, 'ready'), 'ready');
   assert.equal(await taskAccess(ctx, 'shared'), 'shared');
   assert.equal(await taskAccess(ctx, 'deny'), 'no-access');
+  states.deny.info.value.private = false;
+  assert.equal(await taskAccess(ctx, 'deny'), 'no-access');
   assert.equal(await taskAccess(ctx, 'gone'), 'unavailable');
   assert.equal(await taskAccess(ctx, 'workspace'), 'unavailable');
 });

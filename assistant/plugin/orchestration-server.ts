@@ -38,7 +38,7 @@ import { Planner } from "./planner.ts";
 import { cardGuidance } from "./reports.ts";
 import { Ledger } from "./ledger.ts";
 
-import { recommend, taskAccessProblem } from "./build-plan.ts";
+import { eligible, recommend, taskAccessProblem } from "./build-plan.ts";
 import { Queue } from "./queue.ts";
 import { createMain, createTask, models, submitTask, projectDefaults } from "./dispatch.ts";
 
@@ -48,7 +48,7 @@ const Identity = assistant.thingValue(Coordinator, "binding", {
 	schema: obj({ owner: str(), session: str() }),
 	empty: { owner: "", session: "" },
 });
-const taskInstructions = `Work on the owner's submitted brief only. Respect the project's rules and permissions. If a preference is needed, use manolo__assistant__feedback__ask for one clear question and distinct options. Wait for the owner's next message before continuing; use manolo__assistant__feedback__read then. Preferences do not grant permission. Summarize the result, evidence, and any unfinished steps in this session. Report material progress, blockers and the result via manolo__assistant__task_reports__report({requestId,kind,summary,detail}) with kind progress, blocked or completed. For related work include optional suggestion:{goal,rationale,project,relationship} using an exact private project name or ID and blocking or optional. Use a distinct short ASCII id per report and reuse it only for the same report. Omit secrets and third-party private information.
+const taskInstructions = `Work on the owner's submitted brief only. Respect the project's rules and permissions. If a preference is needed, use manolo__assistant__feedback__ask for one clear question and distinct options. Wait for the owner's next message before continuing; use manolo__assistant__feedback__read then. Preferences do not grant permission. Summarize the result, evidence, and any unfinished steps in this session. Report material progress, blockers and the result via manolo__assistant__task_reports__report({requestId,kind,summary,detail}) with kind progress, blocked or completed. For related work include optional suggestion:{goal,rationale,project,relationship} using an exact Coding project name or ID and blocking or optional. Use a distinct short ASCII id per report and reuse it only for the same report. Omit secrets and third-party private information.
 
 ${cardGuidance}
 
@@ -59,10 +59,10 @@ async function place(ctx: Context, id: string) {
 	if (!ref?.info.value.present) throw forbidden("Workspace unavailable");
 	return ref.info.value;
 }
-// A visible directory entry (or an inherited model) does not imply a private task destination.
+// A visible directory entry (or an inherited model) does not grant session creation rights.
 async function taskProject(ctx: Context, workspace: string) {
 	const state = await taskAccess(ctx, workspace);
-	if (state !== "ready") throw forbidden(taskAccessProblem(state));
+	if (!eligible(state)) throw forbidden(taskAccessProblem(state));
 	return place(ctx, workspace);
 }
 const reserved = "Manolo is reserved for conversations. Choose general or another project.";
@@ -337,7 +337,7 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 							await organize(ctx, person, main, general, ledger, await channels(ctx));
 						}
 					}
-					if (general && !(await taskProject(ctx, general).catch(() => null))) general = "";
+					if (general && !(await taskProject(ctx, general).catch(() => null))?.private) general = "";
 					const view = () => ({
 						general,
 						main,
@@ -422,6 +422,11 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 					const workspace = command.op === "approve" ? plan!.workspace : command.workspace;
 					if (workspace === main.workspace) throw forbidden(reserved);
 					const project = await taskProject(ctx, workspace);
+					const shared = !project.private;
+					if (command.op === "approve") {
+						if (shared !== !!plan?.shared) throw forbidden("Project sharing changed. Revise this plan.");
+						if (shared && command.acceptShared !== true) throw forbidden("Confirm the shared project before approval.");
+					}
 					if (command.op === "schedule") {
 						queue.mutate(person, command, command.proposal);
 						return view();
@@ -453,10 +458,10 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						project.parent,
 						location.machine,
 						location.folder,
-						"private-v1",
+						shared ? "shared-v1" : "private-v1",
 					]);
 					if (command.op === "prepare") {
-						queue.prepare(person, command, selected, policy, location);
+						queue.prepare(person, command, selected, policy, location, shared);
 						return view();
 					}
 					if (!plan || selected.reasoning !== plan.reasoning || selected.providerName !== plan.providerName)
@@ -484,7 +489,7 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 							workspace,
 							title: run.title,
 							instructions: taskInstructions,
-							requirePrivate: true,
+							privateProject: project.private,
 							location: defaults.location,
 							provider,
 							model,
@@ -503,7 +508,7 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 							actual?.model !== model ||
 							actual.provider !== provider ||
 							actual.thinking !== (selected.reasoning ? "medium" : "off") ||
-							!(await place(ctx, workspace)).private ||
+							(await taskProject(ctx, workspace)).private !== project.private ||
 							(await place(ctx, created.session)).parent !== workspace
 						)
 							throw forbidden("Destination or model changed before submission");

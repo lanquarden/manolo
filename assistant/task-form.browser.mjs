@@ -75,7 +75,7 @@ try {
   assert.equal(directory.find((p) => p.workspace === general).task, 'ready');
   // The same server validation the card calls enforces privacy and the reserved coordinator project.
   await assert.rejects(board.models({ workspace: main.workspace }, context), /reserved for conversations/);
-  await assert.rejects(board.models({ workspace: shared }, context), /shared, not private/);
+  assert.ok((await board.models({ workspace: shared }, context)).some(m => m.provider === provider));
   assert.deepEqual((await board.read(context)).runs, []);
 
   browser = await chromium.launch({
@@ -112,7 +112,7 @@ try {
   try {
     await app.getByText('Linked follow-up', { exact: true }).waitFor();
     assert.match(await handoff(linked.id).innerText(), /Manolo · reserved for conversations/);
-    assert.match(await handoff(sharedHint.id).innerText(), /manolo · shared — cannot start tasks/);
+    assert.match(await handoff(sharedHint.id).innerText(), /manolo · shared/);
     assert.match(await handoff(normal.id).innerText(), /general ·/);
 
     // A linked card keeps its identity while an invalid stored workspace is explained and retargeted.
@@ -179,17 +179,34 @@ try {
     assert.deepEqual(after.runs, []);
     assert.equal(await sessionCount(), before);
 
-    // A removed-access destination is explained rather than leaving an unexplained empty picker.
+    // A shared project is selectable, but a review is not consent to dispatch.
     await show(sharedHint.id);
-    await handoff(sharedHint.id).getByText('Review task').click();
-    await handoff(sharedHint.id).getByText(/manolo is shared, not private/).waitFor();
-    assert.ok(await handoff(sharedHint.id).getByRole('button', { name: 'Prepare plan' }).isDisabled());
-    const sharedOption = handoff(sharedHint.id).getByLabel('Coding project').locator('option').filter({ hasText: 'manolo' });
-    assert.equal(await sharedOption.evaluate((el) => el.disabled), true);
-    assert.match(await sharedOption.innerText(), /shared — cannot start tasks/);
-    await handoff(sharedHint.id).getByRole('button', { name: 'Close' }).click();
-    await handoff(sharedHint.id).getByText('Decline').click();
-    await handoff(sharedHint.id).waitFor({ state: 'detached' });
+    const card = handoff(sharedHint.id);
+    await card.getByText('Review task').click();
+    await card.getByText(/administrators can read/).waitFor();
+    assert.equal(await card.getByLabel('Coding project').inputValue(), shared);
+    await card.locator('button:enabled').filter({ hasText: 'Prepare plan' }).click();
+    await card.getByRole('checkbox', { includeHidden: true }).waitFor({ state: 'attached' });
+    await show(sharedHint.id);
+    const consent = card.getByRole('checkbox', { name: /shared project/ });
+    const approve = card.getByRole('button', { name: 'Approve & Build' });
+    await consent.waitFor();
+    assert.ok(await approve.isDisabled());
+    await consent.check();
+    assert.ok(await approve.isEnabled());
+    await card.getByRole('button', { name: 'Revise' }).click();
+    await card.locator('button:enabled').filter({ hasText: 'Prepare plan' }).click();
+    await consent.waitFor();
+    await card.getByRole('button', { name: /Review updated v2/ }).click();
+    assert.equal(await consent.isChecked(), false);
+    assert.ok(await approve.isDisabled());
+    assert.deepEqual(await store.children(shared, context), []);
+    assert.deepEqual((await board.read(context)).runs, []);
+    await card.getByRole('button', { name: 'Cancel plan' }).click();
+    await card.getByText('Decline').waitFor({ state: 'attached' });
+    await show(sharedHint.id);
+    await card.getByText('Decline').click();
+    await card.waitFor({ state: 'detached' });
 
     // A normal proposal with an empty hint still defaults to General and offers Auto.
     await show(normal.id);
@@ -201,7 +218,7 @@ try {
     await handoff(normal.id).getByRole('button', { name: 'Close' }).click();
     await handoff(normal.id).getByText('Decline').click();
     await handoff(normal.id).waitFor({ state: 'detached' });
-    console.log('PASS guarded task destinations, retarget and reload, stale model response, no-model recovery, explicit model and no preapproval dispatch');
+    console.log('PASS shared consent and revision reset, guarded task destinations, retarget and reload, stale model response, no-model recovery, explicit model and no preapproval dispatch');
   } catch (error) {
     if (!page.isClosed() && (await app.count())) console.error((await app.innerText()).slice(0, 1200));
     throw error;

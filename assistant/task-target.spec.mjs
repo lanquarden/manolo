@@ -25,12 +25,12 @@ test('task destinations explain reserved, shared, no-access, unavailable and amb
   assert.deepEqual(state(''), { workspace: 'general', reason: 'ok', project: general });
   assert.deepEqual(state('Manolo'), { workspace: '', reason: 'reserved', project: main });
   assert.deepEqual(state(main.workspace), { workspace: '', reason: 'reserved', project: main });
-  assert.deepEqual(state('manolo'), { workspace: '', reason: 'shared', project: shared });
+  assert.deepEqual(state('manolo'), { workspace: 'shared', reason: 'ok', project: shared });
   assert.deepEqual(state('secret'), { workspace: '', reason: 'no-access', project: denied });
   assert.deepEqual(state('gone'), { workspace: '', reason: 'unavailable', project: gone });
   assert.equal(state('unknown').reason, 'missing');
   assert.equal(taskTargetState([...projects, { ...general, workspace: 'copy' }], 'general', general.workspace).reason, 'ambiguous');
-  assert.match(taskAccessProblem('shared', 'manolo'), /^manolo is shared, not private/);
+  assert.equal(taskAccessProblem('shared', 'manolo'), '');
   assert.match(targetReasonText('reserved', 'Manolo'), /reserved for conversations/);
   assert.match(targetReasonText('no-access', 'secret'), /cannot create sessions/);
 });

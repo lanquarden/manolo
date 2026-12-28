@@ -173,6 +173,14 @@
 		font: inherit;
 		width: 100%;
 	}
+	:scope label.consent {
+		grid-template-columns: auto 1fr;
+		align-items: center;
+	}
+	:scope .consent input {
+		width: 18px;
+		height: 18px;
+	}
 	:scope option {
 		background: Canvas;
 		color: CanvasText;
