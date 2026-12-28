@@ -2,7 +2,7 @@ import { obj, agentTool, defineFacet, forbidden, withTicks } from "@earendil-wor
 import { answered, defineTool, thingHarness } from "@earendil-works/pi-roam/v1/worker/harness";
 import { Ask, Feedback, Response, Ticket } from "./requests.ts";
 
-import { Guide, ReminderInput, supervisorPrompt, Coordinator, ProposalInput, Proposed, Status } from "./coordinator.ts";
+import { Guide, ReminderInput, supervisorPrompt, Coordinator, DirectProposal, Proposed, Status } from "./coordinator.ts";
 import { choice, routeSchema, routeResultSchema } from "./routing.ts";
 import { registerReportTools } from "./reports-worker.ts";
 export default defineFacet((_host, self) => {
@@ -71,8 +71,8 @@ export default defineFacet((_host, self) => {
 					name: agentTool(Coordinator.name, "propose"),
 					scope: "main",
 					description:
-						"Draft one task handoff for owner review in Today. Use project name or empty for general, provider and model IDs or both empty, when in epoch ms or 0 for now. Never include secrets.",
-					parameters: ProposalInput,
+						"Draft one task handoff for owner review in Today. Use a unique opaque proposalId (1-100 ASCII letters, digits or ._:-) per intended handoff; reuse it and identical fields on retry. The returned id is historical, not proof of pending work. Use project name or empty for general, provider and model IDs or both empty, when in epoch ms or 0 for now. Never include secrets.",
+					parameters: DirectProposal,
 					structuredOutputSchema: Proposed,
 					replay: "unsafe",
 					execute: async (args, _api, ctx) => answered(await access().propose(args, ctx)),
