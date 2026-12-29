@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { createRegistry } from '../oci.mjs';
 import { describe, digestPattern, hostVersion, sha256, signedBytes, verifyArtifact, verifyRelease } from '../release.mjs';
 
+import { kurowireArtifact } from './kurowire.mjs';
+
 const catalog = [
   { dir: 'home/plugin', capabilities: ['checkpoints'], changes: 'Personal work and checkpoint decisions.' },
   { dir: 'household/plugin', capabilities: ['household', 'calendar'], changes: 'Shared shopping and weekend availability.' },
@@ -17,7 +19,7 @@ const catalog = [
 ];
 
 export async function build(root = fileURLToPath(new URL('../../', import.meta.url))) {
-  return Promise.all(catalog.map(async entry => {
+  const artifacts = await Promise.all(catalog.map(async entry => {
     const dir = join(root, entry.dir);
     const kind = entry.name ? 'skill' : 'plugin';
     const { name, version } = kind === 'plugin' ? JSON.parse(await readFile(join(dir, 'plugin.json'), 'utf8')) : entry;
@@ -34,6 +36,7 @@ export async function build(root = fileURLToPath(new URL('../../', import.meta.u
     return verifyArtifact({ name, kind, version, files, capabilities: entry.capabilities, changes: entry.changes,
       requiresRoam: hostVersion, apiVersion: 1, storageVersion: 1 });
   }));
+  return [...artifacts, await kurowireArtifact(root)];
 }
 
 async function store(registry, artifact) {

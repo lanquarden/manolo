@@ -78,6 +78,13 @@ test('promotion signs the exact tested combination, never the moving canary tag'
   assert.deepEqual(select(release.manifest, defaults).map(item => item.name), Object.keys(defaults));
   assert.throws(() => select(release.manifest, { 'manolo.decisions': ['checkpoints'] }), /approval/);
   assert.equal(select(release.manifest, { 'manolo.decisions': ['classify'] })[0].name, 'manolo.decisions');
+  const grid = 'manolo.kurowire';
+  assert.throws(() => select(release.manifest, { [grid]: ['assistant'] }), /approval/);
+  const [member] = select(release.manifest, { [grid]: ['assistant', 'orchestration'] });
+  const artifact = verifyArtifact((await registry.get(member.digest, 'artifact')).value, member);
+  assert.ok(artifact.files.some(f => f.path === 'LICENSE'));
+  assert.ok(artifact.files.some(f => f.path === 'today/web.tsx'));
+  assert.ok(!artifact.files.some(f => f.path === 'orchestration-server.ts'));
   release.manifest.sequence++;
   assert.throws(() => verifyRelease(release, keys, 'stable'), /Untrusted/);
   await assert.rejects(publish(4, change(artifacts, '1.2.0', true)), /Bump/);
@@ -108,7 +115,7 @@ test('real home pulls signed OCI, reloads without restart, gates grants, pins an
   await mkdir(join(home, 'manolo'), { recursive: true });
   await writeFile(member, JSON.stringify({ url: service.url, token }));
   for (const [channel, pem] of Object.entries(keys)) await writeFile(join(dir, `${channel}.pem`), pem);
-  const grants = Object.fromEntries(artifacts.map(item => [item.name, item.capabilities]));
+  const grants = Object.fromEntries(artifacts.filter(item => item.name !== 'manolo.kurowire').map(item => [item.name, item.capabilities]));
   const configure = (channel, digest, scopes = grants) => writeFile(policy, JSON.stringify({ channel, digest, grants: scopes }));
   await configure('stable');
   const env = { HOME: home, PATH: process.env.PATH, MANOLO_UPDATE_REPOSITORY: repository,
@@ -134,6 +141,17 @@ test('real home pulls signed OCI, reloads without restart, gates grants, pins an
     env: { HOME: home }, timeout: 60000,
   })).stdout);
   assert.equal((await cli('status')).active.versions['manolo.household'], artifacts.find(a => a.name === 'manolo.household').version);
+  // Change only the grant on the same signed digest, then restore the previous
+  // choice. Never register the two orchestration systems in one running home.
+  const { 'manolo.assistant': _legacy, ...other } = grants;
+  await configure('stable', undefined, { ...other, 'manolo.kurowire': ['assistant', 'orchestration'] });
+  const swapped = await cli('apply');
+  assert.equal(swapped.active?.versions['manolo.kurowire'], '0.1.0');
+  assert.equal(swapped.active.versions['manolo.assistant'], undefined);
+  await configure('stable');
+  const restored = await cli('apply');
+  assert.ok(restored.active?.versions['manolo.assistant']);
+  assert.equal(restored.active.versions['manolo.kurowire'], undefined);
   const { 'manolo-updates': _skill, ...plugins } = grants;
   await configure('stable', undefined, plugins);
   assert.equal((await cli('apply')).active.versions['manolo-updates'], undefined);
