@@ -2,6 +2,7 @@
 
 - [Getting started](../README.md) · [Contributor instructions](../AGENTS.md)
 - [Architecture](roam-architecture.md) — one Google entry point, separate Roam owners, storage and trust boundaries.
+- [External MCP access](adr/0001-external-mcp.md) — workload isolation, household availability and adding backends.
 - [Deployment](deployment.md) — prepare, verify and roll back the Kubernetes release in `ai`.
 - [Update skill: branch tests and fleet rollout](../updates/skills/manolo-updates/SKILL.md) — choose CI, signed promotion or a GitOps image change.
 - [Capability releases](capabilities.md) — sign, promote, pin and roll back plugins and skills in running homes.
