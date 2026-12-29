@@ -1,0 +1,77 @@
+// Share the deterministic gates between check/CI and focused branch replays.
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+
+const tests = (...files) => ['--test', '--test-concurrency=2', ...files];
+const cases = {
+  controls: tests('assistant/*.spec.mjs', 'scripts/model-smoke.test.mjs'),
+  isolation: tests('gateway/*.test.mjs', 'runtime/*.test.mjs', 'test/entrypoint.test.mjs'),
+  orbit: ['assets/brand/orbit/browser.mjs'],
+  cards: ['assistant/reports.browser.mjs'],
+  plan: ['assistant/task-form.browser.mjs'],
+  lifecycle: ['assistant/browser.mjs'],
+  clipboard: tests('assistant/clipboard.browser.mjs'),
+};
+const args = process.argv.slice(2);
+const selected = args.length ? args : Object.keys(cases);
+if (selected.some(k => !Object.hasOwn(cases, k)) || new Set(selected).size !== selected.length) {
+  console.error(`Usage: mise exec -- node scripts/orchestration.mjs [${Object.keys(cases).join(' ')}]`);
+  process.exit(2);
+}
+process.chdir(join(import.meta.dirname, '..'));
+process.umask(0o077);
+const results = [];
+mkdirSync('.check', { recursive: true });
+let interrupted = false;
+for (const name of selected) {
+  const dir = mkdtempSync(join(tmpdir(), 'replay-'));
+  const start = Date.now();
+  console.log(`Running ${name}`);
+  // Only collect numeric summaries and repository stack locations. Neither browser
+  // errors nor assertions are safe to print verbatim (even for synthetic accounts).
+  const child = spawn('prlimit', ['--cpu=120', '--core=0', '--', process.execPath, ...cases[name]], {
+    detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { HOME: dir, TMPDIR: dir, PATH: process.env.PATH, LANG: 'C.UTF-8', TZ: 'UTC',
+      CHROMIUM_BIN: process.env.CHROMIUM_BIN || 'chrome-headless-shell', NODE_OPTIONS: '--max-old-space-size=768' },
+  });
+  let tail = '';
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => {
+    tail = (tail + chunk).slice(-65536);
+  });
+  function killGroup() {
+    if (!child.pid) return;
+    try { process.kill(-child.pid, 'SIGKILL'); } catch (e) { if (e.code !== 'ESRCH') throw e; }
+  }
+  function cancel() { interrupted = true; killGroup(); }
+  process.once('SIGINT', cancel);
+  process.once('SIGTERM', cancel);
+  let timeout = false;
+  const timer = setTimeout(() => { timeout = true; killGroup(); }, 180000);
+  try {
+    const exit = await new Promise(resolve => {
+      child.once('error', () => resolve(null));
+      child.once('close', resolve);
+    });
+    const status = interrupted ? 'cancelled' : timeout ? 'timeout' : exit === 0 ? 'pass' : 'fail';
+    const counts = Object.fromEntries([...tail.matchAll(/^(?:ℹ|#) (tests|pass|fail|skipped|cancelled) (\d+)$/gm)]
+      .map(([, key, n]) => [key, Number(n)]));
+    const sites = [...new Set([...tail.matchAll(/\b(?:assistant|test|runtime|gateway|scripts|assets\/brand\/orbit)\/[\w.-]+\.mjs:\d+:\d+/g)].map(m => m[0]))].slice(-6);
+    const result = { name, status, exit, ms: Date.now() - start, counts, sites };
+    results.push(result);
+    console.log(JSON.stringify(result));
+    writeFileSync('.check/orchestration.json', JSON.stringify({ node: process.version, selected, results }, null, 2) + '\n');
+    if (status !== 'pass') {
+      process.exitCode = 1;
+      console.error(`Replay: mise exec -- node scripts/orchestration.mjs ${name}`);
+    }
+  } finally {
+    clearTimeout(timer);
+    process.off('SIGINT', cancel);
+    process.off('SIGTERM', cancel);
+    killGroup();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+  if (interrupted) break;
+}
