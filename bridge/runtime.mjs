@@ -74,6 +74,16 @@ export function device({ account, vault, pairOnly = false, onReady, make = makeW
   };
 }
 
+// Only derive these in the trusted controller environment, after pairing. Bind
+// the route to this device, mode and assignment; never disclose the grant itself.
+export function personalSource(key, { account, home, chat, family, grant }) {
+  const tag = (...parts) => createHmac('sha256', key).update(JSON.stringify(parts)).digest('hex');
+  return {
+    conversation: tag('private-v1', account, family ? 'family' : 'private', home, chat, grant),
+    sender: tag('private-sender-v1', account, home, chat, chat),
+  };
+}
+
 // A home only sees its scoped pseudonyms and input. `allowed` must independently
 // validate the current assignment, policy and permission to release each reply.
 export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, approval, probe, privateChat = false, family = false, collect = collectAttachment }) {
@@ -123,8 +133,10 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
             if (!current()) throw Error();
           }
           const answer = notice ?? await submit(target.home, { kind: target.kind, requestId: ticket, ...(attachment ? { attachment } : {}),
-            conversation: family && chat === group ? digest('family', target.home, chat, epoch, revision, grant) : digest('chat', target.home, chat),
-            sender: digest('sender', target.home, chat, sender), text: event.text });
+            ...(privateChat && target.kind === 'adult'
+              ? personalSource(key, { account: roster.account, home: target.home, chat, family, grant })
+              : { conversation: family && chat === group ? digest('family', target.home, chat, epoch, revision, grant) : digest('chat', target.home, chat),
+                  sender: digest('sender', target.home, chat, sender) }), text: event.text });
           if (probe && !privateChat && answer !== '¡Buenas! Prueba de WhatsApp recibida. — Manolo') throw Error();
           if (answer === '[NO_REPLY]') return ledger.mark(ticket, 'noReply');
           if (!current()) throw Error();

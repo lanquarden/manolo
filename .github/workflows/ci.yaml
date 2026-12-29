@@ -45,6 +45,8 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg poppler-utils
       - run: npm ci --prefix bridge --ignore-scripts --no-audit --no-fund && npm test --prefix bridge
+      - run: node --import @earendil-works/pi-roam/v1/testing/register assistant/personal-dm.test.mjs
+      - run: node --import @earendil-works/pi-roam/v1/testing/register assistant/personal-dm.test.mjs --worker-loss
       - run: npm run check -- --ci
       - name: Check both independent runtime images
         run: |
@@ -71,7 +73,7 @@ jobs:
             changed gateway "$common|^scripts/gateway-files\.txt$|^bridge/wire\.mjs$"
           fi
           changed whatsapp "$common|^bridge/|^gateway/whatsapp-(web|pair)\.mjs$"
-          changed canary '^(home/plugin/|household/plugin/|decisions/plugin/|assistant/(plugin|kurowire)/|updates/scripts/kurowire\.mjs$|identity/admin/|updates/skills/|updates/scripts/publish\.mjs$)'
+          changed canary '^(bridge/(wire|transport)\.mjs$|home/plugin/|household/plugin/|decisions/plugin/|assistant/(plugin|kurowire)/|updates/scripts/kurowire\.mjs$|identity/admin/|updates/skills/|updates/scripts/publish\.mjs$)'
 
   publish:
     needs: check

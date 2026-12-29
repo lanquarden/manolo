@@ -152,12 +152,32 @@ export function familyPermit(config, p, home, kind, revision) {
   return p.homes?.[home] === kind && (kind === 'group' && home === p.sharedHome || kind === 'adult' && home === p.probeHome);
 }
 
+// Only the private receiver sidecar shares the network namespace of its home.
+// A second independent trust root and key separate this hop from controller traffic.
+export function personalRoute(config, read) {
+  const { home, kind, revision, personalDM } = config;
+  check(config.mode === 'receiver' && config.privateChat === true && config.family === undefined &&
+    kind === 'adult' && dns(home) && config.probeHome === home && personalDM && personalDM.key !== config.key &&
+    Number.isInteger(personalDM.port) && personalDM.port > 1024 && personalDM.port <= 65535);
+  const client = endpoint({ home, kind, revision, key: key(personalDM.key) });
+  const tls = { ca: read('dm-ca.crt'), cert: read('dm-client.crt'), key: read('dm-client.key'), peer: `dm-${home}` };
+  const cert = new X509Certificate(tls.cert);
+  check(cert.subject === `CN=receiver-${home}` && cert.checkPrivateKey(createPrivateKey(tls.key)) &&
+    cert.keyUsage?.length === 1 && cert.keyUsage[0] === '1.3.6.1.5.5.7.3.2' &&
+    new X509Certificate(tls.ca).fingerprint256 !== new X509Certificate(read('ca.crt')).fingerprint256);
+  const url = `https://127.0.0.1:${personalDM.port}/exchange`;
+  return message => client.send(message, envelope => post({ tls, url, envelope }));
+}
+
 export async function serve({ root = '/run/whatsapp', dir = '/state', host = '0.0.0.0', port = 8443 } = {}) {
   const read = name => readFileSync(join(root, name));
   const config = JSON.parse(read('config.json'));
   const permitted = (home, kind, revision) => {
     try {
       const p = JSON.parse(read('policy.json'));
+      if (config.personalDM !== undefined || p.personalDM !== undefined) {
+        if (p.personalDM !== true || !config.personalDM || config.mode !== 'receiver' || p.family !== undefined) return false;
+      }
       if (config.mode === 'family' || config.family !== undefined || p.family !== undefined) return familyPermit(config, p, home, kind, revision);
       if (config.mode !== 'receiver') familyScope(config, p.scope);
       if (config.mode === 'private' || config.privateChat !== undefined || p.privateChat !== undefined) {
@@ -178,9 +198,11 @@ export async function serve({ root = '/run/whatsapp', dir = '/state', host = '0.
     const { home, kind, revision, model } = config;
     check(dns(home));
     if (config.family) check(permitted(home, kind, revision));
-    const receiver = homeReceiver({ family: config.family === true, speech: config.family === true ? { stt:'qwen3-asr-1.7b', tts:'qwen3-tts-1.7b', voice:'jarvis' } : undefined,
+    const personalDM = config.personalDM === undefined ? undefined : personalRoute(config, read);
+    if (personalDM) check(permitted(home, kind, revision));
+    const receiver = homeReceiver({ personalDM, family: config.family === true, speech: config.family === true ? { stt:'qwen3-asr-1.7b', tts:'qwen3-tts-1.7b', voice:'jarvis' } : undefined,
       home, kind, revision, model, probe: config.probeHome !== undefined, privateChat: config.privateChat === true, key: key(config.key), path: join(dir, 'claims.sqlite'),
-      baseUrl: 'http://model-proxy.ai.svc.cluster.local:8317/v1', apiKey: readFileSync('/etc/manolo-model/api-key', 'utf8').trim(),
+      baseUrl: 'http://model-proxy.ai.svc.cluster.local:8317/v1', apiKey: personalDM ? undefined : readFileSync('/etc/manolo-model/api-key', 'utf8').trim(),
       permitted: (role, rev) => permitted(home, role, rev) });
     service = { handle: receiver.receive, stop: receiver.close };
     tls.peer = 'bridge';

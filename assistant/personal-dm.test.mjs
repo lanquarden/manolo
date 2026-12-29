@@ -1,0 +1,456 @@
+import assert from 'node:assert/strict';
+import { createHmac, randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { setTimeout as wait } from 'node:timers/promises';
+import { createServer } from 'node:net';
+import { EventEmitter, once } from 'node:events';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { BACKGROUND_CONTEXT as ctx, Workspace, withTicks } from '@earendil-works/pi-roam/v1';
+import { DocumentKind } from '@earendil-works/pi-roam/v1/markdown-documents';
+import { AgentConversation, ROOT_MAIN, SessionControl } from '@earendil-works/pi-roam/v1/sessions';
+import {
+  person,
+  owner,
+  testServer,
+  thingsStore,
+  TEST_MODEL_PROVIDER,
+  testModelProvider,
+  callAnswer,
+} from '@earendil-works/pi-roam/v1/testing';
+import { kurowireArtifact } from '../updates/scripts/kurowire.mjs';
+import { endpoint } from '../bridge/transport.mjs';
+import { homeReceiver } from '../bridge/home.mjs';
+import { post } from '../bridge/wire.mjs';
+import { personalRoute, serve } from '../bridge/service.mjs';
+import { dispatcher } from '../bridge/runtime.mjs';
+import { openLedger } from '../bridge/ledger.mjs';
+
+process.umask(0o077);
+const base = join(import.meta.dirname, '..');
+await mkdir(join(base, '.check'), { recursive: true });
+const temp = await mkdtemp(join(base, '.check/dm-'));
+process.env.TMPDIR = temp;
+process.env.MANOLO_DM_DIR = temp;
+const hex = () => randomBytes(32).toString('hex');
+const read = (file) => readFileSync(join(temp, file));
+const save = (file, value) => writeFileSync(join(temp, file), JSON.stringify(value));
+let server, client, receiver, ledger, service;
+try {
+  const openssl = (args) => execFileSync('openssl', args.split(' '), { cwd: temp, stdio: 'ignore' });
+  const make = (name, flags) =>
+    openssl(`req -new -newkey rsa:2048 -nodes -subj /CN=${name} -keyout ${name}.key ${flags}`);
+  for (const root of ['ca', 'other'])
+    make(root, `-x509 -days 1 -addext basicConstraints=critical,CA:TRUE -out ${root}.crt`);
+  for (const [name, usage, path] of [
+    ['dm-h0', 'serverAuth', 'tls'],
+    ['receiver-h0', 'clientAuth', 'dm-client'],
+    ['bridge', 'clientAuth', 'bridge'],
+    ['home-h0', 'serverAuth', 'home'],
+  ]) {
+    writeFileSync(join(temp, 'ext'), `subjectAltName=IP:127.0.0.1\nextendedKeyUsage=${usage}\n`);
+    make(name, '-out leaf.csr');
+    openssl(
+      `x509 -req -in leaf.csr -CA ${['home', 'bridge'].includes(path) ? 'other' : 'ca'}.crt -CAkey ${['home', 'bridge'].includes(path) ? 'other' : 'ca'}.key -CAcreateserial -days 1 -extfile ext -out ${path}.crt`,
+    );
+    writeFileSync(join(temp, `${path}.key`), read(`${name}.key`));
+  }
+  const probe = createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const port = probe.address().port;
+  probe.close();
+  const home = 'h0',
+    revision = 'r1',
+    key = hex(),
+    personalDM = { port, key };
+  save('receiver.json', { home, revision, ...personalDM });
+  const component = await kurowireArtifact(base);
+  const dir = join(temp, component.name);
+  for (const { path, content } of component.files) {
+    await mkdir(dirname(join(dir, path)), { recursive: true });
+    await writeFile(join(dir, path), Buffer.from(content, 'base64'), { flag: 'wx' });
+  }
+  const { GridKind } = await import(join(dir, 'contract.ts'));
+  const { PersonalDM } = await import(join(dir, 'dm.ts'));
+  const workerLoss = process.argv.includes('--worker-loss');
+  const faux = join(temp, 'faux-model-provider');
+  await cp(TEST_MODEL_PROVIDER, faux, { recursive: true });
+  const counter = join(temp, 'attempts');
+  writeFileSync(counter, '');
+  const providerFile = join(faux, 'worker.ts');
+  const marker = 'const answered = context.messages.filter';
+  const scripted = readFileSync(providerFile, 'utf8');
+  assert.ok(scripted.includes(marker));
+  // Count actual provider calls, and keep the last synthetic request in flight
+  // until the disposable worker is killed. Never modify the installed provider.
+  writeFileSync(
+    providerFile,
+    `import { appendFileSync } from 'node:fs';\n` +
+      scripted.replace(
+        marker,
+        `
+    appendFileSync(${JSON.stringify(counter)}, 'x');
+    if (${workerLoss} && JSON.stringify(context.messages).includes('Interrupted')) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10000);
+    }
+    ${marker}`,
+      ),
+  );
+  server = await testServer({ plugins: [dir], shipped: [faux] }, ctx);
+  const by = await owner(server, ctx);
+  const store = await thingsStore(server.host, ctx);
+  client = await server.client(by, ctx);
+  const root = withTicks(await client.get(Workspace, { workspace: store.pi }, ctx), 'make');
+  const { workspace } = await root.makeWorkspace(
+    { kind: 'pi.coding.project', name: 'Private demo', input: { folder: temp, private: true } },
+    ctx,
+  );
+  const project = withTicks(await client.get(Workspace, { workspace }, ctx), 'make');
+  const { thing } = await project.makeThing({ kind: GridKind.name, name: 'Manolo', input: {} }, ctx);
+  let grid = withTicks(await client.get(GridKind.contract, { workspace, thing }, ctx), 'edit');
+  const provider = await testModelProvider(
+    server,
+    {
+      workspace,
+      by,
+      name: 'DM',
+      script: [
+        callAnswer('report_status', { text: 'denied', state: 'working' }),
+        'Reply',
+        '[NO_REPLY]',
+        callAnswer('codemode', { code: 'return 42;' }),
+        'Third',
+        ...Array(12).fill(callAnswer('report_status', { text: 'blocked', state: 'working' })),
+        'Foreign',
+      ],
+    },
+    ctx,
+  );
+  async function agent(name) {
+    const { workspace: session } = await project.makeWorkspace(
+      {
+        kind: 'pi.sessions.session',
+        name,
+        input: { shared: false, model: { provider, model: 'faux-1', thinking: 'off' } },
+      },
+      ctx,
+    );
+    await grid.adopt({ session, name, operator: false }, ctx);
+    return session;
+  }
+  const primary = await agent('Manolo'),
+    channel = await agent('Whatsapp DM');
+  const note = await grid.addNote(
+    { name: 'Channel instructions', scope: 'linked', text: 'Approved instruction' },
+    ctx,
+  );
+  const link = { a: channel, b: note.id };
+  await grid.link(link, ctx);
+  const chat = '12345678@s.whatsapp.net',
+    account = '99887766@s.whatsapp.net';
+  const secret = randomBytes(32);
+  const digest = (...parts) => createHmac('sha256', secret).update(JSON.stringify(parts)).digest('hex');
+  const grant = hex();
+  const binding = {
+    home,
+    revision,
+    owner: by.person,
+    project: workspace,
+    grid: thing,
+    primary,
+    channel,
+    pin: note.id,
+    document: note.thing,
+    provider,
+    model: 'faux-1',
+    conversation: digest('private-v1', account, 'private', home, chat, grant),
+    sender: digest('private-sender-v1', account, home, chat, chat),
+  };
+  const bind = (changes) => save('binding.json', { ...binding, ...changes });
+  const outsider = await server.client(await person(server, { name: 'Not owner' }, ctx), ctx);
+  await assert.rejects(async () => (await outsider.get(PersonalDM, {}, ctx)).review({}, ctx));
+  await outsider.close(ctx);
+  let api = await client.get(PersonalDM, {}, ctx);
+  const review = () => api.review({}, ctx);
+  await assert.rejects(review());
+  for (const invalid of [
+    { owner: 'other' },
+    { channel: primary },
+    { project: store.pi },
+    { grid: note.thing },
+    { pin: 'other' },
+    { document: thing },
+    { provider: thing },
+  ]) {
+    bind(invalid);
+    await assert.rejects(review());
+  }
+  bind();
+  for (const id of [workspace, primary, channel]) {
+    await store.setPrivate({ workspace: id, private: false }, ctx);
+    await assert.rejects(review());
+    await store.setPrivate({ workspace: id, private: true }, ctx);
+  }
+  await grid.link({ a: primary, b: channel }, ctx);
+  await assert.rejects(review());
+  await grid.unlink({ a: primary, b: channel }, ctx);
+  const first = await review();
+  assert.match(first.description, /Approved instruction/);
+  assert.equal(first.active, false);
+  let doc = withTicks(await client.get(DocumentKind.contract, { workspace, thing: note.thing }, ctx), 'write');
+  await doc.writeText({ markdown: 'Edited rule' }, ctx);
+  await assert.rejects(api.confirm({ digest: first.digest }, ctx));
+  const stale = await review();
+  await api.revoke({}, ctx);
+  await assert.rejects(api.confirm({ digest: stale.digest }, ctx));
+  const approved = await review();
+  await api.confirm({ digest: approved.digest }, ctx);
+  assert.equal((await review()).active, true);
+  console.log('PASS owner confirmation, private grid, exclusive link and instruction digest');
+  const config = {
+    mode: 'receiver',
+    home,
+    kind: 'adult',
+    revision,
+    probeHome: home,
+    privateChat: true,
+    personalDM,
+    key: hex(),
+  };
+  const forward = personalRoute(config, (file) =>
+    read(file === 'ca.crt' ? 'other.crt' : file === 'dm-ca.crt' ? 'ca.crt' : file),
+  );
+  let proxy = 0;
+  const options = {
+    ...config,
+    key: Buffer.from(config.key, 'hex'),
+    probe: true,
+    path: join(temp, 'claims.sqlite'),
+    personalDM: forward,
+    permitted: () => true,
+    fetchImpl: () => {
+      proxy++;
+      throw Error();
+    },
+  };
+  receiver = homeReceiver(options);
+  const peer = endpoint(options);
+  const input = {
+    kind: 'adult',
+    text: 'untrusted',
+    requestId: hex(),
+    conversation: binding.conversation,
+    sender: binding.sender,
+  };
+  const send = (changes) => peer.send({ ...input, requestId: hex(), ...changes }, receiver.receive);
+  await assert.rejects(send({ sender: hex(), requestId: input.requestId }));
+  await assert.rejects(send({ conversation: hex() }));
+  await assert.rejects(endpoint({ ...options, home: 'h1' }).send(input, receiver.receive));
+  await assert.rejects(
+    endpoint({ ...options, kind: 'group' }).send({ ...input, kind: 'group' }, receiver.receive),
+  );
+  assert.match(await send({ text: 'Buenas Manolo' }), /Prueba/);
+  const sidecar = join(temp, 'sidecar');
+  await mkdir(sidecar);
+  for (const [file, source] of Object.entries({
+    'ca.crt': 'other.crt',
+    'tls.crt': 'home.crt',
+    'tls.key': 'home.key',
+    'dm-ca.crt': 'ca.crt',
+    'dm-client.crt': 'dm-client.crt',
+    'dm-client.key': 'dm-client.key',
+  }))
+    writeFileSync(join(sidecar, file), read(source));
+  save('sidecar/config.json', config);
+  const policy = {
+    personalDM: true,
+    privateChat: true,
+    probeHome: home,
+    sharedHome: 'shared',
+    homes: { h0: 'adult' },
+    enabled: true,
+    revision,
+  };
+  save('sidecar/policy.json', policy);
+  service = await serve({ root: sidecar, dir: sidecar, host: '127.0.0.1', port: 0 });
+  const exchange = (envelope) =>
+    post({
+      tls: { ca: read('other.crt'), cert: read('bridge.crt'), key: read('bridge.key'), peer: 'home-h0' },
+      url: `https://127.0.0.1:${service.listener.address().port}/exchange`,
+      envelope,
+    });
+  save('sidecar/policy.json', { ...policy, personalDM: false });
+  await assert.rejects(peer.send(input, exchange));
+  save('sidecar/policy.json', policy);
+  const adult = { home, kind: 'adult', chat };
+  const ev = new EventEmitter(),
+    sent = [];
+  ledger = openLedger({ key: randomBytes(32), path: join(temp, 'ledger.sqlite') });
+  const run = dispatcher({
+    roster: {
+      account,
+      homes: [
+        adult,
+        ...[1, 2, 3].map((i) => ({
+          home: `h${i}`,
+          kind: i === 1 ? 'adult' : 'child',
+          chat: `${i}@s.whatsapp.net`,
+        })),
+        { home: 'shared', kind: 'group', groups: [{ chat: '99@g.us', participants: [chat] }] },
+      ],
+      verifyChild: () => false,
+    },
+    key: secret,
+    ledger,
+    allowed: () => true,
+    cutoff: 100,
+    privateChat: true,
+    probe: adult,
+    approval: () => grant,
+    submit: (id, message) => {
+      assert.equal(id, home);
+      return peer.send(message, exchange);
+    },
+  });
+  const detach = run.bind({
+    user: { id: account },
+    ev,
+    async sendMessage(remoteJid, body) {
+      sent.push([remoteJid, body]);
+      return { key: { remoteJid, fromMe: true, id: 'out' + sent.length } };
+    },
+  });
+  const emit = (remoteJid, id) =>
+    ev.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid, id, fromMe: false },
+          message: { conversation: 'hello ' + id },
+          messageTimestamp: Math.floor(Date.now() / 1000) + 1,
+        },
+      ],
+    });
+  emit('99@g.us', 'g');
+  emit('123@s.whatsapp.net', 'bad');
+  emit(chat, 'one');
+  emit(chat, 'one');
+  await run.drain();
+  const history = async (session) =>
+    (
+      await withTicks(
+        await client.get(AgentConversation, { session, conversation: ROOT_MAIN }, ctx),
+        'read',
+      ).entries({ limit: 60 }, ctx)
+    ).items;
+  const turns = async (session) => (await history(session)).filter((row) => row.kind === 'pi.harness.input');
+  assert.deepEqual(sent, [[chat, { text: 'Reply', linkPreview: null }]]);
+  assert.match(JSON.stringify(await history(channel)), /Private channel: tools disabled/);
+  assert.match(JSON.stringify(await turns(channel)), /Edited rule/);
+  assert.equal((await turns(primary)).length, 0);
+  assert.equal(grid.traffic.value.length, 0);
+  receiver.close();
+  receiver = homeReceiver(options);
+  await client.close(ctx);
+  server = await server.restart(ctx);
+  client = await server.client(by, ctx);
+  api = await client.get(PersonalDM, {}, ctx);
+  grid = withTicks(await client.get(GridKind.contract, { workspace, thing }, ctx), 'edit');
+  doc = withTicks(await client.get(DocumentKind.contract, { workspace, thing: note.thing }, ctx), 'write');
+  assert.equal((await review()).active, true);
+  await assert.rejects(forward(input)); // even directly, home claim survived restart
+  emit(chat, 'two');
+  emit(chat, 'three');
+  await run.drain();
+  detach();
+  assert.deepEqual(
+    sent.map(([, b]) => b.text),
+    ['Reply', 'Third'],
+  );
+  assert.equal((await turns(channel)).length, 3);
+  assert.equal(
+    (await history(channel)).filter((e) => JSON.stringify(e).includes('Private channel: tools disabled')).length,
+    2,
+  );
+  assert.equal((await review()).active, true);
+  console.log(
+    'PASS verified DM → private receiver → mTLS → fenced existing session; dedup, silence, continuity, origin-only replies',
+  );
+  await grid.unlink(link, ctx);
+  await assert.rejects(send({}));
+  await grid.link(link, ctx);
+  await doc.writeText({ markdown: 'Not approved' }, ctx);
+  await assert.rejects(send({}));
+  await api.revoke({}, ctx);
+  await doc.writeText({ markdown: 'Edited rule' }, ctx);
+  await assert.rejects(send({}));
+  assert.equal((await review()).active, false);
+  assert.equal(proxy, 0);
+  assert.equal((await turns(channel)).length, 3);
+  console.log('PASS unlink, edit and revocation suppress dispatch without proxy fallback');
+  await api.confirm({ digest: (await review()).digest }, ctx);
+  const attempts = () => readFileSync(counter).length;
+  const before = attempts();
+  const interrupted = { ...input, requestId: hex(), text: 'Interrupted' };
+  const suppressed = assert.rejects(peer.send(interrupted, exchange));
+  const deadline = AbortSignal.timeout(10000);
+  while ((await turns(channel)).length < 4) await wait(5, undefined, { signal: deadline });
+  if (workerLoss) {
+    while (attempts() === before) await wait(5, undefined, { signal: deadline });
+    const worker = (await server.workers(ctx))[channel];
+    assert.equal(worker.status, 'running');
+    assert.ok(worker.pid > 1 && worker.pid !== process.pid);
+    process.kill(worker.pid, 'SIGKILL'); // disposable testServer's named channel only
+    await suppressed;
+    await assert.rejects(peer.send(interrupted, exchange));
+    await assert.rejects(forward(interrupted));
+    await client.close(ctx);
+    server = await server.restart(ctx);
+    client = await server.client(by, ctx);
+    api = await client.get(PersonalDM, {}, ctx);
+    assert.equal((await turns(channel)).length, 4); // force worker reopen and read durable entries
+    const reopened = (await server.workers(ctx))[channel];
+    assert.equal(reopened.status, 'running');
+    assert.notEqual(reopened.pid, worker.pid);
+    const result = await server.host.root(async (root) => {
+      const control = await root.get(SessionControl, { session: channel });
+      const signal = AbortSignal.timeout(8000);
+      for (;;) {
+        const answer = await control.answer({ conversation: ROOT_MAIN, entries: 100 }, root);
+        if (answer.state === 'idle') return answer;
+        await wait(50, undefined, { signal });
+      }
+    }, ctx);
+    assert.equal(result.state, 'idle');
+    assert.equal(result.answers.at(-1)?.text, 'Third');
+    await assert.rejects(review()); // stale cursor must refuse
+    await wait(3500); // past Durable's default first retry delay
+    assert.equal(attempts(), before + 1);
+    console.log('PASS interrupted provider called exactly once after worker reopen; no reply or replay');
+  } else {
+    const ownerFeed = withTicks(
+      await client.get(AgentConversation, { session: channel, conversation: ROOT_MAIN }, ctx),
+      'send',
+    );
+    await ownerFeed.submit({ parts: ['Private owner input'], whenBusy: 'followUp', requestId: 'owner' }, ctx);
+    await suppressed;
+    await assert.rejects(send({}));
+    await assert.rejects(review());
+    while ((await turns(channel)).length < 5) await wait(5, undefined, { signal: deadline });
+    assert.equal((await turns(channel)).length, 5);
+    console.log('PASS concurrent owner input suppresses release and suspends the channel');
+  }
+  await client.close(ctx);
+  await server.stop(ctx);
+  await assert.rejects(peer.send({ ...input, requestId: hex() }, exchange));
+  assert.equal(proxy, 0);
+  console.log('PASS unavailable plugin has no fallback');
+} finally {
+  await service?.stop();
+  ledger?.close();
+  receiver?.close();
+  await client?.close(ctx);
+  await server?.close(ctx);
+  await rm(temp, { recursive: true, force: true });
+}

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { hostVersion, sha256, verifyArtifact } from '../release.mjs';
 
 const name = 'manolo.kurowire';
-const version = '0.2.0';
+const version = '0.3.0';
 const upstream = 'pasevin.kurowire';
 
 export async function kurowireArtifact(root) {
@@ -36,6 +36,9 @@ export async function kurowireArtifact(root) {
       if (path === 'server.ts') text = text.replace('\tserveFormer(host);', '');
       if (path === 'web.tsx') text = text.replace('import "./kept.ts";', '');
       if (path === 'worker.ts') {
+        if (text.split('hooks: NOTE_LOCK,').length !== 2) throw Error('Review Kurowire tool hooks');
+        text = `import { dmFence } from './dm-worker.ts';\n` +
+          text.replace('hooks: NOTE_LOCK,', 'hooks: [dmFence(host), ...NOTE_LOCK],');
         const marker = '...sharedTools(held),';
         if (text.split(marker).length !== 2) throw Error('Review Kurowire grid tool registration');
         text = `import { coordinationTools } from './coordination-tools.ts';\n` +
@@ -63,9 +66,10 @@ export async function kurowireArtifact(root) {
   add('today/grid.ts', 'export { GridKind } from "../contract.ts";');
   add('today/plugin.ts', 'export { kurowirePlugin as assistant } from "../plugin.ts";');
   for (const path of ['web.tsx', 'server.ts', 'coordination.ts', 'coordination-store.ts',
-    'coordination-server.ts', 'coordination-tools.ts', 'coordination-view.tsx']) add(path, await readFile(join(today, 'managed', path)));
+    'coordination-server.ts', 'coordination-tools.ts', 'coordination-view.tsx', 'dm.ts', 'dm-server.ts', 'dm-worker.ts', 'dm-view.tsx']) add(path, await readFile(join(today, 'managed', path)));
+  for (const path of ['wire.mjs', 'transport.mjs']) add(path, await readFile(join(root, 'bridge', path), 'utf8'));
   files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return verifyArtifact({ name, version, kind: 'plugin', files, requiresRoam: hostVersion,
     apiVersion: 1, storageVersion: 1, capabilities: ['assistant', 'orchestration'],
-    changes: 'Owner-granted grid summaries and operator delegation in Today. Use instead of manolo.assistant.' });
+    changes: 'Opt-in personal WhatsApp channel with owner confirmation and tool fence. Use instead of manolo.assistant.' });
 }

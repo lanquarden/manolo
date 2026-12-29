@@ -31,20 +31,22 @@ async function readAnswer(response) {
  * One private persistent database per home, retained across policy/key changes.
  * Claims never expire, even on failure; losing/restoring old storage risks replay.
  * Supply an independently maintained synchronous policy and trusted proxy URL
- * (origin or /v1, HTTP only over a protected network). No session or tool access.
+ * (origin or /v1, HTTP only over a protected network). Only the explicit
+ * personalDM branch bypasses the proxy for a dedicated private session.
  * Prompt guidance is not moderation. The proxy sees current text; its retention,
  * model safety and access controls must be evaluated separately before use.
  */
-export function homeReceiver({ home, kind, key, revision, path, model, apiKey, baseUrl, permitted, family = false, speech, probe = false, privateChat = false, fetchImpl = fetch }) {
-  if (privateChat && (!probe || kind !== 'adult' || apiKey === 'disabled-no-model-access')) throw Error('Private receiver unavailable');
+export function homeReceiver({ home, kind, key, revision, path, model, apiKey, baseUrl, permitted, family = false, speech, probe = false, privateChat = false, personalDM, fetchImpl = fetch }) {
+  if (personalDM !== undefined && (typeof personalDM !== 'function' || !privateChat || family)) throw Error('Invalid personal route');
+  if (privateChat && (!probe || kind !== 'adult' || (!personalDM && apiKey === 'disabled-no-model-access'))) throw Error('Private receiver unavailable');
   if (family && (kind !== 'group' || probe || privateChat || apiKey === 'disabled-no-model-access')) throw Error('Invalid household');
   const peer = endpoint({ home, kind, key, revision, media: family });
-  if (![path, model, apiKey, baseUrl].every(x => typeof x === 'string' && x.trim()) ||
+  if (!(personalDM ? [path] : [path, model, apiKey, baseUrl]).every(x => typeof x === 'string' && x.trim()) ||
       path === ':memory:' || /^file:/i.test(path) || typeof fetchImpl !== 'function') throw Error('Invalid home configuration');
-  const url = URL.parse(baseUrl);
-  if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
-      !['/', '/v1', '/v1/'].includes(url.pathname)) throw Error('Invalid proxy URL');
-  const target = `${url.origin}/v1/chat/completions`;
+  const url = personalDM ? null : URL.parse(baseUrl);
+  if (!personalDM && (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
+      !['/', '/v1', '/v1/'].includes(url.pathname))) throw Error('Invalid proxy URL');
+  const target = url && `${url.origin}/v1/chat/completions`;
   const system = `${privateChat ? 'You are Manolo, a private WhatsApp assistant. Reply in the language of the current message. ' : ''}${guidance[kind]} Reply briefly in plain text. You have no tools, private history or ability to take actions. Never claim otherwise.`;
   const db = new DatabaseSync(path);
   let closed = false, insert;
@@ -61,11 +63,14 @@ export function homeReceiver({ home, kind, key, revision, path, model, apiKey, b
   const handlers = {
     permitted: (role, rev) => !closed && permitted?.(role, rev) === true,
     claim: id => insert.run(id).changes === 1,
-    async answer({ text, conversation, attachment }) {
+    async answer(message) {
+      const { text, conversation, attachment } = message;
       if (probe && (!privateChat || text === 'Buenas Manolo')) {
         if (kind !== 'adult' || text !== 'Buenas Manolo') throw Error();
         return '¡Buenas! Prueba de WhatsApp recibida. — Manolo';
       }
+      // Exclusive branch: no proxy, error answer, fallback or second attempt.
+      if (personalDM) return personalDM(message);
       const audio = { speech, fetchImpl, permitted: () => handlers.permitted(kind, revision) };
       const complete = async () => {
         const content = attachment ? await modelInput(attachment, audio) : text;
