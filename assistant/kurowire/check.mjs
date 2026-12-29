@@ -1,0 +1,152 @@
+import { assemble } from './build.mjs';
+import { summarize } from './summary.ts';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+import { chromium } from 'playwright-core';
+import {
+  BACKGROUND_CONTEXT as ctx,
+  Workspace,
+  withTicks,
+  SIGN_IN_STORAGE,
+  until,
+  withAbortSignal,
+} from '@earendil-works/pi-roam/v1';
+import { SignIns } from '@earendil-works/pi-roam/v1/server/sign-in';
+import {
+  owner,
+  testServer,
+  thingsStore,
+  TEST_MODEL_PROVIDER,
+  testModelProvider,
+  callAnswer,
+} from '@earendil-works/pi-roam/v1/testing';
+const data = {
+  agents: [{ id: 'a' }, { id: 'b' }],
+  questions: [{ session: 'a', closed: false }],
+  tasks: [{ to: 'a', state: 'open' }],
+  runs: [{ session: 'b', state: 'running' }],
+  sectors: [{ report: { state: 'blocked', over: true } }, { report: { state: 'review' } }],
+};
+const summary = summarize([data, { ...data, sectors: [] }], new Map());
+assert.deepEqual(
+  [summary.agents, summary.running, summary.waiting, summary.review, summary.blocked],
+  [2, 1, 1, 1, 0],
+);
+console.log('PASS aggregate state');
+await mkdir(join(import.meta.dirname, '../../.check'), { recursive: true });
+process.umask(0o077);
+const temp = await mkdtemp(join(import.meta.dirname, '../../.check/pair-'));
+process.env.TMPDIR = temp;
+let server, browser, client;
+try {
+  const output = join(temp, 'plugins');
+  const pair = await assemble(output);
+  await assert.rejects(assemble(output), { code: 'EEXIST' });
+  const { GridKind } = await import(join(pair.grid, 'contract.ts'));
+  server = await testServer({ plugins: [pair.grid, pair.app, TEST_MODEL_PROVIDER] }, ctx);
+  const by = await owner(server, ctx);
+  const { person, name } = by;
+  const { pi } = await thingsStore(server.host, ctx);
+  const { token } = await server.host.root(
+    async (c) =>
+      (await c.get(SignIns, {})).issue(
+        { person, name, provider: 'test', subject: person, label: 'test', kind: 'browser' },
+        c,
+      ),
+    ctx,
+  );
+  client = await server.client(by, ctx);
+  const root = withTicks(await client.get(Workspace, { workspace: pi }, ctx), 'make');
+  const { workspace } = await root.makeWorkspace(
+    { kind: 'pi.coding.project', name: 'Private demo', input: { folder: temp, private: true } },
+    ctx,
+  );
+  const shared = await root.makeWorkspace(
+    { kind: 'pi.coding.project', name: 'Shared demo', input: { folder: temp, private: false } },
+    ctx,
+  );
+  const other = withTicks(await client.get(Workspace, { workspace: shared.workspace }, ctx), 'make');
+  await other.makeThing({ kind: GridKind.name, name: 'Shared team', input: {} }, ctx);
+  const project = withTicks(await client.get(Workspace, { workspace }, ctx), 'make');
+  const { thing } = await project.makeThing({ kind: GridKind.name, name: 'Home team', input: {} }, ctx);
+  const second = await project.makeThing({ kind: GridKind.name, name: 'Personal team', input: {} }, ctx);
+  const personal = withTicks(
+    await client.get(GridKind.contract, { workspace, thing: second.thing }, ctx),
+    'edit',
+  );
+  const provider = await testModelProvider(
+    server,
+    { workspace, by, name: 'Personal', script: ['Idle'] },
+    ctx,
+  );
+  await personal.addAgent({ name: 'Assistant', model: { provider, model: 'faux-1', thinking: 'off' } }, ctx);
+  const grid = withTicks(await client.get(GridKind.contract, { workspace, thing }, ctx), 'edit');
+  async function agent(name, script) {
+    const provider = await testModelProvider(server, { workspace, by, name, script }, ctx);
+    return grid.addAgent({ name, model: { provider, model: 'faux-1', thinking: 'off' } }, ctx);
+  }
+  const task = { to: 'Analyst', title: 'Count', details: 'Count the letters in cat.' };
+  const lead = await agent('Lead', [callAnswer('assign_task', { tasks: [task] }), 'Delegated', 'Received']);
+  const analyst = await agent('Analyst', [
+    callAnswer('ask_person', {
+      about: 'Counting',
+      questions: [
+        { question: 'Include punctuation?', choices: ['Include', 'Exclude'], suggested: ['Exclude'] },
+      ],
+    }),
+    'Waiting.',
+    'Three letters.',
+  ]);
+  await grid.link({ a: lead.id, b: analyst.id }, ctx);
+  await assert.rejects(grid.addAgent({ name: 'analyst' }, ctx), /already/);
+  assert.equal(grid.agents.value.length, 2);
+  console.log('PASS Kurowire duplicate refusal');
+  browser = await chromium.launch({
+    executablePath: execFileSync('which', [process.env.CHROMIUM_BIN ?? 'chrome-headless-shell'], {
+      encoding: 'utf8',
+    }).trim(),
+  });
+  const page = await browser.newPage();
+  page.setDefaultTimeout(25000);
+  const origin = `http://127.0.0.1:${server.port}`;
+  await page.goto(`${origin}/_pi-roam/signed-in`);
+  await page.evaluate(([key, value]) => localStorage.setItem(key, value), [SIGN_IN_STORAGE, token]);
+  await page.goto(`${origin}/?app=manolo.assistant.overview`);
+  const app = page.locator('[data-manolo]');
+  await app.getByText(/3 agents/).waitFor();
+  assert.equal(await app.locator('canvas').count(), 1);
+  await app.getByText(/Open grid · Personal team/).waitFor();
+  assert.equal(await app.getByText(/Shared team/).count(), 0);
+  await app.locator('label select').selectOption({ label: 'Home team · Lead' });
+  await grid.setSettings({ frozen: true }, ctx);
+  await app.getByText('Frozen').waitFor();
+  assert.ok(await app.getByRole('button', { name: 'Send', exact: true }).isDisabled());
+  await grid.setSettings({ frozen: false }, ctx);
+  await app.getByLabel('Message').fill('Have Analyst count the letters in cat.');
+  await app.getByRole('button', { name: 'Send', exact: true }).click();
+  await app.getByText('Sent', { exact: true }).waitFor();
+  await app.getByRole('button', { name: 'Answer · Counting' }).click();
+  await app.locator('[data-kurowire-choice="Exclude"] input').check();
+  await app.locator('[data-kurowire-send]').click();
+  console.log('PASS inline Kurowire question');
+  await until(
+    grid.tasks,
+    (rows) => rows.some((t) => t.state !== 'open'),
+    withAbortSignal(AbortSignal.timeout(20000), ctx),
+  );
+  assert.equal(grid.tasks.value[0].state, 'done');
+  assert.match(grid.tasks.value[0].result, /Three letters/);
+  await page.reload();
+  await app.getByRole('button', { name: 'Open grid · Home team ↗' }).waitFor();
+  await app.getByText(/3 agents/).waitFor();
+  assert.equal(grid.tasks.value.length, 1);
+  assert.equal(await app.locator('canvas').count(), 1);
+  console.log('PASS Today → delegation → result → reload, one Orbit and one task');
+} finally {
+  await browser?.close();
+  await client?.close(ctx);
+  await server?.close(ctx);
+  await rm(temp, { recursive: true, force: true });
+}

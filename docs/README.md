@@ -7,6 +7,7 @@
 - [Update skill: branch tests and fleet rollout](../updates/skills/manolo-updates/SKILL.md) — choose CI, signed promotion or a GitOps image change.
 - [Capability releases](capabilities.md) — sign, promote, pin and roll back plugins and skills in running homes.
 - [Manolo assistant](../assistant/README.md) — personal conversations, scheduling, task supervision and agent feedback.
+- [Kurowire and Today](../assistant/kurowire/README.md) — isolated replacement build and browser example.
 - [Trials and evidence](roam-results.md) — local setup, offline demo, test journeys and what they do **not** establish.
 - [Remaining work](roam-plan.md) — adoption gates beyond the first personal homes.
 - [Private browser trial](../test/seat/README.md) — synthetic sign-in, exclusive takeover and explicit handback.
