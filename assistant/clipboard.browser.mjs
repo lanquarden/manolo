@@ -110,15 +110,20 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
   const app = page.locator('[data-manolo]');
   // Check the actual Today surface, not just the standalone renderer.
   const portrait = app.getByRole('button', { name: 'Inspect activity' }).locator('canvas');
-  const snapshot = () => portrait.evaluate(canvas => canvas.toDataURL());
-  await portrait.waitFor();
+  const rendered = mode => portrait.and(page.locator(`[data-motion="${mode}"]`)).waitFor();
+  await rendered('animated');
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  await page.waitForTimeout(300);
-  const still = await snapshot();
+  // Visibility, sizing and media changes are asynchronous. Start the observation
+  // window only after Orbit has painted in reduced-motion mode, not at mount.
+  await rendered('still');
+  const still = await portrait.evaluate(canvas => canvas.toDataURL());
   await page.waitForTimeout(250);
-  assert.ok(still === await snapshot());
+  assert.ok(await portrait.evaluate((canvas, image) =>
+    canvas.dataset.motion === 'still' && canvas.toDataURL() === image, still),
+    'Today portrait moved while reduced motion was enabled');
   await page.emulateMedia({ reducedMotion: 'no-preference' });
-  await page.waitForFunction(image => document.querySelector('[data-manolo] canvas')?.toDataURL() !== image, still);
+  await rendered('animated');
+  await page.waitForFunction(([canvas, image]) => canvas.toDataURL() !== image, [await portrait.elementHandle(), still]);
   const chat = app.locator('[data-manolo-chat]');
   const input = chat.getByRole('textbox', { name: 'Message' });
   const send = chat.getByRole('button', { name: 'Send', exact: true });
