@@ -177,6 +177,7 @@ export async function checkCoordination({
     );
     return { target, operator, dest };
   }
+  console.log('managedGrid stage: grants');
   const { target, operator, dest } = await destination(workspace);
   const owner = await client.get(Coordination, {}, ctx);
   const grant = { source: thing, agent: lead.id, target, operator, delegate: false, remove: false };
@@ -249,6 +250,7 @@ export async function checkCoordination({
   await app.getByText('Delegation paused (hourly cap)', { exact: true }).waitFor();
   await grid.setSettings({ hourly: 0 }, ctx);
   assert.equal((await bridge.track(ticket, ctx)).state, 'unknown');
+  console.log('managedGrid stage: manual');
   const attempts = await Promise.all([bridge.delegate(work, ctx), bridge.delegate(work, ctx)]);
   assert.deepEqual(
     attempts.map((r) => r.state),
@@ -294,6 +296,7 @@ export async function checkCoordination({
   await owner.setGrant({ ...grant, remove: true }, ctx);
   // A real worker on a daemon turn must discover and execute the packaged tools,
   // not just satisfy the test client's RPC contract.
+  console.log('managedGrid stage: daemon');
   const code = `const [remote] = await tools.manolo__kurowire__grid__list_grids({});
     const {agents} = await tools.manolo__kurowire__grid__inspect_grid({grid:remote.grid});
     if (agents[0].name !== 'Operator') throw Error('missing target');
@@ -389,7 +392,20 @@ export async function checkCoordination({
     }
     assert.fail('Timed out waiting for delegated event');
   }
-  await waitFor(async () => (await notices(coordinator.id)).length === 1);
+  // A transcript entry proves admission, not that the tool-free status
+  // turn has ended. A simulated coordinator call during it must be denied.
+  // Check in that order so an idle sample cannot precede the notice.
+  const { Queue } = await import(join(dir, 'queue-contract.ts'));
+  async function waitForNotices(count, instance = server, reader = client) {
+    await waitFor(async () => (await notices(coordinator.id, reader)).length === count);
+    await instance.host.root(async (c) => {
+      const queue = await c.get(Queue, { session: coordinator.id });
+      await waitFor(async () => !(await queue.context({}, c)).busy);
+    }, ctx);
+    assert.equal((await notices(coordinator.id, reader)).length, count);
+  }
+  console.log('managedGrid stage: notice');
+  await waitForNotices(1);
   const originFeed = withTicks(
     await client.get(AgentConversation, { session: coordinator.id, conversation: ROOT_MAIN }, ctx),
     'read',
@@ -403,6 +419,7 @@ export async function checkCoordination({
   assert.equal(existsSync(join(temp, 'forbidden')), false);
   assert.equal((await watch.track({ ...lookup, request: 'loop' }, ctx)).state, 'unknown');
   await assert.rejects(watch.followUp({}, ctx));
+  console.log('managedGrid stage: worker');
   const late = { ...lookup, request: 'late' };
   assert.equal((await watch.delegate({ ...late, task: 'Assign Builder' }, ctx)).state, 'accepted');
   await app.getByRole('button', { name: 'Answer · Remote choice' }).waitFor();
@@ -438,7 +455,7 @@ export async function checkCoordination({
   await waitFor(() => dest.tasks.value.some((t) => t.state === 'done'));
 
   await waitFor(async () => (await watch.track(late, ctx)).answer === 'Final operator report');
-  await waitFor(async () => (await notices(coordinator.id)).length === 2);
+  await waitForNotices(2);
   const completed = (await notices(coordinator.id)).filter((text) => text.includes('late'));
   assert.equal(completed.length, 1);
   assert.ok(
@@ -474,6 +491,7 @@ export async function checkCoordination({
   await app.locator('[data-kurowire-send]').click();
   await waitFor(() => reported('Decision received'));
   console.log('PASS idle operator waiting for owner, no steer or fabricated answer');
+  console.log('managedGrid stage: outcomes');
   const escalation = async (request, answer) => {
     const item = { ...lookup, request };
     assert.equal((await watch.delegate({ ...item, task: 'Exercise Lead reporting' }, ctx)).state, 'accepted');
@@ -483,20 +501,20 @@ export async function checkCoordination({
   await delay(5500);
   assert.equal((await notices(coordinator.id)).length, 2);
   await escalation('escalate', 'Escalated blocker');
-  await waitFor(async () => (await notices(coordinator.id)).length === 3);
+  await waitForNotices(3);
   await escalation('follow', 'Request review');
-  await waitFor(async () => (await notices(coordinator.id)).length === 4);
+  await waitForNotices(4);
   const question = { ...lookup, request: 'choice' };
   await watch.delegate({ ...question, task: 'Ask owner' }, ctx);
   await app.getByRole('button', { name: 'Answer · Lead escalation' }).waitFor();
   await waitFor(() => reported('Needs decision'));
-  await waitFor(async () => (await notices(coordinator.id)).length === 5);
+  await waitForNotices(5);
   assert.equal((await watch.track(question, ctx)).state, 'waits');
   await app.getByRole('button', { name: 'Answer · Lead escalation' }).click();
   await app.locator('[data-kurowire-choice="Yes"] input').check();
   await app.locator('[data-kurowire-send]').click();
   await waitFor(async () => (await watch.track(question, ctx)).answer === 'After decision');
-  await waitFor(async () => (await notices(coordinator.id)).length === 6);
+  await waitForNotices(6);
   const actions = await notices(coordinator.id);
   for (const kind of ['blocked', 'decision', 'follow-up'])
     assert.equal(actions.filter((text) => text.includes(kind)).length, 1);
@@ -505,6 +523,7 @@ export async function checkCoordination({
   console.log(
     'PASS Lead-only actionable wakes, no implicit acknowledgement, exact native question and task returns',
   );
+  console.log('managedGrid stage: fifo');
   const first = await destination(workspace);
   await dest.updateAgent({ id: operator, name: 'Lead · Operator' }, ctx);
   const place = withTicks(await client.get(Workspace, { workspace }, ctx), 'rename');
@@ -676,7 +695,6 @@ export async function checkCoordination({
     { ...grant, target: first.target, operator: first.operator, delegate: true, wake: true },
     ctx,
   );
-  const { Queue } = await import(join(dir, 'queue-contract.ts'));
   await server.host.root(async (c) => {
     const binding = await (await c.get(GrantStore, {})).getGrant({ agent: lead.id, target: first.target }, c);
     const traces = await c.get(Traces, {});
@@ -824,6 +842,7 @@ export async function checkCoordination({
     return binding.generation;
   }, ctx);
   await page.close();
+  console.log('managedGrid stage: restart');
   const next = await server.restart(ctx);
   try {
     const reader = await next.client(by, ctx);
@@ -870,11 +889,12 @@ export async function checkCoordination({
     assert.equal(entries.match(/Pre-ack prompt/g)?.length, 1);
     assert.doesNotMatch(entries, /Never runs/);
     console.log('PASS claimed worker admission recovered once after server ack loss, no legacy wakes');
-    await waitFor(async () => (await notices(coordinator.id, reader)).length === before + 1);
+    await waitForNotices(before + 1, next, reader);
     const revived = await (
       await next.client({ kind: 'worker', session: coordinator.id }, ctx)
     ).get(GridBridge, {}, ctx);
     assert.equal((await revived.track(after, ctx)).answer, 'Restart report');
+    console.log('managedGrid stage: decision');
     const countDraftNotices = async () =>
       (await notices(coordinator.id, reader)).filter((text) => text.includes(later.target));
     assert.equal((await countDraftNotices()).length, 0);
@@ -904,6 +924,7 @@ export async function checkCoordination({
       native[0],
       /Queue and broker|Both drafts reviewed|Review\?|Yes|Waiting on draft review/,
     );
+    await waitForNotices(before + 2, next, reader);
     assert.equal(decisions.open.value.length, 1);
     await decisions.answer({ id: decisions.open.value[0].id, reply: null }, ctx);
     await waitFor(async () => (await revived.track(drafts, ctx)).answer === 'Owner response received');
@@ -941,6 +962,7 @@ export async function checkCoordination({
     console.log(
       'PASS native Lead decision after restart and worker return, duplicate retries and revoked route',
     );
+    console.log('managedGrid stage: revocation');
     const revoked = { ...lookup, request: 'revoked' };
     await revived.delegate({ ...revoked, task: 'Do not forward' }, ctx);
     const resumedFeed = withTicks(
