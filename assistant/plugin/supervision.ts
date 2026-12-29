@@ -18,6 +18,7 @@ import type { TaskSummary as RecordRow } from "./ledger.ts";
 import { Dependency, TaskReport } from "./reports.ts";
 const report = union([TaskReport, nul()]);
 const Task = obj({
+	taskId: opt(str()),
 	id: str(),
 	itemId: str(),
 	title: str(),

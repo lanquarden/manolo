@@ -1,7 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { useAction, useHeld } from "@earendil-works/pi-roam/v1/web";
 import { Supervision, type TaskSummary, type Inbox, type TaskPage, type TaskDetail } from "./supervision.ts";
-import { TaskBoard } from "./task-board.tsx";
+import { OwnerReview, TaskBoard } from "./task-board.tsx";
 import type { Project } from "./contract.ts";
 import { ReportView } from "./report-view.tsx";
 import s from "./web.module.css";
@@ -132,12 +132,17 @@ export function TaskTracking({
 		if (answer.kind === "done") setDetail(answer.value);
 		bump((v) => v + 1);
 	}
-	async function review(op: "close" | "reopen", revision: number, note: string) {
-		if (!held || !selected || write.pending || error) return;
+	async function review(id: string, op: "close" | "reopen", revision: number, note: string) {
+		if (!held || !id || write.pending || error) return;
 		const n = ++epoch.current;
-		const answer = await write.run((ctx) => held.plain.review({ id: selected, revision, op, note }, ctx));
+		const answer = await write.run((ctx) => held.plain.review({ id, revision, op, note }, ctx));
 		if (n !== epoch.current) return;
-		if (answer.kind === "done") setDetail(answer.value);
+		if (answer.kind === "done") {
+			if (today) {
+				setInbox((prev) => prev && { ...prev, cards: prev.cards.filter((card) => card.id !== id) });
+				setPage((prev) => prev && { ...prev, tasks: prev.tasks.map((t) => t.id === id ? answer.value.task : t) });
+			} else setDetail(answer.value);
+		}
 		bump((v) => v + 1);
 	}
 	if (!active) return null;
@@ -178,12 +183,25 @@ export function TaskTracking({
 											: "Check in"}{" "}
 								· {projects.find((p) => p.workspace === task.workspace)?.name ?? "Task"}
 							</small>
+							{task.taskId && <small>{task.taskId}</small>}
 							<h3>{task.title}</h3>
 							<p>{task.reason}</p>
 							{task.lastReport && <ReportView key={`${task.id}:${task.revision}:${task.lastReport.id}`} task={task} />}
 							<div className={s.actions}>
 								<button onClick={() => openTask(task.id)}>Inspect task</button>
-								{task.status === "sent" && task.review === "open" && <button onClick={() => steer(task)}>Steer</button>}
+								{task.status === "sent" && task.review === "open" && (
+									<>
+										<button disabled={write.pending || error} onClick={() => steer(task)}>Steer</button>
+										{task.lastReport?.kind === "completed" && (
+											<OwnerReview
+												inline
+												task={task}
+												busy={write.pending || error}
+												review={(op, revision, note) => review(task.id, op, revision, note)}
+											/>
+										)}
+									</>
+								)}
 								{!reports && (
 									<button disabled={write.pending} onClick={() => pause(task.id, task.revision)}>
 										Remind in 1 hour
@@ -204,7 +222,7 @@ export function TaskTracking({
 					projects={projects}
 					coding={coding}
 					select={openTask}
-					review={review}
+					review={(op, revision, note) => review(selected, op, revision, note)}
 					wake={wake}
 					steer={steer}
 					more={() => setPages((n) => n + 1)}

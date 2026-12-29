@@ -32,7 +32,7 @@ export const ChannelRows = assistant.selection("channels", {
 function directory(rows: readonly SelectionRow[]): Group[] {
 	const groups = new Map<string, Group>();
 	for (const { kind, row, name } of rows) {
-		if (kind === Project.name) groups.set(row, { workspace: row, name, sessions: [] });
+		if (kind === Project.name) groups.set(row, { workspace: row, name, task: "unavailable", sessions: [] });
 	}
 	for (const { kind, row, parent, name, summary } of rows) {
 		if (kind !== SessionWorkspace.name) continue;

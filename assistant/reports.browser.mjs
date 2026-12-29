@@ -1,3 +1,4 @@
+import { useLocalPlanner } from './local-planner-fixture.mjs';
 // A real app and owner sign-in, entirely inside stock Roam's disposable test server.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -66,6 +67,7 @@ try {
   }, context);
   const viewer = await server.client(await owner(server, context), context);
   const board = await viewer.get(Orchestration, {}, context);
+  await useLocalPlanner(board, context);
   const { workspace } = await (await viewer.get(Dashboard, {}, context)).createProject({ name: 'Travel' }, context);
   const { plans: [{id,revision,digest}] } = await board.act({
     op: 'prepare', original: 'Compare the scripted trains', title: 'Compare transport', brief: 'Compare the scripted trains', workspace,

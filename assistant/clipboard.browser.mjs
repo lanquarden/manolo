@@ -1,3 +1,4 @@
+import { useLocalPlanner } from './local-planner-fixture.mjs';
 // A real Chromium, Roam files and worker, and the stock OpenAI-compatible adapter. No external model calls.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -70,6 +71,10 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
   const server = await testServer({ plugins: [plugin], admin: { folder: dir } }, context);
   t.after(() => server.close(context));
   const principal = await owner(server, context);
+  const settings = await server.client(principal, context);
+  try {
+    await useLocalPlanner(await settings.get(Orchestration, {}, context), context);
+  } finally { await settings.close(context); }
   const guest = await makePerson(server, { name: 'Clipboard guest' }, context);
   const signIn = await server.host.root(async (ctx) => (await ctx.get(SignIns, {})).issue({
     person: principal.person, name: principal.name, provider: 'test', subject: principal.person, label: 'test', kind: 'browser',

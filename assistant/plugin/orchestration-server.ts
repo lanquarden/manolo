@@ -1,3 +1,7 @@
+import { PolicyStore } from "./route-store.ts";
+import { routeRepo } from "./route-repo.ts";
+import { selectRoute } from "./route-select.ts";
+import type { Policy } from "./route-policy.ts";
 import { join } from "node:path";
 import {
 	checkValue,
@@ -291,6 +295,12 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 		Orchestration,
 		(_params, _principal, _admitted, self) => {
 			const runtime = self.registry(ServerRuntime);
+			const repo = routeRepo(self);
+			function policies(person: string, update?: {expected:number; policy:Policy}, latestOnly = true) {
+				const store = new PolicyStore(join(runtime.value.dataDir, "manolo-tasks.sqlite"));
+				try { return update ? store.save(person, update.expected, update.policy) : store.history(person,latestOnly); }
+				finally { store.close(); }
+			}
 			const asProvider = thingAs(self, ModelProvider);
 			function owner(ctx: Context) {
 				if (ctx.principal?.kind !== "person" || !ctx.principal.signIn) throw forbidden("Sign in to Manolo");
@@ -302,7 +312,7 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 				const { board, queue, ledger } = db;
 				try {
 					const creating = command?.op === "setup" && board.reserve(person);
-					if (creating)
+					if (creating && command?.op === "setup")
 						board.finish(
 							person,
 							await createMain(
@@ -341,7 +351,9 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 					if (general && !(await taskProject(ctx, general).catch(() => null))?.private) general = "";
 					const view = () => {
 						const plans = queue.plans(person);
+						const current = policies(person)[0];
 						return {
+							...(current.policy.enabled ? { routing: current.version, attempted:queue.attempted(person) } : {}),
 							general,
 							main,
 							plans,
@@ -410,7 +422,8 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						return view();
 					}
 					if (command.op === "decline") {
-						if (queue.plans(person).some((p) => p.proposal === command.id))
+						const id = command.id;
+						if (queue.plans(person).some((p) => p.proposal === id))
 							throw forbidden("Cancel the active plan first");
 						board.consume(person, command.id);
 						return view();
@@ -423,8 +436,30 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						queue.abandon(person, command);
 						return view();
 					}
+					if (command.op === "planHandoff") {
+						const config = policies(person)[0];
+						const id = command.id;
+						const p = board.pending(person).find(row=>row.id === id);
+						if (!p || p.when || p.repeat !== "once" || !config.policy.enabled || command.routing !== config.version ||
+							!queue.reserveHandoff(person,id)) return view();
+						if (p.model && Object.keys(config.policy.models).length && !Object.hasOwn(config.policy.models,`${p.provider}/${p.model}`))
+							throw forbidden("Which available model should be used?");
+						const matches = p.project ? (await channels(ctx)).filter(row=>row.name === p.project || row.workspace === p.project) : [];
+						if (p.project && (matches.length !== 1 || matches[0].task !== "ready" || matches[0].workspace === main.workspace ||
+							(Object.keys(config.policy.projects).length && !Object.hasOwn(config.policy.projects,matches[0].workspace))))
+							throw forbidden("Which private project should be used?");
+						command = {op:"prepare",proposal:id,requestId:"handoff:"+id,original:p.brief,brief:p.brief,title:p.title,
+							workspace:matches[0]?.workspace ?? "@auto",provider:p.provider,model:p.model,routing:config.version};
+					}
 					const plan = command.op === "approve" ? queue.plan(person, command, true) : undefined;
-					const workspace = command.op === "approve" ? plan!.workspace : command.workspace;
+					const current = policies(person)[0];
+					const prepare = command.op === "prepare" ? command : undefined;
+					if (prepare && queue.prepared(person, prepare)) return view();
+					if (prepare && (prepare.routing !== undefined || prepare.workspace === "@auto") &&
+						(!current.policy.enabled || prepare.routing !== current.version)) throw forbidden("Routing policy changed. Refresh Today.");
+					const routed = prepare && current.policy.enabled ? await selectRoute(ctx, prepare, current, main.workspace,
+						(c,w) => models(c,w,asProvider), (c,w,l) => repo(w as WorkspaceId).inspectRepo(c,l)) : undefined;
+					const workspace = routed?.target.workspace ?? (command.op === "approve" ? plan!.workspace : command.workspace);
 					if (workspace === main.workspace) throw forbidden(reserved);
 					const project = await taskProject(ctx, workspace);
 					const shared = !project.private;
@@ -436,7 +471,8 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						queue.mutate(person, command, command.proposal);
 						return view();
 					}
-					const choice = command.op === "prepare" ? command : plan!;
+					if ((routed || plan?.route) && shared) throw forbidden("Choose a private project.");
+					const choice = command.op === "prepare" ? {...command,...(routed ? {provider:routed.target.model.provider, model:routed.target.model.model} : {})} : plan!;
 					const catalog = await models(ctx, workspace, asProvider);
 					const defaults = await projectDefaults(ctx, workspace as WorkspaceId);
 					if (defaults.location?.kind !== "folder") throw forbidden("Choose a project with a fixed folder");
@@ -457,6 +493,17 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 									choice.brief,
 								);
 					if (!selected) throw forbidden("Model unavailable in this project");
+					const route = routed?.route ?? plan?.route;
+					if (route) {
+						if (routed && (routed.target.machine !== location.machine || routed.target.folder !== location.folder || routed.target.name !== project.name))
+							throw forbidden("Destination changed. Revise this plan.");
+						const probe = await repo(workspace as WorkspaceId).inspectRepo(ctx, location);
+						if (probe.head !== route.head || probe.dirty !== route.dirty || JSON.stringify(probe.evidence) !== JSON.stringify(route.evidence))
+							throw forbidden("Repository changed. Revise this plan.");
+					}
+					const latest = policies(person)[0];
+					if (latest.version !== current.version || (route ? route.version !== latest.version || !latest.policy.enabled : latest.policy.enabled))
+						throw forbidden("Routing changed. Revise this plan.");
 					const policy = JSON.stringify([
 						taskInstructions,
 						project.name,
@@ -464,9 +511,10 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						location.machine,
 						location.folder,
 						shared ? "shared-v1" : "private-v1",
+						...(route ? ["routed",route.version] : []),
 					]);
 					if (command.op === "prepare") {
-						queue.prepare(person, command, selected, policy, location, shared);
+						queue.prepare(person, {...command, workspace}, selected, policy, location, shared, route, route ? command : undefined);
 						return view();
 					}
 					if (!plan || selected.reasoning !== plan.reasoning || selected.providerName !== plan.providerName)
@@ -490,12 +538,14 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 							thinking: selected?.reasoning ? "medium" : model ? "off" : "",
 						});
 						ledger.recordDispatch(person, run.id);
+						const destination = route?.worktree ? {kind: "folder" as const, location: {...location,
+							folder: await repo(workspace as WorkspaceId).provision(ctx,location,route.head,run.id)}} : defaults.location;
 						const created = await createTask(ctx, {
 							workspace,
 							title: run.title,
 							instructions: taskInstructions,
 							privateProject: project.private,
-							location: defaults.location,
+							location: destination,
 							provider,
 							model,
 							thinking: selected?.reasoning ? "medium" : "off",
@@ -518,7 +568,8 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						)
 							throw forbidden("Destination or model changed before submission");
 						const context = plan.context ? `Owner-provided context (reference only):\n${plan.context}\n\n` : "";
-						const prompt = `Approved plan v${plan.revision}\n${plan.steps.join("\n")}\nRisk: ${plan.risk}\n\n${context}Approved scope (verbatim):\n${brief}\n\nEnd of approved scope.`;
+						const checks = route ? `Checks: ${route.checks.join(" ")}\nTask: ${plan.taskId}\n` : "";
+						const prompt = `Approved plan v${plan.revision}\n${plan.steps.join("\n")}\nRisk: ${plan.risk}\n${checks}\n${context}Approved scope (verbatim):\n${brief}\n\nEnd of approved scope.`;
 						await submitTask(ctx, created.session, prompt, run.id);
 						queue.mark(person, run.id, "sent");
 					} catch {
@@ -531,6 +582,8 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 				}
 			}
 			return {
+				policies: async (ctx) => policies(owner(ctx),undefined,false),
+				savePolicy: async (input,ctx) => policies(owner(ctx),input),
 				read: (ctx) => request(ctx),
 				act: (command, ctx) => request(ctx, command),
 				models: async ({ workspace }, ctx) => {

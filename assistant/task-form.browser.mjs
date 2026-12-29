@@ -1,3 +1,4 @@
+import { useLocalPlanner } from './local-planner-fixture.mjs';
 // A real app and owner sign-in for project eligibility, retargeting and model discovery.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -43,6 +44,7 @@ try {
   );
   const client = await server.client(principal, context);
   const board = await client.get(Orchestration, {}, context);
+  await useLocalPlanner(board, context);
   const dashboard = await client.get(Dashboard, {}, context);
   const { main, general } = await board.act({ op: 'setup' }, context);
   const shared = (await dashboard.createProject({ name: 'manolo' }, context)).workspace;
