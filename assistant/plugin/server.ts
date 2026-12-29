@@ -1,3 +1,5 @@
+import { projectDefaults } from "./dispatch.ts";
+import type { WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { usage } from "./usage-server.ts";
 import { registerBackground } from "./background.ts";
 import { join } from "node:path";
@@ -56,6 +58,10 @@ export default defineFacet((host, facet) => {
 				projects: async (ctx) => {
 					const person = owner(ctx);
 					const groups = await channels(ctx);
+					await Promise.all(groups.filter(p => p.task === "ready").map(async p => {
+						const defaults = await projectDefaults(ctx,p.workspace as WorkspaceId).catch(() => undefined);
+						if (defaults?.location?.kind === "folder") p.machine = defaults.location.location.machine;
+					}));
 					const rows = groups.flatMap((p) => p.sessions);
 					// Directory reads must survive an unavailable local history store.
 					if (rows.length)

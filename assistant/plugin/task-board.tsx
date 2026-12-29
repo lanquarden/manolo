@@ -95,7 +95,7 @@ export function TaskBoard({
 	const visible = tasks.filter(
 		(task) =>
 			(!project || task.workspace === project) &&
-			(!filter || task.title.toLocaleLowerCase().includes(filter) || task.id.toLocaleLowerCase().includes(filter)),
+			(!filter || task.title.toLocaleLowerCase().includes(filter) || task.id.toLocaleLowerCase().includes(filter) || task.taskId?.toLocaleLowerCase().includes(filter)),
 	);
 	const clear = () => {
 		select("");
@@ -253,6 +253,82 @@ export function TaskBoard({
 	);
 }
 
+export function OwnerReview({ task, busy, review, inline = false }: {
+	task: TaskSummary;
+	busy: boolean;
+	review: Props["review"];
+	inline?: boolean;
+}) {
+	const [confirm, setConfirm] = useState<{ op: Review; revision: number }>();
+	const [note, setNote] = useState("");
+	const closeButton = useRef<HTMLButtonElement>(null);
+	const op = task.review === "closed" ? "reopen" : "close";
+	const closeBlock =
+		task.busy > 0 || task.activity === "busy"
+			? "Wait for the session to finish working, or stop it in Coding."
+			: task.feedback === "pending"
+				? "Review the pending feedback in Today before closing."
+				: "";
+	const allowed = op === "reopen" || !closeBlock;
+	const outdated = confirm && (confirm.revision !== task.revision || confirm.op !== op || !allowed);
+	const begin = () => {
+		setConfirm({ op, revision: task.revision });
+		setNote("");
+	};
+	const reject = () => {
+		setConfirm(undefined);
+		setNote("");
+		requestAnimationFrame(() => closeButton.current?.focus());
+	};
+	const trigger = (
+		<button ref={closeButton} className={s.subtle} type="button" onClick={begin} disabled={busy || !allowed}>
+			{inline ? "Close" : op === "close" ? "Close task" : "Reopen task"}
+		</button>
+	);
+	if (inline && !confirm && allowed) return trigger;
+	return (
+		<section className={s.review} aria-label="Owner review">
+			{!inline && <h4>Owner review</h4>}
+			<p className={s.hint}>
+				{op === "reopen"
+					? "Reopening changes the review record only. It does not start a session."
+					: closeBlock || "Closing cancels unclaimed background updates. It does not stop the session or approve follow-ups."}
+			</p>
+			{confirm ? (
+				<form
+					onSubmit={(event) => {
+						event.preventDefault();
+						if (busy || outdated || !allowed) return;
+						review(confirm.op, confirm.revision, note.trim());
+						setConfirm(undefined);
+						setNote("");
+					}}
+				>
+					<label>
+						Owner note (optional)
+						<textarea value={note} maxLength={500} rows={2} onChange={(event) => setNote(event.target.value)} />
+					</label>
+					{outdated && (
+						<p role="status" className={s.hint}>
+							The task changed. Cancel and check the latest record before confirming.
+						</p>
+					)}
+					<div className={s.links}>
+						<button className={s.primary} type="submit" disabled={busy || Boolean(outdated)}>
+							Confirm {confirm.op}
+						</button>
+						<button className={s.subtle} type="button" onClick={reject}>
+							Cancel review
+						</button>
+					</div>
+				</form>
+			) : (
+				<div className={s.links}>{trigger}</div>
+			)}
+		</section>
+	);
+}
+
 function TaskRecord({
 	detail,
 	titleRef,
@@ -281,33 +357,12 @@ function TaskRecord({
 	const { task, initial, events, next } = detail;
 	const armed = ["armed", "queued"].includes(detail.wake.state);
 	const [arming, setArming] = useState<number>();
-	const [confirm, setConfirm] = useState<{ op: Review; revision: number }>();
-	const [note, setNote] = useState("");
-	const closeButton = useRef<HTMLButtonElement>(null);
-	const op = task.review === "closed" ? "reopen" : "close";
-	const closeBlock =
-		task.busy > 0 || task.activity === "busy"
-			? "Wait for the session to finish working, or stop it in Coding."
-			: task.feedback === "pending"
-				? "Review the pending feedback in Today before closing."
-				: "";
-	const allowed = op === "reopen" || !closeBlock;
-	const outdated = confirm && (confirm.revision !== task.revision || confirm.op !== op || !allowed);
-	const begin = () => {
-		setConfirm({ op, revision: task.revision });
-		setNote("");
-	};
-	const reject = () => {
-		setConfirm(undefined);
-		setNote("");
-		requestAnimationFrame(() => closeButton.current?.focus());
-	};
 
 	return (
 		<section className={s.record} aria-label="Task details">
 			<div className={s.recordHead}>
 				<div>
-					<p className={s.kicker}>Task details</p>
+					<p className={s.kicker}>Task details {task.taskId}</p>
 					<h3 ref={titleRef} tabIndex={-1} dir="auto">
 						{task.title}
 					</h3>
@@ -470,49 +525,7 @@ function TaskRecord({
 					)}
 				</section>
 			)}
-			<section className={s.review} aria-label="Owner review">
-				<h4>Owner review</h4>
-				<p className={s.hint}>
-					{closeBlock && op === "close"
-						? closeBlock
-						: "Closing or reopening changes the review record only. It never sends a prompt, starts, or stops a session."}
-				</p>
-				{confirm ? (
-					<form
-						onSubmit={(event) => {
-							event.preventDefault();
-							if (busy || outdated || !allowed) return;
-							review(confirm.op, confirm.revision, note.trim());
-							setConfirm(undefined);
-							setNote("");
-						}}
-					>
-						<label>
-							Owner note (optional)
-							<textarea value={note} maxLength={500} rows={2} onChange={(event) => setNote(event.target.value)} />
-						</label>
-						{outdated && (
-							<p role="status" className={s.hint}>
-								The task changed. Cancel and check the latest record before confirming.
-							</p>
-						)}
-						<div className={s.links}>
-							<button className={s.primary} type="submit" disabled={busy || Boolean(outdated)}>
-								Confirm {confirm.op}
-							</button>
-							<button className={s.subtle} type="button" onClick={reject}>
-								Cancel review
-							</button>
-						</div>
-					</form>
-				) : (
-					<div className={s.links}>
-						<button ref={closeButton} className={s.subtle} type="button" onClick={begin} disabled={busy || !allowed}>
-							{op === "close" ? "Close task" : "Reopen task"}
-						</button>
-					</div>
-				)}
-			</section>
+			<OwnerReview task={task} busy={busy} review={review} />
 			<section className={s.history} aria-label="Task timeline">
 				<h4>Timeline</h4>
 				{events.length ? (

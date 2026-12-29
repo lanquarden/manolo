@@ -11,6 +11,7 @@ const cases = {
   orbit: ['assets/brand/orbit/browser.mjs'],
   cards: ['assistant/reports.browser.mjs'],
   plan: ['assistant/task-form.browser.mjs'],
+  routing: ['assistant/route.browser.mjs'],
   lifecycle: ['assistant/browser.mjs'],
   clipboard: tests('assistant/clipboard.browser.mjs'),
 };

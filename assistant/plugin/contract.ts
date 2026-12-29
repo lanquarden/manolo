@@ -1,4 +1,5 @@
 import {
+	map,
 	num,
 	opt,
 	arr,
@@ -19,6 +20,7 @@ import { assistant } from "./plugin.ts";
 
 export const Overview = assistant.app("overview");
 const Project = obj({
+	machine: opt(str()),
 	workspace: str(),
 	name: str(),
 	task: oneOf("ready", "shared", "no-access", "unavailable"),
@@ -129,6 +131,7 @@ const pick = { provider: str(), model: str() };
 const approval = { ...request, proposal: str() };
 const item = obj({ ...target, ...task, ...timing, state: oneOf("scheduled", "due") });
 const run = obj({
+	taskId: opt(str()),
 	id: str(),
 	itemId: str(),
 	title: str(),
@@ -138,7 +141,15 @@ const run = obj({
 	status: oneOf("claimed", "bound", "sent", "failed"),
 });
 const review = { ...target, digest: str() };
+const RouteEvidence = obj({
+	version: int(), head: str(), dirty: bool(), worktree: bool(), evidence: arr(str()), reason: str(),
+	steps: arr(str()), risk: str(), checks: arr(str()),
+});
+const Policy = obj({ enabled: bool(), prompt: str(), worktree: str(), projects: map(str()), models: map(str()), machines: map(str()) });
+const History = arr(obj({version: int(), policy: Policy}));
 const BuildPlan = obj({
+	taskId: opt(str()),
+	route: opt(RouteEvidence),
 	...review,
 	...task,
 	...pick,
@@ -166,6 +177,8 @@ const Overlap = obj({
 });
 export type Overlap = Static<typeof Overlap>;
 const BoardView = obj({
+	attempted: opt(arr(str())),
+	routing: opt(int()),
 	overlaps: arr(Overlap),
 	general: str(),
 	plans: arr(BuildPlan),
@@ -187,8 +200,11 @@ const Command = union([
 	obj({ op: lit("discardGuidance"), id: str() }),
 	obj({ op: lit("steer"), draft: opt(str()), ...target, ...request, text: str({ min: 1, max: 8000 }) }),
 	obj({ op: lit("decline"), id: str() }),
+	obj({ op: lit("planHandoff"), id: str(), routing: int() }),
 	obj({
 		op: lit("prepare"),
+		routing: opt(int()),
+		worktree: opt(bool()),
 		...approval,
 		...task,
 		...pick,
@@ -206,12 +222,14 @@ const Command = union([
 ]);
 export type Command = Static<typeof Command>;
 export const Orchestration = assistant.remote("orchestration", {
-	version: 7,
+	version: 8,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
 	methods: {
 		read: method(undefined, BoardView),
+		policies: method(undefined, History),
+		savePolicy: method(obj({expected: int(), policy: Policy}), History),
 		models: method(obj({ workspace: str() }), arr(Model)),
 		act: method(Command, BoardView),
 	},

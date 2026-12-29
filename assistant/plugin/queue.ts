@@ -10,6 +10,7 @@ type Schedule = Task & { due: number; repeat: "once" | "daily" | "weekly" };
 type Target = { id: string; revision: number };
 export type QueueItem = Schedule & Target & { state: "scheduled" | "due" };
 export type Run = {
+	taskId?: string;
 	id: string;
 	itemId: string;
 	title: string;
@@ -52,6 +53,11 @@ function fingerprint(...parts: unknown[]) {
 	return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
+function routeRequest(input:Prepare) {
+	return fingerprint(task(input), input.original, input.context, input.proposal, input.scheduled, input.base,
+		input.routing, input.worktree, input.provider, input.model);
+}
+
 /** A durable ledger, not a worker. Every method runs to completion before the caller can submit a prompt. */
 export class Queue {
 	private db: DatabaseSync;
@@ -65,6 +71,9 @@ export class Queue {
 				PRAGMA busy_timeout=2000;
 				PRAGMA synchronous=FULL;
 				CREATE TABLE IF NOT EXISTS task_moves(owner TEXT, session TEXT, runId TEXT, source TEXT, destination TEXT, done INTEGER DEFAULT 0, PRIMARY KEY(owner, session));
+				CREATE TABLE IF NOT EXISTS routing_attempts(owner TEXT, proposal TEXT, PRIMARY KEY(owner,proposal));
+				CREATE TABLE IF NOT EXISTS routing_requests(owner TEXT, request TEXT, fingerprint TEXT NOT NULL, PRIMARY KEY(owner,request));
+				CREATE TABLE IF NOT EXISTS task_numbers (owner TEXT PRIMARY KEY, last INTEGER NOT NULL);
 				CREATE TABLE IF NOT EXISTS build_plans (
 					owner TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL,
 					state TEXT NOT NULL, source TEXT, request TEXT NOT NULL, fingerprint TEXT NOT NULL,
@@ -262,6 +271,34 @@ export class Queue {
 		this.atomic(owner, true, () => this.finish(owner, key, "cancelled"));
 	}
 
+	// Allocate inside prepare's write transaction. The label is never an approval or lookup key.
+	private nextTaskId(owner: string) {
+		const row = this.db
+			.prepare(`INSERT INTO task_numbers(owner,last) VALUES(?,1)
+				ON CONFLICT(owner) DO UPDATE SET last=last+1 RETURNING last`)
+			.get(owner)!;
+		return `MAN-${row.last}`;
+	}
+
+	// Never replay an automatic handoff on poll, cancellation, crash or another open tab.
+	reserveHandoff(owner:string, proposal:string) {
+		return !!this.db.prepare(`INSERT OR IGNORE INTO routing_attempts(owner, proposal)
+			SELECT ?,? WHERE EXISTS(SELECT 1 FROM proposals WHERE owner=? AND id=?)
+			AND NOT EXISTS(SELECT 1 FROM build_plans WHERE owner=? AND source=?)`)
+			.run(owner,proposal,owner,proposal,owner,"proposal:"+proposal).changes;
+	}
+	attempted(owner:string) {
+		return this.db.prepare(`SELECT proposal FROM routing_attempts JOIN proposals ON proposals.owner=routing_attempts.owner
+			AND proposals.id=proposal WHERE routing_attempts.owner=?`).all(owner).map(row=>String(row.proposal));
+	}
+
+	// Resolve a completed routing request before contacting the classifier again. Store only a hash.
+	prepared(owner:string, input:Prepare) {
+		const row = this.db.prepare("SELECT fingerprint FROM routing_requests WHERE owner=? AND request=?").get(owner,input.requestId);
+		if (row && row.fingerprint !== routeRequest(input)) throw Error("Conflicting routing request.");
+		return !!row;
+	}
+
 	prepare(
 		owner: string,
 		input: Prepare,
@@ -269,8 +306,12 @@ export class Queue {
 		policy: string,
 		location: { machine: string; folder: string },
 		shared = false,
+		route?: BuildPlan["route"],
+		origin?: Prepare,
 	) {
 		this.atomic(owner, true, (now) => {
+			if (origin && this.prepared(owner,origin)) return;
+			if (origin) this.db.prepare("INSERT INTO routing_requests VALUES(?,?,?)").run(owner,input.requestId,routeRequest(origin));
 			const data = task(input);
 			const hash = fingerprint(
 				data,
@@ -281,6 +322,7 @@ export class Queue {
 				input.base,
 				input.provider,
 				input.model,
+				...(route ? [route] : []),
 			);
 			const prior = this.db
 				.prepare("SELECT fingerprint FROM build_plans WHERE owner=? AND request=?")
@@ -332,6 +374,7 @@ export class Queue {
 				item: item?.id ?? "",
 				occurrence: item?.revision ?? 0,
 				id: old?.id ?? randomUUID(),
+				taskId: old?.taskId ?? this.nextTaskId(owner),
 				revision: (old?.revision ?? 0) + 1,
 				expires: now + 86400000,
 				provider: selected.provider,
@@ -339,7 +382,7 @@ export class Queue {
 				model: selected.model,
 				reasoning: selected.reasoning,
 				automatic: !input.model,
-				...outline(data.brief),
+				...(route ? { route, steps: route.steps, risk: route.risk } : outline(data.brief)),
 			};
 			const plan = { ...body, digest: fingerprint(owner, policy, body) };
 			const source = item ? "item:" + item.id : input.proposal ? "proposal:" + input.proposal : null;
@@ -361,7 +404,7 @@ export class Queue {
 			const input: ClaimInput = body.item
 				? { op: "run", id: body.item, revision: body.occurrence, requestId: key.requestId }
 				: { op: "now", ...task(body), requestId: key.requestId };
-			const result = this.insert(owner, input, body.proposal, now, hash, body.id);
+			const result = this.insert(owner, input, body.proposal, now, hash, body);
 			return { ...result, brief: body.brief };
 		});
 	}
@@ -379,12 +422,20 @@ export class Queue {
 		});
 	}
 
-	private insert(owner: string, input: ClaimInput, proposal: string, now: number, hash: string, planId = ""): Claim {
+	private insert(
+		owner: string,
+		input: ClaimInput,
+		proposal: string,
+		now: number,
+		hash: string,
+		plan?: Pick<BuildPlan, "id" | "taskId">,
+	): Claim {
 		const item = input.op === "run" ? this.current(owner, input) : null;
 		if (item) this.consume(owner, item, now);
 		const { title, workspace, brief } = input.op === "now" ? input : item!;
 		const run: Run = {
-			id: planId || randomUUID(),
+			id: plan?.id ?? randomUUID(),
+			...(plan?.taskId ? { taskId: plan.taskId } : {}),
 			itemId: item?.id ?? "",
 			title,
 			workspace,

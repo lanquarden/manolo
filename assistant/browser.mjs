@@ -343,6 +343,7 @@ try {
       await taskCard.getByText('Update 5', { exact: true }).waitFor();
       assert.equal(await taskCard.getByText(/^Update \d+$/).count(), 1);
       assert.equal(await taskCard.count(), 1);
+      assert.equal(await taskCard.getByRole('button', { name: 'Close', exact: true }).count(), 0);
       assert.equal(await row.count(), 0);
       await report('done', 'completed', 'Routes ready');
       await taskCard.getByText('Routes ready', { exact: true }).waitFor();
@@ -421,7 +422,7 @@ try {
           const ref = await ctx.get(TaskReports.contract, { workspace: run.session, thing: target.thing });
           await withTicks(ref, 'reportTask').report(
             {
-              requestId: 'final', kind: 'progress', summary: 'Synthetic result', detail: 'Not in prompt',
+              requestId: 'final', kind: 'completed', summary: 'Synthetic result', detail: 'Not in prompt',
               suggestion: {
                 goal: 'Inspect routes', project: 'home-ops', relationship: 'blocking',
                 rationale: 'Untrusted explanation',
@@ -461,11 +462,34 @@ try {
       review.setDefaultTimeout(20000);
       await review.goto(`${origin}/?app=manolo.assistant.overview`);
       const today = review.locator('[data-manolo]');
+      async function showCard(content) {
+        await content.waitFor({ state: 'attached' });
+        for (let i = 0; i < 8 && !(await content.isVisible()); i++)
+          await today.getByRole('button', { name: 'Next card' }).click();
+        await content.waitFor();
+      }
       const suggestion = today.getByText(/Unverified blocking suggestion from/);
       await suggestion.waitFor({ state: 'attached' });
-      for (let i = 0; i < 8 && !(await suggestion.isVisible()); i++)
-        await today.getByRole('button', { name: 'Next card' }).click();
-      await suggestion.waitFor();
+      const result = today.locator(`[data-card="attention:${run.id}"]`);
+      await showCard(result.getByText('Synthetic result', { exact: true }));
+      const action = (name) => result.getByRole('button', { name, exact: true }).click();
+      const source = async () => (await supervision.detail({ id: run.id, before: 0 }, context)).task;
+      await action('Steer');
+      await today.getByText('Steer · Compare transport', { exact: true }).waitFor();
+      await today.locator('[data-manolo-chat]').getByRole('button', { name: 'Cancel' }).click();
+      await action('Close');
+      await action('Cancel review');
+      assert.equal((await source()).review, 'open');
+      await action('Close');
+      await result.getByLabel('Owner note (optional)').fill('Reviewed on Today');
+      await action('Confirm close');
+      await result.waitFor({ state: 'detached' });
+      assert.equal((await source()).review, 'closed');
+      const outstanding = await (await background.get(Orchestration, {}, context)).read(context);
+      assert.equal(outstanding.proposals.length, 1);
+      assert.equal(outstanding.plans.length, 0);
+      assert.equal(outstanding.runs.length, 1);
+      await showCard(suggestion);
       await today.getByText(/home-ops · shared · Auto/).waitFor();
       await today.getByRole('button', { name: 'Review task', exact: true }).click();
       await today.locator('form[data-manolo-handoff]').getByText(/Unverified blocking suggestion from/).waitFor();
@@ -487,7 +511,7 @@ try {
       await background.close(context);
     }
     console.log(
-      'PASS same-title handoffs, disconnect/retry, single dispatch, progress and blocker history, owner gate, motion preferences, phone decision and history, private session, feedback round trip, main chat continuity, schedule review, task tracking, Coding handoff and a browser-closed supervisor wake',
+      'PASS same-title handoffs, disconnect/retry, single dispatch, progress and blocker history, owner gate, motion preferences, phone decision and history, private session, feedback round trip, main chat continuity, schedule review, task tracking, direct Today steering and confirmed close with pending follow-up, Coding handoff and a browser-closed supervisor wake',
     );
   } catch (error) {
     if (!page.isClosed() && (await app.count())) console.error((await app.innerText()).slice(0, 500));
