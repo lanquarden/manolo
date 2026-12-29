@@ -151,3 +151,19 @@ test('linked probe uses approved adult receiver only, survives duplicate across 
   await c.stop();
   assert.deepEqual(sent,[owner.chat]);
 });
+
+import { familyPermit } from './service.mjs';
+test('dual consent for family, no extra DM authorization from group participant approval', t => {
+  const {config} = fixture(t);
+  Object.assign(config,{ mode:'family', probeHome:'h0' });
+  const p = { family:true, enabled:true, revision:'r1', sharedHome:'shared', scope:config.scope,
+    homes:{ shared:'group', h0:'adult', h1:'adult', h2:'child' }, privateChat:true, probeHome:'h0', childParticipants:['h2'] };
+  const ok = (home,kind,changes={}) => familyPermit(config,{...p,...changes},home,kind,'r1');
+  assert.ok(ok('shared','group') && ok('h0','adult') && ok('h2','participant'));
+  assert.ok(!ok('h1','adult') && !ok('h2','child') && !ok('h2','participant',{childParticipants:[]}));
+  for (const changes of [{ family:false },{ enabled:false },{ revision:'old' },{ sharedHome:'h0' },{ probeHome:'h1' }]) assert.ok(!ok('shared','group',changes));
+  assert.throws(()=>ok('shared','group',{scope:{...config.scope,familyGroup:'8@g.us'}}));
+  const receiver = { mode:'receiver', home:'shared', family:true };
+  assert.ok(familyPermit(receiver,p,'shared','group','r1'));
+  assert.ok(!familyPermit({...receiver,family:false},p,'shared','group','r1'));
+});

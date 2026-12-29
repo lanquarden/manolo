@@ -71,3 +71,13 @@ test('receiver client is client-only, independent of gateway trust and bound to 
     { 'homes-client.crt':server.cert, 'homes-client.key':server.key }, { 'homes-ca.crt':other },
     { 'homes-client.crt':wrong.cert, 'homes-client.key':wrong.key }]) assert.throws(() => load(changes));
 });
+
+test('larger wire budget requires opt-in on both sides', async t => {
+  const {client,server} = certificates(t);
+  const listener = await listen({tls:server,host,port:0,media:true,handle:value=>value});
+  t.after(()=>listener.close());
+  const opts = {url:`https://${host}:${listener.address().port}/exchange`,tls:client,envelope:'x'.repeat(4200000)};
+  await assert.rejects(post(opts));
+  assert.equal((await post({...opts,media:true})).length,opts.envelope.length);
+  await assert.rejects(post({...opts,media:true,envelope:'x'.repeat(5300000)}));
+});

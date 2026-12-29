@@ -1,3 +1,4 @@
+import { modelInput, synthesize } from './media.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { endpoint } from './transport.mjs';
 
@@ -34,9 +35,10 @@ async function readAnswer(response) {
  * Prompt guidance is not moderation. The proxy sees current text; its retention,
  * model safety and access controls must be evaluated separately before use.
  */
-export function homeReceiver({ home, kind, key, revision, path, model, apiKey, baseUrl, permitted, probe = false, privateChat = false, fetchImpl = fetch }) {
+export function homeReceiver({ home, kind, key, revision, path, model, apiKey, baseUrl, permitted, family = false, speech, probe = false, privateChat = false, fetchImpl = fetch }) {
   if (privateChat && (!probe || kind !== 'adult' || apiKey === 'disabled-no-model-access')) throw Error('Private receiver unavailable');
-  const peer = endpoint({ home, kind, key, revision });
+  if (family && (kind !== 'group' || probe || privateChat || apiKey === 'disabled-no-model-access')) throw Error('Invalid household');
+  const peer = endpoint({ home, kind, key, revision, media: family });
   if (![path, model, apiKey, baseUrl].every(x => typeof x === 'string' && x.trim()) ||
       path === ':memory:' || /^file:/i.test(path) || typeof fetchImpl !== 'function') throw Error('Invalid home configuration');
   const url = URL.parse(baseUrl);
@@ -54,29 +56,48 @@ export function homeReceiver({ home, kind, key, revision, path, model, apiKey, b
     db.close();
     throw error;
   }
+  // Session keyed by the authenticated chat pseudonym. No transcript on disk.
+  let session, expiry;
   const handlers = {
     permitted: (role, rev) => !closed && permitted?.(role, rev) === true,
     claim: id => insert.run(id).changes === 1,
-    async answer({ text }) {
+    async answer({ text, conversation, attachment }) {
       if (probe && (!privateChat || text === 'Buenas Manolo')) {
         if (kind !== 'adult' || text !== 'Buenas Manolo') throw Error();
         return '¡Buenas! Prueba de WhatsApp recibida. — Manolo';
       }
+      const audio = { speech, fetchImpl, permitted: () => handlers.permitted(kind, revision) };
       const complete = async () => {
+        const content = attachment ? await modelInput(attachment, audio) : text;
+        if (!audio.permitted()) throw Error();
+        const history = family && session?.id === conversation && session.until > Date.now() ? session.turns : [];
+        const user = { role: 'user', content };
         const response = await fetchImpl(target, {
           method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
           headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
           body: JSON.stringify({ model, stream: false, max_tokens: 512, messages: [
-            { role: 'system', content: system }, { role: 'user', content: text },
+            { role: 'system', content: system }, ...history, user,
           ] }),
         });
-        return readAnswer(response);
+        const answer = await readAnswer(response);
+        if (family && !attachment && typeof answer === 'string' && answer.trim() && answer.length <= 4096 && answer !== '[NO_REPLY]' && audio.permitted()) {
+          clearTimeout(expiry);
+          expiry = setTimeout(() => { session = undefined; }, 300000).unref();
+          session = { id: conversation, until: Date.now() + 300000, turns: [...history, user, { role: 'assistant', content: answer }].slice(-6) };
+        }
+        return answer;
       };
-      if (!privateChat) return complete();
+      if (!privateChat && !family) return complete();
       try {
         const answer = await complete();
-        if (typeof answer === 'string' && answer.trim() && answer.length <= 4096) return answer;
+        if (typeof answer === 'string' && answer.trim() && answer.length <= 4096) {
+          if (attachment?.type === 'audio' && answer !== '[NO_REPLY]') {
+            try { return await synthesize(answer, audio); } catch { return 'Voice synthesis unavailable. ' + answer.slice(0, 4000); }
+          }
+          return answer;
+        }
       } catch { /* No retry, error detail or partial model output. */ }
+      if (attachment) return 'I could not process this attachment. Check its format and length or send a smaller file.';
       return 'Manolo: I couldn’t complete that reply. Please try again later.';
     },
   };
@@ -86,6 +107,8 @@ export function homeReceiver({ home, kind, key, revision, path, model, apiKey, b
       catch { throw Error('Rejected bridge exchange'); }
     },
     close() {
+      clearTimeout(expiry);
+      session = undefined;
       if (!closed) db.close();
       closed = true;
     },
