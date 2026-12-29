@@ -27,7 +27,7 @@ export function coordinationTools(held: Held) {
       parameters: Dispatch,
       answers: Receipt,
       description:
-        'Send a task to the designated operator of a delegable grid. Only for owner-authorized work. Use a fresh request slug (letters, digits, hyphens, underscores) per task. Never repeat uncertain sends: use track_task with the same grid and request. Status notices return automatically.',
+        'Send a task to the designated operator of a delegable grid. Only for owner-authorized work. Use a fresh request slug (letters, digits, hyphens, underscores) per task. Never repeat uncertain sends: use track_task with the same grid and request. Status notices return only if list_grids reports wake: true. Otherwise check track_task manually.',
       run: async (args, { ctx }) => (await ctx.get(GridBridge, {})).delegate(args, ctx),
     }),
     gridTool(held, {
@@ -35,7 +35,7 @@ export function coordinationTools(held: Held) {
       parameters: obj({}),
       answers: obj({}),
       description:
-        'Request coordinator attention once during an active delegated turn. Status only; include details in your final report. Not approval.',
+        'Request coordinator attention once during an active delegated turn with owner-enabled wakeups. Status only; include details in your final report. Not approval.',
       run: async (_, { ctx }) => (await ctx.get(GridBridge, {})).followUp({}, ctx),
     }),
     gridTool(held, {

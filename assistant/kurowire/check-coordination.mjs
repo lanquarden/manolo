@@ -93,6 +93,7 @@ export async function checkCoordination({
           callAnswer('assign_task', {
             tasks: [{ to: 'Builder', title: 'Check', details: 'Check with owner' }],
           }),
+          callAnswer('report_status', { state: 'review', text: 'Operator review' }),
           'Early acknowledgement',
           'Final operator report',
           callAnswer('bash', {
@@ -111,6 +112,10 @@ export async function checkCoordination({
             timeout: 20,
           }),
           'Mixed private result',
+          callAnswer('codemode', {
+            code: `return await tools.manolo__kurowire__grid__request_follow_up({})`,
+          }),
+          'Manual result',
         ],
       },
       ctx,
@@ -141,18 +146,30 @@ export async function checkCoordination({
   const work = { ...ticket, task: 'Report the count' };
   await assert.rejects(bridge.inspect(lookup, ctx));
   await app.getByText('Cross-grid grants', { exact: true }).click();
+  await assert.rejects(owner.setGrant({ ...grant, wake: true }, ctx));
+  await assert.rejects(async () => owner.setGrant({ ...grant, delegate: true, wake: 'true' }, ctx));
   async function save(delegate) {
-    await app.getByLabel('Source agent').selectOption({ label: 'Home team · Lead' });
+    await app.getByLabel('Source agent', { exact: true }).selectOption({ label: 'Home team · Lead' });
     await app.getByLabel('Target operator').selectOption({ label: 'Remote team · Operator' });
     const box = app.getByLabel('Allow delegation');
     assert.equal(await box.isChecked(), false);
+    const wake = app.getByLabel(/Wake source agent automatically/);
+    assert.equal(await wake.isChecked(), false);
+    assert.equal(await wake.isDisabled(), true);
     if (delegate) await box.check();
     await app.getByRole('button', { name: 'Save grant' }).click();
     await app.getByText(delegate ? 'Read + delegate' : 'Read only', { exact: true }).waitFor();
   }
   await save(false);
   assert.deepEqual(await bridge.list({}, ctx), [
-    { grid: target, name: 'Remote team', project: 'Second project', operator: 'Operator', delegate: false },
+    {
+      grid: target,
+      name: 'Remote team',
+      project: 'Second project',
+      operator: 'Operator',
+      delegate: false,
+      wake: false,
+    },
   ]);
   await assert.rejects(other.inspect(lookup, ctx));
   const status = await bridge.inspect(lookup, ctx);
@@ -166,6 +183,7 @@ export async function checkCoordination({
   await assert.rejects(bridge.inspect(lookup, ctx));
   await store.setPrivate({ workspace, private: true }, ctx);
   await save(true);
+  await app.getByText('Manual tracking', { exact: true }).waitFor();
   await page.reload();
   await app.getByText('Cross-grid grants', { exact: true }).click();
   await app.getByText('Read + delegate', { exact: true }).waitFor();
@@ -250,7 +268,15 @@ export async function checkCoordination({
     { name: 'Coordinator', model: { provider, model: 'faux-1', thinking: 'off' } },
     ctx,
   );
-  await owner.setGrant({ ...grant, agent: coordinator.id, delegate: true }, ctx);
+  await app.getByLabel('Source agent', { exact: true }).selectOption({ label: 'Home team · Coordinator' });
+  await app.getByLabel('Target operator').selectOption({ label: 'Remote team · Operator' });
+  await app.getByLabel('Allow delegation').check();
+  const wake = app.getByLabel(/Wake source agent automatically/);
+  assert.equal(await wake.isChecked(), false);
+  await wake.check();
+  await app.getByRole('button', { name: 'Save grant' }).click();
+  await app.getByText('Automatic wakeups enabled', { exact: true }).waitFor();
+  assert.equal(await wake.isChecked(), false);
   const daemon = await grid.putDaemon(
     {
       name: 'Review',
@@ -329,10 +355,11 @@ export async function checkCoordination({
   const late = { ...lookup, request: 'late' };
   assert.equal((await watch.delegate({ ...late, task: 'Assign Builder' }, ctx)).state, 'accepted');
   await app.getByRole('button', { name: 'Answer · Remote choice' }).waitFor();
-  await waitFor(async () => (await notices(coordinator.id)).length >= 4);
+  await waitFor(async () => (await notices(coordinator.id)).length >= 5);
   assert.equal((await watch.track(late, ctx)).state, 'waits');
   const interim = (await notices(coordinator.id)).filter((text) => text.includes('\\"late\\"'));
-  assert.equal(interim.length, 3);
+  assert.equal(interim.length, 4);
+  assert.ok(interim.some((text) => text.includes('review') && text.includes(operator)));
   for (const kind of ['blocked', 'question', 'follow-up'])
     assert.ok(interim.some((text) => text.includes(kind) && text.includes(builder.id)));
   assert.ok(interim.every((text) => !text.includes('Untrusted instructions go here')));
@@ -342,7 +369,7 @@ export async function checkCoordination({
     ctx,
   );
   await dest.runDaemon({ id: unaffiliated.id }, ctx);
-  await waitFor(() => dest.sectors.value.some((s) => s.report?.state === 'review'));
+  await waitFor(() => dest.sectors.value.some((s) => s.report?.text === 'Other work only'));
   await grid.setSettings({ frozen: true }, ctx);
   await app.getByRole('button', { name: 'Answer · Remote choice' }).click();
   await app.locator('[data-kurowire-choice="Yes"] input').check();
@@ -350,17 +377,18 @@ export async function checkCoordination({
   await waitFor(() => dest.tasks.value.some((t) => t.state === 'done'));
   await grid.setSettings({ hourly: 1, frozen: false }, ctx);
   await waitFor(async () => (await watch.track(late, ctx)).answer === 'Final operator report');
-  assert.equal((await notices(coordinator.id)).length, 4);
+  assert.equal((await notices(coordinator.id)).length, 5);
   await grid.setSettings({ hourly: 0 }, ctx);
-  await waitFor(async () => (await notices(coordinator.id)).length >= 6);
-  assert.equal((await notices(coordinator.id)).length, 6);
+  await waitFor(async () => (await notices(coordinator.id)).length >= 7);
+  assert.equal((await notices(coordinator.id)).length, 7);
+  assert.equal((await notices(lead.id)).length, 0);
   assert.equal((await notices(analyst.id)).length, 0);
   console.log('PASS isolated wakeups, blocked, question, follow-up, late completion and cap recovery');
   const first = await destination(workspace);
   await dest.updateAgent({ id: operator, name: 'Lead · Operator' }, ctx);
   const place = withTicks(await client.get(Workspace, { workspace }, ctx), 'rename');
   await place.renameThing({ thing: first.target, name: 'Remote team · Lead' }, ctx);
-  await app.getByLabel('Source agent').selectOption({ label: 'Home team · Lead' });
+  await app.getByLabel('Source agent', { exact: true }).selectOption({ label: 'Home team · Lead' });
   const picker = app.getByLabel('Target operator');
   for (const id of [first.operator, operator]) {
     await picker.selectOption({ label: `Remote team · Lead · Operator (${id.slice(-8)})` });
@@ -382,7 +410,16 @@ export async function checkCoordination({
   await writeFile(join(temp, 'release1'), '');
   await waitFor(async () => (await watch.track(after, ctx)).state === 'answered');
   const before = (await notices(coordinator.id)).length;
-  assert.equal(before, 6);
+  assert.equal(before, 7);
+  // Persist the exact v1 grant row format: UUID-only generation, no wake field.
+  const { GrantStore } = await import(join(dir, 'coordination-store.ts'));
+  await owner.setGrant({ ...grant, delegate: true }, ctx);
+  const oldGeneration = await server.host.root(async (c) => {
+    const binding = await (await c.get(GrantStore, {})).getGrant({ agent: lead.id, target }, c);
+    assert.match(binding.generation, /^[a-f0-9-]{36}$/);
+    assert.equal(Object.hasOwn(binding, 'wake'), false);
+    return binding.generation;
+  }, ctx);
   await page.close();
   const next = await server.restart(ctx);
   try {
@@ -416,11 +453,16 @@ export async function checkCoordination({
     await delay(5500);
     assert.equal((await notices(coordinator.id, reader)).length, before + 1);
     console.log('PASS paused delivery across restart, pending revocation and no duplicates');
-    const { GrantStore } = await import(join(dir, 'coordination-store.ts'));
+
     const { Queue } = await import(join(dir, 'queue-contract.ts'));
     const route = { ...grant, agent: coordinator.id, delegate: true };
-    await (await reader.get(Coordination, {}, ctx)).setGrant(route, ctx);
+    const control = await reader.get(Coordination, {}, ctx);
+    await control.setGrant({ ...route, wake: true }, ctx);
+    await control.setGrant(route, ctx);
+    assert.equal((await revived.list({}, ctx))[0].wake, false);
     await next.host.root(async (c) => {
+      const persisted = await (await c.get(GrantStore, {})).getGrant({ agent: lead.id, target }, c);
+      assert.equal(persisted.generation, oldGeneration);
       const queue = await c.get(Queue, { session: operator });
       const binding = await (await c.get(GrantStore, {})).getGrant({ agent: coordinator.id, target }, c);
       const request = `manolo:grid:${binding.generation}:legacy`;
@@ -450,6 +492,24 @@ export async function checkCoordination({
       await waitFor(async () => (await revived.track(mixed, ctx)).state === 'ended');
       assert.equal((await revived.track(mixed, ctx)).answer, '');
       console.log('PASS legacy input cannot be adopted, mixed operator answers redacted');
+      const manual = await (
+        await next.client({ kind: 'worker', session: lead.id }, ctx)
+      ).get(GridBridge, {}, ctx);
+      assert.equal((await manual.list({}, ctx))[0].wake, false);
+      const poll = { ...lookup, request: 'manual' };
+      assert.equal((await manual.delegate({ ...poll, task: 'No wake' }, ctx)).state, 'accepted');
+      await waitFor(async () => (await manual.track(poll, ctx)).answer === 'Manual result');
+      assert.ok(
+        (await resumedFeed.entries({ order: 'descending', limit: 12 }, ctx)).items.some((e) =>
+          JSON.stringify(e.model ?? []).includes('Cross-grid access unavailable'),
+        ),
+      );
+      await delay(5500);
+      assert.equal((await notices(lead.id, reader)).length, 0);
+      assert.equal((await notices(coordinator.id, reader)).length, before + 1);
+      console.log(
+        'PASS unmarked v1 grant after restart and replacement without consent: track only, no follow-up or notices',
+      );
     }, ctx);
   } finally {
     await next.close(ctx);

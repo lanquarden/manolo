@@ -31,6 +31,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
   const id = useId();
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
+  const [wake, setWake] = useState(false);
   const [delegate, setDelegate] = useState(false);
   if (!held) return <p>{hold.kind === 'loading' ? 'Loading grants…' : 'Cross-grid grants unavailable'}</p>;
 
@@ -74,6 +75,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
     setFrom(next);
     setTo('');
     setDelegate(false);
+    setWake(false);
   }
   async function change(grant: (typeof grants)[number], remove: boolean) {
     const result = await action.run((ctx) => plain.setGrant({ ...grant, remove }, ctx));
@@ -101,6 +103,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
                 target: target.grid.thing,
                 operator: target.agent.id,
                 delegate,
+                wake: delegate && wake,
               },
               false,
             );
@@ -129,6 +132,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
               onChange={(e) => {
                 setTo(e.target.value);
                 setDelegate(false);
+                setWake(false);
               }}
             >
               <option value="">
@@ -142,9 +146,22 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
               type="checkbox"
               checked={delegate}
               disabled={!target || frozen || action.pending}
-              onChange={(e) => setDelegate(e.target.checked)}
+              onChange={(e) => {
+                setDelegate(e.target.checked);
+                setWake(false);
+              }}
             />{' '}
             Allow delegation
+          </label>
+          <label style={{ flex: '1 0 100%' }}>
+            <input
+              type="checkbox"
+              checked={wake}
+              disabled={!delegate || !target || frozen || action.pending}
+              onChange={(e) => setWake(e.target.checked)}
+            />{' '}
+            Wake source agent automatically (uses model calls). Delegated status, questions and follow-up
+            requests start tool-free turns. Leave unchecked for manual tracking.
           </label>
           <button style={control} disabled={!target || frozen || action.pending}>
             Save grant
@@ -165,6 +182,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
                     ? 'Delegation paused (hourly cap)'
                     : 'Read + delegate'}
               </strong>
+              {grant.delegate && <span>{grant.wake ? 'Automatic wakeups enabled' : 'Manual tracking'}</span>}
               <button style={control} disabled={action.pending} onClick={() => void change(grant, true)}>
                 Revoke
               </button>

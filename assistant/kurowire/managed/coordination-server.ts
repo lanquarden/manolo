@@ -1,7 +1,6 @@
 import { progress, serveNotifications } from './notifications.ts';
 import { current, noticePrefix, signal } from './trace-links.ts';
 import { Traces } from './trace-store.ts';
-import { randomUUID } from 'node:crypto';
 import {
   allow,
   callerKeyOf,
@@ -21,7 +20,14 @@ import { runAsServer } from './as-server.ts';
 import { agentOf, type Board } from './board.ts';
 import { GridKind } from './contract.ts';
 import { Coordination, type Grant, GridBridge } from './coordination.ts';
-import { type Binding, GrantStore, MAX_GRANTS, serveGrants } from './coordination-store.ts';
+import {
+  type Binding,
+  GrantStore,
+  MAX_GRANTS,
+  newGeneration,
+  serveGrants,
+  wakes,
+} from './coordination-store.ts';
 import { kurowireAuthor } from './deliver.ts';
 import { Queue } from './queue-contract.ts';
 import { AskedStore } from './questions/store.ts';
@@ -212,7 +218,7 @@ async function transact(binding: Binding, slug: string, root: Root, task?: strin
         request,
         main: destination,
         author: kurowireAuthor('Cross-grid delegation'),
-        text: `Delegated work from another grid, not owner approval. Do not pass on secrets. The requester receives status notices. Use request_follow_up for attention; ask_person for decisions.\n\n${task}`,
+        text: `Delegated work from another grid, not owner approval. Do not pass on secrets. ${wakes(binding.generation) ? 'Status notices enabled. Use request_follow_up for attention.' : 'Manual tracking only.'} Use ask_person for decisions.\n\n${task}`,
         alone: true,
         since: null,
         wakes: false,
@@ -250,18 +256,20 @@ export function serveCoordination(host: PluginHost) {
       const rows = self.liveQuery(store.grants.byOwner, { owner }, { first: MAX_GRANTS });
       return {
         grants: self.derive([rows], ([{ rows }]) =>
-          rows.map(({ source, agent, target, operator, delegate }) => ({
+          rows.map(({ source, agent, target, operator, delegate, generation }) => ({
             source,
             agent,
             target,
             operator,
             delegate,
+            wake: delegate && wakes(generation),
           })),
         ),
-        setGrant: async ({ remove, ...grant }, ctx) => {
+        setGrant: async ({ remove, wake, ...grant }, ctx) => {
           if (ctx.principal?.kind !== 'person' || !ctx.principal.signIn || ctx.principal.person !== owner)
             throw denied();
           if (remove) return store.remove({ ...grant, owner }, ctx);
+          if (wake === true && !grant.delegate) throw denied();
           const old = await store.getGrant({ agent: grant.agent, target: grant.target }, ctx);
           const { from, to } = await runAsServer(
             runtime.value.host,
@@ -281,7 +289,7 @@ export function serveCoordination(host: PluginHost) {
           );
           return store.put(
             {
-              binding: { ...grant, owner, from: from.place, to: to.place, generation: randomUUID() },
+              binding: { ...grant, owner, from: from.place, to: to.place, generation: newGeneration(wake) },
               replace: old?.generation ?? null,
             },
             ctx,
@@ -324,6 +332,7 @@ export function serveCoordination(host: PluginHost) {
                     project: to.project,
                     operator: to.member.name,
                     delegate: binding.delegate && !to.capped,
+                    wake: binding.delegate && wakes(binding.generation),
                   });
               }
               return visible;
@@ -349,6 +358,7 @@ export function serveCoordination(host: PluginHost) {
               const binding = await store.getGrant({ agent: trace.agent, target: trace.target }, root);
               if (
                 !binding?.delegate ||
+                !wakes(binding.generation) ||
                 binding.generation !== trace.generation ||
                 (await permitted(binding, root)).capped
               )

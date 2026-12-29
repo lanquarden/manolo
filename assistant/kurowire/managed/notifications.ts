@@ -11,7 +11,7 @@ import {
 } from '@earendil-works/pi-roam/v1';
 import { ServerRuntime } from '@earendil-works/pi-roam/v1/server';
 import { runAsServer } from './as-server.ts';
-import { GrantStore, type Binding } from './coordination-store.ts';
+import { GrantStore, wakes, type Binding } from './coordination-store.ts';
 import { kurowireAuthor } from './deliver.ts';
 import { kurowirePlugin } from './plugin.ts';
 import { Queue } from './queue-contract.ts';
@@ -117,6 +117,12 @@ async function reconcile(trace: Trace, check: Check, root: Root, sending: Sendin
     if (!sending(request) && epochNow() - trace.created > 60_000) await settle(true);
     return;
   }
+  // Manual grants still follow native returns for track_task, but never
+  // open a coordinator queue to deliver an event.
+  if (!wakes(binding.generation)) {
+    if (finished) await settle(true);
+    return;
+  }
   const fresh = [...events].filter(([key]) => !delivered.includes(key));
   if (!fresh.length) {
     if (finished) await settle(true);
@@ -181,7 +187,7 @@ export function serveNotifications(host: PluginHost, check: Check, sending: Send
       function sync() {
         const sessions = new Set<SessionId>();
         for (const trace of pending.value.rows) {
-          sessions.add(trace.agent);
+          if (wakes(trace.generation)) sessions.add(trace.agent);
           sessions.add(trace.operator);
           kick(trace);
         }
