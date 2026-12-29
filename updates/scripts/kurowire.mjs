@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { hostVersion, sha256, verifyArtifact } from '../release.mjs';
 
 const name = 'manolo.kurowire';
-const version = '0.1.0';
+const version = '0.2.0';
 const upstream = 'pasevin.kurowire';
 
 export async function kurowireArtifact(root) {
@@ -35,6 +35,12 @@ export async function kurowireArtifact(root) {
       // A fresh namespace must never claim legacy ghost.kurowire grids or browser storage.
       if (path === 'server.ts') text = text.replace('\tserveFormer(host);', '');
       if (path === 'web.tsx') text = text.replace('import "./kept.ts";', '');
+      if (path === 'worker.ts') {
+        const marker = '...sharedTools(held),';
+        if (text.split(marker).length !== 2) throw Error('Review Kurowire grid tool registration');
+        text = `import { coordinationTools } from './coordination-tools.ts';\n` +
+          text.replace(marker, marker + ' ...coordinationTools(held),');
+      }
       add(path === 'web.tsx' || path === 'server.ts' ? 'engine-' + path : path, text);
     }
   }
@@ -47,13 +53,19 @@ export async function kurowireArtifact(root) {
     add('today/' + path, await readFile(join(root, 'assistant/plugin', path)));
   }
   for (const path of ['web.tsx', 'web.module.css', 'summary.ts']) {
-    add('today/' + path, (await readFile(join(today, path), 'utf8')).replaceAll(upstream, name));
+    let text = (await readFile(join(today, path), 'utf8')).replaceAll(upstream, name);
+    if (path === 'web.tsx') {
+      text = `import { CoordinationView } from '../coordination-view.tsx';\n` +
+        text.replace('{grids.map((g) => (', '<CoordinationView grids={grids} />\n      {grids.map((g) => (');
+    }
+    add('today/' + path, text);
   }
   add('today/grid.ts', 'export { GridKind } from "../contract.ts";');
   add('today/plugin.ts', 'export { kurowirePlugin as assistant } from "../plugin.ts";');
-  for (const path of ['web.tsx', 'server.ts']) add(path, await readFile(join(today, 'managed', path)));
+  for (const path of ['web.tsx', 'server.ts', 'coordination.ts', 'coordination-store.ts',
+    'coordination-server.ts', 'coordination-tools.ts', 'coordination-view.tsx']) add(path, await readFile(join(today, 'managed', path)));
   files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return verifyArtifact({ name, version, kind: 'plugin', files, requiresRoam: hostVersion,
     apiVersion: 1, storageVersion: 1, capabilities: ['assistant', 'orchestration'],
-    changes: 'Manolo Today and Orbit with Kurowire 0.16.1. Use instead of manolo.assistant.' });
+    changes: 'Owner-granted grid summaries and operator delegation in Today. Use instead of manolo.assistant.' });
 }

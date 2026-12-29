@@ -1,3 +1,4 @@
+import { checkCoordination } from './check-coordination.mjs';
 import { build } from '../../updates/scripts/publish.mjs';
 import { healthCheck } from '../../updates/controller.mjs';
 import { assemble } from './build.mjs';
@@ -136,7 +137,7 @@ try {
   assert.equal(await app.getByText(/Shared team/).count(), 0);
   await app.locator('label select').selectOption({ label: 'Home team · Lead' });
   await grid.setSettings({ frozen: true }, ctx);
-  await app.getByText('Frozen').waitFor();
+  await app.getByText('Frozen', {exact:true}).waitFor();
   assert.ok(await app.getByRole('button', { name: 'Send', exact: true }).isDisabled());
   await grid.setSettings({ frozen: false }, ctx);
   await app.getByLabel('Message').fill('Have Analyst count the letters in cat.');
@@ -159,6 +160,7 @@ try {
   assert.equal(grid.tasks.value.length, 1);
   assert.equal(await app.locator('canvas').count(), 1);
   console.log('PASS Today → delegation → result → reload, one Orbit and one task');
+  if (managed) await checkCoordination({dir:plugins[0],server,client,by,app,page,ctx,lead,analyst,thing,grid,root,temp,shared});
 } finally {
   await browser?.close();
   await client?.close(ctx);

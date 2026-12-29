@@ -1,0 +1,61 @@
+import {
+  arr,
+  bool,
+  int,
+  method,
+  obj,
+  Server,
+  SessionId,
+  type Static,
+  str,
+  ThingId,
+} from '@earendil-works/pi-roam/v1';
+import { kurowirePlugin } from './plugin.ts';
+
+export const endpoints = {
+  source: ThingId,
+  agent: SessionId,
+  target: ThingId,
+  operator: SessionId,
+  delegate: bool(),
+};
+export const Grant = obj(endpoints);
+export type Grant = Static<typeof Grant>;
+export const Coordination = kurowirePlugin.remote('coordination', {
+  version: 1,
+  params: {},
+  hostAddress: () => Server(),
+  admission: obj({}),
+  state: { grants: arr(Grant) },
+  methods: { setGrant: method(obj({ ...endpoints, remove: bool() })) },
+});
+
+export const Destination = obj({ grid: ThingId });
+export const Directory = arr(
+  obj({ grid: ThingId, name: str(), project: str(), operator: str(), delegate: bool() }),
+);
+export const Snapshot = obj({
+  agents: arr(obj({ name: str(), operator: bool(), status: str() })),
+  sectors: arr(obj({ name: str(), state: str(), report: str() })),
+  openTasks: int(),
+  pendingQuestions: arr(str()),
+  runningJobs: int(),
+  limited: bool(),
+});
+// A request is scoped to the current grant generation. Never accept a raw queue key.
+const Request = str({ min: 1, max: 64 });
+export const Ticket = obj({ grid: ThingId, request: Request });
+export const Dispatch = obj({ grid: ThingId, request: Request, task: str({ min: 1, max: 4000 }) });
+export const Receipt = obj({ state: str(), answer: str(), truncated: bool() });
+export const GridBridge = kurowirePlugin.remote('grid-bridge', {
+  version: 1,
+  params: {},
+  hostAddress: () => Server(),
+  admission: obj({ session: SessionId }),
+  methods: {
+    list: method(obj({}), Directory),
+    inspect: method(Destination, Snapshot),
+    delegate: method(Dispatch, Receipt),
+    track: method(Ticket, Receipt),
+  },
+});
