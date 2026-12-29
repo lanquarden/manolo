@@ -16,6 +16,7 @@ import {
   str,
   ThingId,
 } from '@earendil-works/pi-roam/v1';
+import { Channels } from './coordination-store.ts';
 import { kurowirePlugin } from './plugin.ts';
 import type { PluginHost } from './root.ts';
 
@@ -52,6 +53,7 @@ export const Traces = kurowirePlugin.local('delegation-store', {
   members: {
     pending: queries(Trace, { all: obj({}) }),
     find: method(obj(key), nullable(Trace)),
+    reserveDM: method(obj({ session: SessionId })),
     begin: method(Trace, Trace),
     refused: method(obj(key)),
     append: method(obj({ ...key, links: arr(Link) })),
@@ -61,15 +63,33 @@ export const Traces = kurowirePlugin.local('delegation-store', {
 export function serveTraces(host: PluginHost) {
   host.serve(Traces, (_, self) => {
     const table = self.table(Table);
+    // Chord tables belong to one local object: keep this exclusion beside
+    // the graph so it serializes with both root creation and child links.
+    const channels = self.table(Channels);
     return {
       pending: self.queries(
         table,
         { map: (row) => ({ ...row }), reads: [...Object.keys(fields), 'graph'] as (keyof Trace)[] },
-        { all: active },
+        { all: (_args: Record<never, never>) => active() },
       ),
       find: (key, ctx) => self.tx(async (tx) => (await tx.get(table, key)) ?? null, ctx),
+      reserveDM: ({ session }, ctx) =>
+        self.tx(async (tx) => {
+          for await (const row of tx.rows(table, active())) {
+            if (
+              row.agent === session ||
+              row.operator === session ||
+              row.graph.links.some((l) => l.session === session)
+            )
+              throw forbidden('Pending delegation');
+          }
+          tx.put(channels, { session });
+          return null;
+        }, ctx),
       begin: (trace, ctx) =>
         self.tx(async (tx) => {
+          for (const session of new Set([trace.agent, trace.operator, ...trace.graph.links.map((l) => l.session)]))
+            if (await tx.get(channels, { session })) throw forbidden('Private channel');
           const existing = await tx.get(table, { request: trace.request });
           if (existing) return existing;
           let count = 0;
@@ -88,15 +108,14 @@ export function serveTraces(host: PluginHost) {
         self.tx(async (tx) => {
           const row = await tx.get(table, { request });
           if (!row?.active) throw forbidden('Inactive delegation');
+          for (const session of new Set(links.map((l) => l.session)))
+            if (await tx.get(channels, { session })) throw forbidden('Private channel');
           const all = [...row.graph.links];
           for (const link of links) {
             if (
               !all.some(
                 (l) =>
-                  l.input === link.input &&
-                  l.session === link.session &&
-                  l.kind === link.kind &&
-                  l.id === link.id,
+                  l.input === link.input && l.session === link.session && l.kind === link.kind && l.id === link.id,
               )
             )
               all.push(link);

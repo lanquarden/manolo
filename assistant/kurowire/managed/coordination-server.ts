@@ -25,6 +25,7 @@ import {
   GrantStore,
   MAX_GRANTS,
   newGeneration,
+  ordinary,
   serveGrants,
   wakes,
 } from './coordination-store.ts';
@@ -39,6 +40,7 @@ import { runNow } from './transcript.ts';
 const denied = () => forbidden('Cross-grid access unavailable');
 
 async function endpoint(owner: PersonId, grid: ThingId, session: SessionId, root: Root) {
+  await ordinary(root, session);
   const { board, place } = await boardOf(grid, root);
   const member = agentOf(board, session);
   if (!member || board.settings.frozen) throw denied();
@@ -49,10 +51,7 @@ async function endpoint(owner: PersonId, grid: ThingId, session: SessionId, root
     root.get(Workspace, { workspace: session }),
     things.answerOf({ workspace: place, thing: place, callerKey }, root),
     things.answerOf({ workspace: place, thing: grid, callerKey }, root),
-    things.answerOf(
-      { workspace: session, thing: grid, callerKey: callerKeyOf({ kind: 'agent', session }) },
-      root,
-    ),
+    things.answerOf({ workspace: session, thing: grid, callerKey: callerKeyOf({ kind: 'agent', session }) }, root),
     things.answerOf({ workspace: session, thing: session, callerKey }, root),
     things.archivedOf({ workspaces: [place, session] }, root),
   ]);
@@ -162,8 +161,7 @@ async function transfer(binding: Binding, slug: string, root: Root, task?: strin
   }
 }
 async function transact(binding: Binding, slug: string, root: Root, task?: string) {
-  if (!binding.delegate || !/^[a-zA-Z0-9_-]+$/.test(slug) || (task !== undefined && !task.trim()))
-    throw denied();
+  if (!binding.delegate || !/^[a-zA-Z0-9_-]+$/.test(slug) || (task !== undefined && !task.trim())) throw denied();
   await permitted(binding, root);
   const queue = await root.get(Queue, { session: binding.operator });
   const request = `manolo:grid:${binding.generation}:${slug}`;

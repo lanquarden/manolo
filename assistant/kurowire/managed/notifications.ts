@@ -11,7 +11,7 @@ import {
 } from '@earendil-works/pi-roam/v1';
 import { ServerRuntime } from '@earendil-works/pi-roam/v1/server';
 import { runAsServer } from './as-server.ts';
-import { GrantStore, wakes, type Binding } from './coordination-store.ts';
+import { GrantStore, ordinary, wakes, type Binding } from './coordination-store.ts';
 import { kurowireAuthor } from './deliver.ts';
 import { kurowirePlugin } from './plugin.ts';
 import { Queue } from './queue-contract.ts';
@@ -26,6 +26,7 @@ const empty = { answer: '', truncated: false };
 // read a worker transcript. A batch has one reply and two possible authors.
 export async function progress(trace: Trace, root: Root) {
   const { operator, request, graph } = trace;
+  await ordinary(root, trace.agent, operator, ...graph.links.map((link) => link.session));
   const queue = await root.get(Queue, { session: operator });
   const returns = graph.links.filter((l) => l.kind === 'return' && l.session === operator);
   // Links are staged before the native write so the first worker cannot outrun

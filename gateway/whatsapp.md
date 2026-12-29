@@ -86,6 +86,8 @@ The pinned mapping store can return a primary-device suffix on its reverse looku
 
 ### Single-adult private text
 
+This describes the default receiver. For optional routing into an existing dedicated private Kurowire session, see the [personal DM Home Ops guide](personal-dm.md). Neither path uses the older gateway pilot.
+
 `private` keeps the probe’s one verified adult DM, fresh connected events, approvals and reciprocal address checks. Both controller and receiver policy must explicitly enable `privateChat` for the same `probeHome`; the receiver configuration also requires `privateChat: true`. Deploy the receiver first. The exact probe phrase remains a local diagnostic. Other plain text goes to that home’s scoped model via the proxy, not a browser session. Only the current message is supplied: no tools, owner token, history, child traffic or groups. A model failure yields a fixed failure notice, never a partial answer or automatic retry. An uncertain transport send still stops dispatch. Roll the controller back to probe before removing model access.
 
 ### Shared reply boundary
