@@ -2,9 +2,13 @@
 
 Use a policy gateway with one network-isolated listener per grant and a fixed catalog of operations, not a direct remote MCP with home-specific tool switches. A home can issue arbitrary HTTP requests. Hiding tools does not restrict calls, and a read tool can still address private resources. A general router that holds all providers' authority would also give one process an unnecessarily large blast radius.
 
-## Household availability
+## Household calendars
 
-The first listener exposes only `household_availability({date})`: busy intervals for a single verified shared calendar, one UTC date within the next fourteen calendar days including today. Free time there does not establish that any individual is free. Do not infer attendance, identify people or disclose personal schedules. No event text, raw provider errors, consent links, IDs or provider credentials go to the home. This is not a group messaging grant.
+The shared calendar is the only write target. Use independent grants for each personal calendar: provider access is not permission to disclose it to the household. Verify each owner's consent, binding and sharing level before enabling even busy times. Missing permission disables that resource, not the whole catalog. No group messaging or identity inference is implied.
+
+- Return bounded busy intervals or, only with a verified event grant and structured visibility metadata, shared titles and times. Hide private and confidential content. Never forward provider IDs, descriptions, participants, links, raw errors or authorization prompts. Do not copy personal details to family events.
+- Offer separate create, edit and delete operations for ordinary individual shared events only. No caller-supplied calendar, invitations, notification options, recurring series, moves, RSVP or ACL changes. Use opaque event references, recheck ownership and eligibility, and condition mutations on the exact event version. Deletion additionally requires independent, single-use human confirmation bound to that event and version. A model-provided confirmation flag is not approval.
+- A backend that only returns interpolated text cannot establish visibility or safe mutation targets. Withhold unsupported tools from both discovery and invocation. A safe create-only capability needs a fixed calendar, strict fields, no guests, suppressed updates and no automatic retry after uncertain results. Verify the provider and all denial paths before activation. Staged policy is not a live grant.
 
 Use stock Pi Roam's machine `mcp.json` with an HTTP URL only. Requests leave from the worker machine; changing machines must lose access. The destination's enforced same-namespace NetworkPolicy identifies the workload by operator-controlled pod labels, not headers, arguments or the URL. This assumes trusted namespace administrators, nodes and CNI, no agent pod creation or relabelling rights, and no alternate proxy path. Every process in the admitted pod has this grant. If those assumptions fail, stop; use a separately authenticated workload boundary before widening access.
 
