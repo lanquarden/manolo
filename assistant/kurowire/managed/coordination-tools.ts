@@ -44,7 +44,7 @@ export function coordinationTools(held: Held) {
       parameters: Outcome,
       answers: obj({}),
       description:
-        'Delegated operator only, with wake consent. Mark complete just before the consolidated final answer after every assignment and blocking question returns. Escalate blocked, follow-up, or decision (after ask_person on this turn). Metadata only; never approval.',
+        'Delegated operator only, with wake consent. Mark complete just before the consolidated final answer after every assignment and blocking question returns. Escalate blocked or follow-up. Blocking ask_person already signals a decision; reporting decision again on this turn coalesces. Metadata only; never approval.',
       run: async (args, { ctx }) => (await ctx.get(GridBridge, {})).outcome(args, ctx),
     }),
     gridTool(held, {

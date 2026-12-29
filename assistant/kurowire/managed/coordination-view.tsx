@@ -162,8 +162,8 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
               disabled={!delegate || !target || frozen || action.pending}
               onChange={(e) => setWake(e.target.checked)}
             />{' '}
-            Wake source agent automatically (uses model calls). Only explicit Lead completion, blocker, decision
-            and follow-up reports start tool-free turns. Leave unchecked for manual tracking.
+            Wake source agent automatically (uses model calls). Blocking Lead questions and explicit Lead
+            completion, blocker and follow-up reports start tool-free turns. Leave unchecked for manual tracking.
           </label>
           <button style={control} disabled={!target || frozen || action.pending}>
             Save grant

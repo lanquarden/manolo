@@ -88,7 +88,7 @@ export async function checkCoordination({
     callAnswer('codemode', {
       code: `return await tools.manolo__kurowire__grid__report_grid_outcome({outcome:${JSON.stringify(outcome)}})`,
     });
-  async function destination(workspace) {
+  async function destination(workspace, script) {
     const place = withTicks(await client.get(Workspace, { workspace }, ctx), 'make');
     const { thing: target } = await place.makeThing(
       { kind: GridKind.name, name: 'Remote team', input: {} },
@@ -100,7 +100,7 @@ export async function checkCoordination({
       {
         workspace,
         by,
-        script: [
+        script: script ?? [
           'Remote result',
           outcome('complete'),
           callAnswer('report_status', { state: 'review', text: 'Corrected' }),
@@ -515,6 +515,65 @@ export async function checkCoordination({
     await picker.selectOption({ label: `Remote team · Lead · Operator (${id.slice(-8)})` });
     assert.ok((await picker.inputValue()).endsWith(id));
   }
+  // Keep the worker's native question open across restart. Only after
+  // the worker returns does the Lead need an owner decision, without
+  // calling report_grid_outcome. Neither acknowledgement is completion.
+  const ask = (about) =>
+    callAnswer('ask_person', {
+      about,
+      questions: [{ question: 'Review?', choices: ['Yes', 'No'], suggested: [] }],
+    });
+  const later = await destination(workspace, [
+    callAnswer('assign_task', { tasks: [{ to: 'Reviewer', title: 'Review', details: 'Check both drafts' }] }),
+    'Assigned both drafts',
+    ask('Queue and broker draft PRs'),
+    'Waiting on draft review',
+    'Owner response received',
+    callAnswer('bash', {
+      command: `until test -f '${temp}/release-paused'; do sleep 0.1; done`,
+      timeout: 45,
+    }),
+    ask('Answered while paused'),
+    'Paused until answer',
+    'Resolved before thaw',
+    callAnswer('bash', {
+      command: `until test -f '${temp}/release-question'; do sleep 0.1; done`,
+      timeout: 45,
+    }),
+    ask('Revoked question'),
+    'Revoked waiting',
+  ]);
+  const reviewerModel = await testModelProvider(
+    server,
+    {
+      workspace,
+      by,
+      name: 'Reviewer',
+      script: [ask('Worker checkpoint'), 'Waiting for checkpoint', 'Both drafts reviewed'],
+    },
+    ctx,
+  );
+  const reviewer = await later.dest.addAgent(
+    { name: 'Reviewer', model: { provider: reviewerModel, model: 'faux-1', thinking: 'off' } },
+    ctx,
+  );
+  const laterGrant = {
+    ...grant,
+    target: later.target,
+    operator: later.operator,
+    agent: coordinator.id,
+    delegate: true,
+    wake: true,
+  };
+  await owner.setGrant(laterGrant, ctx);
+  const drafts = { grid: later.target, request: 'draft-review' };
+  const submitDrafts = { ...drafts, task: 'Coordinate both drafts' };
+  assert.equal((await watch.delegate(submitDrafts, ctx)).state, 'accepted');
+  const { Asking } = await import(join(dir, 'questions/asking-contract.ts'));
+  const checkpoint = await client.get(Asking, { session: reviewer.id }, ctx);
+  await waitFor(() => checkpoint.open.value.length === 1);
+  await waitFor(async () => (await watch.track(drafts, ctx)).state === 'waits');
+  assert.equal((await notices(coordinator.id)).length, 6);
   // An admitted but capped return survives an actual server restart. Revoke
   // another route under the cap, and verify it never wakes its old source.
   const after = { ...lookup, request: 'restart' };
@@ -702,14 +761,17 @@ export async function checkCoordination({
       get: (store) => {
         if (store === AskedStore)
           return {
-            one: async ({ id }) => ({
-              id,
-              session: first.operator,
-              grid: first.target,
-              waits: true,
-              left: open.has(id) ? [0] : [],
-              sendings: [],
-            }),
+            one: async ({ id }) =>
+              id === 'missing'
+                ? null
+                : {
+                    id,
+                    session: first.operator,
+                    grid: first.target,
+                    waits: id !== 'nonblocking',
+                    left: open.has(id) ? [0] : [],
+                    sendings: [],
+                  },
           };
         if (store === GrantStore) return { requireOrdinary: async () => null };
         if (store === Queue)
@@ -736,6 +798,18 @@ export async function checkCoordination({
     open.delete('q2');
     assert.deepEqual(await decisions(), ['lead-v1-decision:2']);
     open.clear();
+    assert.deepEqual(await decisions(), []);
+    for (const [id, input] of [
+      ['missing', request],
+      ['nonblocking', request],
+      ['nested', 'inputs:agent:worker:task'],
+    ]) {
+      open.add(id);
+      links.push(
+        { ...blocked, kind: 'question', id, input, parent: input },
+        { ...blocked, kind: 'lead-v1-decision', id, input, parent: input },
+      );
+    }
     assert.deepEqual(await decisions(), []);
     console.log(
       'PASS multiple decisions per input, supersession, and marker append across receipt-only revisions',
@@ -801,6 +875,72 @@ export async function checkCoordination({
       await next.client({ kind: 'worker', session: coordinator.id }, ctx)
     ).get(GridBridge, {}, ctx);
     assert.equal((await revived.track(after, ctx)).answer, 'Restart report');
+    const countDraftNotices = async () =>
+      (await notices(coordinator.id, reader)).filter((text) => text.includes(later.target));
+    assert.equal((await countDraftNotices()).length, 0);
+    const resumedCheckpoint = await reader.get(Asking, { session: reviewer.id }, ctx);
+    await waitFor(() => resumedCheckpoint.open.value.length === 1);
+    await resumedCheckpoint.answer({ id: resumedCheckpoint.open.value[0].id, reply: null }, ctx);
+    const decisions = await reader.get(Asking, { session: later.operator }, ctx);
+    await waitFor(() => decisions.open.value.some((q) => q.about === 'Queue and broker draft PRs'));
+    await waitFor(async () => (await revived.track(drafts, ctx)).state === 'waits');
+    const pending = await revived.track(drafts, ctx);
+    assert.ok(pending.signals.some((s) => s.event === 'task-done' && s.reporter === reviewer.id));
+    assert.ok(pending.signals.some((s) => s.event === 'question' && s.reporter === later.operator));
+    for (const result of await Promise.all([
+      revived.delegate(submitDrafts, ctx),
+      revived.delegate(submitDrafts, ctx),
+    ]))
+      assert.equal(result.state, 'accepted');
+    await delay(5500);
+    const native = await countDraftNotices();
+    assert.equal(native.length, 1, 'linked late Lead question must wake coordinator exactly once');
+    assert.ok(
+      native[0].includes('draft-review') &&
+        native[0].includes('decision') &&
+        native[0].includes(later.operator),
+    );
+    assert.doesNotMatch(
+      native[0],
+      /Queue and broker|Both drafts reviewed|Review\?|Yes|Waiting on draft review/,
+    );
+    assert.equal(decisions.open.value.length, 1);
+    await decisions.answer({ id: decisions.open.value[0].id, reply: null }, ctx);
+    await waitFor(async () => (await revived.track(drafts, ctx)).answer === 'Owner response received');
+    const nextDraft = { grid: later.target, request: 'paused-question' };
+    await revived.delegate({ ...nextDraft, task: 'No stale wake after thaw' }, ctx);
+    const laterFeed = withTicks(
+      await reader.get(AgentConversation, { session: later.operator, conversation: ROOT_MAIN }, ctx),
+      'read',
+    );
+    const laterTranscript = async () =>
+      JSON.stringify(
+        (await laterFeed.entries({ order: 'ascending', limit: 100 }, ctx)).items.map((e) => e.model),
+      );
+    await waitFor(async () => (await laterTranscript()).includes('release-paused'));
+    await home.setSettings({ hourly: 1 }, ctx);
+    await writeFile(join(temp, 'release-paused'), '');
+    await waitFor(() => decisions.open.value.some((q) => q.about === 'Answered while paused'));
+    await waitFor(async () => (await revived.track(nextDraft, ctx)).state === 'waits');
+    await decisions.answer({ id: decisions.open.value[0].id, reply: null }, ctx);
+    await waitFor(async () => (await revived.track(nextDraft, ctx)).answer === 'Resolved before thaw');
+    await home.setSettings({ hourly: 0 }, ctx);
+    await revived.delegate(
+      { grid: later.target, request: 'revoked-question', task: 'Question on revoked route' },
+      ctx,
+    );
+    await waitFor(async () => (await laterTranscript()).includes('release-question'));
+    assert.equal((await laterTranscript()).match(/Coordinate both drafts/g)?.length, 1);
+    await (await reader.get(Coordination, {}, ctx)).setGrant({ ...laterGrant, remove: true }, ctx);
+    await writeFile(join(temp, 'release-question'), '');
+    await waitFor(() => decisions.open.value.some((q) => q.about === 'Revoked question'));
+    await delay(5500);
+    assert.equal((await countDraftNotices()).length, 1);
+    assert.equal((await notices(analyst.id, reader)).length, 0);
+    assert.equal((await notices(lead.id, reader)).length, 0);
+    console.log(
+      'PASS native Lead decision after restart and worker return, duplicate retries and revoked route',
+    );
     const revoked = { ...lookup, request: 'revoked' };
     await revived.delegate({ ...revoked, task: 'Do not forward' }, ctx);
     const resumedFeed = withTicks(
@@ -831,7 +971,7 @@ export async function checkCoordination({
     await home.setSettings({ hourly: 0 }, ctx);
     await assert.rejects(revived.track(revoked, ctx));
     await delay(5500);
-    assert.equal((await notices(coordinator.id, reader)).length, before + 1);
+    assert.equal((await notices(coordinator.id, reader)).length, before + 2);
     const transcript = (await resumedFeed.entries({ order: 'ascending', limit: 100 }, ctx)).items
       .map((e) => JSON.stringify(e.model ?? []))
       .join(' ');
@@ -891,7 +1031,7 @@ export async function checkCoordination({
       );
       await delay(5500);
       assert.equal((await notices(lead.id, reader)).length, 0);
-      assert.equal((await notices(coordinator.id, reader)).length, before + 1);
+      assert.equal((await notices(coordinator.id, reader)).length, before + 2);
       console.log(
         'PASS unmarked v1 grant after restart and replacement without consent: track only, no follow-up or notices',
       );

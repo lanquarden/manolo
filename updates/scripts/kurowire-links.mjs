@@ -293,7 +293,7 @@ export function connectDelegations(path, source) {
     replace(
       'const task = await taskAtHand(session, root);',
       `const task = await taskAtHand(session, root);
-        await signal(grid, session, 'question', id, root);`,
+        await signal(grid, session, 'question', id, root, waits);`,
     );
   }
   // Operators with outstanding delegations, like native task takers, need
