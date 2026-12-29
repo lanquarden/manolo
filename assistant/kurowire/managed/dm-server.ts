@@ -38,11 +38,13 @@ import {
   SessionWorkspace,
 } from '@earendil-works/pi-roam/v1/sessions';
 import { GridKind } from './contract.ts';
-import { GrantStore } from './coordination-store.ts';
+import { changing, GrantStore } from './coordination-store.ts';
 import { DMFence, PersonalDM } from './dm.ts';
 import { kurowirePlugin } from './plugin.ts';
 import type { PluginHost, Root } from './root.ts';
-import { everyBoard } from './store.ts';
+import { everyBoard, KurowireStore, whole } from './store.ts';
+import { AskedStore } from './questions/store.ts';
+import { MAX_ACTIVE, Traces } from './trace-store.ts';
 import { endpoint } from './transport.mjs';
 import { listen } from './wire.mjs';
 
@@ -123,7 +125,22 @@ async function inspect(b: Binding, root: Root) {
   const { rows, moreAfter } = await until(agent.conversations, () => true, root);
   check(!moreAfter && rows.every((r) => r.conversation === ROOT_MAIN && r.run.kind === 'idle'));
   const grants = await root.get(GrantStore, {});
-  check(!(await grants.grants.byAgent.page({ agent: channel }, 1, root)).items.length);
+  await grants.excludeChannel({ session: channel, reserve: false }, root);
+  // Frozen grids, pending returns and revoked but unsettled traces count too.
+  const traces = await (await root.get(Traces, {})).pending.all.page({}, MAX_ACTIVE, root);
+  check(
+    !traces.next &&
+      !traces.items.some(
+        (t) => t.agent === channel || t.operator === channel || t.graph.links.some((l) => l.session === channel),
+      ),
+  );
+  const { tasks } = await root.get(KurowireStore, {});
+  const pending = await whole((at) => tasks.live.page({}, 500, root, at));
+  check(!pending.some(({ task }) => task.from === channel || task.to === channel));
+  check(
+    !(await (await root.get(AskedStore, {})).asked.of.page({ session: channel, live: true }, 1, root)).items
+      .length,
+  );
   const note = withTicks(
     await root.get(DocumentKind.contract, { workspace: project, thing: document as never }),
     'read',
@@ -294,6 +311,10 @@ export function servePersonalDM(host: PluginHost) {
               check(digest === confirm && !busy && prior()?.generation === old.generation);
               current(b);
               view.live();
+              await (await root.get(GrantStore, {})).excludeChannel({ session: b.channel, reserve: true }, root);
+              check(!changing(b.channel));
+              await (await root.get(Traces, {})).reserveDM({ session: b.channel }, root);
+              await (await root.get(KurowireStore, {})).reserveDM({ session: b.channel }, root);
               await fence.seal({}, root);
               check(await fence.ready({ cursor, requireSeal: true }, root));
               check((await inspect(b, root)).digest === view.digest && !busy);

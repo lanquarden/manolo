@@ -12,9 +12,9 @@ export function DMView() {
     <details>
       <summary>Personal WhatsApp DM</summary>
       <p>
-        Only use a dedicated private agent. Confirming disables tools, automatic compaction and retries under this
-        plugin, even after revocation. Stop and archive before plugin removal. Review the linked note again after
-        edits. No history is copied.
+        Only use a dedicated private agent. Confirming blocks grid messages, tasks, checks, cross-grid access,
+        tools, automatic compaction and retries under this plugin, even after revocation. Stop and archive before
+        plugin removal. Review the linked note again after edits. No history is copied.
       </p>
       <button
         disabled={action.pending}

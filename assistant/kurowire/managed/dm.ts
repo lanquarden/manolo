@@ -1,4 +1,5 @@
-import { bool, int, method, obj, Server, Session, SessionId, str } from '@earendil-works/pi-roam/v1';
+import { bool, int, method, obj, oneOf, Server, Session, SessionId, str } from '@earendil-works/pi-roam/v1';
+import { InputAuthor } from '@earendil-works/pi-roam/v1/harness';
 import { kurowirePlugin } from './plugin.ts';
 
 // Neither the browser nor an agent supplies routing data. The owner approves a
@@ -21,6 +22,14 @@ export const DMFence = kurowirePlugin.remote('dm-fence', {
   admission: obj({}),
   methods: {
     seal: method(obj({})),
+    native: method(
+      obj({
+        author: InputAuthor,
+        text: str({ min: 1, max: 1000000 }),
+        requestId: str({ min: 1, max: 200 }),
+        whenBusy: oneOf('steer', 'followUp'),
+      }),
+    ),
     ready: method(obj({ cursor: int(), requireSeal: bool() }), bool()),
     submit: method(obj({ requestId: str(), name: str(), cursor: int(), text: str() })),
     settled: method(obj({ requestId: str(), name: str(), cursor: int() }), int()),

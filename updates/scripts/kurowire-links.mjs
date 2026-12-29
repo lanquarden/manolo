@@ -1,0 +1,318 @@
+// Narrow seams in the pinned engine. Stop packaging on any upstream drift.
+export function connectDelegations(path, source) {
+  function replace(marker, value) {
+    if (source.split(marker).length !== 2) throw Error(`Review delegation hook in ${path}: ${marker}`);
+    source = source.replace(marker, () => value);
+  }
+  if (path === 'worker.ts') {
+    source =
+      `import { HarnessPlugins } from '@earendil-works/pi-roam/v1/worker/harness';\nimport { noticeLock } from './notice-lock.ts';\n` +
+      source;
+    replace('serveQueue(host);', 'self.contribute(HarnessPlugins, [noticeLock]);\n  serveQueue(host);');
+  }
+  if (path === 'queue-contract.ts') {
+    replace(
+      'methods: {',
+      `methods: {
+      context: method(obj({}), obj({ main: str(), inputs: arr(str()) })),`,
+    );
+    replace('alone: bool(),', 'alone: bool(), main: opt(str()),');
+    replace(
+      'stands: method(obj({ requests: arr(str()) })',
+      'stands: method(obj({ requests: arr(str()), main: opt(str()) })',
+    );
+  }
+  if (path === 'stands.ts') {
+    replace('request: string): Promise<Stand', 'request: string, isolated = false): Promise<Stand');
+    replace(
+      'return answered(tx, id, input.entry, input.answer);',
+      `if (isolated) {
+        const next = await firstAfter(tx, id, input.entry, entry => isInput(entry) || entry.model?.[0]?.role === 'user');
+        if (next && next.id < input.answer) return { kind: 'ended', reason: 'Mixed inputs', read: true };
+      }
+      const result = await answered(tx, id, input.entry, input.answer);
+      if (isolated && result.kind === 'answered' && result.entry !== input.answer)
+        return { kind: 'ended', reason: 'Unverified continuation', read: true };
+      return result;`,
+    );
+  }
+  if (path === 'queue.ts') {
+    source = `import { reserved } from './dm-worker.ts';\n` + source;
+    replace('sayIn(at.durable, at.id, asked, ctx)', 'sayIn(at.durable, at.id, asked, ctx, runtime.value.dir)');
+    replace('words: Words, ctx: Context)', 'words: Words, ctx: Context, dir?: string)');
+    replace(
+      'const said = await durable.commit(async (tx) => {',
+      `const said = await durable.commit(async (tx) => {
+        if (dir && reserved(dir)) return 'stopped';`,
+    );
+    replace(
+      'const all: { request: string; stand: Stand }[] = [];',
+      `if (reserved(runtime.value.dir)) return [];
+       const all: { request: string; stand: Stand }[] = [];`,
+    );
+    // Durable applies queued writes before users. They can otherwise become
+    // run.first even with a sole input. Test the inbox in the same commit;
+    // submission() after admit is forbidden (read after table write).
+    replace('type ConversationId, LiveDoc', 'type ConversationId, InboxDoc, LiveDoc');
+    replace('async function sayIn(', 'export async function sayIn(');
+    replace(
+      'const { run, runFailure } = await tx.doc(LiveDoc, id);',
+      `const { run, runFailure } = await tx.doc(LiveDoc, id);
+        const isolated = request.startsWith('manolo:') || (alone && since === null &&
+          (request.includes('kurowire:back:') || request.startsWith('kurowire:asked:')));
+        if (isolated && (await tx.doc(InboxDoc, id)).items.length) return 'busy';`,
+    );
+    // Verify that the admission actually started a run alone. Throwing here
+    // rolls the entire commit back if Pi merged queued inputs from a failure.
+    replace(
+      'await conversation.admit(tx, draft);',
+      `const admitted = await conversation.admit(tx, draft);
+        if (isolated) {
+          const live = await tx.doc(LiveDoc, id);
+          if (live.run?.inputs.length !== 1 || live.run.inputs[0] !== admitted) throw Error('Mixed admission');
+        }`,
+    );
+    replace('await standOf(tx, id, request);', 'await standOf(tx, id, request, expected !== undefined);');
+    replace('conversationId, type InputAuthor', 'conversationKey, conversationId, type InputAuthor');
+    replace(
+      'withdraw: async',
+      `context: async (_, ctx) => {
+          const at = sure(await main(ctx));
+          return at.durable.commit(async tx => {
+            const live = await tx.doc(LiveDoc, at.id);
+            const inputs = [];
+            for (const id of live.run?.inputs ?? []) inputs.push((await tx.submission(id))?.requestId ?? '');
+            return { main: conversationKey(at.id), inputs };
+          }, ctx);
+        },
+        withdraw: async`,
+    );
+    replace(
+      'await at.open.ready(ctx);',
+      `if (asked.main !== undefined && asked.main !== conversationKey(at.id)) return 'lost';
+          await at.open.ready(ctx);`,
+    );
+    replace('stands: async ({ requests }, ctx)', 'stands: async ({ requests, main: expected }, ctx)');
+    replace(
+      '// In one commit:',
+      `if (expected !== undefined && expected !== conversationKey(id)) return [];
+          // In one commit:`,
+    );
+  }
+  if (path === 'store.ts') {
+    source = `import { Channels } from './coordination-store.ts';\n` + source;
+    replace('putTasks: method(', 'reserveDM: method(obj({session: SessionId})), putTasks: method(');
+    replace(
+      'const tasks = self.table(Tasks);',
+      'const tasks = self.table(Tasks), channels = self.table(Channels);',
+    );
+    replace(
+      'putTasks: ({ grid, tasks: rows, delivered }, ctx) =>',
+      `reserveDM: ({session},ctx) => self.tx(async tx => {
+         for await (const {task} of tx.rows(tasks,TASKS_BY.live({}))) {
+           if (task.to === session || task.from === session) throw forbidden('Pending assignment');
+         }
+         tx.put(channels,{session});
+         return null;
+       },ctx),
+       putTasks: ({ grid, tasks: rows, delivered }, ctx) =>`,
+    );
+    replace(
+      'const isThere = (await tx.get(boards, { grid })) !== undefined;',
+      `for (const {from,to} of rows) {
+         if (await tx.get(channels,{session:from}) || await tx.get(channels,{session:to})) throw forbidden('Private channel');
+       }
+       const isThere = (await tx.get(boards, { grid })) !== undefined;`,
+    );
+  }
+  if (path === 'server/sectors.ts') {
+    source = `import { protect } from '../coordination-store.ts';\n` + source;
+    replace(
+      'asked(ctx, async (site, actor) => {\n\t\t\t\tif (actor.operator?.sector === id)',
+      `asked(ctx, async (site, actor, board) => {
+        if (actor.operator?.sector === id)`,
+    );
+    replace(
+      'await closeSector(site, actor, id, { discard: discard ?? false })',
+      'await protect(site.root,actor.operator ? board.agents.filter(a=>a.sector===id).map(a=>a.id) : [],()=>closeSector(site,actor,id,{discard:discard ?? false}))',
+    );
+    replace(
+      'return mergeSector(site, actor, { id, message, squash: squash ?? false, close: close ?? false });',
+      'return protect(site.root,actor.operator && close ? board.agents.filter(a=>a.sector===id).map(a=>a.id) : [],()=>mergeSector(site, actor, { id, message, squash: squash ?? false, close: close ?? false }));',
+    );
+  }
+  if (path === 'ops/sectors.ts') {
+    // Closing a sector (including merge-and-close) archives its members.
+    source = `import { ordinary } from '../coordination-store.ts';\n` + source;
+    replace(
+      'await checkEnds(',
+      `if (actor.operator) await ordinary(root,...board.agents.filter(a=>a.sector===id).map(a=>a.id));
+      await checkEnds(`,
+    );
+  }
+  if (path === 'ops/agents.ts') {
+    // Cover removal via sector closure as well as a direct remove call.
+    source = `import { protect } from '../coordination-store.ts';\n` + source;
+    replace(
+      'await recall(site, agents, board.sectors, root);',
+      `return protect(root,by ? agents.map(a=>a.id) : [],async () => {
+         await recall(site, agents, board.sectors, root);`,
+    );
+    replace('return left;', 'return left; });');
+  }
+  if (path === 'server/cells.ts') {
+    source = `import { protect } from '../coordination-store.ts';\n` + source;
+    replace(
+      'const id = `cell-${newId()}`;',
+      `return protect(root,operator ? members : [],async () => {
+        const id = \`cell-\${newId()}\`;`,
+    );
+    replace('return { id };\n\t\t\t}),\n\t\tupdateCell:', 'return { id }; });\n      }),\n    updateCell:');
+  }
+  if (path === 'server/agents.ts') {
+    source = `import { protect } from '../coordination-store.ts';\n` + source;
+    replace(
+      '// First: a model',
+      `return protect(root, actor.operator ? [id] : [], async () => {
+       // First: a model`,
+    );
+    replace(
+      'await nameSession(id, change.name, root);\n\t\t\t\t}\n\t\t\t\treturn null;',
+      `await nameSession(id, change.name, root);\n        }\n        return null; });`,
+    );
+    replace(
+      'await moveAgents(site, actor, ids, sector);',
+      'await protect(site.root,actor.operator ? ids : [], () => moveAgents(site, actor, ids, sector));',
+    );
+    replace(
+      'await checkEnds(',
+      `return protect(site.root, actor.operator ? board.agents.filter(a=>ids.includes(a.id)).map(a=>a.id) : [],async () => {
+       await checkEnds(`,
+    );
+    replace('return { works };', 'return { works }; });');
+    replace(
+      'await putBack(site, actor, args)',
+      'await protect(site.root,actor.operator ? args.agents.map(a=>a.id) : [],()=>putBack(site,actor,args))',
+    );
+    replace(
+      'const name = await adopt(site, actor, { ...who, session, sector, at: spotOf(args) });',
+      'const name = await protect(root,actor.operator ? [session] : [],()=>adopt(site, actor, { ...who, session, sector, at: spotOf(args) }));',
+    );
+    replace(
+      'return stopAll(site, actor, board, there);',
+      'return protect(site.root,actor.operator ? there.map(a=>a.id) : [],()=>stopAll(site,actor,board,there));',
+    );
+    replace(
+      'await inTurn(wanted, async ({ id, from, name, role }) => {',
+      `await protect(root,wanted.map(a=>a.id),()=>inTurn(wanted, async ({ id, from, name, role }) => {`,
+    );
+    replace('await nameSession(id, name, root);\n\t\t\t\t});', 'await nameSession(id, name, root);\n        }));');
+  }
+  if (path === 'server/whole.ts') {
+    source = `import { protect } from '../coordination-store.ts';\n` + source;
+    replace(
+      'await bringBack(site, actor, [...wanted])',
+      'await protect(site.root,[...wanted].map(card=>card.agent.id),()=>bringBack(site,actor,[...wanted]))',
+    );
+  }
+  if (path === 'server/tasks.ts') {
+    // Operators can reach agents even without links. Reject whole batches
+    // before native link creation, traffic, graph updates or transcript reads.
+    source = `import { ordinary, protect } from '../coordination-store.ts';\n` + source;
+    replace(
+      'if (targets.length === 0)',
+      `return protect(root,[from,...targets.map(t=>t.target.id)],async () => {
+        if (targets.length === 0)`,
+    );
+    replace('return null;\n\t\t\t}),\n\t\tassign:', 'return null; });\n      }),\n    assign:');
+    replace(
+      'await checkHourly(grid, board, tasks.length, root);',
+      `return protect(root,[from,...targets.map(t=>t.target.id)],async () => {
+       await checkHourly(grid, board, tasks.length, root);`,
+    );
+    replace('return { tasks: given.map(({ id }) => id) };', 'return { tasks: given.map(({ id }) => id) }; });');
+    replace(
+      'const run = await runNow(target.id, root);',
+      `await ordinary(root, sessionOfAgent(caller), target.id);
+       const run = await runNow(target.id, root);`,
+    );
+    replace(
+      'const model = await modelOf(target.id, root);',
+      `const model = await modelOf(target.id, root);
+       await ordinary(root, sessionOfAgent(caller), target.id);`,
+    );
+    source = `import { linkTasks, signal, rejectNotice } from '../trace-links.ts';\n` + source;
+    replace('// To a cell:', 'await rejectNotice(from, root);\n        // To a cell:');
+    replace(
+      'await give(grid, me, given, root);',
+      `await linkTasks(grid, from, given, root);
+        await give(grid, me, given, root);`,
+    );
+    replace(
+      'return null;\n\t\t\t}),\n\t\tcheck:',
+      `if (state === 'blocked' || state === 'review') await signal(grid, sessionOfAgent(caller), state, '', root);
+        return null;
+      }),
+      check:`,
+    );
+  }
+  if (path === 'questions/store.ts') {
+    replace(
+      'put: method(Asked),',
+      'one: method(obj({ id: AskedId }), union([Asked, nul()])), put: method(Asked),',
+    );
+    replace(
+      'put: (asked, ctx) =>',
+      `one: ({id}, ctx) => self.tx(async tx => (await tx.get(table, {id}))?.asked ?? null, ctx),
+      put: (asked, ctx) =>`,
+    );
+  }
+  if (path === 'questions/calls.ts') {
+    source = `import { signal } from '../trace-links.ts';\n` + source;
+    replace(
+      'const task = await taskAtHand(session, root);',
+      `const task = await taskAtHand(session, root);
+        await signal(grid, session, 'question', id, root);`,
+    );
+  }
+  // Operators with outstanding delegations, like native task takers, need
+  // separate runs for each return. Don't steer unrelated returns into them.
+  if (path === 'deliver.ts') {
+    source = `import { ordinary } from './coordination-store.ts';\n` + source;
+    replace(
+      'import { SessionControl } from "@earendil-works/pi-roam/v1/sessions";',
+      `import { DMFence } from './dm.ts';`,
+    );
+    replace(
+      'await sent(async () => (await root.get(SessionControl, { session: to })).send(said, root), root);',
+      `await sent(async () => {
+        const control = await root.get(DMFence, {session:to});
+        await ordinary(root,to);
+        return control.native(said,root);
+      }, root);`,
+    );
+    replace(
+      'how: Pick<Telling, "alone" | "wakes">',
+      'how: Pick<Telling, "alone" | "wakes"> & { isolated?: boolean }',
+    );
+    replace(
+      'since: first.at, ...how',
+      'since: how.isolated ? null : first.at, alone: how.alone, wakes: how.wakes',
+    );
+  }
+  if (path === 'questions/bringing.ts') {
+    replace('alone: boolean,\n\troot: Root,', 'alone: boolean, root: Root, isolated = false,');
+    replace('since: one.at,', 'since: isolated ? null : one.at,');
+  }
+  if (path === 'ops/turns.ts') {
+    source = `import { activeFor } from '../trace-links.ts';\n` + source;
+    replace(
+      'const there = await stillOn(has.tasks, isThere, root);',
+      `const there = await stillOn(has.tasks, isThere, root);
+      const isolated = (has.asked.length || has.backs.length) && (await activeFor(session, root)).length > 0;`,
+    );
+    replace('has.asked, has.isAwaited, root', 'has.asked, !!isolated || has.isAwaited, root, !!isolated');
+    replace('alone: there.length > 0', 'isolated: !!isolated, alone: !!isolated || there.length > 0');
+  }
+  return source;
+}

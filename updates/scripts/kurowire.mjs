@@ -1,5 +1,6 @@
 // The deployed chart and release verifier allow only manolo.* plugin IDs.
 // Keep the grid engine and its Today UI in one atomic, opt-in component.
+import { connectDelegations } from './kurowire-links.mjs';
 import { readFile, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,7 +45,7 @@ export async function kurowireArtifact(root) {
         text = `import { coordinationTools } from './coordination-tools.ts';\n` +
           text.replace(marker, marker + ' ...coordinationTools(held),');
       }
-      add(path === 'web.tsx' || path === 'server.ts' ? 'engine-' + path : path, text);
+      add(path === 'web.tsx' || path === 'server.ts' ? 'engine-' + path : path, connectDelegations(path, text));
     }
   }
   await collect(source);
@@ -66,10 +67,11 @@ export async function kurowireArtifact(root) {
   add('today/grid.ts', 'export { GridKind } from "../contract.ts";');
   add('today/plugin.ts', 'export { kurowirePlugin as assistant } from "../plugin.ts";');
   for (const path of ['web.tsx', 'server.ts', 'coordination.ts', 'coordination-store.ts',
+    'notice-lock.ts', 'trace-store.ts', 'trace-links.ts', 'notifications.ts',
     'coordination-server.ts', 'coordination-tools.ts', 'coordination-view.tsx', 'dm.ts', 'dm-server.ts', 'dm-worker.ts', 'dm-view.tsx']) add(path, await readFile(join(today, 'managed', path)));
   for (const path of ['wire.mjs', 'transport.mjs']) add(path, await readFile(join(root, 'bridge', path), 'utf8'));
   files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return verifyArtifact({ name, version, kind: 'plugin', files, requiresRoam: hostVersion,
     apiVersion: 1, storageVersion: 1, capabilities: ['assistant', 'orchestration'],
-    changes: 'Opt-in personal WhatsApp channel with owner confirmation and tool fence. Use instead of manolo.assistant.' });
+    changes: 'Owner-confirmed personal WhatsApp channel isolated from delegation and status wakeups. Use instead of manolo.assistant.' });
 }

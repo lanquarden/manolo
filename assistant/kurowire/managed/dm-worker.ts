@@ -12,7 +12,12 @@ import {
   type Tx,
   WorkerRuntime,
 } from '@earendil-works/pi-roam/v1/worker';
-import { HarnessSettings, type RunSettings, SessionHarness } from '@earendil-works/pi-roam/v1/worker/harness';
+import {
+  HarnessSettings,
+  type RunSettings,
+  SessionHarness,
+  SessionSettings,
+} from '@earendil-works/pi-roam/v1/worker/harness';
 import { DMFence } from './dm.ts';
 import { kurowirePlugin } from './plugin.ts';
 import type { PluginHost } from './root.ts';
@@ -38,6 +43,17 @@ export async function verifyAdmission(tx: Tx, admitted: SubmissionId) {
   if (live.run?.inputs.length !== 1 || live.run.inputs[0] !== admitted) throw Error('Mixed admission');
 }
 
+// Check the worker-local seal again inside Kurowire's queue commit, including
+// deliveries whose server-side authority was checked before confirmation.
+export function reserved(dir: string) {
+  try {
+    readFileSync(join(dir, 'manolo-dm.seal'));
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+}
+
 // Install alongside NOTE_LOCK (the always-on kind hooks, not the conditional
 // grid desk). Once exposed to external input this session stays tool-free, even
 // through worker restart, unlink, policy removal or a later owner revocation.
@@ -54,12 +70,7 @@ export function dmFence(host: PluginHost) {
     restrict: () => void;
   contribute(host, kurowirePlugin.id('dm-worker'), (self) => {
     path = join(self.registry(WorkerRuntime).value.dir, 'manolo-dm.seal');
-    try {
-      readFileSync(path);
-      sealed = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') sealed = true;
-    }
+    sealed = reserved(self.registry(WorkerRuntime).value.dir);
     const settings = self.writable<RunSettings>(sealed ? isolated : {});
     self.contribute(HarnessSettings, settings);
     restrict = () => settings.set(isolated);
@@ -70,6 +81,7 @@ export function dmFence(host: PluginHost) {
       const runtime = self.registry(WorkerRuntime),
         harness = self.registry(SessionHarness);
       const settings = self.registry(HarnessSettings);
+      const main = self.registry(SessionSettings);
       const check = () => {
         const policy = settings.value;
         if (
@@ -86,11 +98,46 @@ export function dmFence(host: PluginHost) {
           throw Error('Channel unsealed');
       };
       return {
-        seal: async () => {
+        // Match pinned SessionControl.send's author-scoped request keys for
+        // native Kurowire messages, with the seal check inside the same commit.
+        native: async ({ author, requestId, text, whenBusy }, ctx) => {
+          if (author.kind !== 'agent' && author.kind !== 'plugin') throw Error('Unsupported sender');
+          const key = author.kind === 'agent' ? `agent:${author.session}` : `plugin:${author.plugin}`;
+          const open = await until(harness, (value) => !!value, ctx);
+          if (!open || open.closing) throw Error('Worker unavailable');
+          await open.ready(ctx);
+          const known = await until(main, (value) => value !== undefined, ctx);
+          if (!known?.known || known.ended) throw Error('Session ended');
+          const target = await open.durable.conversation(conversationId(known.main), ctx);
+          if (!target) throw Error('No main conversation');
+          await open.durable.commit(async (tx) => {
+            const current = main.value;
+            if (sealed || !path || reserved(runtime.value.dir)) throw Error('Private channel');
+            if (
+              runtime.value.session !== session ||
+              open.closing ||
+              !current?.known ||
+              current.ended ||
+              current.main !== known.main
+            )
+              throw Error('Session changed');
+            await target.admit(tx, {
+              ...inputDraft(author, text, []),
+              requestId: `inputs:${key}:${requestId}`,
+              whenBusy,
+            });
+          }, ctx);
+          return null;
+        },
+        seal: async (_, ctx) => {
           if (runtime.value.session !== session || !path) throw Error('Wrong worker');
-          writeFileSync(path, 'sealed', { mode: 0o600, flush: true });
-          sealed = true;
-          restrict();
+          const open = harness.value;
+          if (!open) throw Error('Worker unavailable');
+          await open.durable.commit(async () => {
+            writeFileSync(path, 'sealed', { mode: 0o600, flush: true });
+            sealed = true;
+            restrict();
+          }, ctx);
           return null;
         },
         ready: async ({ cursor, requireSeal }, ctx) => {

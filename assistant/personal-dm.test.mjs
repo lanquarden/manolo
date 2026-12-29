@@ -4,7 +4,8 @@ import { execFileSync } from 'node:child_process';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createServer } from 'node:net';
 import { EventEmitter, once } from 'node:events';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { BACKGROUND_CONTEXT as ctx, Workspace, withTicks } from '@earendil-works/pi-roam/v1';
@@ -138,7 +139,7 @@ try {
       by,
       name: 'DM',
       script: [
-        callAnswer('report_status', { text: 'denied', state: 'working' }),
+        callAnswer('write', { path: join(temp, 'forbidden'), content: 'blocked' }),
         'Reply',
         '[NO_REPLY]',
         callAnswer('codemode', { code: 'return 42;' }),
@@ -149,12 +150,44 @@ try {
     },
     ctx,
   );
+  const primaryModel = await testModelProvider(
+    server,
+    {
+      workspace,
+      by,
+      name: 'Ordinary',
+      script: [
+        callAnswer('write', { path: join(temp, 'forbidden'), content: 'blocked' }),
+        callAnswer('codemode', { code: 'return 42;' }),
+        'Status noted',
+        callAnswer('assign_task', { tasks: [{ to: 'Whatsapp DM', title: 'Nested', details: 'Should fail' }] }),
+        callAnswer('message_agent', { to: 'Whatsapp DM', message: 'Should fail' }),
+        callAnswer('codemode', {
+          code: "return await tools.manolo__kurowire__grid__check({agent:'Whatsapp DM'})",
+        }),
+        'No DM access',
+      ],
+    },
+    ctx,
+  );
+  const ordinaryModel = await testModelProvider(
+    server,
+    { workspace, by, name: 'Unrelated', script: ['Ordinary'] },
+    ctx,
+  );
   async function agent(name) {
     const { workspace: session } = await project.makeWorkspace(
       {
         kind: 'pi.sessions.session',
         name,
-        input: { shared: false, model: { provider, model: 'faux-1', thinking: 'off' } },
+        input: {
+          shared: false,
+          model: {
+            provider: name === 'Manolo' ? primaryModel : name === 'Unrelated' ? ordinaryModel : provider,
+            model: 'faux-1',
+            thinking: 'off',
+          },
+        },
       },
       ctx,
     );
@@ -214,9 +247,69 @@ try {
     await assert.rejects(review());
     await store.setPrivate({ workspace: id, private: true }, ctx);
   }
-  await grid.link({ a: primary, b: channel }, ctx);
+  const extra = await agent('Unrelated');
+  await grid.link({ a: extra, b: channel }, ctx);
   await assert.rejects(review());
-  await grid.unlink({ a: primary, b: channel }, ctx);
+  await grid.unlink({ a: extra, b: channel }, ctx);
+  const { Coordination, GridBridge } = await import(join(dir, 'coordination.ts'));
+  const { Queue } = await import(join(dir, 'queue-contract.ts'));
+  const { GrantStore } = await import(join(dir, 'coordination-store.ts'));
+  const { Traces } = await import(join(dir, 'trace-store.ts'));
+  const { thing: target } = await project.makeThing({ kind: GridKind.name, name: 'Remote team', input: {} }, ctx);
+  const remote = withTicks(await client.get(GridKind.contract, { workspace, thing: target }, ctx), 'edit');
+  const remoteModel = await testModelProvider(
+    server,
+    { workspace, by, name: 'Remote', script: ['Remote result'] },
+    ctx,
+  );
+  const { id: operator } = await remote.addAgent(
+    { name: 'Operator', operator: true, model: { provider: remoteModel, model: 'faux-1', thinking: 'off' } },
+    ctx,
+  );
+  const route = { source: thing, agent: channel, target, operator, delegate: true, wake: true, remove: false };
+  const reverse = { ...route, source: target, agent: operator, target: thing, operator: channel };
+  const grants = () => client.get(Coordination, {}, ctx);
+  const control = await grants();
+  await control.setGrant(route, ctx);
+  await assert.rejects(review());
+  await control.setGrant({ ...route, remove: true }, ctx);
+  await grid.updateAgent({ id: channel, operator: true }, ctx);
+  await control.setGrant(reverse, ctx);
+  await grid.updateAgent({ id: channel, operator: false }, ctx);
+  await assert.rejects(review()); // dormant target still has a route
+  await control.setGrant({ ...reverse, remove: true }, ctx);
+  const ordinaryRoute = { ...route, agent: primary };
+  await control.setGrant(ordinaryRoute, ctx);
+  await remote.setSettings({ frozen: true }, ctx);
+  const pendingApproval = await review();
+  await server.host.root(async (c) => {
+    const binding = await (await c.get(GrantStore, {})).getGrant({ agent: primary, target }, c);
+    const request = `manolo:grid:${binding.generation}:pending`;
+    const traces = await c.get(Traces, {});
+    await traces.begin(
+      {
+        request,
+        agent: primary,
+        target,
+        operator,
+        generation: binding.generation,
+        origin: ROOT_MAIN,
+        destination: ROOT_MAIN,
+        created: Date.now(),
+        revision: 0,
+        active: true,
+        graph: {
+          links: [{ session: channel, input: 'native', parent: request, kind: 'task', id: 'pending' }],
+          delivered: [],
+        },
+      },
+      c,
+    );
+    await assert.rejects(api.confirm({ digest: pendingApproval.digest }, ctx));
+    await traces.refused({ request }, c);
+  }, ctx);
+  await remote.setSettings({ frozen: false }, ctx);
+  console.log('PASS both existing grant roles and pending frozen delegation block DM confirmation');
   const first = await review();
   assert.match(first.description, /Approved instruction/);
   assert.equal(first.active, false);
@@ -445,6 +538,172 @@ try {
   assert.equal(proxy, 0);
   assert.equal((await turns(channel)).length, 3);
   console.log('PASS unlink, edit and revocation suppress dispatch without proxy fallback');
+  if (!workerLoss) {
+    // Real owner and worker contracts, after restart and revocation. A native
+    // operator reaches unlinked members; the DM reservation must still win.
+    const control = await grants();
+    await control.setGrant({ ...ordinaryRoute, remove: true }, ctx);
+    await control.setGrant(ordinaryRoute, ctx);
+    const receipt = () => {
+      const db = new DatabaseSync(join(server.dataDir, 'personal-dm.sqlite'), { readOnly: true });
+      try {
+        return db.prepare('select cursor,generation,(select count(*) from seen) as claims from channel').get();
+      } finally {
+        db.close();
+      }
+    };
+    const prior = receipt();
+    const entries = (await history(channel)).map((row) => row.id);
+    await assert.rejects(control.setGrant(route, ctx), /Private channel/);
+    await grid.updateAgent({ id: channel, operator: true }, ctx);
+    await assert.rejects(control.setGrant(reverse, ctx), /Private channel/);
+    await grid.updateAgent({ id: channel, operator: false }, ctx);
+    await grid.updateAgent({ id: primary, operator: true }, ctx);
+    const worker = await server.client({ kind: 'worker', session: primary }, ctx);
+    const native = withTicks(await worker.get(GridKind.contract, { workspace: primary, thing }, ctx), 'use');
+    assert.ok(native.desk.value.peers.some((p) => p.id === channel));
+    for (const change of [{ role: 'Other' }, { wish: { model: 'unapproved' } }, { operator: true }])
+      await assert.rejects(native.updateAgent({ id: channel, ...change }, ctx), /Private channel/);
+    await assert.rejects(native.makeCell({ members: [channel] }, ctx), /Private channel/);
+    await assert.rejects(native.moveAgents({ ids: [channel], sector: 'elsewhere' }, ctx), /Private channel/);
+    await assert.rejects(native.remove({ ids: [channel], archive: true }, ctx), /Private channel/);
+    await assert.rejects(native.stop({ ids: [channel] }, ctx), /Private channel/);
+    assert.equal(grid.agents.value.find((a) => a.id === channel).operator, false);
+    await assert.rejects(native.check({ id: channel }, ctx), /Private channel/);
+    await assert.rejects(
+      native.message({ to: channel, text: 'Do not deliver', call: hex() }, ctx),
+      /Private channel/,
+    );
+    await assert.rejects(
+      native.assign(
+        {
+          tasks: [{ to: channel, title: 'Do not assign', details: 'Do not deliver' }],
+          call: hex(),
+          gather: false,
+        },
+        ctx,
+      ),
+      /Private channel/,
+    );
+    await server.host.root(async (c) => {
+      // Simulate delivery already past its server eligibility check, and stale
+      // graph/task writes delayed until after confirmation and revocation.
+      const { DMFence } = await import(join(dir, 'dm.ts'));
+      const { KurowireStore } = await import(join(dir, 'store.ts'));
+      const author = { kind: 'agent', session: primary, name: 'Manolo' };
+      const message = { requestId: 'native-key', author, text: 'Native test', whenBusy: 'steer' };
+      const dm = await c.get(DMFence, { session: channel });
+      for (const whenBusy of ['steer', 'followUp'])
+        await assert.rejects(dm.native({ ...message, whenBusy }, c), /Private channel/);
+      const tasks = await c.get(KurowireStore, {});
+      const stale = {
+        id: 'stale-task',
+        from: primary,
+        to: channel,
+        title: 'stale',
+        details: 'stale',
+        state: 'open',
+        result: '',
+        batch: null,
+        at: Date.now(),
+        endedAt: null,
+      };
+      await assert.rejects(
+        tasks.putTasks({ grid: thing, tasks: [stale], delivered: false }, c),
+        /Private channel/,
+      );
+      assert.equal(await tasks.task({ id: stale.id }, c), null);
+      const traces = await c.get(Traces, {});
+      const binding = await (await c.get(GrantStore, {})).getGrant({ agent: primary, target }, c);
+      const request = `manolo:grid:${binding.generation}:delayed`;
+      const link = { session: channel, input: 'native', parent: request, kind: 'task', id: 'late' };
+      const delayed = {
+        request,
+        agent: primary,
+        target,
+        operator,
+        generation: binding.generation,
+        origin: ROOT_MAIN,
+        destination: ROOT_MAIN,
+        created: Date.now(),
+        revision: 0,
+        active: true,
+        graph: { links: [], delivered: [] },
+      };
+      for (const patch of [{ agent: channel }, { operator: channel }, { graph: { links: [link], delivered: [] } }])
+        await assert.rejects(traces.begin({ ...delayed, ...patch }, c), /Private channel/);
+      assert.equal(await traces.find({ request }, c), null);
+      await traces.begin(delayed, c);
+      await assert.rejects(traces.append({ request, links: [link] }, c), /Private channel/);
+      assert.equal((await traces.find({ request }, c)).revision, 0);
+      await traces.refused({ request }, c);
+      // Same author and id on ordinary workers must collide with the stock
+      // SessionControl request, including across steer and follow-up paths.
+      const ordinary = await c.get(DMFence, { session: extra });
+      await ordinary.native(message, c);
+      await (await c.get(SessionControl, { session: extra })).send({ ...message, whenBusy: 'followUp' }, c);
+      assert.equal((await turns(extra)).length, 1);
+      const queue = await c.get(Queue, { session: channel });
+      for (const name of ['Cross-grid status', 'Cross-grid delegation', 'Kurowire']) {
+        const author = { kind: 'plugin', plugin: 'manolo.kurowire', name };
+        assert.equal(
+          await queue.say(
+            {
+              request: 'manolo:notice:' + hex(),
+              author,
+              text: 'Stale queue',
+              alone: true,
+              since: null,
+              wakes: false,
+            },
+            c,
+          ),
+          'stopped',
+        );
+      }
+    }, ctx);
+    const bridge = await worker.get(GridBridge, {}, ctx);
+    const ticket = { grid: target, request: 'ordinary' };
+    assert.equal((await bridge.delegate({ ...ticket, task: 'Remote count' }, ctx)).state, 'accepted');
+    const signal = AbortSignal.timeout(30000);
+    while ((await bridge.track(ticket, ctx)).answer !== 'Remote result') await wait(100, undefined, { signal });
+    while (!(await history(primary)).some((e) => JSON.stringify(e.model ?? []).includes('Status noted')))
+      await wait(100, undefined, { signal });
+    assert.equal(
+      (await history(primary)).filter((e) => JSON.stringify(e).includes('Status-only wakeup')).length,
+      2,
+    );
+    assert.equal(existsSync(join(temp, 'forbidden')), false);
+    // Reverse the direction on ordinary endpoints. A delegated operator
+    // must not be able to use its implicit reach to extract the DM answer.
+    await control.setGrant({ ...reverse, operator: primary, wake: false }, ctx);
+    const fromRemote = await server.client({ kind: 'worker', session: operator }, ctx);
+    const delegated = await fromRemote.get(GridBridge, {}, ctx);
+    const nested = { grid: thing, request: 'nested' };
+    assert.equal(
+      (await delegated.delegate({ ...nested, task: 'Exercise nested isolation' }, ctx)).state,
+      'accepted',
+    );
+    while ((await delegated.track(nested, ctx)).answer !== 'No DM access') await wait(100, undefined, { signal });
+    assert.equal(
+      (await history(primary)).filter((e) => JSON.stringify(e.model ?? []).includes('Private channel')).length,
+      3,
+    );
+    assert.doesNotMatch(JSON.stringify(await history(primary)), /Third|hello three/);
+    await fromRemote.close(ctx);
+    await worker.close(ctx);
+    assert.deepEqual(
+      (await history(channel)).map((row) => row.id),
+      entries,
+    );
+    assert.deepEqual(receipt(), prior);
+    assert.equal(grid.tasks.value.length, 0);
+    assert.equal(grid.traffic.value.length, 0);
+    assert.equal(sent.length, 2);
+    console.log(
+      'PASS sealed channel rejects grants, operator access and stale queue after revoke/restart; ordinary primary delegation and tool-free notices still work',
+    );
+  }
   await api.confirm({ digest: (await review()).digest }, ctx);
   const attempts = () => readFileSync(counter).length;
   const before = attempts();

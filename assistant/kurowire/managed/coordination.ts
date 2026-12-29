@@ -4,6 +4,7 @@ import {
   int,
   method,
   obj,
+  opt,
   Server,
   SessionId,
   type Static,
@@ -19,7 +20,7 @@ export const endpoints = {
   operator: SessionId,
   delegate: bool(),
 };
-export const Grant = obj(endpoints);
+export const Grant = obj({ ...endpoints, wake: opt(bool()) });
 export type Grant = Static<typeof Grant>;
 export const Coordination = kurowirePlugin.remote('coordination', {
   version: 1,
@@ -27,12 +28,12 @@ export const Coordination = kurowirePlugin.remote('coordination', {
   hostAddress: () => Server(),
   admission: obj({}),
   state: { grants: arr(Grant) },
-  methods: { setGrant: method(obj({ ...endpoints, remove: bool() })) },
+  methods: { setGrant: method(obj({ ...endpoints, wake: opt(bool()), remove: bool() })) },
 });
 
 export const Destination = obj({ grid: ThingId });
 export const Directory = arr(
-  obj({ grid: ThingId, name: str(), project: str(), operator: str(), delegate: bool() }),
+  obj({ grid: ThingId, name: str(), project: str(), operator: str(), delegate: bool(), wake: bool() }),
 );
 export const Snapshot = obj({
   agents: arr(obj({ name: str(), operator: bool(), status: str() })),
@@ -56,6 +57,7 @@ export const GridBridge = kurowirePlugin.remote('grid-bridge', {
     list: method(obj({}), Directory),
     inspect: method(Destination, Snapshot),
     delegate: method(Dispatch, Receipt),
+    followUp: method(obj({}), obj({})),
     track: method(Ticket, Receipt),
   },
 });
