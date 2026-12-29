@@ -63,8 +63,16 @@ for (const name of selected) {
     const status = interrupted ? 'cancelled' : timeout ? 'timeout' : exit === 0 ? 'pass' : 'fail';
     const counts = Object.fromEntries([...tail.matchAll(/^(?:ℹ|#) (tests|pass|fail|skipped|cancelled) (\d+)$/gm)]
       .map(([, key, n]) => [key, Number(n)]));
-    const sites = [...new Set([...tail.matchAll(/\b(?:assistant|test|runtime|gateway|scripts|assets\/brand\/orbit)\/[\w.-]+\.mjs:\d+:\d+/g)].map(m => m[0]))].slice(-6);
+    const sites = [...new Set([...tail.matchAll(/\b(?:(?:assistant|test|runtime|gateway|scripts|assets\/brand\/orbit)\/[\w.-]+|assistant\/kurowire\/check(?:-coordination)?)\.mjs:\d+:\d+/g)].map(m => m[0]))].slice(-6);
+    // Remote Chord errors can have no local stack. Only accept fixed
+    // checkpoints and exception categories, never error text or arguments.
     const result = { name, status, exit, ms: Date.now() - start, counts, sites };
+    if (name === 'managedGrid' && status !== 'pass') {
+      result.stage = [...tail.matchAll(/^managedGrid stage: (grants|manual|daemon|notice|worker|outcomes|fifo|restart|decision|revocation)$/gm)].at(-1)?.[1] ?? 'setup';
+      result.category = /\bERR_ASSERTION\b/.test(tail) ? 'assertion'
+        : /^  code: 'forbidden',?$/m.test(tail) ? 'forbidden'
+        : /\bTimeoutError\b/.test(tail) ? 'timeout' : 'other';
+    }
     results.push(result);
     console.log(JSON.stringify(result));
     writeFileSync('.check/orchestration.json', JSON.stringify({ node: process.version, selected, results }, null, 2) + '\n');

@@ -2,7 +2,16 @@ import { enabled } from './broker-site.ts';
 import { Result, StatusAgent, Ticket as StatusTicket } from './broker.ts';
 import { obj } from '@earendil-works/pi-roam/v1';
 import { gridTool, type Held, scripted } from './tools/on-grid.ts';
-import { GridBridge, Destination, Directory, Snapshot, Ticket, Dispatch, Receipt } from './coordination.ts';
+import {
+  GridBridge,
+  Outcome,
+  Destination,
+  Directory,
+  Snapshot,
+  Ticket,
+  Dispatch,
+  Receipt,
+} from './coordination.ts';
 
 export function coordinationTools(held: Held) {
   return [
@@ -47,16 +56,32 @@ export function coordinationTools(held: Held) {
       parameters: Dispatch,
       answers: Receipt,
       description:
-        'Send a task to the designated operator of a delegable grid. Only for owner-authorized work. Use a fresh request slug (letters, digits, hyphens, underscores) per task. Never repeat uncertain sends: use track_task with the same grid and request. Status notices return only if list_grids reports wake: true. Otherwise check track_task manually.',
+        'Send a task to the designated operator of a delegable grid. Only for owner-authorized work. Queued is durable but not admitted; cancel_queued_task only before admission. Accepted is not completion. Use a fresh request slug (letters, digits, hyphens, underscores) per task. Never repeat uncertain sends: use track_task with the same grid and request. Status notices return only if list_grids reports wake: true. Otherwise check track_task manually.',
       run: async (args, { ctx }) => (await ctx.get(GridBridge, {})).delegate(args, ctx),
+    }),
+    gridTool(held, {
+      ...scripted('report_grid_outcome'),
+      parameters: Outcome,
+      answers: obj({}),
+      description:
+        'Delegated operator only, with wake consent. Mark complete just before the consolidated final answer after every assignment and blocking question returns. Escalate blocked or follow-up. Blocking ask_person already signals a decision; reporting decision again on this turn coalesces. Metadata only; never approval.',
+      run: async (args, { ctx }) => (await ctx.get(GridBridge, {})).outcome(args, ctx),
     }),
     gridTool(held, {
       ...scripted('request_follow_up'),
       parameters: obj({}),
       answers: obj({}),
       description:
-        'Request coordinator attention once during an active delegated turn with owner-enabled wakeups. Status only; include details in your final report. Not approval.',
+        'Request coordinator attention as the delegated Lead with owner-enabled wakeups. Worker requests are tracked internally only. Status only; include details in your final report. Not approval.',
       run: async (_, { ctx }) => (await ctx.get(GridBridge, {})).followUp({}, ctx),
+    }),
+    gridTool(held, {
+      ...scripted('cancel_queued_task'),
+      parameters: Ticket,
+      answers: Receipt,
+      description:
+        'Cancel only your queued cross-grid request before it is claimed. Only cancelled confirms withdrawal; never stops running work. Track uncertain outcomes.',
+      run: async (args, { ctx }) => (await ctx.get(GridBridge, {})).cancel(args, ctx),
     }),
     gridTool(held, {
       ...scripted('track_task'),

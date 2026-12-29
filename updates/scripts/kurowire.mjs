@@ -73,5 +73,5 @@ export async function kurowireArtifact(root) {
   files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return verifyArtifact({ name, version, kind: 'plugin', files, requiresRoam: hostVersion,
     apiVersion: 1, storageVersion: 1, capabilities: ['assistant', 'orchestration'],
-    changes: 'Inert synthetic status trial contracts; no broker enrollment or activation. Use instead of manolo.assistant.' });
+    changes: 'Busy-operator FIFO, queued cancellation and Lead-only decision wakeups retained. Synthetic status trial inert; no broker enrollment or activation. Use instead of manolo.assistant.' });
 }
