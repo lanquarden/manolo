@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 
 const tests = (...files) => ['--test', '--test-concurrency=2', ...files];
 const cases = {
+  managedGrid: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed"],
   kurowire: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs"],
   controls: tests('assistant/*.spec.mjs', 'scripts/model-smoke.test.mjs'),
   isolation: tests('gateway/*.test.mjs', 'runtime/*.test.mjs', 'test/entrypoint.test.mjs'),

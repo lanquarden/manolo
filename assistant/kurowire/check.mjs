@@ -1,9 +1,11 @@
+import { build } from '../../updates/scripts/publish.mjs';
+import { healthCheck } from '../../updates/controller.mjs';
 import { assemble } from './build.mjs';
 import { summarize } from './summary.ts';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { chromium } from 'playwright-core';
 import {
   BACKGROUND_CONTEXT as ctx,
@@ -42,10 +44,23 @@ process.env.TMPDIR = temp;
 let server, browser, client;
 try {
   const output = join(temp, 'plugins');
+  const managed = process.argv.includes('--managed');
   const pair = await assemble(output);
   await assert.rejects(assemble(output), { code: 'EEXIST' });
-  const { GridKind } = await import(join(pair.grid, 'contract.ts'));
-  server = await testServer({ plugins: [pair.grid, pair.app, TEST_MODEL_PROVIDER] }, ctx);
+  const plugins = [pair.grid, pair.app];
+  let component;
+  if (managed) {
+    component = (await build()).find(item => item.name === 'manolo.kurowire');
+    const dir = join(temp, component.name);
+    for (const {path,content} of component.files) {
+      await mkdir(dirname(join(dir,path)), {recursive:true});
+      await writeFile(join(dir,path), Buffer.from(content,'base64'), {flag:'wx'});
+    }
+    plugins.splice(0, 2, dir);
+  }
+  const { GridKind } = await import(join(plugins[0], 'contract.ts'));
+  server = await testServer({ plugins: [...plugins, TEST_MODEL_PROVIDER] }, ctx);
+  if (managed) await healthCheck(`http://127.0.0.1:${server.port}`, [component]);
   const by = await owner(server, ctx);
   const { person, name } = by;
   const { pi } = await thingsStore(server.host, ctx);
@@ -113,7 +128,7 @@ try {
   const origin = `http://127.0.0.1:${server.port}`;
   await page.goto(`${origin}/_pi-roam/signed-in`);
   await page.evaluate(([key, value]) => localStorage.setItem(key, value), [SIGN_IN_STORAGE, token]);
-  await page.goto(`${origin}/?app=manolo.assistant.overview`);
+  await page.goto(`${origin}/?app=${component?.name ?? 'manolo.assistant'}.overview`);
   const app = page.locator('[data-manolo]');
   await app.getByText(/3 agents/).waitFor();
   assert.equal(await app.locator('canvas').count(), 1);

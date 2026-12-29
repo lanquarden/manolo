@@ -1,0 +1,59 @@
+// The deployed chart and release verifier allow only manolo.* plugin IDs.
+// Keep the grid engine and its Today UI in one atomic, opt-in component.
+import { readFile, readdir } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { hostVersion, sha256, verifyArtifact } from '../release.mjs';
+
+const name = 'manolo.kurowire';
+const version = '0.1.0';
+const upstream = 'pasevin.kurowire';
+
+export async function kurowireArtifact(root) {
+  const source = dirname(fileURLToPath(import.meta.resolve('kurowire/contract')));
+  const manifest = JSON.parse(await readFile(join(source, 'plugin.json'), 'utf8'));
+  if (manifest.name !== upstream || manifest.version !== '0.16.1') throw Error('Review Kurowire before upgrading');
+  const files = [];
+  function add(path, text) {
+    const bytes = Buffer.from(text);
+    files.push({ path, sha256: sha256(bytes), content: bytes.toString('base64') });
+  }
+  async function collect(dir, prefix = '') {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const path = prefix + entry.name;
+      if (path === 'docs') continue;
+      const file = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await collect(file, path + '/');
+        continue;
+      }
+      if (!entry.isFile()) throw Error(`Unexpected Kurowire entry: ${path}`);
+      if (['package.json', 'plugin.json', 'tsconfig.json', 'README.md', 'CHANGELOG.md'].includes(path)) continue;
+      if (path !== 'LICENSE' && !/\.(tsx?|css)$/.test(path)) throw Error(`Unexpected Kurowire source: ${path}`);
+      let text = await readFile(file, 'utf8');
+      if (path !== 'LICENSE') text = text.replaceAll(upstream, name);
+      // A fresh namespace must never claim legacy ghost.kurowire grids or browser storage.
+      if (path === 'server.ts') text = text.replace('\tserveFormer(host);', '');
+      if (path === 'web.tsx') text = text.replace('import "./kept.ts";', '');
+      add(path === 'web.tsx' || path === 'server.ts' ? 'engine-' + path : path, text);
+    }
+  }
+  await collect(source);
+  const today = join(root, 'assistant/kurowire');
+  const app = JSON.parse(await readFile(join(today, 'plugin.json'), 'utf8'));
+  add('plugin.json', JSON.stringify({ ...app, name, version, requires: app.requires.filter(id => id !== upstream) }));
+  for (const path of ['orbit.tsx', 'orbit.module.css', 'orbit-painter.ts', 'constellation.ts', 'gloves.ts',
+    'pulse.tsx', 'pulse.module.css', 'satellites.ts', 'watch.ts']) {
+    add('today/' + path, await readFile(join(root, 'assistant/plugin', path)));
+  }
+  for (const path of ['web.tsx', 'web.module.css', 'summary.ts']) {
+    add('today/' + path, (await readFile(join(today, path), 'utf8')).replaceAll(upstream, name));
+  }
+  add('today/grid.ts', 'export { GridKind } from "../contract.ts";');
+  add('today/plugin.ts', 'export { kurowirePlugin as assistant } from "../plugin.ts";');
+  for (const path of ['web.tsx', 'server.ts']) add(path, await readFile(join(today, 'managed', path)));
+  files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  return verifyArtifact({ name, version, kind: 'plugin', files, requiresRoam: hostVersion,
+    apiVersion: 1, storageVersion: 1, capabilities: ['assistant', 'orchestration'],
+    changes: 'Manolo Today and Orbit with Kurowire 0.16.1. Use instead of manolo.assistant.' });
+}
