@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   eq,
   forbidden,
@@ -21,6 +22,12 @@ import type { PluginHost } from './root.ts';
 const columns = { ...endpoints, owner: PersonId, from: WorkspaceId, to: WorkspaceId, generation: str() };
 const Binding = obj(columns);
 export type Binding = Static<typeof Binding>;
+
+// The server alone mints generation IDs. Old UUIDs and omitted consent
+// remain manual even after upgrade; no migration or separate mutable flag.
+const WAKE = 'wake-v1.';
+export const newGeneration = (wake?: boolean) => (wake === true ? WAKE : '') + randomUUID();
+export const wakes = (generation: string) => generation.startsWith(WAKE);
 const Table = kurowirePlugin.table('grid-grants', {
   version: 1,
   columns,
