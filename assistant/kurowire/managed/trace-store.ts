@@ -3,12 +3,15 @@ import {
   EpochMs,
   bool,
   eq,
+  epochNow,
   forbidden,
   int,
   json,
   method,
   nullable,
   obj,
+  opt,
+  oneOf,
   queries,
   query,
   SessionId,
@@ -44,6 +47,28 @@ const Table = kurowirePlugin.table('delegations', {
   key: ['request'],
   indexes: { by_active: ['active'] },
 });
+// Separate server-only payload table, never selected into a live query.
+// A missing ticket means an older, already attempted dispatch, NOT queued.
+const Phase = oneOf('queued', 'claiming', 'accepted', 'cancelled', 'stopped', 'expired');
+const Tickets = kurowirePlugin.table('delegation-tickets', {
+  version: 1,
+  columns: {
+    request: str(),
+    sequence: int(),
+    phase: json(Phase, { version: 1 }),
+    task: str(),
+    claimed: EpochMs,
+  },
+  key: ['request'],
+});
+const Counters = kurowirePlugin.table('delegation-counters', {
+  version: 1,
+  columns: { operator: SessionId, sequence: int() },
+  key: ['operator'],
+});
+export const QUEUE_TTL = 30 * 60_000;
+export const leadPrefix = 'lead-v1-';
+export const MAX_WAITING = 8;
 export const MAX_ACTIVE = 128;
 const active = () => query(Table).where((row) => eq(row.active, true));
 const key = { request: str() };
@@ -54,15 +79,22 @@ export const Traces = kurowirePlugin.local('delegation-store', {
     pending: queries(Trace, { all: obj({}) }),
     find: method(obj(key), nullable(Trace)),
     reserveDM: method(obj({ session: SessionId })),
-    begin: method(Trace, Trace),
+    begin: method(obj({ ...fields, graph: Graph, task: opt(str({ min: 1, max: 4000 })) }), Trace),
+    sweep: method(obj({ stopped: opt(SessionId) })),
+    status: method(obj(key), nullable(obj({ phase: Phase, claimed: EpochMs }))),
+    head: method(obj({ operator: SessionId }), nullable(str())),
+    claim: method(obj({ ...key, now: EpochMs }), nullable(str())),
+    resolve: method(obj({ ...key, phase: Phase, task: opt(str()) }), bool()),
     refused: method(obj(key)),
-    append: method(obj({ ...key, links: arr(Link) })),
+    append: method(obj({ ...key, size: opt(int()), links: arr(Link) })),
     settle: method(obj({ ...key, revision: int(), delivered: arr(str()), finished: bool() })),
   },
 });
 export function serveTraces(host: PluginHost) {
   host.serve(Traces, (_, self) => {
-    const table = self.table(Table);
+    const table = self.table(Table),
+      tickets = self.table(Tickets),
+      counters = self.table(Counters);
     // Chord tables belong to one local object: keep this exclusion beside
     // the graph so it serializes with both root creation and child links.
     const channels = self.table(Channels);
@@ -86,25 +118,113 @@ export function serveTraces(host: PluginHost) {
           tx.put(channels, { session });
           return null;
         }, ctx),
-      begin: (trace, ctx) =>
+      begin: ({ task, ...trace }, ctx) =>
         self.tx(async (tx) => {
-          for (const session of new Set([trace.agent, trace.operator, ...trace.graph.links.map((l) => l.session)]))
+          for (const session of new Set([
+            trace.agent,
+            trace.operator,
+            ...trace.graph.links.map((l) => l.session),
+          ]))
             if (await tx.get(channels, { session })) throw forbidden('Private channel');
           const existing = await tx.get(table, { request: trace.request });
           if (existing) return existing;
-          let count = 0;
-          for await (const _ of tx.rows(table, active()))
+          const { request, operator, created } = trace;
+          let count = 0,
+            waiting = 0;
+          for await (const row of tx.rows(table, active())) {
+            if (task && row.operator === operator) {
+              const prior = await tx.get(tickets, { request: row.request });
+              if ((prior?.phase === 'queued' || prior?.phase === 'claiming') && ++waiting >= MAX_WAITING)
+                throw forbidden('Operator queue full');
+            }
             if (++count >= MAX_ACTIVE) throw forbidden('Too many pending delegations');
+          }
+          if (task) {
+            const sequence = ((await tx.get(counters, { operator }))?.sequence ?? 0) + 1;
+            tx.put(counters, { operator, sequence });
+            tx.put(tickets, { request, sequence, phase: 'queued', task, claimed: created });
+          }
           tx.put(table, trace);
           return trace;
+        }, ctx),
+      // Independent of eligibility and RPC availability. Never label an
+      // uncertain claim cancelled, expired or stopped based on its age.
+      sweep: ({ stopped }, ctx) =>
+        self.tx(async (tx) => {
+          const now = epochNow();
+          const retire = [];
+          for await (const row of tx.rows(table, active())) {
+            const expired = now >= row.created + QUEUE_TTL;
+            if (!expired && row.operator !== stopped) continue;
+            const ticket = await tx.get(tickets, { request: row.request });
+            if (ticket?.phase === 'queued') retire.push({ row, ticket, expired });
+          }
+          for (const { row, ticket, expired } of retire) {
+            tx.put(tickets, { ...ticket, phase: expired ? 'expired' : 'stopped', task: '' });
+            tx.put(table, { ...row, revision: row.revision + 1, active: false });
+          }
+          return null;
+        }, ctx),
+      status: (key, ctx) =>
+        self.tx(async (tx) => {
+          const ticket = await tx.get(tickets, key);
+          return ticket ? { phase: ticket.phase, claimed: ticket.claimed } : null;
+        }, ctx),
+      head: ({ operator }, ctx) =>
+        self.tx(async (tx) => {
+          let first: { request: string; sequence: number } | undefined;
+          for await (const row of tx.rows(table, active())) {
+            if (row.operator !== operator) continue;
+            const ticket = await tx.get(tickets, { request: row.request });
+            if (
+              ticket &&
+              (ticket.phase === 'claiming' || ticket.phase === 'queued') &&
+              (!first || ticket.sequence < first.sequence)
+            )
+              first = ticket;
+          }
+          return first?.request ?? null;
+        }, ctx),
+      claim: ({ request, now }, ctx) =>
+        self.tx(async (tx) => {
+          const row = await tx.get(table, { request });
+          const ticket = await tx.get(tickets, { request });
+          if (!row?.active || epochNow() >= row.created + QUEUE_TTL || ticket?.phase !== 'queued')
+            return null;
+          for await (const other of tx.rows(table, active())) {
+            if (other.operator !== row.operator) continue;
+            const before = await tx.get(tickets, { request: other.request });
+            if (
+              before &&
+              before.sequence < ticket.sequence &&
+              (before.phase === 'queued' || before.phase === 'claiming')
+            )
+              return null;
+          }
+          // Scrub before the worker RPC. Restorable only before send or on explicit busy.
+          tx.put(tickets, { ...ticket, phase: 'claiming', task: '', claimed: now });
+          return ticket.task;
+        }, ctx),
+      resolve: ({ request, phase, task }, ctx) =>
+        self.tx(async (tx) => {
+          const row = await tx.get(table, { request });
+          const ticket = await tx.get(tickets, { request });
+          if (!row?.active || !ticket || ticket.phase !== (phase === 'cancelled' ? 'queued' : 'claiming'))
+            return false;
+          if (phase === 'claiming' || (phase === 'queued' && !task)) return false;
+          if (phase === 'queued' && epochNow() >= row.created + QUEUE_TTL) phase = 'expired';
+          tx.put(tickets, { ...ticket, phase, task: phase === 'queued' ? task! : '' });
+          if (phase !== 'queued')
+            tx.put(table, { ...row, revision: row.revision + 1, active: phase === 'accepted' });
+          return true;
         }, ctx),
       refused: (key, ctx) =>
         self.tx(async (tx) => {
           const row = await tx.get(table, key);
-          if (row?.revision === 0) tx.delete(table, key);
+          if (row?.revision === 0 && !(await tx.get(tickets, key))) tx.delete(table, key);
           return null;
         }, ctx),
-      append: ({ request, links }, ctx) =>
+      append: ({ request, links, size }, ctx) =>
         self.tx(async (tx) => {
           const row = await tx.get(table, { request });
           if (!row?.active) throw forbidden('Inactive delegation');
@@ -113,13 +233,22 @@ export function serveTraces(host: PluginHost) {
           const all = [...row.graph.links];
           for (const link of links) {
             if (
-              !all.some(
+              // A completion displaced by a later link is invalid. The Lead
+              // can explicitly correct it; adjacent retries still coalesce.
+              !(link.kind === leadPrefix + 'complete' ? all.slice(-1) : all).some(
                 (l) =>
-                  l.input === link.input && l.session === link.session && l.kind === link.kind && l.id === link.id,
+                  l.input === link.input &&
+                  l.session === link.session &&
+                  l.kind === link.kind &&
+                  l.id === link.id,
               )
             )
               all.push(link);
           }
+          // Admission acknowledgements and unrelated delivered notices can bump
+          // revision while a tool runs. Only new graph links change lineage.
+          if (size !== undefined && size !== row.graph.links.length && all.length !== row.graph.links.length)
+            throw forbidden('Delegation changed');
           if (all.length > 512) throw forbidden('Delegation too large');
           if (all.length !== row.graph.links.length)
             tx.put(table, { ...row, revision: row.revision + 1, graph: { ...row.graph, links: all } });
@@ -128,13 +257,17 @@ export function serveTraces(host: PluginHost) {
       settle: ({ request, revision, delivered, finished }, ctx) =>
         self.tx(async (tx) => {
           const row = await tx.get(table, { request });
-          if (row?.active && row.revision === revision)
+          if (row?.active && row.revision === revision) {
+            const ticket = await tx.get(tickets, { request });
+            if (finished && ticket?.phase === 'queued')
+              tx.put(tickets, { ...ticket, phase: 'cancelled', task: '' });
             tx.put(table, {
               ...row,
               revision: revision + 1,
               active: !finished,
               graph: { ...row.graph, delivered },
             });
+          }
           return null;
         }, ctx),
     };

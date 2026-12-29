@@ -4,6 +4,7 @@ import {
   int,
   method,
   obj,
+  oneOf,
   opt,
   Server,
   SessionId,
@@ -47,7 +48,13 @@ export const Snapshot = obj({
 const Request = str({ min: 1, max: 64 });
 export const Ticket = obj({ grid: ThingId, request: Request });
 export const Dispatch = obj({ grid: ThingId, request: Request, task: str({ min: 1, max: 4000 }) });
-export const Receipt = obj({ state: str(), answer: str(), truncated: bool() });
+export const Outcome = obj({ outcome: oneOf('complete', 'blocked', 'decision', 'follow-up') });
+export const Receipt = obj({
+  state: str(),
+  answer: str(),
+  truncated: bool(),
+  signals: opt(arr(obj({ event: str(), reporter: SessionId }))),
+});
 export const GridBridge = kurowirePlugin.remote('grid-bridge', {
   version: 1,
   params: {},
@@ -57,7 +64,9 @@ export const GridBridge = kurowirePlugin.remote('grid-bridge', {
     list: method(obj({}), Directory),
     inspect: method(Destination, Snapshot),
     delegate: method(Dispatch, Receipt),
+    outcome: method(Outcome, obj({})),
     followUp: method(obj({}), obj({})),
+    cancel: method(Ticket, Receipt),
     track: method(Ticket, Receipt),
   },
 });

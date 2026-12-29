@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { hostVersion, sha256, verifyArtifact } from '../release.mjs';
 
 const name = 'manolo.kurowire';
-const version = '0.4.0';
+const version = '0.5.0';
 const upstream = 'pasevin.kurowire';
 
 export async function kurowireArtifact(root) {
@@ -73,5 +73,5 @@ export async function kurowireArtifact(root) {
   files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return verifyArtifact({ name, version, kind: 'plugin', files, requiresRoam: hostVersion,
     apiVersion: 1, storageVersion: 1, capabilities: ['assistant', 'orchestration'],
-    changes: 'Owner-confirmed personal WhatsApp channel isolated from delegation and status wakeups. Use instead of manolo.assistant.' });
+    changes: 'Bounded cross-grid FIFO for busy operators with queued cancellation, isolated admission and explicit Lead-only wakeups. Use instead of manolo.assistant.' });
 }

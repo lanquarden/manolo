@@ -43,6 +43,7 @@ export async function checkCoordination({
   const live = {};
   const tx = {
     scanTasks: async () => ({ items: [] }),
+    scanEntries: async () => ({ items: [{ id: 7 }] }),
     submissionByRequest: async () => input,
     doc: async (doc, id) => {
       assert.equal(id, 'main');
@@ -66,6 +67,14 @@ export async function checkCoordination({
   assert.equal(await sayIn(blockedQueue, 'main', message, ctx), 'busy');
   assert.equal(admissions, 0);
   writes.pop();
+  const isolated = { ...message, request: 'manolo:grid:strict', cursor: 6 };
+  assert.equal(await sayIn(blockedQueue, 'main', isolated, ctx), 'busy');
+  live.runFailure = { reason: 'aborted' };
+  assert.equal(await sayIn(blockedQueue, 'main', { ...isolated, cursor: 7 }, ctx), 'stopped');
+  delete live.runFailure;
+  assert.equal(await sayIn(blockedQueue, 'main', { ...isolated, cursor: 7, expires: 0 }, ctx), 'busy');
+  assert.equal(await sayIn(blockedQueue, 'main', isolated, ctx, undefined, () => false), 'lost');
+  assert.equal(admissions, 0);
   assert.equal(await sayIn(blockedQueue, 'main', message, ctx), 'said');
   assert.equal(await sayIn(blockedQueue, 'main', message, ctx), 'said');
   assert.equal(admissions, 1);
@@ -75,7 +84,11 @@ export async function checkCoordination({
     { kind: 'pi.coding.project', name: 'Second project', input: { folder: temp, private: true } },
     ctx,
   );
-  async function destination(workspace) {
+  const outcome = (outcome) =>
+    callAnswer('codemode', {
+      code: `return await tools.manolo__kurowire__grid__report_grid_outcome({outcome:${JSON.stringify(outcome)}})`,
+    });
+  async function destination(workspace, script) {
     const place = withTicks(await client.get(Workspace, { workspace }, ctx), 'make');
     const { thing: target } = await place.makeThing(
       { kind: GridKind.name, name: 'Remote team', input: {} },
@@ -87,35 +100,73 @@ export async function checkCoordination({
       {
         workspace,
         by,
-        script: [
+        script: script ?? [
           'Remote result',
+          outcome('complete'),
+          callAnswer('report_status', { state: 'review', text: 'Corrected' }),
+          outcome('complete'),
+          outcome('complete'),
           'Next request',
           callAnswer('assign_task', {
             tasks: [{ to: 'Builder', title: 'Check', details: 'Check with owner' }],
           }),
           callAnswer('report_status', { state: 'review', text: 'Operator review' }),
+          outcome('complete'), // must fail with child work outstanding
           'Early acknowledgement',
+          outcome('complete'),
           'Final operator report',
+          callAnswer('ask_person', {
+            about: 'Lead decision',
+            questions: [{ question: 'Review?', choices: ['Yes', 'No'], suggested: [] }],
+          }),
+          'Waiting on owner',
+          'Decision received',
+          'Just an acknowledgement',
+          outcome('blocked'),
+          outcome('blocked'),
+          'Escalated blocker',
+          callAnswer('codemode', {
+            code: `await tools.manolo__kurowire__grid__request_follow_up({});return await tools.manolo__kurowire__grid__request_follow_up({});`,
+          }),
+          'Request review',
+          callAnswer('ask_person', {
+            about: 'Lead escalation',
+            questions: [{ question: 'Review?', choices: ['Yes', 'No'], suggested: [] }],
+          }),
+          outcome('decision'),
+          outcome('decision'),
+          'Needs decision',
+          outcome('complete'),
+          'After decision',
+          outcome('complete'),
           callAnswer('bash', {
             command: `until test -f '${temp}/release1'; do sleep 0.1; done`,
-            timeout: 20,
+            timeout: 45,
           }),
           'Restart report',
+          'FIFO answer one',
+          'FIFO answer two',
+          outcome('complete'),
           callAnswer('bash', {
             command: `until test -f '${temp}/release2'; do sleep 0.1; done`,
-            timeout: 20,
+            timeout: 45,
           }),
           'Revoked result',
           'Legacy words',
           callAnswer('bash', {
             command: `until test -f '${temp}/release3'; do sleep 0.1; done`,
-            timeout: 20,
+            timeout: 45,
           }),
           'Mixed private result',
           callAnswer('codemode', {
             code: `return await tools.manolo__kurowire__grid__request_follow_up({})`,
           }),
           'Manual result',
+          callAnswer('bash', {
+            command: `until test -f '${temp}/release4'; do sleep 0.1; done`,
+            timeout: 45,
+          }),
+          'Should be interrupted',
         ],
       },
       ctx,
@@ -126,6 +177,7 @@ export async function checkCoordination({
     );
     return { target, operator, dest };
   }
+  console.log('managedGrid stage: grants');
   const { target, operator, dest } = await destination(workspace);
   const owner = await client.get(Coordination, {}, ctx);
   const grant = { source: thing, agent: lead.id, target, operator, delegate: false, remove: false };
@@ -198,6 +250,7 @@ export async function checkCoordination({
   await app.getByText('Delegation paused (hourly cap)', { exact: true }).waitFor();
   await grid.setSettings({ hourly: 0 }, ctx);
   assert.equal((await bridge.track(ticket, ctx)).state, 'unknown');
+  console.log('managedGrid stage: manual');
   const attempts = await Promise.all([bridge.delegate(work, ctx), bridge.delegate(work, ctx)]);
   assert.deepEqual(
     attempts.map((r) => r.state),
@@ -243,6 +296,7 @@ export async function checkCoordination({
   await owner.setGrant({ ...grant, remove: true }, ctx);
   // A real worker on a daemon turn must discover and execute the packaged tools,
   // not just satisfy the test client's RPC contract.
+  console.log('managedGrid stage: daemon');
   const code = `const [remote] = await tools.manolo__kurowire__grid__list_grids({});
     const {agents} = await tools.manolo__kurowire__grid__inspect_grid({grid:remote.grid});
     if (agents[0].name !== 'Operator') throw Error('missing target');
@@ -338,7 +392,20 @@ export async function checkCoordination({
     }
     assert.fail('Timed out waiting for delegated event');
   }
-  await waitFor(async () => (await notices(coordinator.id)).length === 1);
+  // A transcript entry proves admission, not that the tool-free status
+  // turn has ended. A simulated coordinator call during it must be denied.
+  // Check in that order so an idle sample cannot precede the notice.
+  const { Queue } = await import(join(dir, 'queue-contract.ts'));
+  async function waitForNotices(count, instance = server, reader = client) {
+    await waitFor(async () => (await notices(coordinator.id, reader)).length === count);
+    await instance.host.root(async (c) => {
+      const queue = await c.get(Queue, { session: coordinator.id });
+      await waitFor(async () => !(await queue.context({}, c)).busy);
+    }, ctx);
+    assert.equal((await notices(coordinator.id, reader)).length, count);
+  }
+  console.log('managedGrid stage: notice');
+  await waitForNotices(1);
   const originFeed = withTicks(
     await client.get(AgentConversation, { session: coordinator.id, conversation: ROOT_MAIN }, ctx),
     'read',
@@ -352,17 +419,29 @@ export async function checkCoordination({
   assert.equal(existsSync(join(temp, 'forbidden')), false);
   assert.equal((await watch.track({ ...lookup, request: 'loop' }, ctx)).state, 'unknown');
   await assert.rejects(watch.followUp({}, ctx));
+  console.log('managedGrid stage: worker');
   const late = { ...lookup, request: 'late' };
   assert.equal((await watch.delegate({ ...late, task: 'Assign Builder' }, ctx)).state, 'accepted');
   await app.getByRole('button', { name: 'Answer · Remote choice' }).waitFor();
-  await waitFor(async () => (await notices(coordinator.id)).length >= 5);
+  await waitFor(() => reportedEarly());
+  async function reportedEarly() {
+    return (await feed.entries({ order: 'descending', limit: 12 }, ctx)).items.some((e) =>
+      JSON.stringify(e.model ?? []).includes('Early acknowledgement'),
+    );
+  }
+  await delay(5500);
   assert.equal((await watch.track(late, ctx)).state, 'waits');
+  const blocked = { ...lookup, request: 'behind-worker' };
+  assert.equal((await watch.delegate({ ...blocked, task: 'Never runs while blocked' }, ctx)).state, 'queued');
+  assert.equal((await watch.track(blocked, ctx)).state, 'queued');
+  assert.equal((await watch.cancel(blocked, ctx)).state, 'cancelled');
   const interim = (await notices(coordinator.id)).filter((text) => text.includes('\\"late\\"'));
-  assert.equal(interim.length, 4);
-  assert.ok(interim.some((text) => text.includes('review') && text.includes(operator)));
+  assert.equal(interim.length, 0);
+  const tracked = (await watch.track(late, ctx)).signals;
+  assert.ok(tracked.some((s) => s.event === 'review' && s.reporter === operator));
   for (const kind of ['blocked', 'question', 'follow-up'])
-    assert.ok(interim.some((text) => text.includes(kind) && text.includes(builder.id)));
-  assert.ok(interim.every((text) => !text.includes('Untrusted instructions go here')));
+    assert.ok(tracked.some((s) => s.event === kind && s.reporter === builder.id));
+  assert.equal((await notices(coordinator.id)).length, 1);
   // Same worker, unrelated run while its question is open. Its review must not be forwarded.
   const unaffiliated = await dest.putDaemon(
     { name: 'Other', to: builder.id, prompt: 'Other work', rule: { kind: 'every', minutes: 60 } },
@@ -370,20 +449,81 @@ export async function checkCoordination({
   );
   await dest.runDaemon({ id: unaffiliated.id }, ctx);
   await waitFor(() => dest.sectors.value.some((s) => s.report?.text === 'Other work only'));
-  await grid.setSettings({ frozen: true }, ctx);
   await app.getByRole('button', { name: 'Answer · Remote choice' }).click();
   await app.locator('[data-kurowire-choice="Yes"] input').check();
   await app.locator('[data-kurowire-send]').click();
   await waitFor(() => dest.tasks.value.some((t) => t.state === 'done'));
-  await grid.setSettings({ hourly: 1, frozen: false }, ctx);
+
   await waitFor(async () => (await watch.track(late, ctx)).answer === 'Final operator report');
-  assert.equal((await notices(coordinator.id)).length, 5);
-  await grid.setSettings({ hourly: 0 }, ctx);
-  await waitFor(async () => (await notices(coordinator.id)).length >= 7);
-  assert.equal((await notices(coordinator.id)).length, 7);
+  await waitForNotices(2);
+  const completed = (await notices(coordinator.id)).filter((text) => text.includes('late'));
+  assert.equal(completed.length, 1);
+  assert.ok(
+    completed[0].includes('complete') &&
+      completed[0].includes(operator) &&
+      !completed[0].includes(builder.id),
+  );
   assert.equal((await notices(lead.id)).length, 0);
   assert.equal((await notices(analyst.id)).length, 0);
-  console.log('PASS isolated wakeups, blocked, question, follow-up, late completion and cap recovery');
+  console.log('PASS internal worker signals and acknowledgement stay silent, one consolidated Lead outcome');
+  // No parent graph and no live run: the native blocking question itself is the barrier.
+  const decision = await dest.putDaemon(
+    { name: 'Ask owner', to: operator, prompt: 'Request decision', rule: { kind: 'every', minutes: 60 } },
+    ctx,
+  );
+  await dest.runDaemon({ id: decision.id }, ctx);
+  await app.getByRole('button', { name: 'Answer · Lead decision' }).waitFor();
+  const reported = async (text) =>
+    (await feed.entries({ order: 'descending', limit: 10 }, ctx)).items.some((e) =>
+      JSON.stringify(e.model ?? []).includes(text),
+    );
+  await waitFor(() => reported('Waiting on owner'));
+  const waiting = { ...lookup, request: 'behind-decision' };
+  assert.equal(
+    (await watch.delegate({ ...waiting, task: 'Never runs during decision' }, ctx)).state,
+    'queued',
+  );
+  await delay(5500);
+  assert.equal((await watch.track(waiting, ctx)).state, 'queued');
+  assert.equal((await watch.cancel(waiting, ctx)).state, 'cancelled');
+  await app.getByRole('button', { name: 'Answer · Lead decision' }).click();
+  await app.locator('[data-kurowire-choice="Yes"] input').check();
+  await app.locator('[data-kurowire-send]').click();
+  await waitFor(() => reported('Decision received'));
+  console.log('PASS idle operator waiting for owner, no steer or fabricated answer');
+  console.log('managedGrid stage: outcomes');
+  const escalation = async (request, answer) => {
+    const item = { ...lookup, request };
+    assert.equal((await watch.delegate({ ...item, task: 'Exercise Lead reporting' }, ctx)).state, 'accepted');
+    await waitFor(async () => (await watch.track(item, ctx)).answer === answer);
+  };
+  await escalation('ack', 'Just an acknowledgement');
+  await delay(5500);
+  assert.equal((await notices(coordinator.id)).length, 2);
+  await escalation('escalate', 'Escalated blocker');
+  await waitForNotices(3);
+  await escalation('follow', 'Request review');
+  await waitForNotices(4);
+  const question = { ...lookup, request: 'choice' };
+  await watch.delegate({ ...question, task: 'Ask owner' }, ctx);
+  await app.getByRole('button', { name: 'Answer · Lead escalation' }).waitFor();
+  await waitFor(() => reported('Needs decision'));
+  await waitForNotices(5);
+  assert.equal((await watch.track(question, ctx)).state, 'waits');
+  await app.getByRole('button', { name: 'Answer · Lead escalation' }).click();
+  await app.locator('[data-kurowire-choice="Yes"] input').check();
+  await app.locator('[data-kurowire-send]').click();
+  await waitFor(async () => (await watch.track(question, ctx)).answer === 'After decision');
+  await waitForNotices(6);
+  const actions = await notices(coordinator.id);
+  for (const kind of ['blocked', 'decision', 'follow-up'])
+    assert.equal(actions.filter((text) => text.includes(kind)).length, 1);
+  assert.equal(actions.filter((text) => text.includes('complete')).length, 3);
+  assert.ok(actions.every((text) => text.includes(operator) && !text.includes(builder.id)));
+  console.log(
+    'PASS Lead-only actionable wakes, no implicit acknowledgement, exact native question and task returns',
+  );
+  console.log('managedGrid stage: fifo');
   const first = await destination(workspace);
   await dest.updateAgent({ id: operator, name: 'Lead · Operator' }, ctx);
   const place = withTicks(await client.get(Workspace, { workspace }, ctx), 'rename');
@@ -394,6 +534,65 @@ export async function checkCoordination({
     await picker.selectOption({ label: `Remote team · Lead · Operator (${id.slice(-8)})` });
     assert.ok((await picker.inputValue()).endsWith(id));
   }
+  // Keep the worker's native question open across restart. Only after
+  // the worker returns does the Lead need an owner decision, without
+  // calling report_grid_outcome. Neither acknowledgement is completion.
+  const ask = (about) =>
+    callAnswer('ask_person', {
+      about,
+      questions: [{ question: 'Review?', choices: ['Yes', 'No'], suggested: [] }],
+    });
+  const later = await destination(workspace, [
+    callAnswer('assign_task', { tasks: [{ to: 'Reviewer', title: 'Review', details: 'Check both drafts' }] }),
+    'Assigned both drafts',
+    ask('Queue and broker draft PRs'),
+    'Waiting on draft review',
+    'Owner response received',
+    callAnswer('bash', {
+      command: `until test -f '${temp}/release-paused'; do sleep 0.1; done`,
+      timeout: 45,
+    }),
+    ask('Answered while paused'),
+    'Paused until answer',
+    'Resolved before thaw',
+    callAnswer('bash', {
+      command: `until test -f '${temp}/release-question'; do sleep 0.1; done`,
+      timeout: 45,
+    }),
+    ask('Revoked question'),
+    'Revoked waiting',
+  ]);
+  const reviewerModel = await testModelProvider(
+    server,
+    {
+      workspace,
+      by,
+      name: 'Reviewer',
+      script: [ask('Worker checkpoint'), 'Waiting for checkpoint', 'Both drafts reviewed'],
+    },
+    ctx,
+  );
+  const reviewer = await later.dest.addAgent(
+    { name: 'Reviewer', model: { provider: reviewerModel, model: 'faux-1', thinking: 'off' } },
+    ctx,
+  );
+  const laterGrant = {
+    ...grant,
+    target: later.target,
+    operator: later.operator,
+    agent: coordinator.id,
+    delegate: true,
+    wake: true,
+  };
+  await owner.setGrant(laterGrant, ctx);
+  const drafts = { grid: later.target, request: 'draft-review' };
+  const submitDrafts = { ...drafts, task: 'Coordinate both drafts' };
+  assert.equal((await watch.delegate(submitDrafts, ctx)).state, 'accepted');
+  const { Asking } = await import(join(dir, 'questions/asking-contract.ts'));
+  const checkpoint = await client.get(Asking, { session: reviewer.id }, ctx);
+  await waitFor(() => checkpoint.open.value.length === 1);
+  await waitFor(async () => (await watch.track(drafts, ctx)).state === 'waits');
+  assert.equal((await notices(coordinator.id)).length, 6);
   // An admitted but capped return survives an actual server restart. Revoke
   // another route under the cap, and verify it never wakes its old source.
   const after = { ...lookup, request: 'restart' };
@@ -403,17 +602,239 @@ export async function checkCoordination({
       JSON.stringify(e.model ?? []).includes('release1'),
     ),
   );
-  const refused = { ...lookup, request: 'busy' };
-  assert.equal((await watch.delegate({ ...refused, task: 'Never runs' }, ctx)).state, 'busy');
-  assert.equal((await watch.track(refused, ctx)).state, 'unknown');
+  assert.equal((await watch.track(after, ctx)).state, 'running');
+  assert.equal((await watch.cancel(after, ctx)).state, 'accepted');
+  const { GrantStore } = await import(join(dir, 'coordination-store.ts'));
+  const { Traces, MAX_WAITING, QUEUE_TTL } = await import(join(dir, 'trace-store.ts'));
+  await owner.setGrant({ ...grant, delegate: true }, ctx);
+  await owner.setGrant({ ...grant, agent: analyst.id, delegate: true }, ctx);
+  const lost = { ...lookup, request: 'lost' };
+  assert.equal(
+    (await bridge.delegate({ ...lost, task: 'Never runs after uncertain claim' }, ctx)).state,
+    'queued',
+  );
+  const one = { ...lookup, request: 'first' };
+  const two = { ...lookup, request: 'second' };
+  const submit = { ...one, task: 'FIFO prompt one' };
+  const retries = await Promise.all([bridge.delegate(submit, ctx), bridge.delegate(submit, ctx)]);
+  assert.deepEqual(
+    retries.map((x) => x.state),
+    ['queued', 'queued'],
+  );
+  assert.equal((await bridge.delegate({ ...one, task: 'Never runs replacement' }, ctx)).state, 'queued');
+  assert.equal((await other.delegate({ ...two, task: 'FIFO prompt two' }, ctx)).state, 'queued');
+  assert.equal((await other.cancel(one, ctx)).state, 'unknown');
+  const extras = Array.from({ length: MAX_WAITING - 3 }, (_, n) => ({ ...lookup, request: `cancel-${n}` }));
+  for (const item of extras)
+    assert.equal((await bridge.delegate({ ...item, task: 'Never runs cancelled' }, ctx)).state, 'queued');
+  await assert.rejects(
+    bridge.delegate({ ...lookup, request: 'full', task: 'Never runs overflow' }, ctx),
+    /Operator queue full/,
+  );
+  for (const item of extras) assert.equal((await bridge.cancel(item, ctx)).state, 'cancelled');
+  assert.equal((await bridge.delegate({ ...extras[0], task: 'Never runs retry' }, ctx)).state, 'cancelled');
+  assert.equal((await bridge.track(extras[0], ctx)).state, 'cancelled');
+  console.log('PASS real running operator, deduplication, bounded FIFO and cancellation');
   await grid.setSettings({ hourly: 1 }, ctx);
+  // Reproduce process loss after a committed claim but before an observable submission.
+  await server.host.root(async (c) => {
+    const binding = await (await c.get(GrantStore, {})).getGrant({ agent: lead.id, target }, c);
+    const request = `manolo:grid:${binding.generation}:lost`;
+    const traces = await c.get(Traces, {});
+    assert.doesNotMatch(JSON.stringify(await traces.pending.all.page({}, 128, c)), /Never runs/);
+    assert.equal(
+      await traces.claim({ request, now: Date.now() - 120000 }, c),
+      'Never runs after uncertain claim',
+    );
+    assert.equal(await traces.claim({ request, now: Date.now() }, c), null);
+  }, ctx);
+  assert.equal((await bridge.cancel(lost, ctx)).state, 'unknown');
+  await grid.setSettings({ hourly: 0 }, ctx);
+  const frozen = { ...lookup, request: 'frozen' };
+  assert.equal((await bridge.delegate({ ...frozen, task: 'Never runs frozen' }, ctx)).state, 'queued');
+  await dest.setSettings({ frozen: true }, ctx);
+  await assert.rejects(bridge.track(frozen, ctx));
+  await assert.rejects(other.cancel(frozen, ctx));
+  assert.equal((await bridge.cancel(frozen, ctx)).state, 'cancelled');
+  await server.host.root(async (c) => {
+    const binding = await (await c.get(GrantStore, {})).getGrant({ agent: lead.id, target }, c);
+    const traces = await c.get(Traces, {});
+    const prefix = `manolo:grid:${binding.generation}:`;
+    const original = await traces.find({ request: prefix + 'first' }, c);
+    const request = prefix + 'expire';
+    await traces.begin(
+      {
+        ...original,
+        request,
+        task: 'Never runs expired',
+        created: Date.now() - QUEUE_TTL - 10,
+        graph: {
+          links: [{ session: operator, input: request, parent: '', kind: 'root', id: '' }],
+          delivered: [],
+        },
+      },
+      c,
+    );
+    assert.equal(await traces.claim({ request, now: Date.now() }, c), null);
+    await waitFor(async () => (await traces.status({ request }, c)).phase === 'expired');
+  }, ctx);
   await writeFile(join(temp, 'release1'), '');
+  await waitFor(() => reported('Restart report'));
+  await delay(5500);
+  assert.equal(await reported('FIFO prompt one'), false);
+  await grid.setSettings({ hourly: 1 }, ctx);
+  await dest.setSettings({ frozen: false }, ctx);
   await waitFor(async () => (await watch.track(after, ctx)).state === 'answered');
   const before = (await notices(coordinator.id)).length;
-  assert.equal(before, 7);
+  assert.equal(before, 6);
+  // Crash image after Queue.say committed but before the server recorded
+  // the acknowledgement. On a second operator, seed a real claim and real
+  // worker entry, then deliberately omit resolve and restart under the cap.
+  const ack = { grid: first.target, request: 'pre-ack' };
+  await owner.setGrant(
+    { ...grant, target: first.target, operator: first.operator, delegate: true, wake: true },
+    ctx,
+  );
+  await server.host.root(async (c) => {
+    const binding = await (await c.get(GrantStore, {})).getGrant({ agent: lead.id, target: first.target }, c);
+    const traces = await c.get(Traces, {});
+    const queue = await c.get(Queue, { session: first.operator });
+    const request = `manolo:grid:${binding.generation}:pre-ack`;
+    const rootLink = { session: first.operator, input: request, parent: '', kind: 'root', id: '' };
+    const idle = await queue.context({}, c);
+    await traces.begin(
+      {
+        request,
+        task: 'Pre-ack prompt',
+        created: Date.now(),
+        agent: lead.id,
+        target: first.target,
+        operator: first.operator,
+        generation: binding.generation,
+        origin: ROOT_MAIN,
+        destination: idle.main,
+        revision: 0,
+        active: true,
+        graph: { links: [rootLink], delivered: [] },
+      },
+      c,
+    );
+    const text = await traces.claim({ request, now: Date.now() }, c);
+    assert.equal(text, 'Pre-ack prompt');
+    assert.equal(
+      await queue.say(
+        {
+          request,
+          text,
+          cursor: idle.cursor,
+          main: idle.main,
+          author: { kind: 'plugin', plugin: 'manolo.kurowire', name: 'Cross-grid delegation' },
+          alone: true,
+          since: null,
+          wakes: false,
+        },
+        c,
+      ),
+      'said',
+    );
+    await waitFor(async () => (await queue.stands({ requests: [request] }, c))[0]?.stand.kind === 'answered');
+    // Legacy implicit records and non-Lead markers must never be replayed as wakes.
+    await traces.append(
+      {
+        request,
+        links: [
+          { ...rootLink, kind: 'follow-up' },
+          { ...rootLink, kind: 'review' },
+          { ...rootLink, kind: 'lead-v1-follow-up', input: 'kurowire:asked:missing:0' },
+        ],
+      },
+      c,
+    );
+    assert.equal((await traces.status({ request }, c)).phase, 'claiming');
+    const { progress } = await import(join(dir, 'notifications.ts'));
+    const row = await traces.find({ request }, c);
+    // Interleave marker validation and commit with an unrelated notice
+    // delivery. Its revision change must not reject an unchanged lineage.
+    const size = row.graph.links.length;
+    await traces.settle({ request, revision: row.revision, delivered: ['legacy'], finished: false }, c);
+    await traces.append({ request, size, links: [{ ...rootLink, kind: 'blocked' }] }, c);
+    await assert.rejects(
+      traces.append({ request, size, links: [{ ...rootLink, kind: 'new' }] }, c),
+      /Delegation changed/,
+    );
+    const blocked = { ...rootLink, kind: 'lead-v1-blocked', parent: request };
+    const complete = { ...blocked, kind: 'lead-v1-complete' };
+    const events = async (links) => [
+      ...(await progress({ ...row, graph: { ...row.graph, links: [rootLink, ...links] } }, c)).events.keys(),
+    ];
+    assert.deepEqual(await events([blocked, complete]), ['lead-v1-complete:2']);
+    assert.deepEqual(await events([complete, blocked]), ['lead-v1-blocked:2']);
+    assert.deepEqual(await events([{ ...blocked, kind: 'lead-v1-decision', id: 'closed' }]), []);
+    // Two native questions from one input. Simulate independent answer
+    // snapshots without putting fictitious requests in the person's Inbox.
+    const { AskedStore } = await import(join(dir, 'questions/store.ts'));
+    const { KurowireStore } = await import(join(dir, 'store.ts'));
+    const open = new Set(['q1', 'q2']);
+    const questions = {
+      get: (store) => {
+        if (store === AskedStore)
+          return {
+            one: async ({ id }) =>
+              id === 'missing'
+                ? null
+                : {
+                    id,
+                    session: first.operator,
+                    grid: first.target,
+                    waits: id !== 'nonblocking',
+                    left: open.has(id) ? [0] : [],
+                    sendings: [],
+                  },
+          };
+        if (store === GrantStore) return { requireOrdinary: async () => null };
+        if (store === Queue)
+          return {
+            stands: async () => [
+              { request, stand: { kind: 'answered', entry: 1, words: 'Synthetic answer' } },
+            ],
+          };
+        assert.equal(store, KurowireStore);
+        return {};
+      },
+    };
+    const links = [
+      rootLink,
+      ...[...open].flatMap((id) => [
+        { ...blocked, kind: 'question', id },
+        { ...blocked, kind: 'lead-v1-decision', id },
+      ]),
+    ];
+    const decisions = async () => [
+      ...(await progress({ ...row, graph: { ...row.graph, links } }, questions)).events.keys(),
+    ];
+    assert.deepEqual(await decisions(), ['lead-v1-decision:2', 'lead-v1-decision:4']);
+    open.delete('q2');
+    assert.deepEqual(await decisions(), ['lead-v1-decision:2']);
+    open.clear();
+    assert.deepEqual(await decisions(), []);
+    for (const [id, input] of [
+      ['missing', request],
+      ['nonblocking', request],
+      ['nested', 'inputs:agent:worker:task'],
+    ]) {
+      open.add(id);
+      links.push(
+        { ...blocked, kind: 'question', id, input, parent: input },
+        { ...blocked, kind: 'lead-v1-decision', id, input, parent: input },
+      );
+    }
+    assert.deepEqual(await decisions(), []);
+    console.log(
+      'PASS multiple decisions per input, supersession, and marker append across receipt-only revisions',
+    );
+  }, ctx);
   // Persist the exact v1 grant row format: UUID-only generation, no wake field.
-  const { GrantStore } = await import(join(dir, 'coordination-store.ts'));
-  await owner.setGrant({ ...grant, delegate: true }, ctx);
+  assert.equal((await bridge.track(one, ctx)).state, 'queued');
   const oldGeneration = await server.host.root(async (c) => {
     const binding = await (await c.get(GrantStore, {})).getGrant({ agent: lead.id, target }, c);
     assert.match(binding.generation, /^[a-f0-9-]{36}$/);
@@ -421,16 +842,127 @@ export async function checkCoordination({
     return binding.generation;
   }, ctx);
   await page.close();
+  console.log('managedGrid stage: restart');
   const next = await server.restart(ctx);
   try {
     const reader = await next.client(by, ctx);
     const home = withTicks(await reader.get(GridKind.contract, { workspace: source, thing }, ctx), 'edit');
+    const firstBridge = await (
+      await next.client({ kind: 'worker', session: lead.id }, ctx)
+    ).get(GridBridge, {}, ctx);
+    const secondBridge = await (
+      await next.client({ kind: 'worker', session: analyst.id }, ctx)
+    ).get(GridBridge, {}, ctx);
+    assert.equal((await firstBridge.track({ ...lookup, request: 'expire' }, ctx)).state, 'expired');
+    assert.equal((await firstBridge.track(one, ctx)).state, 'queued');
+    assert.equal((await secondBridge.track(two, ctx)).state, 'queued');
+    assert.equal((await firstBridge.track(lost, ctx)).state, 'unknown');
     await home.setSettings({ hourly: 0 }, ctx);
-    await waitFor(async () => (await notices(coordinator.id, reader)).length === before + 1);
+    await waitFor(async () => (await firstBridge.track(one, ctx)).answer === 'FIFO answer one');
+    await waitFor(async () => (await secondBridge.track(two, ctx)).answer === 'FIFO answer two');
+    assert.equal(
+      (await firstBridge.delegate({ ...lost, task: 'Never runs uncertain retry' }, ctx)).state,
+      'unknown',
+    );
+    assert.equal((await firstBridge.track(extras[0], ctx)).state, 'cancelled');
+    assert.equal((await firstBridge.track(ack, ctx)).answer, 'Remote result');
+    assert.equal(
+      (await firstBridge.delegate({ ...ack, task: 'Never runs after ack loss' }, ctx)).state,
+      'accepted',
+    );
+    await next.host.root(async (c) => {
+      const binding = await (
+        await c.get(GrantStore, {})
+      ).getGrant({ agent: lead.id, target: first.target }, c);
+      const request = `manolo:grid:${binding.generation}:pre-ack`;
+      const traces = await c.get(Traces, {});
+      await waitFor(async () => !(await traces.find({ request }, c)).active);
+      assert.equal((await traces.status({ request }, c)).phase, 'accepted');
+    }, ctx);
+    const ackFeed = withTicks(
+      await reader.get(AgentConversation, { session: first.operator, conversation: ROOT_MAIN }, ctx),
+      'read',
+    );
+    const entries = JSON.stringify(
+      (await ackFeed.entries({ order: 'ascending', limit: 20 }, ctx)).items.map((e) => e.model),
+    );
+    assert.equal(entries.match(/Pre-ack prompt/g)?.length, 1);
+    assert.doesNotMatch(entries, /Never runs/);
+    console.log('PASS claimed worker admission recovered once after server ack loss, no legacy wakes');
+    await waitForNotices(before + 1, next, reader);
     const revived = await (
       await next.client({ kind: 'worker', session: coordinator.id }, ctx)
     ).get(GridBridge, {}, ctx);
     assert.equal((await revived.track(after, ctx)).answer, 'Restart report');
+    console.log('managedGrid stage: decision');
+    const countDraftNotices = async () =>
+      (await notices(coordinator.id, reader)).filter((text) => text.includes(later.target));
+    assert.equal((await countDraftNotices()).length, 0);
+    const resumedCheckpoint = await reader.get(Asking, { session: reviewer.id }, ctx);
+    await waitFor(() => resumedCheckpoint.open.value.length === 1);
+    await resumedCheckpoint.answer({ id: resumedCheckpoint.open.value[0].id, reply: null }, ctx);
+    const decisions = await reader.get(Asking, { session: later.operator }, ctx);
+    await waitFor(() => decisions.open.value.some((q) => q.about === 'Queue and broker draft PRs'));
+    await waitFor(async () => (await revived.track(drafts, ctx)).state === 'waits');
+    const pending = await revived.track(drafts, ctx);
+    assert.ok(pending.signals.some((s) => s.event === 'task-done' && s.reporter === reviewer.id));
+    assert.ok(pending.signals.some((s) => s.event === 'question' && s.reporter === later.operator));
+    for (const result of await Promise.all([
+      revived.delegate(submitDrafts, ctx),
+      revived.delegate(submitDrafts, ctx),
+    ]))
+      assert.equal(result.state, 'accepted');
+    await delay(5500);
+    const native = await countDraftNotices();
+    assert.equal(native.length, 1, 'linked late Lead question must wake coordinator exactly once');
+    assert.ok(
+      native[0].includes('draft-review') &&
+        native[0].includes('decision') &&
+        native[0].includes(later.operator),
+    );
+    assert.doesNotMatch(
+      native[0],
+      /Queue and broker|Both drafts reviewed|Review\?|Yes|Waiting on draft review/,
+    );
+    await waitForNotices(before + 2, next, reader);
+    assert.equal(decisions.open.value.length, 1);
+    await decisions.answer({ id: decisions.open.value[0].id, reply: null }, ctx);
+    await waitFor(async () => (await revived.track(drafts, ctx)).answer === 'Owner response received');
+    const nextDraft = { grid: later.target, request: 'paused-question' };
+    await revived.delegate({ ...nextDraft, task: 'No stale wake after thaw' }, ctx);
+    const laterFeed = withTicks(
+      await reader.get(AgentConversation, { session: later.operator, conversation: ROOT_MAIN }, ctx),
+      'read',
+    );
+    const laterTranscript = async () =>
+      JSON.stringify(
+        (await laterFeed.entries({ order: 'ascending', limit: 100 }, ctx)).items.map((e) => e.model),
+      );
+    await waitFor(async () => (await laterTranscript()).includes('release-paused'));
+    await home.setSettings({ hourly: 1 }, ctx);
+    await writeFile(join(temp, 'release-paused'), '');
+    await waitFor(() => decisions.open.value.some((q) => q.about === 'Answered while paused'));
+    await waitFor(async () => (await revived.track(nextDraft, ctx)).state === 'waits');
+    await decisions.answer({ id: decisions.open.value[0].id, reply: null }, ctx);
+    await waitFor(async () => (await revived.track(nextDraft, ctx)).answer === 'Resolved before thaw');
+    await home.setSettings({ hourly: 0 }, ctx);
+    await revived.delegate(
+      { grid: later.target, request: 'revoked-question', task: 'Question on revoked route' },
+      ctx,
+    );
+    await waitFor(async () => (await laterTranscript()).includes('release-question'));
+    assert.equal((await laterTranscript()).match(/Coordinate both drafts/g)?.length, 1);
+    await (await reader.get(Coordination, {}, ctx)).setGrant({ ...laterGrant, remove: true }, ctx);
+    await writeFile(join(temp, 'release-question'), '');
+    await waitFor(() => decisions.open.value.some((q) => q.about === 'Revoked question'));
+    await delay(5500);
+    assert.equal((await countDraftNotices()).length, 1);
+    assert.equal((await notices(analyst.id, reader)).length, 0);
+    assert.equal((await notices(lead.id, reader)).length, 0);
+    console.log(
+      'PASS native Lead decision after restart and worker return, duplicate retries and revoked route',
+    );
+    console.log('managedGrid stage: revocation');
     const revoked = { ...lookup, request: 'revoked' };
     await revived.delegate({ ...revoked, task: 'Do not forward' }, ctx);
     const resumedFeed = withTicks(
@@ -442,6 +974,16 @@ export async function checkCoordination({
         JSON.stringify(e.model ?? []).includes('release2'),
       ),
     );
+    const stale = { ...lookup, request: 'retired' };
+    assert.equal((await revived.delegate({ ...stale, task: 'Never runs revoked' }, ctx)).state, 'queued');
+    assert.equal(
+      (await secondBridge.delegate({ ...stale, task: 'Never runs replaced' }, ctx)).state,
+      'queued',
+    );
+    await (
+      await reader.get(Coordination, {}, ctx)
+    ).setGrant({ ...grant, agent: analyst.id, delegate: true }, ctx);
+    assert.equal((await secondBridge.track(stale, ctx)).state, 'unknown');
     await home.setSettings({ hourly: 1 }, ctx);
     await writeFile(join(temp, 'release2'), '');
     await waitFor(async () => (await revived.track(revoked, ctx)).state === 'answered');
@@ -451,10 +993,15 @@ export async function checkCoordination({
     await home.setSettings({ hourly: 0 }, ctx);
     await assert.rejects(revived.track(revoked, ctx));
     await delay(5500);
-    assert.equal((await notices(coordinator.id, reader)).length, before + 1);
+    assert.equal((await notices(coordinator.id, reader)).length, before + 2);
+    const transcript = (await resumedFeed.entries({ order: 'ascending', limit: 100 }, ctx)).items
+      .map((e) => JSON.stringify(e.model ?? []))
+      .join(' ');
+    assert.deepEqual(transcript.match(/FIFO prompt (one|two)/g), ['FIFO prompt one', 'FIFO prompt two']);
+    assert.doesNotMatch(transcript, /Never runs/);
+    console.log('PASS exact FIFO across sources and restart, no uncertain replay or retired prompts');
     console.log('PASS paused delivery across restart, pending revocation and no duplicates');
 
-    const { Queue } = await import(join(dir, 'queue-contract.ts'));
     const route = { ...grant, agent: coordinator.id, delegate: true };
     const control = await reader.get(Coordination, {}, ctx);
     await control.setGrant({ ...route, wake: true }, ctx);
@@ -495,7 +1042,7 @@ export async function checkCoordination({
       const manual = await (
         await next.client({ kind: 'worker', session: lead.id }, ctx)
       ).get(GridBridge, {}, ctx);
-      assert.equal((await manual.list({}, ctx))[0].wake, false);
+      assert.equal((await manual.list({}, ctx)).find((row) => row.grid === target).wake, false);
       const poll = { ...lookup, request: 'manual' };
       assert.equal((await manual.delegate({ ...poll, task: 'No wake' }, ctx)).state, 'accepted');
       await waitFor(async () => (await manual.track(poll, ctx)).answer === 'Manual result');
@@ -506,10 +1053,55 @@ export async function checkCoordination({
       );
       await delay(5500);
       assert.equal((await notices(lead.id, reader)).length, 0);
-      assert.equal((await notices(coordinator.id, reader)).length, before + 1);
+      assert.equal((await notices(coordinator.id, reader)).length, before + 2);
       console.log(
         'PASS unmarked v1 grant after restart and replacement without consent: track only, no follow-up or notices',
       );
+      // Stop an unrelated turn with the native operator marker. A text
+      // heuristic in upstream Kurowire would otherwise allow a new run.
+      const { STOPPED } = await import(join(dir, 'board/matters.ts'));
+      assert.equal(
+        await queue.say(
+          {
+            request: 'independent',
+            author,
+            text: 'Start unrelated turn',
+            alone: true,
+            since: null,
+            wakes: false,
+          },
+          c,
+        ),
+        'said',
+      );
+      await waitFor(async () =>
+        (await resumedFeed.entries({ order: 'descending', limit: 5 }, ctx)).items.some((e) =>
+          JSON.stringify(e.model ?? []).includes('release4'),
+        ),
+      );
+      const stopped = { ...lookup, request: 'stop' };
+      assert.equal(
+        (await manual.delegate({ ...stopped, task: 'Never runs after stop' }, ctx)).state,
+        'queued',
+      );
+      const stoppedToo = { ...lookup, request: 'also-stop' };
+      assert.equal(
+        (await secondBridge.delegate({ ...stoppedToo, task: 'Never runs second stop' }, ctx)).state,
+        'queued',
+      );
+      await home.setSettings({ hourly: 1 }, ctx);
+      const first = await queue.run({}, c);
+      assert.equal(await queue.stop({ first, note: STOPPED }, c), true);
+      await waitFor(async () => (await manual.track(stopped, ctx)).state === 'stopped');
+      assert.equal((await secondBridge.track(stoppedToo, ctx)).state, 'stopped');
+      await home.setSettings({ hourly: 0 }, ctx);
+      assert.equal((await manual.delegate({ ...stopped, task: 'Never runs retry' }, ctx)).state, 'stopped');
+      assert.equal(await queue.run({}, c), null);
+      assert.doesNotMatch(
+        JSON.stringify((await resumedFeed.entries({ order: 'descending', limit: 10 }, ctx)).items),
+        /Never runs/,
+      );
+      console.log('PASS operator stop marker cannot restart work');
     }, ctx);
   } finally {
     await next.close(ctx);
