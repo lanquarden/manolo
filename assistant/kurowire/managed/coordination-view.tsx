@@ -1,3 +1,5 @@
+import { enabled } from './broker-site.ts';
+import { StatusView } from './broker-view.tsx';
 import { DMView } from './dm-view.tsx';
 import type { SessionId, ThingId } from '@earendil-works/pi-roam/v1';
 import { useAction, useHeld } from '@earendil-works/pi-roam/v1/web';
@@ -85,6 +87,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
 
   return (
     <section style={{ textAlign: 'start' }}>
+      {enabled && <StatusView />}
       <DMView />
       <details>
         <summary style={{ cursor: 'pointer' }}>Cross-grid grants</summary>

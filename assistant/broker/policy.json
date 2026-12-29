@@ -1,0 +1,8 @@
+{
+  "enabled": false,
+  "ttl": 30000,
+  "bindings": [
+    { "home": "red", "accountRef": "broker-red-v1" },
+    { "home": "blue", "accountRef": "broker-blue-v1" }
+  ]
+}

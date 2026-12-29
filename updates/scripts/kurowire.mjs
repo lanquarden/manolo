@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { hostVersion, sha256, verifyArtifact } from '../release.mjs';
 
 const name = 'manolo.kurowire';
-const version = '0.5.0';
+const version = '0.6.0';
 const upstream = 'pasevin.kurowire';
 
 export async function kurowireArtifact(root) {
@@ -67,11 +67,11 @@ export async function kurowireArtifact(root) {
   add('today/grid.ts', 'export { GridKind } from "../contract.ts";');
   add('today/plugin.ts', 'export { kurowirePlugin as assistant } from "../plugin.ts";');
   for (const path of ['web.tsx', 'server.ts', 'coordination.ts', 'coordination-store.ts',
-    'notice-lock.ts', 'trace-store.ts', 'trace-links.ts', 'notifications.ts',
+    'broker-site.ts', 'broker.ts', 'broker-server.ts', 'broker-view.tsx', 'notice-lock.ts', 'trace-store.ts', 'trace-links.ts', 'notifications.ts',
     'coordination-server.ts', 'coordination-tools.ts', 'coordination-view.tsx', 'dm.ts', 'dm-server.ts', 'dm-worker.ts', 'dm-view.tsx']) add(path, await readFile(join(today, 'managed', path)));
   for (const path of ['wire.mjs', 'transport.mjs']) add(path, await readFile(join(root, 'bridge', path), 'utf8'));
   files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return verifyArtifact({ name, version, kind: 'plugin', files, requiresRoam: hostVersion,
     apiVersion: 1, storageVersion: 1, capabilities: ['assistant', 'orchestration'],
-    changes: 'Bounded cross-grid FIFO for busy operators with queued cancellation, isolated admission and explicit Lead-only wakeups. Use instead of manolo.assistant.' });
+    changes: 'Busy-operator FIFO, queued cancellation and Lead-only decision wakeups retained. Synthetic status trial inert; no broker enrollment or activation. Use instead of manolo.assistant.' });
 }

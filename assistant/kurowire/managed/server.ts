@@ -1,3 +1,4 @@
+import { serveStatus } from './broker-server.ts';
 import { servePersonalDM } from './dm-server.ts';
 import { serveCoordination } from './coordination-server.ts';
 import { defineFacet } from '@earendil-works/pi-roam/v1';
@@ -9,6 +10,7 @@ export default defineFacet((host, self) => {
   grid.setup(host, self);
   serveCoordination(host);
   servePersonalDM(host);
+  serveStatus(host);
   self.contribute(Http, { routes: {
     'GET /__manolo/health/manolo.kurowire': {
       public: true,

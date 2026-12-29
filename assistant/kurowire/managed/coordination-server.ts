@@ -38,7 +38,7 @@ import { runNow } from './transcript.ts';
 
 const denied = () => forbidden('Cross-grid access unavailable');
 
-async function endpoint(owner: PersonId, grid: ThingId, session: SessionId, root: Root, allowFrozen = false) {
+export async function endpoint(owner: PersonId, grid: ThingId, session: SessionId, root: Root, allowFrozen = false) {
   await ordinary(root, session);
   const { board, place } = await boardOf(grid, root);
   const member = agentOf(board, session);
