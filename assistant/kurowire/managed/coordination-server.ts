@@ -188,13 +188,28 @@ export function serveCoordination(host: PluginHost) {
           if (ctx.principal?.kind !== 'person' || !ctx.principal.signIn || ctx.principal.person !== owner)
             throw denied();
           if (remove) return store.remove({ ...grant, owner }, ctx);
+          const old = await store.getGrant({ agent: grant.agent, target: grant.target }, ctx);
           const { from, to } = await runAsServer(
             runtime.value.host,
-            (root) => validate(grant, owner, root),
+            async (root) => {
+              if (old && old.owner !== owner) {
+                // A demoted owner can no longer revoke. Replace only this exact generation,
+                // after checking the new owner's rights on both endpoints independently.
+                const prior = await root.get(OwnerAccess, {
+                  callerKey: callerKeyOf({ kind: 'person', person: old.owner }),
+                });
+                if (prior.state.value.kind !== 'live' || prior.owner.value)
+                  throw forbidden('Another owner manages this route');
+              }
+              return validate(grant, owner, root);
+            },
             ctx,
           );
           return store.put(
-            { ...grant, owner, from: from.place, to: to.place, generation: randomUUID() },
+            {
+              binding: { ...grant, owner, from: from.place, to: to.place, generation: randomUUID() },
+              replace: old?.generation ?? null,
+            },
             ctx,
           );
         },

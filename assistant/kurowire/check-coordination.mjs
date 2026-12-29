@@ -101,9 +101,14 @@ export async function checkCoordination({
   await grid.setSettings({ frozen: false }, ctx);
   await grid.setSettings({ hourly: 1 }, ctx);
   await assert.rejects(bridge.delegate(work, ctx));
+  await app.getByText('Delegation paused (hourly cap)', { exact: true }).waitFor();
   await grid.setSettings({ hourly: 0 }, ctx);
   assert.equal((await bridge.track(ticket, ctx)).state, 'unknown');
-  assert.equal((await bridge.delegate(work, ctx)).state, 'accepted');
+  const attempts = await Promise.all([bridge.delegate(work, ctx), bridge.delegate(work, ctx)]);
+  assert.deepEqual(
+    attempts.map((r) => r.state),
+    ['accepted', 'accepted'],
+  );
   let result;
   for (let n = 0; n < 100; n++) {
     result = await bridge.track(ticket, ctx);
@@ -130,6 +135,17 @@ export async function checkCoordination({
   await assert.rejects(bridge.inspect(lookup, ctx));
   await owner.setGrant({ ...grant, delegate: true }, ctx);
   assert.equal((await bridge.track(ticket, ctx)).state, 'unknown');
+  await owner.setGrant({ ...grant, remove: true }, ctx);
+  const alt = await person(server, { name: 'Other owner' }, ctx);
+  await store.setOwner({ person: alt.person, owner: true }, ctx);
+  const altClient = await server.client(alt, ctx);
+  const altCoord = await altClient.get(Coordination, {}, ctx);
+  await altCoord.setGrant(grant, ctx);
+  await assert.rejects(owner.setGrant(grant, ctx), /Another owner/);
+  await store.setOwner({ person: alt.person, owner: false }, ctx);
+  assert.deepEqual(await bridge.list({}, ctx), []);
+  await owner.setGrant(grant, ctx);
+  assert.equal((await bridge.list({}, ctx)).length, 1);
   await owner.setGrant({ ...grant, remove: true }, ctx);
   // A real worker on a daemon turn must discover and execute the packaged tools,
   // not just satisfy the test client's RPC contract.
@@ -166,6 +182,16 @@ export async function checkCoordination({
     await delay(100);
   }
   assert.equal(result.answer, 'Next request');
+  const first = await destination(workspace);
+  await dest.updateAgent({ id: operator, name: 'Lead · Operator' }, ctx);
+  const place = withTicks(await client.get(Workspace, { workspace }, ctx), 'rename');
+  await place.renameThing({ thing: first.target, name: 'Remote team · Lead' }, ctx);
+  await app.getByLabel('Source agent').selectOption({ label: 'Home team · Lead' });
+  const picker = app.getByLabel('Target operator');
+  for (const id of [first.operator, operator]) {
+    await picker.selectOption({ label: `Remote team · Lead · Operator (${id.slice(-8)})` });
+    assert.ok((await picker.inputValue()).endsWith(id));
+  }
   console.log('PASS daemon → live worker tools → authorized operator');
   console.log(
     'PASS cross-project grants, owner and worker boundaries, freeze, delegated reply, demotion, revocation',

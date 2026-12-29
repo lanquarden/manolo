@@ -9,7 +9,7 @@ type Grid = {
   workspace: string;
   data: {
     agents: readonly { id: SessionId; name: string; operator: boolean }[];
-    settings: { frozen: boolean };
+    settings: { frozen: boolean; hourly: number };
   };
 };
 
@@ -36,18 +36,21 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
 
   const { grants } = held.data;
   const { plain } = held;
-  const agents = grids.flatMap((grid) => {
-    // Two projects can have identically named grids and agents.
-    const duplicate = grids.some((other) => other.thing !== grid.thing && other.name === grid.name);
-    const label = duplicate ? `${grid.name} (${grid.thing.slice(-8)})` : grid.name;
-    return grid.data.agents.map((agent) => ({
+  const agents = grids.flatMap((grid) =>
+    grid.data.agents.map((agent) => ({
       grid,
       agent,
       key: key(grid.thing, agent.id),
-      label: `${label} · ${agent.name}`,
+      label: `${grid.name} · ${agent.name}`,
       frozen: grid.data.settings.frozen,
-    }));
-  });
+    })),
+  );
+  // Grid or agent names can contain our separator. Compare full display labels.
+  const labels = Map.groupBy(agents, (a) => a.label);
+  for (const group of labels.values()) {
+    if (group.length > 1) for (const a of group) a.label += ` (${a.agent.id.slice(-8)})`;
+  }
+  const capped = (thing: string) => grids.some((g) => g.thing === thing && g.data.settings.hourly > 0);
   const members = new Map(agents.map((a) => [a.key, a]));
   const source = members.get(from);
   const operators = agents.filter((a) => source && a.grid.thing !== source.grid.thing && a.agent.operator);
@@ -155,7 +158,13 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
               <span style={{ flex: '1 1 14rem' }}>
                 {name(grant.source, grant.agent)} → {name(grant.target, grant.operator, true)}
               </span>
-              <strong>{grant.delegate ? 'Read + delegate' : 'Read only'}</strong>
+              <strong>
+                {!grant.delegate
+                  ? 'Read only'
+                  : capped(grant.source) || capped(grant.target)
+                    ? 'Delegation paused (hourly cap)'
+                    : 'Read + delegate'}
+              </strong>
               <button style={control} disabled={action.pending} onClick={() => void change(grant, true)}>
                 Revoke
               </button>

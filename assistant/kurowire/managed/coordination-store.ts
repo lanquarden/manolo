@@ -35,7 +35,7 @@ export const GrantStore = kurowirePlugin.local('grant-store', {
   members: {
     grants: queries(Binding, { byOwner: obj({ owner: PersonId }), byAgent: obj({ agent: SessionId }) }),
     getGrant: method(obj({ agent: SessionId, target: ThingId }), nullable(Binding)),
-    put: method(Binding),
+    put: method(obj({ binding: Binding, replace: nullable(str()) })),
     remove: method(obj({ ...endpoints, owner: PersonId })),
   },
 });
@@ -52,12 +52,12 @@ export function serveGrants(host: PluginHost) {
         },
       ),
       getGrant: (key, ctx) => self.tx(async (tx) => (await tx.get(table, key)) ?? null, ctx),
-      put: (binding, ctx) =>
+      put: ({ binding, replace }, ctx) =>
         self.tx(async (tx) => {
           const { agent, target, owner } = binding;
           const old = await tx.get(table, { agent, target });
-          if (old && old.owner !== owner) throw forbidden('Another owner manages this route');
-          if (!old) {
+          if ((old?.generation ?? null) !== replace) throw forbidden('Grant changed. Refresh and try again.');
+          if (old?.owner !== owner) {
             let count = 0;
             for await (const _ of tx.rows(table, byOwner({ owner }))) {
               if (++count >= MAX_GRANTS) throw forbidden('Remove a grant before adding another');
