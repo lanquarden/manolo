@@ -1,3 +1,4 @@
+import { useLocalPlanner } from './local-planner-fixture.mjs';
 // A real app and owner sign-in, entirely inside stock Roam's disposable test server.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -42,6 +43,10 @@ try {
     await client.close(context);
   }
   const { person, name } = await owner(server, context);
+  const settings = await server.client(await owner(server, context), context);
+  try {
+    await useLocalPlanner(await settings.get(Orchestration, {}, context), context);
+  } finally { await settings.close(context); }
   await testModelProvider(
     server,
     {

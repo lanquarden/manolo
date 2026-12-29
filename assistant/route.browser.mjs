@@ -24,8 +24,10 @@ cpSync(join(import.meta.dirname, 'plugin'), installed, { recursive: true });
 writeFileSync(
   join(installed, 'route-decision.ts'),
   `export async function decide(ctx, workspace, input) {
-  if (input.goal !== 'fix browser' || input.candidates.length !== 1 || JSON.stringify(input).includes('PRIVATE')) throw Error();
-  return {index:0, worktree:true, reason:'Offline classifier: browser fix'};
+  if (input.goal !== 'fix browser' || !input.candidates.length || JSON.stringify(input).includes('PRIVATE')) throw Error();
+  const index = input.candidates.findIndex(c => c.machine.includes('clean Git root') && c.model === 'Standard');
+  if (index < 0) throw Error();
+  return {index, worktree:true, reason:'Offline classifier: browser fix'};
 }`,
 );
 const server = await testServer({ plugins: [installed, TEST_MODEL_PROVIDER] }, context);
@@ -68,16 +70,8 @@ try {
     context,
   );
   const before = (await dashboard.projects(context)).flatMap((p) => p.sessions).length;
-  const [model] = await board.models({ workspace: general }, context);
-  assert.ok(model);
-  const policy = {
-    ...(await board.policies(context))[0].policy,
-    enabled: true,
-    projects: { [general]: 'Browser development' },
-    models: { [`${model.provider}/${model.model}`]: 'Browser model' },
-  };
-  await board.savePolicy({ expected: 0, policy }, context);
-  await assert.rejects(board.savePolicy({ expected: 0, policy }, context));
+  assert.equal((await board.read(context)).routing, 0);
+  assert.equal((await board.policies(context))[0].policy.enabled, true);
   browser = await chromium.launch({
     executablePath: execFileSync('which', [process.env.CHROMIUM_BIN ?? 'chrome-headless-shell'], {
       encoding: 'utf8',
@@ -106,7 +100,7 @@ try {
   const [plan] = (await snapshot()).plans;
   assert.equal(plan.original, original);
   assert.equal(plan.taskId, 'MAN-1');
-  assert.equal(plan.route.version, 1);
+  assert.equal(plan.route.version, 0);
   assert.equal(plan.workspace, general);
   assert.ok(plan.route.evidence.includes('Tracked: package.json'));
   const checkout = join(aliases, `.manolo-${plan.id}`);
@@ -179,11 +173,18 @@ try {
   assert.equal((await snapshot()).plans.length, 0);
   assert.equal((await snapshot()).runs.length, 1);
   await button('Schedule').click();
-  await app.getByText('Routing policy · On · v1').click();
+  await app.getByText('Routing policy · On · v0').click();
+  await app.getByLabel('Enable automatic routing suggestions').uncheck();
+  await button('Save as v1').click();
+  await app.getByText('Routing policy · Off · v1').waitFor();
+  assert.equal((await snapshot()).routing, undefined);
+  await page.reload();
+  await button('Schedule').click();
+  await app.getByText('Routing policy · Off · v1').click();
   await app.getByLabel('Restore a version as a draft').selectOption('0');
   await button('Save as v2').click();
-  await app.getByText('Routing policy · Off · v2').waitFor();
-  assert.equal((await snapshot()).routing, undefined);
+  await app.getByText('Routing policy · On · v2').waitFor();
+  assert.equal((await snapshot()).routing, 2);
   console.log(
     'PASS automatic private route, evidence, owner override, stable ID, reload, stale approval, single submission, rollback',
   );

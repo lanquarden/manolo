@@ -158,7 +158,7 @@ export function Tasks({
 				setMessage(answer.kind === "failed" && answer.error ? "" : "Which private destination should be used?");
 				return true;
 			}
-			if (command.op === "prepare" && command.routing && answer.kind === "failed") return false;
+			if (command.op === "prepare" && command.routing !== undefined && answer.kind === "failed") return false;
 			const detail = answer.kind === "failed" && answer.error ? ` ${answer.error}` : "";
 			setMessage(
 				command.op === "prepare"
@@ -188,7 +188,7 @@ export function Tasks({
 	}
 	const attempted = useRef(new Set<string>());
 	useEffect(() => {
-		if (tab !== "Today" || !view?.routing || stale || editor || write.pending || writing.current || document.hidden) return;
+		if (tab !== "Today" || view?.routing === undefined || stale || editor || write.pending || writing.current || document.hidden) return;
 		const pending = view.proposals.find(p => !p.when && p.repeat === "once" && !view.attempted?.includes(p.id) &&
 			!attempted.current.has(p.id) && !view.plans.some(plan=>plan.proposal === p.id));
 		if (!pending) return;
@@ -199,7 +199,7 @@ export function Tasks({
 	if (!held || !view)
 		return <small>{stale || hold.kind === "failed" ? "Task board unavailable." : "Connecting to Manolo…"}</small>;
 	const { main, items, plans, runs, links, guidance } = view;
-	const targets = projects.filter((p) => p.workspace !== main.workspace && (!view.routing || p.task === "ready"));
+	const targets = projects.filter((p) => p.workspace !== main.workspace && (view.routing === undefined || p.task === "ready"));
 	const resolve = (hint: string) => taskTargetState(projects, hint, view.general, main.workspace);
 	const general = resolve("").workspace;
 	const proposalProject = (hint: string) => {
@@ -217,7 +217,7 @@ export function Tasks({
 			: editor.kind === "run"
 				? resolve(editor.item.workspace)
 				: resolve("");
-	const proposals = view.proposals.filter((p) => (!view.routing || p.when || p.repeat !== "once" || view.attempted?.includes(p.id) ||
+	const proposals = view.proposals.filter((p) => (view.routing === undefined || p.when || p.repeat !== "once" || view.attempted?.includes(p.id) ||
 			(attempted.current.has(p.id) && !preparing)) && !plans.some((plan) => plan.proposal === p.id));
 	const rationale = (id: string) =>
 		links
@@ -261,7 +261,7 @@ export function Tasks({
 								setMessage("Finish or close the open task editor first.");
 								return false;
 							}
-							if (!general && !view.routing) {
+							if (!general && view.routing === undefined) {
 								setEditor({ kind: "new", title, brief });
 								return true;
 							}
@@ -273,8 +273,8 @@ export function Tasks({
 									brief,
 									original: brief,
 									requestId,
-									workspace: view.routing ? "@auto" : general,
-									...(view.routing ? {routing:view.routing} : {}),
+									workspace: view.routing !== undefined ? "@auto" : general,
+									...(view.routing !== undefined ? {routing:view.routing} : {}),
 									provider: "",
 									model: "",
 									proposal: "",
@@ -771,7 +771,7 @@ function TaskForm({
 	const failure = current?.error;
 	const checking = !!workspace && !current && !schedule;
 	// Model discovery must not collapse the editor while the owner is choosing a project.
-	const [expanded, setExpanded] = useState(!!routing || !!base || !workspace || !!proposal?.model || schedule);
+	const [expanded, setExpanded] = useState(routing !== undefined || !!base || !workspace || !!proposal?.model || schedule);
 	const unavailable = !workspace ? "Choose a project first"
 		: checking ? "Checking models…"
 		: failure ? "Model check failed"
@@ -842,7 +842,7 @@ function TaskForm({
 						op: "prepare",
 						...input,
 						...selection,
-						...(routing ? {routing} : {}),
+						...(routing !== undefined ? {routing} : {}),
 						original: base?.original ?? original.brief,
 						context: String(data.get("context") ?? ""),
 						...(data.has("isolation") && field(data,"isolation") !== "auto" ? {worktree:field(data,"isolation") === "yes"} : {}),
@@ -960,7 +960,7 @@ function TaskForm({
 					</>
 				) : (
 					<>
-						{routing && <label>Worktree · machine follows project ({chosen?.machine || "choose a project"})
+						{routing !== undefined && <label>Worktree · machine follows project ({chosen?.machine || "choose a project"})
 							<select name="isolation" defaultValue={base?.route ? base.route.worktree ? "yes" : "no" : "auto"}>
 								<option value="auto">Use policy</option><option value="yes">New isolated worktree</option><option value="no">Existing folder</option>
 							</select></label>}

@@ -4,7 +4,7 @@ Manolo keeps short questions and follow-ups in the main conversation. For separa
 
 ## Decision versus execution
 
-Like [Infinitary’s decision models](https://github.com/lanquarden/infinitary-apps/blob/main/docs/decision-models.md), this is a bounded question to a separate classifier, not an intelligence tier or a model that can do the work. When explicitly permitted by the owner, the coordinator can give the installed `manolo__decisions__classify` worker tool a short non-sensitive summary of the whole request. No transcript, files, secrets, third-party messages, model IDs or account details go into the question. The tool uses its own existing provider access checks; this coordinator path does not open a second proxy route or read credentials. The separate owner-enabled server path below has its own check. It can be absent, fail or abstain; the coordinator should not retry it.
+Like [Infinitary’s decision models](https://github.com/lanquarden/infinitary-apps/blob/main/docs/decision-models.md), this is a bounded question to a separate classifier, not an intelligence tier or a model that can do the work. When explicitly permitted by the owner, the coordinator can give the installed `manolo__decisions__classify` worker tool a short non-sensitive summary of the whole request. No transcript, files, secrets, third-party messages, model IDs or account details go into the question. The tool uses its own existing provider access checks; this coordinator path does not open a second proxy route or read credentials. The separate default Today server path below has its own check. It can be absent, fail or abstain; the coordinator should not retry it.
 
 The two closed questions ask whether this is `chat`, `task` or `unclear`, and whether the reasoning effort is `quick`, `standard`, `deep` or `unclear`. The assistant validates the installed tool's decoded choice objects, including the complete label set, finite probabilities in [0,1] and per-question confidence. Below 0.6 is treated as an abstention. Confidence never becomes authorization and is not included in the routing result. This checks the shape of the supplied answer, not its provenance: the worker's route tool is advisory and does not attest that Jev was called.
 
@@ -22,7 +22,7 @@ Only an exact model ID present in the session’s configured options can be sugg
 
 Run `mise exec -- node --test assistant/routing.spec.mjs` for offline tests of the route policy and literal tool example with a stub classifier. No model or live home is contacted by the tests.
 
-## Owner-enabled Today planning
+## Default Today planning
 
 [Configuration, demo and rollback](plan-stage.md) apply to this path only. The signed-in owner remote checks private session creation, excludes the coordinator and shared parents, reads fixed project defaults and signed-in models offered to new agents, and checks machine Use and new-agent Work. One candidate represents a project, its fixed machine and an available model. The selection phase allows up to 12 projects and 24 candidates, with 25 seconds for discovery. Ambiguous descriptions require correction rather than guessing.
 

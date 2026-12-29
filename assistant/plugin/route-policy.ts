@@ -9,7 +9,7 @@ export type Policy = {
 export type PolicyVersion = { version: number; policy: Policy };
 
 export const defaultPolicy: Policy = {
-	enabled: false,
+	enabled: true,
 	prompt:
 		"Respect explicit choices. Prefer the most relevant project and a suitable available model. Ask when the destination is ambiguous.",
 	worktree: "Prefer an isolated worktree for concurrent code changes. Do not disturb existing edits.",

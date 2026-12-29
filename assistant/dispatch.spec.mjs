@@ -1,3 +1,4 @@
+import { useLocalPlanner } from './local-planner-fixture.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -50,6 +51,7 @@ test(
     );
     const client = await server.client(person, context);
     const board = await client.get(Orchestration, {}, context);
+    await useLocalPlanner(board, context);
     const dashboard = await client.get(Dashboard, {}, context);
     const { workspace } = await dashboard.createProject({ name: 'Dispatch test' }, context);
     const choices = await board.models({ workspace }, context);
