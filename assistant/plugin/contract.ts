@@ -177,7 +177,7 @@ const Overlap = obj({
 });
 export type Overlap = Static<typeof Overlap>;
 const BoardView = obj({
-	attempted: opt(arr(str())),
+	attempted: opt(arr(str())), retryable: opt(arr(str())),
 	routing: opt(int()),
 	overlaps: arr(Overlap),
 	general: str(),
@@ -200,7 +200,7 @@ const Command = union([
 	obj({ op: lit("discardGuidance"), id: str() }),
 	obj({ op: lit("steer"), draft: opt(str()), ...target, ...request, text: str({ min: 1, max: 8000 }) }),
 	obj({ op: lit("decline"), id: str() }),
-	obj({ op: lit("planHandoff"), id: str(), routing: int() }),
+	obj({ op: lit("planHandoff"), id: str(), routing: int(), retry: opt(bool()) }),
 	obj({
 		op: lit("prepare"),
 		routing: opt(int()),
@@ -222,7 +222,7 @@ const Command = union([
 ]);
 export type Command = Static<typeof Command>;
 export const Orchestration = assistant.remote("orchestration", {
-	version: 8,
+	version: 9,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),

@@ -6,11 +6,12 @@ import {
 	withAbortSignal,
 	awaitWithContext,
 } from "@earendil-works/pi-roam/v1";
+import { Machines } from "@earendil-works/pi-roam/v1/environments";
 import type { Command, Model } from "./contract.ts";
 import { channels } from "./channels.ts";
 import { projectDefaults } from "./dispatch.ts";
 import type { PolicyVersion } from "./route-policy.ts";
-import { candidates, hints, summary, evidencePlan, type Probe, type Target } from "./route-plan.ts";
+import { matchesMachine, candidates, hints, summary, evidencePlan, type Probe, type Target } from "./route-plan.ts";
 import { decide } from "./route-decision.ts";
 
 type Context = Ctx<PiRoamPrincipal>;
@@ -23,7 +24,9 @@ export async function selectRoute(
 	current: PolicyVersion,
 	reserved: string,
 	catalog: (ctx: Context, workspace: string) => Promise<Model[]>,
-	inspect: (ctx: Context, workspace: string, location: { machine: string; folder: string }) => Promise<Probe>,
+	inspect: (ctx: Context, workspace: string, location: { machine: string; folder: string }, expectedRepo?:string) => Promise<Probe>,
+	handoff = false,
+	previousOrigin?: string,
 ) {
 	const ctx = parent;
 	const deadline = withAbortSignal(AbortSignal.timeout(25000), parent);
@@ -31,28 +34,36 @@ export async function selectRoute(
 	const auto = input.workspace === "@auto";
 	let hint: ReturnType<typeof hints>;
 	try {
-		hint = hints(auto ? input.brief : "");
+		hint = hints(auto || handoff ? input.brief : "");
 	} catch (error) {
 		throw forbidden((error as Error).message);
 	}
 	const projects = await awaitWithContext(channels(ctx), deadline);
-	const matched = projects.filter((p) =>
-		!auto ? p.workspace === input.workspace : !hint.project || p.name === hint.project || p.workspace === hint.project,
-	);
+	const named = projects.filter(p => !hint.project || p.name === hint.project || p.workspace === hint.project);
+	if (hint.project && named.length !== 1) throw forbidden("Which private project should be used?");
+	const matched = named.filter(p => auto || p.workspace === input.workspace);
+	if (hint.model && input.model && hint.model !== input.model) throw forbidden("Which available model should be used?");
 	if (hint.project && matched.length !== 1) throw forbidden("Which private project should be used?");
 	const eligible = matched.filter(
 		(p) => p.workspace !== reserved && p.task === "ready" && (!auto || allows(policy.projects, p.workspace)),
 	);
 	if (!eligible.length || eligible.length > 12) throw forbidden("Which private project should be used?");
 	const rows: Target[] = [];
-	let offered = false;
+	let offered = false, machineMatched = false;
 	for (const { workspace, name } of eligible) {
 		deadline.abortSignal?.throwIfAborted();
 		try {
 			const defaults = await awaitWithContext(projectDefaults(ctx, workspace as WorkspaceId), deadline);
 			if (defaults.location?.kind !== "folder") continue;
 			const location = defaults.location.location;
-			if (hint.machine && hint.machine !== location.machine) continue;
+			if (hint.machine) {
+				const machines = await awaitWithContext(ctx.get(Machines, {workspace:workspace as WorkspaceId}), deadline);
+				const watch = await machines.machines.watch(deadline);
+				try {
+					if (!matchesMachine(watch.value.rows, hint.machine, location.machine)) continue;
+				} finally { await watch.stop(); }
+			}
+			machineMatched = true;
 			const models = (await awaitWithContext(catalog(ctx, workspace), deadline)).filter((m) =>
 				input.model || input.provider
 					? m.model === input.model && m.provider === input.provider
@@ -60,7 +71,7 @@ export async function selectRoute(
 			);
 			if (!models.length) continue;
 			offered = true;
-			const probe = await awaitWithContext(inspect(ctx, workspace, location), deadline);
+			const probe = await awaitWithContext(inspect(ctx, workspace, location, hint.repository ?? previousOrigin), deadline);
 			if ((input.worktree ?? hint.worktree) && !probe.head) continue;
 			for (const model of models) rows.push({ workspace, name, ...location, model, probe });
 		} catch {
@@ -70,19 +81,35 @@ export async function selectRoute(
 	if (deadline.abortSignal?.aborted) throw forbidden("Which private project should be checked first?");
 	if (!rows.length)
 		throw forbidden(
-			hint.machine && !offered
+			hint.machine && !machineMatched
 				? "Which available machine should be used?"
 				: offered
-					? "Which accessible project folder should be used?"
+					? hint.repository ? "Which private project has the requested GitHub origin on that machine?" : "Which accessible project folder should be used?"
 					: "Which available model should be used?",
 		);
 	if (rows.length > 24) throw forbidden("Which model should be used? Narrow the routing policy to 24 choices.");
+	// Normalize provider enumeration and directory ties before assigning decision indices.
+	const key = (r:Target) => JSON.stringify([r.workspace,r.machine,r.model.provider,r.model.model]);
+	rows.sort((a,b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
 	const isolation = input.worktree ?? hint.worktree;
 	let index = 0,
 		worktree = isolation ?? false,
 		reason = "Owner constraints resolved to one eligible route.";
 	if (rows.length !== 1 || isolation === undefined || (!input.model && !hint.model && auto)) {
-		const options = candidates(current, rows);
+		// Equivalent model descriptions on the same fixed project have no distinct policy signal.
+		// Use stable ordering only within that project; never break ties across destinations.
+		const seen = new Set<string>();
+		const indices:number[] = [];
+		const options = candidates(current, rows).filter((option,i) => {
+			const label = JSON.stringify([rows[i].workspace,option]);
+			if (seen.has(label)) {
+				if (hint.model) throw forbidden("Which provider offers the requested model?");
+				return false;
+			}
+			seen.add(label);
+			indices.push(i);
+			return true;
+		});
 		if (new Set(options.map((o) => JSON.stringify(o))).size !== options.length)
 			throw forbidden("Which route? Give similar targets distinct descriptions in Schedule.");
 		try {
@@ -92,7 +119,7 @@ export async function selectRoute(
 				goal: summary(input.brief) || "task",
 				candidates: options,
 			});
-			index = decision.index;
+			index = indices[decision.index];
 			worktree = isolation ?? decision.worktree;
 			reason = decision.reason + (isolation === undefined ? "" : " Owner set isolation.");
 		} catch (error) {

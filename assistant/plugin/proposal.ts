@@ -1,4 +1,4 @@
-import { int, obj, oneOf, type Static, str } from "@earendil-works/pi-roam/v1";
+import { opt, int, obj, oneOf, type Static, str } from "@earendil-works/pi-roam/v1";
 export const cadence = oneOf("once", "daily", "weekly");
 export const proposalFields = {
 	title: str({ min: 1, max: 100 }),
@@ -11,5 +11,5 @@ export const proposalFields = {
 };
 export const ProposalInput = obj(proposalFields);
 export type ProposalInput = Static<typeof ProposalInput>;
-export const Proposal = obj({ ...proposalFields, id: str() });
+export const Proposal = obj({ ...proposalFields, context: opt(str({ max: 2000 })), id: str() });
 export type Proposal = Static<typeof Proposal>;

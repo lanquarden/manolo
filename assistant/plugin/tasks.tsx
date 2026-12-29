@@ -186,6 +186,12 @@ export function Tasks({
 		}
 		return true;
 	}
+	const [pageVisible, setPageVisible] = useState(!document.hidden);
+	useEffect(() => {
+		const update = () => setPageVisible(!document.hidden);
+		document.addEventListener("visibilitychange", update);
+		return () => document.removeEventListener("visibilitychange", update);
+	}, []);
 	const attempted = useRef(new Set<string>());
 	useEffect(() => {
 		if (tab !== "Today" || view?.routing === undefined || stale || editor || write.pending || writing.current || document.hidden) return;
@@ -195,13 +201,13 @@ export function Tasks({
 		attempted.current.add(pending.id);
 		prepare(pending.title);
 		void act({op:"planHandoff",id:pending.id,routing:view.routing}).finally(()=>prepare(""));
-	},[view,tab,stale,editor,write.pending]);
+	},[view,tab,stale,editor,write.pending,pageVisible]);
 	if (!held || !view)
 		return <small>{stale || hold.kind === "failed" ? "Task board unavailable." : "Connecting to Manolo…"}</small>;
 	const { main, items, plans, runs, links, guidance } = view;
-	const targets = projects.filter((p) => p.workspace !== main.workspace && (view.routing === undefined || p.task === "ready"));
-	const resolve = (hint: string) => taskTargetState(projects, hint, view.general, main.workspace);
-	const general = resolve("").workspace;
+	const targets = projects.filter((p) => p.workspace !== main.workspace);
+	const resolve = (hint: string) => taskTargetState(projects, hint, view.routing === undefined ? view.general : "", main.workspace);
+	const general = taskTargetState(projects, "", view.general, main.workspace).workspace;
 	const proposalProject = (hint: string) => {
 		const state = resolve(hint);
 		if (state.reason === "ok") return `${state.project?.name || state.workspace}${state.project?.task === "shared" ? " · shared" : ""}`;
@@ -464,8 +470,10 @@ export function Tasks({
 											className={s.primary}
 											onClick={() => setEditor({ kind: "review", proposal: p })}
 										>
-											Review task
+											{view.routing !== undefined && !p.when && p.repeat === "once" ? "Edit route" : "Review task"}
 										</button>
+										{view.routing !== undefined && !p.when && p.repeat === "once" && view.retryable?.includes(p.id) &&
+											<button disabled={busy} onClick={() => void act({op:"planHandoff",id:p.id,routing:view.routing!,retry:true})}>Retry planning</button>}
 										<button disabled={busy} onClick={() => void act({ op: "decline", id: p.id })}>
 											Decline
 										</button>
@@ -750,11 +758,12 @@ function TaskForm({
 	const selected = explicit ?? (initial === destination ? initial : "");
 	const chosen = projects.find((p) => p.workspace === selected);
 	const access = chosen?.task ?? "ready";
-	const workspace = chosen && eligible(access) ? chosen.workspace : "";
+	const permitted = (status: Project["task"]) => routing === undefined ? eligible(status) : status === "ready";
+	const workspace = chosen && permitted(access) ? chosen.workspace : "";
 	const problem = chosen
-		? eligible(access)
+		? permitted(access)
 			? ""
-			: taskAccessProblem(access, chosen.name)
+			: access === "shared" ? "Automatic planning requires a private Coding project. Shared projects are shown for reference only." : taskAccessProblem(access, chosen.name)
 		: explicit
 			? "Project unavailable. Choose another Coding project where you can create sessions."
 			: (initial === destination ? initialReason : targetReason) === "ok"
@@ -903,7 +912,7 @@ function TaskForm({
 				{!schedule && (
 					<label>
 						Relevant context · optional, shared only after approval
-						<textarea name="context" maxLength={2000} defaultValue={base?.context} />
+						<textarea name="context" maxLength={2000} defaultValue={base?.context ?? proposal?.context} />
 					</label>
 				)}
 				<label>
@@ -915,10 +924,10 @@ function TaskForm({
 					>
 						<option value="">Choose a project</option>
 						{projects.map((p) => (
-							<option key={p.workspace} value={p.workspace} disabled={!eligible(p.task)}>
-								{p.name}
+							<option key={p.workspace} value={p.workspace} disabled={!permitted(p.task)}>
+								{p.name}{routing !== undefined && p.machine ? ` · machine ${p.machine.slice(-6)}` : ""}
 								{p.workspace === general ? " · General" : ""} · {p.workspace.slice(-6)}
-								{(p.task ?? "ready") === "ready" ? "" : ` · ${taskAccessLabel[p.task ?? "unavailable"]}`}
+								{p.task === "shared" && routing !== undefined ? " · shared, private required" : (p.task ?? "ready") === "ready" ? "" : ` · ${taskAccessLabel[p.task ?? "unavailable"]}`}
 							</option>
 						))}
 					</select>
@@ -994,7 +1003,7 @@ function TaskForm({
 			{!schedule && <small>Preparing a plan does not start a session.</small>}
 			<div className={s.actions}>
 				<button className={s.primary} disabled={!enabled || disabled}>
-					{schedule ? "Schedule task" : "Prepare plan"}
+					{schedule ? "Schedule task" : routing !== undefined ? "Replan" : "Prepare plan"}
 				</button>
 				<button type="button" onClick={close}>
 					Close

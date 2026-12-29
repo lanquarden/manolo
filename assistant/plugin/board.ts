@@ -75,10 +75,12 @@ export class Board {
 			throw Error("Invalid brief");
 	}
 	// Mailboxes are permanent per owner. Keep only a fingerprint and the original card ID after consumption.
-	propose(owner: string, { proposalId, title, brief, project, provider, model, when, repeat }: DirectProposal) {
+	propose(owner: string, { proposalId, context, title, brief, project, provider, model, when, repeat }: DirectProposal) {
 		if (typeof proposalId !== "string" || !/^[a-zA-Z0-9._:-]{1,100}$/.test(proposalId))
 			throw Error("Invalid proposal ID");
-		const draft = { title, brief, project, provider, model, when, repeat };
+		if (context && (when || repeat !== "once" || !context.trim() || /[\p{Bidi_Control}\0]/u.test(context)))
+			throw Error("Invalid immediate handoff context");
+		const draft = { title, brief, project, provider, model, when, repeat, ...(context ? {context} : {}) };
 		const digest = createHash("sha256").update(JSON.stringify(draft)).digest("hex");
 		this.db.exec("BEGIN IMMEDIATE");
 		try {

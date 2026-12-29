@@ -71,7 +71,7 @@ export default defineFacet((_host, self) => {
 					name: agentTool(Coordinator.name, "propose"),
 					scope: "main",
 					description:
-						"Draft one task handoff for owner review in Today. Use a unique opaque proposalId (1-100 ASCII letters, digits or ._:-) per intended handoff; reuse it and identical fields on retry. The returned id is historical, not proof of pending work. Use project name or empty for general, provider and model IDs or both empty, when in epoch ms or 0 for now. Never include secrets.",
+						"Draft one task handoff for owner review in Today. Use a unique opaque proposalId (1-100 ASCII letters, digits or ._:-) per intended handoff; reuse it and identical fields on retry. The returned id is historical, not proof of pending work. Copy the owner’s task request verbatim into brief. Only for immediate work put separately authorized references in context; never export surrounding chat. Use exact owner-selected project or empty for automatic routing, provider and model IDs only for explicit owner choices or both empty, when in epoch ms or 0 for now. Never include secrets.",
 					parameters: DirectProposal,
 					structuredOutputSchema: Proposed,
 					replay: "unsafe",

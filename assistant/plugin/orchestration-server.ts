@@ -1,5 +1,5 @@
 import { PolicyStore } from "./route-store.ts";
-import { routeRepo } from "./route-repo.ts";
+import { originPrefix, routeRepo } from "./route-repo.ts";
 import { selectRoute } from "./route-select.ts";
 import type { Policy } from "./route-policy.ts";
 import { join } from "node:path";
@@ -353,7 +353,7 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						const plans = queue.plans(person);
 						const current = policies(person)[0];
 						return {
-							...(current.policy.enabled ? { routing: current.version, attempted:queue.attempted(person) } : {}),
+							...(current.policy.enabled ? { routing: current.version, attempted:queue.attempted(person), retryable:queue.retryable(person) } : {}),
 							general,
 							main,
 							plans,
@@ -436,19 +436,20 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 						queue.abandon(person, command);
 						return view();
 					}
+					const fromHandoff = command.op === "planHandoff";
 					if (command.op === "planHandoff") {
 						const config = policies(person)[0];
 						const id = command.id;
 						const p = board.pending(person).find(row=>row.id === id);
 						if (!p || p.when || p.repeat !== "once" || !config.policy.enabled || command.routing !== config.version ||
-							!queue.reserveHandoff(person,id)) return view();
+							!queue.reserveHandoff(person,id,command.retry)) return view();
 						if (p.model && Object.keys(config.policy.models).length && !Object.hasOwn(config.policy.models,`${p.provider}/${p.model}`))
 							throw forbidden("Which available model should be used?");
 						const matches = p.project ? (await channels(ctx)).filter(row=>row.name === p.project || row.workspace === p.project) : [];
 						if (p.project && (matches.length !== 1 || matches[0].task !== "ready" || matches[0].workspace === main.workspace ||
 							(Object.keys(config.policy.projects).length && !Object.hasOwn(config.policy.projects,matches[0].workspace))))
 							throw forbidden("Which private project should be used?");
-						command = {op:"prepare",proposal:id,requestId:"handoff:"+id,original:p.brief,brief:p.brief,title:p.title,
+						command = {op:"prepare",proposal:id,requestId:"handoff:"+id,original:p.brief,brief:p.brief,title:p.title,context:p.context,
 							workspace:matches[0]?.workspace ?? "@auto",provider:p.provider,model:p.model,routing:config.version};
 					}
 					const plan = command.op === "approve" ? queue.plan(person, command, true) : undefined;
@@ -457,8 +458,10 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 					if (prepare && queue.prepared(person, prepare)) return view();
 					if (prepare && (prepare.routing !== undefined || prepare.workspace === "@auto") &&
 						(!current.policy.enabled || prepare.routing !== current.version)) throw forbidden("Routing policy changed. Refresh Today.");
+					const previous = prepare?.base && queue.plan(person, prepare.base);
+					const originOf = (route?: {evidence:string[]}) => route?.evidence.find(line => line.startsWith(originPrefix))?.slice(originPrefix.length);
 					const routed = prepare && current.policy.enabled ? await selectRoute(ctx, prepare, current, main.workspace,
-						(c,w) => models(c,w,asProvider), (c,w,l) => repo(w as WorkspaceId).inspectRepo(c,l)) : undefined;
+						(c,w) => models(c,w,asProvider), (c,w,l,expected) => repo(w as WorkspaceId).inspectRepo(c,l,expected), fromHandoff, previous && previous.workspace === prepare.workspace ? originOf(previous.route) : undefined) : undefined;
 					const workspace = routed?.target.workspace ?? (command.op === "approve" ? plan!.workspace : command.workspace);
 					if (workspace === main.workspace) throw forbidden(reserved);
 					const project = await taskProject(ctx, workspace);
@@ -497,7 +500,8 @@ export function registerOrchestration(host: FacetHost<PiRoamPrincipal>) {
 					if (route) {
 						if (routed && (routed.target.machine !== location.machine || routed.target.folder !== location.folder || routed.target.name !== project.name))
 							throw forbidden("Destination changed. Revise this plan.");
-						const probe = await repo(workspace as WorkspaceId).inspectRepo(ctx, location);
+						const expected = originOf(route);
+						const probe = await repo(workspace as WorkspaceId).inspectRepo(ctx, location, expected);
 						if (probe.head !== route.head || probe.dirty !== route.dirty || JSON.stringify(probe.evidence) !== JSON.stringify(route.evidence))
 							throw forbidden("Repository changed. Revise this plan.");
 					}

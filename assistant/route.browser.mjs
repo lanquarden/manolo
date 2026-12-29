@@ -1,7 +1,7 @@
 // A real app and owner sign-in for project eligibility, retargeting and model discovery.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, cpSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
@@ -20,7 +20,17 @@ import { Dashboard, Orchestration } from './plugin/contract.ts';
 const aliases = mkdtempSync(join(tmpdir(), 'manolo-task-form-'));
 const installed = join(aliases, 'manolo.assistant');
 cpSync(join(import.meta.dirname, 'plugin'), installed, { recursive: true });
-// Only the classifier is replaced, in the disposable plugin copy. Real Roam grants, Git probes and dispatch.
+// Disposable connector for the synthetic SSH row. No network, accounts or real workstation.
+const serverFile = join(installed,'server.ts');
+writeFileSync(serverFile, `import {MachineHosts} from "@earendil-works/pi-roam/v1/server/environments";
+import {NodeExecutionEnv} from "@earendil-works/pi-roam/v1/server";
+` + readFileSync(serverFile,'utf8').replace('facet.contribute(Http', `facet.contribute(MachineHosts, {
+  kind:'pi.ssh.host', connect: async () => {
+    const home = ${JSON.stringify(aliases)};
+    return {host:{home,platform:'posix',hidden:[],uploads:home,env:new NodeExecutionEnv({cwd:home})},close(){}};
+  }
+});
+facet.contribute(Http`));
 writeFileSync(
   join(installed, 'route-decision.ts'),
   `export async function decide(ctx, workspace, input) {
@@ -62,6 +72,9 @@ try {
     });
   git('init', '-q');
   writeFileSync(join(folder, 'package.json'), '{}');
+  mkdirSync(join(folder,'assistant/plugin'),{recursive:true});
+  for (const file of ['plugin/tasks.tsx','plugin/orchestration-server.ts','route.browser.mjs'])
+    writeFileSync(join(folder,'assistant',file),'// fixture');
   git('add', '.');
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'demo');
   const root = withTicks(await client.get(Workspace, { workspace: store.pi }, context), 'make');
@@ -77,7 +90,7 @@ try {
       encoding: 'utf8',
     }).trim(),
   });
-  const browserContext = await browser.newContext({ viewport: { width: 1280, height: 1000 } });
+  const browserContext = await browser.newContext({ viewport: { width: 1280, height: 1450 } });
   const page = await browserContext.newPage();
   page.setDefaultTimeout(20000);
   const origin = `http://127.0.0.1:${server.port}`;
@@ -113,7 +126,7 @@ try {
   await app.getByLabel(/Steer the plan/).fill('Fix browser layout');
   await app.locator('[name=context]').fill('PRIVATE reference');
   await app.getByLabel('Execution model').selectOption('1');
-  await button('Prepare plan').click();
+  await button('Replan').click();
   await button('Review updated v2').click();
   const [next] = (await snapshot()).plans;
   assert.equal(next.original, original);
@@ -140,8 +153,20 @@ try {
   assert.equal(runs[0].status, 'sent');
   assert.ok(existsSync(join(checkout, 'package.json')));
   assert.deepEqual(plans, []);
+  // Real SSH machine metadata, local test transport.
+  const { thing: beast } = await root.makeThing({kind:'pi.ssh.host', name:'Beast',
+    input:{address:{host:'beast.invalid'},hostKeys:[],signIn:{kind:'system'}}},context);
+  const {workspace:remote} = await root.makeWorkspace({kind:'pi.coding.project',name:'home-ops',
+    input:{folder:aliases,machine:beast,private:false}},context);
+  const {workspace:privateRemote} = await root.makeWorkspace({kind:'pi.coding.project',name:'manolo',
+    input:{folder,machine:beast,private:true}},context);
+  const directory = await dashboard.projects(context);
+  assert.equal(directory.find(p=>p.workspace===remote).task,'shared');
+  const visible = directory.find(p=>p.workspace===privateRemote);
+  assert.equal(visible.task,'ready');
+  assert.equal(visible.machine,beast);
   const { thing } = (await store.placesIn(main.session, context)).find((row) => row.kind === Coordinator.name);
-  const { id } = await server.host.root(
+  const propose = (fields) => server.host.root(
     async (ctx) => {
       const ref = await ctx.get(Coordinator.contract, { workspace: main.session, thing });
       return withTicks(ref, 'coordinate').propose(
@@ -154,6 +179,7 @@ try {
           provider: '',
           when: 0,
           repeat: 'once',
+          ...fields,
         },
         ctx,
       );
@@ -161,10 +187,15 @@ try {
     context,
     { principal: { kind: 'worker', session: main.session } },
   );
-  await app.locator(`[data-manolo-handoff="${id}"][data-card^="plan:"]`).waitFor({ state: 'attached' });
+  const {id} = await propose({context:'PRIVATE handoff reference'});
+  const card = (id) => app.locator(`[data-manolo-handoff="${id}"][data-card^="plan:"]`);
+  await card(id).waitFor({state:'attached'});
   for (let i = 0; i < 5 && !(await button('Cancel plan').isVisible()); i++) await button('Next card').click();
   const handoff = (await snapshot()).plans[0];
+  assert.equal(handoff.context,'PRIVATE handoff reference');
+  assert.equal(handoff.original,'Fix browser');
   assert.equal(handoff.proposal, id);
+  if (process.env.MANOLO_ROUTE_SHOT) await page.screenshot({path:process.env.MANOLO_ROUTE_SHOT+'.handoff.png'});
   assert.equal(handoff.taskId, 'MAN-2');
   await button('Cancel plan').click();
   await app.locator(`[data-card="proposal:${id}"]`).waitFor({ state: 'attached' });
@@ -172,6 +203,52 @@ try {
   await app.locator(`[data-card="proposal:${id}"]`).waitFor({ state: 'attached' });
   assert.equal((await snapshot()).plans.length, 0);
   assert.equal((await snapshot()).runs.length, 1);
+  assert.ok(!(await snapshot()).retryable.includes(id));
+  await board.act({op:'decline',id},context);
+  // Pinned project conflicts with the owner's explicit machine: never offer the local fallback.
+  const conflict = await propose({proposalId:'wrong',brief:'Fix browser machine:Beast',project:general});
+  const pending = id => app.locator(`[data-card="proposal:${id}"]`);
+  await pending(conflict.id).getByText('Retry planning').waitFor({state:'attached'});
+  assert.equal((await snapshot()).plans.length,0);
+  for (let i=0;i<5 && !await pending(conflict.id).isVisible();i++) await button('Next card').click();
+  await pending(conflict.id).getByText('Edit route').click();
+  const projects = pending(conflict.id).getByLabel('Coding project');
+  assert.ok(await projects.locator(`option[value="${remote}"]`).evaluate(o=>o.disabled));
+  assert.ok(await projects.locator(`option[value="${privateRemote}"]`).evaluate(o=>!o.disabled));
+  await board.act({op:'decline',id:conflict.id},context);
+  await page.reload();
+  const brief = 'Fix browser handoff. Use Beast and lanquarden/manolo.';
+  const retry = await propose({proposalId:'recover',brief,project:''});
+  await pending(retry.id).getByText('Retry planning').waitFor({state:'attached'});
+  assert.equal((await snapshot()).plans.length,0);
+  await page.reload();
+  const retryButton = pending(retry.id).getByText('Retry planning');
+  await retryButton.waitFor({state:'attached'});
+  for (let i=0;i<5 && !await retryButton.isVisible();i++) await button('Next card').click();
+  git('remote','add','origin','https://github.com/lanquarden/manolo.git');
+  await retryButton.click();
+  await card(retry.id).waitFor({state:'attached'});
+  const [recovered] = (await snapshot()).plans;
+  assert.match(recovered.steps.join(" "),/planHandoff/);
+  assert.equal(recovered.machine,beast);
+  assert.equal(recovered.workspace,privateRemote);
+  assert.ok(recovered.route.evidence.includes('Verified origin: lanquarden/manolo'));
+  assert.equal((await snapshot()).runs.length,1);
+  if (process.env.MANOLO_ROUTE_SHOT) await page.screenshot({path:process.env.MANOLO_ROUTE_SHOT+'.remote.png'});
+  git('remote','set-url','origin','https://github.com/other/manolo.git');
+  await assert.rejects(approve(recovered), /Repository mismatch/);
+  assert.equal((await snapshot()).runs.length,1);
+  assert.equal((await snapshot()).plans[0].original,brief);
+  git('remote','set-url','origin','https://github.com/lanquarden/manolo.git');
+  await card(retry.id).getByText('Approve & Build').click();
+  await app.getByText(/See Tasks for progress/).waitFor();
+  const delivered = (await snapshot()).runs.filter(run=>run.taskId===recovered.taskId);
+  assert.equal(delivered.length,1);
+  assert.equal(delivered[0].status,'sent');
+  assert.equal(delivered[0].workspace,privateRemote);
+  await assert.rejects(approve(recovered));
+  assert.equal((await snapshot()).runs.length,2);
+  await page.reload();
   await button('Schedule').click();
   await app.getByText('Routing policy · On · v0').click();
   await app.getByLabel('Enable automatic routing suggestions').uncheck();

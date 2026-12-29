@@ -17,7 +17,7 @@ export const ReminderInput = obj({
 	repeat: cadence,
 });
 export { cadence, ProposalInput, Proposal, proposalFields } from "./proposal.ts";
-export const DirectProposal = obj({ ...proposalFields, proposalId: str({ min: 1, max: 100 }) });
+export const DirectProposal = obj({ ...proposalFields, context: opt(str({ max: 2000 })), proposalId: str({ min: 1, max: 100 }) });
 export type DirectProposal = Static<typeof DirectProposal>;
 export const Proposed = obj({ id: str() });
 export const Guide = obj({ run: str({ min: 1, max: 128 }), text: str({ min: 1, max: 4000 }) });
@@ -42,7 +42,7 @@ export const Status = obj({
 	),
 });
 export const Coordinator = assistant.thing("coordinator", {
-	version: 4,
+	version: 5,
 	override: true,
 	placeAtLeast: admin,
 	make: { for: "people", atLeast: admin },
