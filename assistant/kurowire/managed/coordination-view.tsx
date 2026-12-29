@@ -1,0 +1,168 @@
+import type { SessionId, ThingId } from '@earendil-works/pi-roam/v1';
+import { useAction, useHeld } from '@earendil-works/pi-roam/v1/web';
+import { useId, useState } from 'react';
+import { Coordination } from './coordination.ts';
+
+type Grid = {
+  thing: ThingId;
+  name: string;
+  workspace: string;
+  data: {
+    agents: readonly { id: SessionId; name: string; operator: boolean }[];
+    settings: { frozen: boolean };
+  };
+};
+
+const row = { display: 'flex', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'center' } as const;
+const control = {
+  font: 'inherit',
+  color: 'inherit',
+  background: 'var(--semantic-color-background-canvas)',
+  border: '1px solid color-mix(in srgb, currentColor 24%, transparent)',
+  borderRadius: '0.5rem',
+  padding: '0.45rem 0.65rem',
+};
+const key = (thing: string, agent: string) => `${thing}:${agent}`;
+
+export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
+  const hold = useHeld(Coordination, {}, ['grants']);
+  const held = hold.kind === 'ready' ? hold.held : undefined;
+  const action = useAction(held);
+  const id = useId();
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [delegate, setDelegate] = useState(false);
+  if (!held) return <p>{hold.kind === 'loading' ? 'Loading grants…' : 'Cross-grid grants unavailable'}</p>;
+
+  const { grants } = held.data;
+  const { plain } = held;
+  const agents = grids.flatMap((grid) => {
+    // Two projects can have identically named grids and agents.
+    const duplicate = grids.some((other) => other.thing !== grid.thing && other.name === grid.name);
+    const label = duplicate ? `${grid.name} (${grid.thing.slice(-8)})` : grid.name;
+    return grid.data.agents.map((agent) => ({
+      grid,
+      agent,
+      key: key(grid.thing, agent.id),
+      label: `${label} · ${agent.name}`,
+      frozen: grid.data.settings.frozen,
+    }));
+  });
+  const members = new Map(agents.map((a) => [a.key, a]));
+  const source = members.get(from);
+  const operators = agents.filter((a) => source && a.grid.thing !== source.grid.thing && a.agent.operator);
+  const target = operators.find((a) => a.key === to);
+  const frozen = source?.frozen || target?.frozen;
+
+  function name(thing: string, agent: string, operator = false) {
+    const member = members.get(key(thing, agent));
+    if (!member) return `${thing} · ${agent} (unavailable)`;
+    if (operator && !member.agent.operator) return `${member.label} (no longer an operator)`;
+    return member.frozen ? `${member.label} (frozen)` : member.label;
+  }
+  function option(a: (typeof agents)[number]) {
+    return (
+      <option key={a.key} value={a.key} disabled={a.frozen}>
+        {name(a.grid.thing, a.agent.id)}
+      </option>
+    );
+  }
+  function reset(next = '') {
+    setFrom(next);
+    setTo('');
+    setDelegate(false);
+  }
+  async function change(grant: (typeof grants)[number], remove: boolean) {
+    const result = await action.run((ctx) => plain.setGrant({ ...grant, remove }, ctx));
+    if (result.kind === 'done') reset();
+  }
+
+  return (
+    <section style={{ textAlign: 'start' }}>
+      <details>
+        <summary style={{ cursor: 'pointer' }}>Cross-grid grants</summary>
+        <p>
+          The source agent can read the target grid’s summary. Delegation also lets it send work to the
+          operator and read its replies. Trust everyone who can direct either agent. Saving replaces any
+          previous grant for this source and target grid and retires its receipts.
+        </p>
+        <form
+          style={row}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!source || !target || frozen || action.pending) return;
+            void change(
+              {
+                source: source.grid.thing,
+                agent: source.agent.id,
+                target: target.grid.thing,
+                operator: target.agent.id,
+                delegate,
+              },
+              false,
+            );
+          }}
+        >
+          <div style={{ flex: '1 1 14rem', minWidth: 0 }}>
+            <label htmlFor={`${id}-from`}>Source agent</label>
+            <select
+              id={`${id}-from`}
+              style={{ ...control, width: '100%' }}
+              disabled={action.pending}
+              value={source?.key ?? ''}
+              onChange={(e) => reset(e.target.value)}
+            >
+              <option value="">Choose an agent</option>
+              {agents.map(option)}
+            </select>
+          </div>
+          <div style={{ flex: '1 1 14rem', minWidth: 0 }}>
+            <label htmlFor={`${id}-to`}>Target operator</label>
+            <select
+              id={`${id}-to`}
+              style={{ ...control, width: '100%' }}
+              disabled={!source || action.pending}
+              value={target?.key ?? ''}
+              onChange={(e) => {
+                setTo(e.target.value);
+                setDelegate(false);
+              }}
+            >
+              <option value="">
+                {source && !operators.length ? 'No operators on other grids' : 'Choose an operator'}
+              </option>
+              {operators.map(option)}
+            </select>
+          </div>
+          <label style={{ flex: '1 0 100%' }}>
+            <input
+              type="checkbox"
+              checked={delegate}
+              disabled={!target || frozen || action.pending}
+              onChange={(e) => setDelegate(e.target.checked)}
+            />{' '}
+            Allow delegation
+          </label>
+          <button style={control} disabled={!target || frozen || action.pending}>
+            Save grant
+          </button>
+        </form>
+        {action.error && <p role="alert">{action.error}</p>}
+        <div aria-live="polite">
+          {!grants.length && <p>No grants</p>}
+          {grants.map((grant) => (
+            <p key={`${key(grant.source, grant.agent)}:${key(grant.target, grant.operator)}`} style={row}>
+              <span style={{ flex: '1 1 14rem' }}>
+                {name(grant.source, grant.agent)} → {name(grant.target, grant.operator, true)}
+              </span>
+              <strong>{grant.delegate ? 'Read + delegate' : 'Read only'}</strong>
+              <button style={control} disabled={action.pending} onClick={() => void change(grant, true)}>
+                Revoke
+              </button>
+            </p>
+          ))}
+        </div>
+      </details>
+    </section>
+  );
+}
