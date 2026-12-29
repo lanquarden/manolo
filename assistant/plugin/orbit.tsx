@@ -91,6 +91,7 @@ export function Orbit({
 				tiers,
 			);
 		function tick(now: number) {
+			if (disposed || reduced.matches || !visible || document.hidden) return;
 			const elapsed = now - previous;
 			if (elapsed >= 1000 / 25) {
 				time.current += (Math.min(elapsed, 100) / 1000) * (working ? 1 : 0.23);
@@ -102,9 +103,12 @@ export function Orbit({
 		function refresh() {
 			if (disposed) return;
 			cancelAnimationFrame(frame);
+			delete canvas.dataset.motion;
 			if (!visible || document.hidden) return;
 			dark = root.dataset.colorScheme ? root.dataset.colorScheme === "dark" : system.matches;
 			draw();
+			// Only advertise a rendered frame, never a cleared or not-yet-visible canvas.
+			if (canvas.width) canvas.dataset.motion = reduced.matches ? "still" : "animated";
 			previous = performance.now();
 			if (!reduced.matches) frame = requestAnimationFrame(tick);
 		}
@@ -125,6 +129,7 @@ export function Orbit({
 		return () => {
 			disposed = true;
 			cancelAnimationFrame(frame);
+			delete canvas.dataset.motion;
 			theme.disconnect();
 			visibility.disconnect();
 			size.disconnect();
