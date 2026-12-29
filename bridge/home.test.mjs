@@ -116,3 +116,18 @@ test('private adult: no model for probe, no tools or history, failures bounded w
   assert.deepEqual(calls.map(c=>c.messages.slice(1)),['Hola','next'].map(content=>[{role:'user',content}]));
   assert.ok(calls.every(c=>!c.tools && c.messages[0].content.includes('Manolo')));
 });
+
+test('family conversation history stays in the same authenticated chat and is not durable', async t => {
+  const { config, message, send } = fixture(t,'group');
+  const history = [];
+  config.family = true;
+  config.fetchImpl = async (_,init) => { history.push(JSON.parse(init.body).messages.length); return reply(); };
+  const receiver = homeReceiver(config);
+  await send(receiver);
+  message.requestId = 'd'.repeat(64); await send(receiver);
+  message.conversation = 'e'.repeat(64); message.requestId = 'f'.repeat(64); await send(receiver);
+  receiver.close();
+  const fresh = homeReceiver(config);
+  message.requestId = '1'.repeat(64); await send(fresh); fresh.close();
+  assert.deepEqual(history,[2,4,2,2]);
+});

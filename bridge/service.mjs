@@ -32,8 +32,9 @@ export function familyScope({ homes }, policy) {
 // socket. Pairing has no inbound dispatcher. Serving cannot bootstrap a device.
 export function controller({ config, dir, tls, permitted, make, exchange = post }) {
   const { mode, revision, account, homes, keys, cutoff } = config;
-  check(['stage', 'pair', 'serve', 'probe', 'private'].includes(mode));
-  const single = mode === 'probe' || mode === 'private';
+  check(['stage', 'pair', 'serve', 'probe', 'private', 'family'].includes(mode));
+  const family = mode === 'family';
+  const single = mode === 'probe' || mode === 'private' || family;
   const dispatch = mode === 'serve' || single;
   const probe = single && homes.find(h => h.home === config.probeHome);
   if (single) check(probe?.kind === 'adult' && !probe.aliases?.length &&
@@ -41,13 +42,13 @@ export function controller({ config, dir, tls, permitted, make, exchange = post 
   familyScope(config, config.scope);
   check(Array.isArray(homes) && homes.every(h => dns(h.home)) && typeof permitted === 'function');
   check(mode === 'stage' || config.handoffConfirmed === true);
-  const roster = { account, homes, verifyChild: home => permitted(home, 'child', revision) };
+  const roster = { account, homes, verifyChild: home => family ? permitted(home, 'participant', revision) : permitted(home, 'child', revision) };
   const clients = new Map();
   const secrets = [keys.assignments, keys.auth, keys.ledger, keys.pseudonyms];
   for (const { home, kind } of homes) {
     const secret = keys.homes[home];
     secrets.push(secret);
-    clients.set(home, endpoint({ home, kind, revision, key: key(secret) }));
+    clients.set(home, endpoint({ home, kind, revision, media: family && kind === 'group', key: key(secret) }));
   }
   check(secrets.every(v => key(v).length === 32) && new Set(secrets).size === secrets.length);
   const approvals = assignments({ roster, revision, key: key(keys.assignments), path: join(dir, 'assignments.sqlite') });
@@ -60,10 +61,10 @@ export function controller({ config, dir, tls, permitted, make, exchange = post 
       if (dispatch) {
         ledger = openLedger({ path: join(dir, 'ledger.sqlite'), key: key(keys.ledger) });
         check(ledger.unresolved() === 0 && cutoff <= Math.floor(Date.now()/1000));
-        run = dispatcher({ roster, ledger, cutoff, probe, privateChat: mode === 'private', key: key(keys.pseudonyms), approval: approvals.allowed,
+        run = dispatcher({ roster, ledger, cutoff, probe, family, privateChat: mode === 'private' || family, key: key(keys.pseudonyms), approval: approvals.allowed,
           allowed: ({ home, kind }) => !closed && permitted(home, kind, revision) === true,
           submit: (home, input) => clients.get(home).send(input, envelope => exchange({
-            url: `https://manolo-wa-${home}:8443/exchange`, tls: { ...tls, peer: `home-${home}` }, envelope,
+            media: family && input.kind === 'group', url: `https://manolo-wa-${home}:8443/exchange`, tls: { ...tls, peer: `home-${home}` }, envelope,
           })) });
       }
       if (dispatch) phone = device({ account, vault, make, onReady: run.bind });
@@ -138,12 +139,26 @@ export function homeClient(read) {
 
 // Read independent policy on every admission and release; a missing or revoked
 // file denies traffic. Only the receiver gets its home-specific model credential.
+export function familyPermit(config, p, home, kind, revision) {
+  if (p?.family !== true || p.enabled !== true || p.revision !== revision || !dns(p.sharedHome)) return false;
+  if (config.mode === 'receiver') {
+    return config.family === true && !config.probeHome && !config.privateChat &&
+      config.home === home && home === p.sharedHome && kind === 'group' && p.homes?.[home] === 'group';
+  }
+  if (config.mode !== 'family' || p.sharedHome !== config.scope.sharedHome || p.privateChat !== true ||
+      config.probeHome !== p.probeHome || !dns(p.probeHome) || p.probeHome === p.sharedHome) return false;
+  familyScope(config, p.scope);
+  if (kind === 'participant') return p.homes?.[home] === 'child' && Array.isArray(p.childParticipants) && p.childParticipants.includes(home);
+  return p.homes?.[home] === kind && (kind === 'group' && home === p.sharedHome || kind === 'adult' && home === p.probeHome);
+}
+
 export async function serve({ root = '/run/whatsapp', dir = '/state', host = '0.0.0.0', port = 8443 } = {}) {
   const read = name => readFileSync(join(root, name));
   const config = JSON.parse(read('config.json'));
   const permitted = (home, kind, revision) => {
     try {
       const p = JSON.parse(read('policy.json'));
+      if (config.mode === 'family' || config.family !== undefined || p.family !== undefined) return familyPermit(config, p, home, kind, revision);
       if (config.mode !== 'receiver') familyScope(config, p.scope);
       if (config.mode === 'private' || config.privateChat !== undefined || p.privateChat !== undefined) {
         if (p.privateChat !== true || !dns(config.probeHome) ||
@@ -162,22 +177,24 @@ export async function serve({ root = '/run/whatsapp', dir = '/state', host = '0.
   if (config.mode === 'receiver') {
     const { home, kind, revision, model } = config;
     check(dns(home));
-    const receiver = homeReceiver({ home, kind, revision, model, probe: config.probeHome !== undefined, privateChat: config.privateChat === true, key: key(config.key), path: join(dir, 'claims.sqlite'),
+    if (config.family) check(permitted(home, kind, revision));
+    const receiver = homeReceiver({ family: config.family === true, speech: config.speech, home, kind, revision, model, probe: config.probeHome !== undefined, privateChat: config.privateChat === true, key: key(config.key), path: join(dir, 'claims.sqlite'),
       baseUrl: 'http://model-proxy.ai.svc.cluster.local:8317/v1', apiKey: readFileSync('/etc/manolo-model/api-key', 'utf8').trim(),
       permitted: (role, rev) => permitted(home, role, rev) });
     service = { handle: receiver.receive, stop: receiver.close };
     tls.peer = 'bridge';
   } else {
-    if (['probe','private'].includes(config.mode)) check(permitted(config.probeHome, 'adult', config.revision));
+    if (config.mode === 'family') check(permitted(config.scope.sharedHome, 'group', config.revision) && permitted(config.probeHome, 'adult', config.revision));
+    else if (['probe','private'].includes(config.mode)) check(permitted(config.probeHome, 'adult', config.revision));
     else check(config.mode === 'stage' || config.homes.every(h => permitted(h.home, h.kind, config.revision)));
     // The operator listener has a server-only certificate. Never reuse that
     // private key or its trust root when connecting to a home.
-    const outbound = ['serve','probe','private'].includes(config.mode) ? homeClient(read) : undefined;
+    const outbound = ['serve','probe','private','family'].includes(config.mode) ? homeClient(read) : undefined;
     service = controller({ config, dir, tls: outbound, permitted });
     tls.peer = 'gateway';
   }
   try {
-    listener = await listen({ tls, host, port, handle: service.handle });
+    listener = await listen({ tls, host, port, media: config.mode === 'receiver' && config.family === true, handle: service.handle });
     const stop = async () => {
       listener.close();
       listener.closeAllConnections();

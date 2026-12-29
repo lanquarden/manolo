@@ -176,3 +176,94 @@ test('private chat confines model replies to a single verified DM and queues rap
   assert.deepEqual(sent,Array(2).fill([pn,{text:'answer',linkPreview:null}]));
   assert.equal(run.status().blocked,false);
 });
+
+test('shared replies stay in the group without fetching previews; unsupported frames never become prompts', async t => {
+  const marker = randomBytes(12).toString('hex');
+  const answer = `https://example.invalid/${marker}`;
+  const seen = [];
+  const { ev, run, sent } = fixture(t, { submit: async (home, data) => {
+    seen.push([home, data.text]);
+    return answer;
+  } });
+  ev.emit('groups.upsert', [{ id: group, participants: [{ id: account }] }]);
+  const contextInfo = { mentionedJid: [account] };
+  const frames = [
+    { audioMessage: { ptt: true, mimetype: 'audio/ogg; codecs=opus' } },
+    { imageMessage: { caption: marker, contextInfo } },
+    { videoMessage: { caption: marker, contextInfo } },
+    ...['application/pdf', 'text/plain', 'application/octet-stream'].map(mimetype =>
+      ({ documentMessage: { mimetype, caption: marker, contextInfo, fileLength: 2 ** 30 } })),
+    { extendedTextMessage: { text: 'x'.repeat(4097), contextInfo } },
+    { extendedTextMessage: { text: marker, contextInfo } },
+  ];
+  ev.emit('messages.upsert', { type: 'notify', messages: frames.map((message, i) => ({
+    messageTimestamp: 101, message,
+    key: { remoteJid: group, participant: people[0].chat, id: `frame${i}`, fromMe: false },
+  })) });
+  await run.drain();
+  assert.deepEqual(seen, [['shared', marker]]);
+  assert.deepEqual(sent, [[group, { text: answer, linkPreview: null }]]);
+});
+
+test('family mode admits exactly the configured group plus original DM, fences other DMs and fetches media only after admission', async t => {
+  const probe = people[0], now = Math.floor(Date.now()/1000)+1;
+  const calls = [];
+  const { ev, run, sent, received } = fixture(t, { probe, family:true, privateChat:true,
+    collect: async ({ type }) => { calls.push(type); return { type }; } });
+  const send = (remoteJid, participant, id, mentioned = true) => ev.emit('messages.upsert', { type:'notify', messages:[{
+    key:{ remoteJid, participant, id, fromMe:false }, messageTimestamp:now,
+    message: participant ? { imageMessage:{ contextInfo:{ mentionedJid:mentioned ? [account] : [] } } } : { conversation:'dm' },
+  }] });
+  send(group,probe.chat,'before');
+  ev.emit('groups.upsert', [{ id:group, participants:[{ id:account }] }]);
+  send(group,probe.chat,'ignored',false);
+  send(group,people[1].chat,'unlisted');
+  send('8@g.us',probe.chat,'wrong');
+  send(group,probe.chat,'ok'); send(group,probe.chat,'ok');
+  for (const { chat } of people) send(chat,undefined,'private');
+  await run.drain();
+  assert.deepEqual(calls,['image']);
+  assert.deepEqual(received.map(([home])=>home).sort(),[probe.home,'shared']);
+  assert.deepEqual(sent.map(([chat])=>chat).sort(),[group,probe.chat].sort());
+});
+
+test('family LID mapping needs reciprocal local evidence; oversize and unsupported frames get notices, never model calls', async t => {
+  const probe = people[0], now = Math.floor(Date.now()/1000)+1;
+  const { ev, run, socket, sent, received } = fixture(t,{probe,privateChat:true,family:true});
+  socket.signalRepository = { lidMapping:{ getPNForLID:async()=>probe.chat, getLIDForPN:async()=> '123@lid' } };
+  ev.emit('groups.upsert',[{ id:group,participants:[{ id:account }] }]);
+  const contextInfo = { mentionedJid:[account] };
+  function input(id,participant, message) {
+    ev.emit('messages.upsert',{ type:'notify',messages:[{key:{remoteJid:group, participant, participantAlt:probe.chat, id, fromMe:false},messageTimestamp:now,message}] });
+  }
+  for(const id of ['123','456']) input(id,id+'@lid',{extendedTextMessage:{text:'question',contextInfo}});
+  input('long',probe.chat,{extendedTextMessage:{text:'x'.repeat(4097),contextInfo}});
+  input('unknown',probe.chat,{documentMessage:{mimetype:'application/octet-stream',contextInfo}});
+  input('big',probe.chat,{documentMessage:{mimetype:'text/plain',fileLength:9000000,contextInfo}});
+  await new Promise(resolve=>setImmediate(resolve)); await run.drain();
+  assert.equal(received.length,1);
+  assert.equal(received[0][0],'shared');
+  assert.equal(sent.length,4);
+  assert.ok(sent.every(([chat])=>chat===group));
+  const replies = sent.map(([,body])=>body.text).join(' ');
+  for (const word of ['Unsupported','too long','too large']) assert.ok(replies.includes(word));
+});
+
+test('family context is scoped to membership and approval, never carried across re-pair', async t => {
+  const probe = people[0];
+  let grant = 'first';
+  const { ev, run, received, input } = fixture(t, { probe, family:true, privateChat:true, approval:()=>grant });
+  ev.emit('groups.upsert',[{id:group,participants:[{id:account}]}]);
+  async function turn(id) {
+    input(group,id,probe.chat,Math.floor(Date.now()/1000)+1);
+    await run.drain();
+    return received.at(-1)[1].conversation;
+  }
+  const first = await turn('a');
+  assert.equal(first,await turn('b'));
+  grant = 'second';
+  const second = await turn('c');
+  assert.notEqual(first,second);
+  ev.emit('group-participants.update',{id:group,action:'add',participants:[{id:people[1].chat}]});
+  assert.notEqual(second,await turn('d'));
+});

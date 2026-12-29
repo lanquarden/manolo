@@ -1,6 +1,7 @@
+import { collectAttachment, voiceBody } from './media.mjs';
 import makeWASocket from 'baileys';
 import pino from 'pino';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { devicePairing } from '../gateway/whatsapp-pair.mjs';
 import { whatsappWeb } from '../gateway/whatsapp-web.mjs';
 import { compileRoutes } from './routes.mjs';
@@ -75,7 +76,9 @@ export function device({ account, vault, pairOnly = false, onReady, make = makeW
 
 // A home only sees its scoped pseudonyms and input. `allowed` must independently
 // validate the current assignment, policy and permission to release each reply.
-export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, approval, probe, privateChat = false }) {
+export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, approval, probe, privateChat = false, family = false, collect = collectAttachment }) {
+  const group = family && roster.homes.find(h => h.kind === 'group')?.groups?.[0]?.chat;
+  if (family && (!privateChat || !group)) throw Error('Missing family scope');
   const route = compileRoutes(roster);
   if (privateChat && (!probe || probe.kind !== 'adult' || !roster.homes.includes(probe) || probe.aliases?.length))
     throw Error('Expected single private adult');
@@ -87,9 +90,10 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
   const checks = { candidates:0, verified:0, admitted:0 };
   function bind(socket) {
     if (active || blocked || ledger.unresolved() !== 0 || pending !== 0) throw Error('Dispatcher unavailable');
-    const web = whatsappWeb(socket, roster.account);
+    const web = whatsappWeb(socket, roster.account, group);
     active = true;
     const revisions = new Map();
+    const epoch = family ? randomUUID() : null;
     const since = probe ? Math.max(cutoff, Math.floor(Date.now()/1000)) : cutoff;
     function accept(event) {
       const target = route(event);
@@ -111,12 +115,26 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
         if (!ticket) return;
         try {
           if (!ledger.mark(ticket, 'submitted')) throw Error();
-          const answer = await submit(target.home, { kind: target.kind, requestId: ticket,
-            conversation: digest('chat', target.home, chat), sender: digest('sender', target.home, chat, sender), text: event.text });
+          let attachment, notice = event.oversized ? 'Message too long (4096 characters maximum).' : undefined;
+          if (event.attachment) {
+            if (!family || chat !== group) throw Error();
+            try { attachment = await collect(event.attachment); }
+            catch (e) { notice = e?.code === 'SIZE' ? 'Attachment too large (3 MiB maximum).' : 'Unsupported or unreadable attachment.'; }
+            if (!current()) throw Error();
+          }
+          const answer = notice ?? await submit(target.home, { kind: target.kind, requestId: ticket, ...(attachment ? { attachment } : {}),
+            conversation: family && chat === group ? digest('family', target.home, chat, epoch, revision, grant) : digest('chat', target.home, chat),
+            sender: digest('sender', target.home, chat, sender), text: event.text });
           if (probe && !privateChat && answer !== '¡Buenas! Prueba de WhatsApp recibida. — Manolo') throw Error();
           if (answer === '[NO_REPLY]') return ledger.mark(ticket, 'noReply');
-          if (typeof answer !== 'string' || !answer.trim() || answer.length > 4096 || !current()) throw Error();
-          const result = await socket.sendMessage(chat, privateChat ? { text: answer, linkPreview: null } : { text: answer });
+          if (!current()) throw Error();
+          let body;
+          if (family && chat === group && attachment?.type === 'audio' && answer?.voice) body = voiceBody(answer);
+          else {
+            if (typeof answer !== 'string' || !answer.trim() || answer.length > 4096) throw Error();
+            body = privateChat || target.kind === 'group' ? { text: answer, linkPreview: null } : { text: answer };
+          }
+          const result = await socket.sendMessage(chat, body);
           const ack = result?.key;
           if (ack?.fromMe !== true || ack.remoteJid !== chat || typeof ack.id !== 'string' || !ack.id) throw Error();
           if (!ledger.mark(ticket, 'sent', ack.id)) throw Error();
@@ -130,6 +148,27 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
     let checking = 0, verification = Promise.resolve();
     const unbind = web.bind(event => {
       if (!probe) return accept(event);
+      if (family && event.chat === group) {
+        if (!web.member(group) || !Number.isSafeInteger(event.timestamp) || Math.abs(event.timestamp - Math.floor(Date.now()/1000)) > 60) return;
+        if (typeof event.text === 'string' && event.text.length > 4096) event = { ...event, text: '[oversize]', oversized: true };
+        if (route(event)) return accept(event);
+        // Provider LID is never an implicit alias. Require the exact permitted
+        // participant as alternate and corroborate both directions locally.
+        const pn = event.participantAlt, lid = event.sender;
+        const mapped = { ...event, sender: pn };
+        if (checking >= 64 || !/^\d+@lid$/.test(lid) || !/^\d+@s\.whatsapp\.net$/.test(pn) || !route(mapped)) return;
+        const store = socket.signalRepository?.lidMapping;
+        if (!store) return;
+        const revision = revisions.get(group);
+        checking++;
+        verification = verification.then(async () => {
+          const reverse = await store.getPNForLID(lid);
+          if ((reverse === pn || reverse === pn.replace('@', ':0@')) &&
+              await store.getLIDForPN(pn, { useUSync:false }) === lid && web.available() && active &&
+              revision === revisions.get(group) && web.member(group)) accept(mapped);
+        }).catch(() => {}).finally(() => { checking--; });
+        return;
+      }
       if (checking >= 64 || event.fromMe !== false || event.chat !== event.sender ||
           (!privateChat && event.text !== 'Buenas Manolo') ||
           !Number.isSafeInteger(event.timestamp) || event.timestamp <= since ||

@@ -22,6 +22,7 @@ CMD ["node", "gateway/server.mjs"]
 
 # Separate private-number adapter. No Pi, gateway token verifier or operator credentials.
 FROM base AS whatsapp
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg poppler-utils && rm -rf /var/lib/apt/lists/*
 COPY bridge/package*.json ./bridge/
 RUN npm ci --prefix bridge --ignore-scripts --omit=dev --no-audit --no-fund && npm cache clean --force
 COPY --from=deps /opt/manolo/node_modules/qrcode-generator ./node_modules/qrcode-generator
