@@ -56,6 +56,7 @@ export const GridBridge = kurowirePlugin.remote('grid-bridge', {
     list: method(obj({}), Directory),
     inspect: method(Destination, Snapshot),
     delegate: method(Dispatch, Receipt),
+    followUp: method(obj({}), obj({})),
     track: method(Ticket, Receipt),
   },
 });

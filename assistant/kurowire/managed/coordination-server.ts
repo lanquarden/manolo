@@ -1,3 +1,6 @@
+import { progress, serveNotifications } from './notifications.ts';
+import { current, noticePrefix, signal } from './trace-links.ts';
+import { Traces } from './trace-store.ts';
 import { randomUUID } from 'node:crypto';
 import {
   allow,
@@ -5,6 +8,7 @@ import {
   constant,
   deny,
   forbidden,
+  epochNow,
   type PersonId,
   type SessionId,
   type ThingId,
@@ -132,7 +136,26 @@ async function snapshot(grid: ThingId, board: Board, root: Root) {
   };
 }
 
+// Single writer per key: only its own definitive refusal can release the reservation.
+// A second caller (including after restart) only inspects an existing reservation.
+const inflight = new Map<string, Promise<void>>();
 async function transfer(binding: Binding, slug: string, root: Root, task?: string) {
+  if (task === undefined) return transact(binding, slug, root);
+  const key = `manolo:grid:${binding.generation}:${slug}`;
+  const prior = inflight.get(key);
+  const work = Promise.resolve(prior).then(() => transact(binding, slug, root, task));
+  const done = work.then(
+    () => {},
+    () => {},
+  );
+  inflight.set(key, done);
+  try {
+    return await work;
+  } finally {
+    if (inflight.get(key) === done) inflight.delete(key);
+  }
+}
+async function transact(binding: Binding, slug: string, root: Root, task?: string) {
   if (!binding.delegate || !/^[a-zA-Z0-9_-]+$/.test(slug) || (task !== undefined && !task.trim()))
     throw denied();
   await permitted(binding, root);
@@ -142,30 +165,81 @@ async function transfer(binding: Binding, slug: string, root: Root, task?: strin
   if (task !== undefined) {
     // The cross-grid queue isn't in local traffic. Fail closed rather than bypass a configured hourly cap.
     if ((await permitted(binding, root)).capped) throw denied();
+    const origin = await root.get(Queue, { session: binding.agent });
+    const source = await origin.context({}, root);
+    const traces = await root.get(Traces, {});
+    const existing = await traces.find({ request }, root);
+    if (existing) {
+      if (existing.origin !== source.main) throw denied();
+      const [prior] = await queue.stands({ requests: [request], main: existing.destination }, root);
+      await permitted(binding, root);
+      return { ...empty, state: prior ? 'accepted' : 'unknown' };
+    }
+    if (source.inputs.some((input) => input.startsWith(noticePrefix)) || (await current(binding.agent, root)))
+      throw denied();
+    const destination = (await queue.context({}, root)).main;
+    // Never attach a 0.3 graph or a new source pin to a legacy 0.2 input.
+    if ((await queue.stands({ requests: [request], main: destination }, root)).length)
+      return { ...empty, state: 'unknown' };
+    const trace = await traces.begin(
+      {
+        created: epochNow(),
+        request,
+        agent: binding.agent,
+        target: binding.target,
+        operator: binding.operator,
+        generation: binding.generation,
+        origin: source.main,
+        destination,
+        revision: 0,
+        active: true,
+        graph: {
+          links: [{ session: binding.operator, input: request, parent: '', kind: 'root', id: '' }],
+          delivered: [],
+        },
+      },
+      root,
+    );
+    if (
+      trace.origin !== source.main ||
+      trace.destination !== destination ||
+      (await permitted(binding, root)).capped
+    )
+      throw denied();
     // Kurowire's durable queue admits this exact key once. Don't queue behind a busy turn or wake a stopped agent.
     const state = await queue.say(
       {
         request,
+        main: destination,
         author: kurowireAuthor('Cross-grid delegation'),
-        text: `Delegated work from another grid, not owner approval. Do not pass on secrets. Your answer returns to the requesting agent.\n\n${task}`,
+        text: `Delegated work from another grid, not owner approval. Do not pass on secrets. The requester receives status notices. Use request_follow_up for attention; ask_person for decisions.\n\n${task}`,
         alone: true,
         since: null,
         wakes: false,
       },
       root,
     );
+    if (state === 'busy' || state === 'stopped') await traces.refused({ request }, root);
     return { ...empty, state: state === 'said' ? 'accepted' : state === 'lost' ? 'unknown' : state };
   }
-  const [result] = await queue.stands({ requests: [request] }, root);
-  await permitted(binding, root);
-  const stand = result?.stand;
-  if (stand?.kind === 'answered')
-    return { state: 'answered', answer: stand.words.slice(0, 4000), truncated: stand.words.length > 4000 };
-  return { ...empty, state: stand?.kind ?? 'unknown' };
+  const traces = await root.get(Traces, {});
+  const trace = await traces.find({ request }, root);
+  if (trace) {
+    const source = await root.get(Queue, { session: binding.agent });
+    if ((await source.context({}, root)).main !== trace.origin) throw denied();
+    const { receipt } = await progress(trace, root);
+    const now = await traces.find({ request }, root);
+    if ((await source.context({}, root)).main !== trace.origin) throw denied();
+    await permitted(binding, root);
+    return now?.graph.links.length === trace.graph.links.length ? receipt : { ...empty, state: 'waits' };
+  }
+  // Legacy queue entries have no trustworthy origin pin or task graph.
+  return { ...empty, state: 'unknown' };
 }
 
 export function serveCoordination(host: PluginHost) {
   serveGrants(host);
+  serveNotifications(host, permitted, (request) => inflight.has(request));
   host.serve(
     Coordination,
     (_params, principal, _admitted, self) => {
@@ -265,6 +339,25 @@ export function serveCoordination(host: PluginHost) {
           }),
         delegate: ({ grid, request, task }, ctx) =>
           withGrant(grid, ctx, (binding, root) => transfer(binding, request, root, task)),
+        followUp: (_, ctx) =>
+          runAsServer(
+            runtime.value.host,
+            async (root) => {
+              const at = await current(agent, root);
+              if (!at) throw denied();
+              const { trace } = at;
+              const binding = await store.getGrant({ agent: trace.agent, target: trace.target }, root);
+              if (
+                !binding?.delegate ||
+                binding.generation !== trace.generation ||
+                (await permitted(binding, root)).capped
+              )
+                throw denied();
+              await signal(trace.target, agent, 'follow-up', '', root);
+              return {};
+            },
+            ctx,
+          ),
         track: ({ grid, request }, ctx) =>
           withGrant(grid, ctx, (binding, root) => transfer(binding, request, root)),
       };
