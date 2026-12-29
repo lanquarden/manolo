@@ -3,11 +3,40 @@ import { join } from 'node:path';
 import { allow, constant, contribute, deny, until } from '@earendil-works/pi-roam/v1';
 import { conversationId, inputAuthor, inputDraft } from '@earendil-works/pi-roam/v1/harness';
 import { ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
-import { hook, LiveDoc, ToolTask, type Tx, WorkerRuntime } from '@earendil-works/pi-roam/v1/worker';
+import {
+  hook,
+  InboxDoc,
+  LiveDoc,
+  type SubmissionId,
+  ToolTask,
+  type Tx,
+  WorkerRuntime,
+} from '@earendil-works/pi-roam/v1/worker';
 import { HarnessSettings, type RunSettings, SessionHarness } from '@earendil-works/pi-roam/v1/worker/harness';
 import { DMFence } from './dm.ts';
 import { kurowirePlugin } from './plugin.ts';
 import type { PluginHost } from './root.ts';
+
+const id = conversationId(ROOT_MAIN);
+
+// Even an idle worker can have queued writes. Durable applies them before
+// user inputs, so a sole input alone would not ensure an isolated turn.
+export async function clean(tx: Tx, cursor: number) {
+  const live = await tx.doc(LiveDoc, id);
+  const last = await tx.scanEntries({ conversationId: id, order: 'descending' }, 1);
+  return (
+    !live.run &&
+    !live.runFailure &&
+    (last.items[0]?.id ?? -1) === cursor &&
+    !(await tx.doc(InboxDoc, id)).items.length
+  );
+}
+
+// Throw inside the admission commit to roll it back if another input joined.
+export async function verifyAdmission(tx: Tx, admitted: SubmissionId) {
+  const live = await tx.doc(LiveDoc, id);
+  if (live.run?.inputs.length !== 1 || live.run.inputs[0] !== admitted) throw Error('Mixed admission');
+}
 
 // Install alongside NOTE_LOCK (the always-on kind hooks, not the conditional
 // grid desk). Once exposed to external input this session stays tool-free, even
@@ -41,7 +70,6 @@ export function dmFence(host: PluginHost) {
       const runtime = self.registry(WorkerRuntime),
         harness = self.registry(SessionHarness);
       const settings = self.registry(HarnessSettings);
-      const id = conversationId(ROOT_MAIN);
       const check = () => {
         const policy = settings.value;
         if (
@@ -57,11 +85,6 @@ export function dmFence(host: PluginHost) {
         )
           throw Error('Channel unsealed');
       };
-      async function clean(tx: Tx, cursor: number) {
-        const live = await tx.doc(LiveDoc, id);
-        const last = await tx.scanEntries({ conversationId: id, order: 'descending' }, 1);
-        return !live.run && !live.runFailure && (last.items[0]?.id ?? -1) === cursor;
-      }
       return {
         seal: async () => {
           if (runtime.value.session !== session || !path) throw Error('Wrong worker');
@@ -90,12 +113,13 @@ export function dmFence(host: PluginHost) {
             if (!(await clean(tx, cursor)) || (await tx.submissionByRequest(id, requestId)))
               throw Error('Channel changed');
             const author = { kind: 'plugin', plugin: kurowirePlugin.name, name } as const;
-            await conversation.admit(tx, {
+            const admitted = await conversation.admit(tx, {
               ...inputDraft(author, text, []),
               requestId,
               whenBusy: 'reject',
               onAbort: 'withdraw',
             });
+            await verifyAdmission(tx, admitted);
           }, ctx);
           return null;
         },

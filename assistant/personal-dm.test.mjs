@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { createServer } from 'node:net';
 import { EventEmitter, once } from 'node:events';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { BACKGROUND_CONTEXT as ctx, Workspace, withTicks } from '@earendil-works/pi-roam/v1';
 import { DocumentKind } from '@earendil-works/pi-roam/v1/markdown-documents';
@@ -73,6 +73,28 @@ try {
   }
   const { GridKind } = await import(join(dir, 'contract.ts'));
   const { PersonalDM } = await import(join(dir, 'dm.ts'));
+  const { clean, verifyAdmission } = await import(join(dir, 'dm-worker.ts'));
+  const { InboxDoc, LiveDoc } = await import('@earendil-works/pi-roam/v1/worker');
+  const live = {};
+  const writes = [{ mode: 'write' }];
+  const tx = {
+    scanEntries: async () => ({ items: [] }),
+    doc: async (doc) => {
+      if (doc === InboxDoc) return { items: writes };
+      assert.equal(doc, LiveDoc);
+      return live;
+    },
+  };
+  assert.equal(await clean(tx, -1), false);
+  writes.pop();
+  assert.equal(await clean(tx, -1), true);
+  for (const inputs of [undefined, [], ['owner'], ['dm', 'owner']]) {
+    live.run = inputs && { inputs };
+    await assert.rejects(verifyAdmission(tx, 'dm'), /Mixed admission/);
+  }
+  live.run = { inputs: ['dm'] };
+  await verifyAdmission(tx, 'dm');
+  console.log('PASS queued writes and mixed or substituted admissions rejected');
   const workerLoss = process.argv.includes('--worker-loss');
   const faux = join(temp, 'faux-model-provider');
   await cp(TEST_MODEL_PROVIDER, faux, { recursive: true });
@@ -273,6 +295,40 @@ try {
     revision,
   };
   save('sidecar/policy.json', policy);
+  if (!workerLoss) {
+    // Run the previous receiver with this config and a deliberately absent
+    // synthetic key. Never look at host credential paths or start a device.
+    const legacy = join(temp, 'legacy');
+    const missing = join(sidecar, 'absent-key');
+    const beforeDM = '3460022eeb4692bed72e607dc7a83997a111cd58';
+    await mkdir(join(legacy, 'bridge'), { recursive: true });
+    await mkdir(join(legacy, 'gateway'));
+    await symlink(join(base, 'bridge/node_modules'), join(legacy, 'bridge/node_modules'), 'dir');
+    const modules = [
+      'assignments',
+      'home',
+      'ledger',
+      'media',
+      'routes',
+      'runtime',
+      'service',
+      'transport',
+      'vault',
+      'wire',
+    ];
+    for (const name of [...modules.map((m) => `bridge/${m}`), 'gateway/whatsapp-pair', 'gateway/whatsapp-web']) {
+      const source = execFileSync('git', ['show', `${beforeDM}:${name}.mjs`], { cwd: base, encoding: 'utf8' });
+      const fixture = source.replaceAll('/etc/manolo-model/api-key', missing);
+      assert.ok(!fixture.includes('/etc/manolo-model'));
+      await writeFile(join(legacy, `${name}.mjs`), fixture);
+    }
+    const old = await import(join(legacy, 'bridge/service.mjs'));
+    await assert.rejects(old.serve({ root: sidecar, dir: sidecar, host: '127.0.0.1', port: 0 }), {
+      code: 'ENOENT',
+      path: missing,
+    });
+    console.log('PASS old receiver cannot start without model credentials');
+  }
   service = await serve({ root: sidecar, dir: sidecar, host: '127.0.0.1', port: 0 });
   const exchange = (envelope) =>
     post({
