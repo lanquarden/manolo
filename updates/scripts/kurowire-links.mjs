@@ -14,9 +14,9 @@ export function connectDelegations(path, source) {
     replace(
       'methods: {',
       `methods: {
-      context: method(obj({}), obj({ main: str(), inputs: arr(str()) })),`,
+      context: method(obj({}), obj({ main: str(), inputs: arr(str()), cursor:int(), busy:bool(), stopped:bool() })),`,
     );
-    replace('alone: bool(),', 'alone: bool(), main: opt(str()),');
+    replace('alone: bool(),', 'alone: bool(), main: opt(str()), cursor: opt(int()), expires: opt(num()),');
     replace(
       'stands: method(obj({ requests: arr(str()) })',
       'stands: method(obj({ requests: arr(str()), main: opt(str()) })',
@@ -38,12 +38,22 @@ export function connectDelegations(path, source) {
   }
   if (path === 'queue.ts') {
     source = `import { reserved } from './dm-worker.ts';\n` + source;
-    replace('sayIn(at.durable, at.id, asked, ctx)', 'sayIn(at.durable, at.id, asked, ctx, runtime.value.dir)');
-    replace('words: Words, ctx: Context)', 'words: Words, ctx: Context, dir?: string)');
+    replace(
+      'sayIn(at.durable, at.id, asked, ctx)',
+      `sayIn(at.durable, at.id, asked, ctx, runtime.value.dir, () => {
+      const s = settings.value;
+      return !at.open.closing && harness.value === at.open && s?.known === true && !s.ended && conversationId(s.main) === at.id;
+    })`,
+    );
+    replace(
+      'words: Words, ctx: Context)',
+      'words: Words & { cursor?: number; expires?:number }, ctx: Context, dir?: string, current?: () => boolean)',
+    );
     replace(
       'const said = await durable.commit(async (tx) => {',
       `const said = await durable.commit(async (tx) => {
-        if (dir && reserved(dir)) return 'stopped';`,
+        if (dir && reserved(dir)) return 'stopped';
+        if (current && !current()) return 'lost';`,
     );
     replace(
       'const all: { request: string; stand: Stand }[] = [];',
@@ -58,6 +68,12 @@ export function connectDelegations(path, source) {
     replace(
       'const { run, runFailure } = await tx.doc(LiveDoc, id);',
       `const { run, runFailure } = await tx.doc(LiveDoc, id);
+        if (request.startsWith('manolo:') && !run && runFailure?.reason === 'aborted') return 'stopped';
+        if (words.cursor !== undefined) {
+          if (run || runFailure || !alone || since !== null || wakes) return 'busy';
+          const last = await tx.scanEntries({conversationId:id, order:'descending'},1);
+          if ((last.items[0]?.id ?? -1) !== words.cursor) return 'busy';
+        }
         const isolated = request.startsWith('manolo:') || (alone && since === null &&
           (request.includes('kurowire:back:') || request.startsWith('kurowire:asked:')));
         if (isolated && (await tx.doc(InboxDoc, id)).items.length) return 'busy';`,
@@ -66,7 +82,9 @@ export function connectDelegations(path, source) {
     // rolls the entire commit back if Pi merged queued inputs from a failure.
     replace(
       'await conversation.admit(tx, draft);',
-      `const admitted = await conversation.admit(tx, draft);
+      `if (words.expires !== undefined && epochNow() >= words.expires) return 'busy';
+        if (current && !current()) return 'lost';
+        const admitted = await conversation.admit(tx, draft);
         if (isolated) {
           const live = await tx.doc(LiveDoc, id);
           if (live.run?.inputs.length !== 1 || live.run.inputs[0] !== admitted) throw Error('Mixed admission');
@@ -82,7 +100,10 @@ export function connectDelegations(path, source) {
             const live = await tx.doc(LiveDoc, at.id);
             const inputs = [];
             for (const id of live.run?.inputs ?? []) inputs.push((await tx.submission(id))?.requestId ?? '');
-            return { main: conversationKey(at.id), inputs };
+            const last = await tx.scanEntries({conversationId:at.id, order:'descending'},1);
+            return { main: conversationKey(at.id), inputs, cursor:last.items[0]?.id ?? -1,
+              busy:!!live.run || !!live.runFailure || !!(await tx.doc(InboxDoc,at.id)).items.length,
+              stopped:!live.run && live.runFailure?.reason==='aborted' };
           }, ctx);
         },
         withdraw: async`,

@@ -153,7 +153,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
                 setWake(false);
               }}
             />{' '}
-            Allow delegation
+            Allow delegation (busy operators can start queued work later)
           </label>
           <label style={{ flex: '1 0 100%' }}>
             <input
@@ -162,8 +162,8 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
               disabled={!delegate || !target || frozen || action.pending}
               onChange={(e) => setWake(e.target.checked)}
             />{' '}
-            Wake source agent automatically (uses model calls). Delegated status, questions and follow-up
-            requests start tool-free turns. Leave unchecked for manual tracking.
+            Wake source agent automatically (uses model calls). Only explicit Lead completion, blocker, decision
+            and follow-up reports start tool-free turns. Leave unchecked for manual tracking.
           </label>
           <button style={control} disabled={!target || frozen || action.pending}>
             Save grant

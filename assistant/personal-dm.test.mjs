@@ -259,7 +259,17 @@ try {
   const remote = withTicks(await client.get(GridKind.contract, { workspace, thing: target }, ctx), 'edit');
   const remoteModel = await testModelProvider(
     server,
-    { workspace, by, name: 'Remote', script: ['Remote result'] },
+    {
+      workspace,
+      by,
+      name: 'Remote',
+      script: [
+        callAnswer('codemode', {
+          code: "return await tools.manolo__kurowire__grid__report_grid_outcome({outcome:'complete'})",
+        }),
+        'Remote result',
+      ],
+    },
     ctx,
   );
   const { id: operator } = await remote.addAgent(
