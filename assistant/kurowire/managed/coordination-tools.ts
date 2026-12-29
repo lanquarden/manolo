@@ -1,9 +1,29 @@
+import { enabled } from './broker-site.ts';
+import { Result, StatusAgent, Ticket as StatusTicket } from './broker.ts';
 import { obj } from '@earendil-works/pi-roam/v1';
 import { gridTool, type Held, scripted } from './tools/on-grid.ts';
 import { GridBridge, Destination, Directory, Snapshot, Ticket, Dispatch, Receipt } from './coordination.ts';
 
 export function coordinationTools(held: Held) {
   return [
+    ...(enabled
+      ? [
+          gridTool(held, {
+            ...scripted('request_status'),
+            parameters: obj({}),
+            answers: StatusTicket,
+            description: 'Request the fixed synthetic health check. Only the owner can approve it in Today.',
+            run: async (_, { ctx }) => (await ctx.get(StatusAgent, {})).request({}, ctx),
+          }),
+          gridTool(held, {
+            ...scripted('execute_status'),
+            parameters: StatusTicket,
+            answers: Result,
+            description: 'Use one Today-approved synthetic status request. Never retry an uncertain call.',
+            run: async (args, { ctx }) => (await ctx.get(StatusAgent, {})).execute(args, ctx),
+          }),
+        ]
+      : []),
     gridTool(held, {
       ...scripted('list_grids'),
       replay: 'safe',

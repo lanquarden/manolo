@@ -19,6 +19,7 @@ Each row is independently replayable. Rows use separate owners and homes, not on
 
 | Group | What to expect | Evidence boundary |
 | --- | --- | --- |
+| `broker`, `brokerToday` | [Synthetic operation](../assistant/broker/README.md): isolated broker, Today approval and refusal, revocation while frozen, replay and crash tests. | Test-only site shim, no vault or external operation. |
 | `gridChannel` | [Channel pilot](../assistant/whatsapp-grid.test.mjs): synthetic inbound routing, scope, deduplication and private agent replies. | No real messages, credentials or channel rollout. |
 | `kurowire` | [Standalone browser journey](../assistant/kurowire/check.mjs): private grids, inline question, delegation, completion and reload. | Disposable project, scripted models, no managed grants. |
 | `managedGrid` | [Packaged coordination](../assistant/kurowire/check-coordination.mjs): owner-only grants, manual vs automatic consent, correlated worker progress and final answer, tool denial, cap, restart, revocation and mixed-input isolation. | Scripted models and disposable storage. Legacy evidence uses the original UUID-only row format, not a live upgrade. |

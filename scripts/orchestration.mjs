@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 
 const tests = (...files) => ['--test', '--test-concurrency=2', ...files];
 const cases = {
+  broker: tests("assistant/broker/*.test.mjs"),
+  brokerToday: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--broker"],
   gridChannel: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/whatsapp-grid.test.mjs"],
   managedGrid: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed"],
   kurowire: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs"],

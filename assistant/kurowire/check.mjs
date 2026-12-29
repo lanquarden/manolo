@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os';
+import { trialFile, assertArtifact, cleanup, checkBroker } from '../broker/check.mjs';
 import { checkCoordination } from './check-coordination.mjs';
 import { build } from '../../updates/scripts/publish.mjs';
 import { healthCheck } from '../../updates/controller.mjs';
@@ -19,6 +21,7 @@ import {
 import { SignIns } from '@earendil-works/pi-roam/v1/server/sign-in';
 import {
   owner,
+  person as makePerson,
   testServer,
   thingsStore,
   TEST_MODEL_PROVIDER,
@@ -41,11 +44,14 @@ console.log('PASS aggregate state');
 await mkdir(join(import.meta.dirname, '../../.check'), { recursive: true });
 process.umask(0o077);
 const temp = await mkdtemp(join(import.meta.dirname, '../../.check/pair-'));
-process.env.TMPDIR = temp;
+// Keep Roam's Unix socket under the platform path limit on long worktrees.
+const sockets = await mkdtemp(join(tmpdir(),'kw-'));
+process.env.TMPDIR = sockets;
 let server, browser, client;
 try {
   const output = join(temp, 'plugins');
   const managed = process.argv.includes('--managed');
+  const trial = managed && process.argv.includes('--broker');
   const pair = await assemble(output);
   await assert.rejects(assemble(output), { code: 'EEXIST' });
   const plugins = [pair.grid, pair.app];
@@ -55,14 +61,16 @@ try {
     const dir = join(temp, component.name);
     for (const {path,content} of component.files) {
       await mkdir(dirname(join(dir,path)), {recursive:true});
-      await writeFile(join(dir,path), Buffer.from(content,'base64'), {flag:'wx'});
+      await writeFile(join(dir,path), trialFile(path,Buffer.from(content,'base64'),trial), {flag:'wx'});
     }
+    await assertArtifact(component,dir,trial);
     plugins.splice(0, 2, dir);
   }
   const { GridKind } = await import(join(plugins[0], 'contract.ts'));
   server = await testServer({ plugins: [...plugins, TEST_MODEL_PROVIDER] }, ctx);
   if (managed) await healthCheck(`http://127.0.0.1:${server.port}`, [component]);
-  const by = await owner(server, ctx);
+  const by = trial ? await makePerson(server,{name:'Trial owner'},ctx) : await owner(server, ctx);
+  if (trial) await (await thingsStore(server.host,ctx)).setOwner({person:by.person,owner:true},ctx);
   const { person, name } = by;
   const { pi } = await thingsStore(server.host, ctx);
   const { token } = await server.host.root(
@@ -94,10 +102,10 @@ try {
   );
   const provider = await testModelProvider(
     server,
-    { workspace, by, name: 'Personal', script: ['Idle'] },
+    { workspace, by, name: 'Personal', script: trial ? [callAnswer('codemode',{code:'return await tools.manolo__kurowire__grid__request_status({});'}),'Requested'] : ['Idle'] },
     ctx,
   );
-  await personal.addAgent({ name: 'Assistant', model: { provider, model: 'faux-1', thinking: 'off' } }, ctx);
+  const assistant = await personal.addAgent({ name: 'Assistant', model: { provider, model: 'faux-1', thinking: 'off' } }, ctx);
   const grid = withTicks(await client.get(GridKind.contract, { workspace, thing }, ctx), 'edit');
   async function agent(name, script) {
     const provider = await testModelProvider(server, { workspace, by, name, script }, ctx);
@@ -160,10 +168,13 @@ try {
   assert.equal(grid.tasks.value.length, 1);
   assert.equal(await app.locator('canvas').count(), 1);
   console.log('PASS Today → delegation → result → reload, one Orbit and one task');
-  if (managed) await checkCoordination({dir:plugins[0],server,client,by,app,page,ctx,lead,analyst,thing,grid,root,temp,shared});
+  if (managed) await checkBroker({page,dir:plugins[0],server,client,by,app,ctx,lead,agent:assistant,thing:second.thing,workspace,grid:personal,temp,trial});
+  if (managed && !trial) await checkCoordination({dir:plugins[0],server,client,by,app,page,ctx,lead,analyst,thing,grid,root,temp,shared});
 } finally {
+  await cleanup();
   await browser?.close();
   await client?.close(ctx);
   await server?.close(ctx);
+  await rm(sockets, {recursive:true,force:true});
   await rm(temp, { recursive: true, force: true });
 }
