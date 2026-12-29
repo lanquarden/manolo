@@ -281,11 +281,21 @@ export class Queue {
 	}
 
 	// Never replay an automatic handoff on poll, cancellation, crash or another open tab.
-	reserveHandoff(owner:string, proposal:string) {
+	reserveHandoff(owner:string, proposal:string, retry = false) {
+		// An explicit retry is planning only. Never resurrect cancelled or consumed reviews.
+		if (retry) return !!this.db.prepare(`SELECT 1 FROM routing_attempts a JOIN proposals p
+			ON p.owner=a.owner AND p.id=a.proposal WHERE a.owner=? AND a.proposal=?
+			AND NOT EXISTS(SELECT 1 FROM build_plans WHERE owner=? AND source=?)`)
+			.get(owner,proposal,owner,"proposal:"+proposal);
 		return !!this.db.prepare(`INSERT OR IGNORE INTO routing_attempts(owner, proposal)
 			SELECT ?,? WHERE EXISTS(SELECT 1 FROM proposals WHERE owner=? AND id=?)
 			AND NOT EXISTS(SELECT 1 FROM build_plans WHERE owner=? AND source=?)`)
 			.run(owner,proposal,owner,proposal,owner,"proposal:"+proposal).changes;
+	}
+	retryable(owner:string) {
+		return this.db.prepare(`SELECT a.proposal FROM routing_attempts a JOIN proposals p ON p.owner=a.owner AND p.id=a.proposal
+			WHERE a.owner=? AND NOT EXISTS(SELECT 1 FROM build_plans WHERE owner=a.owner AND source='proposal:'||a.proposal)`)
+			.all(owner).map(row=>String(row.proposal));
 	}
 	attempted(owner:string) {
 		return this.db.prepare(`SELECT proposal FROM routing_attempts JOIN proposals ON proposals.owner=routing_attempts.owner

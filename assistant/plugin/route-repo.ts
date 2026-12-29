@@ -18,6 +18,7 @@ import {
 
 type Context = Ctx<PiRoamPrincipal>;
 type Location = { machine: string; folder: string };
+export const originPrefix = "Verified origin: ";
 const markers = [
 	"AGENTS.md",
 	"README.md",
@@ -26,6 +27,9 @@ const markers = [
 	"Cargo.toml",
 	"go.mod",
 	"Makefile",
+	"assistant/plugin/tasks.tsx",
+	"assistant/plugin/orchestration-server.ts",
+	"assistant/route.browser.mjs",
 	"test",
 	"tests",
 ];
@@ -85,16 +89,24 @@ function repository(env: ExecutionEnv, folder: string, ctx: Context) {
 			],
 			allowed,
 		);
-	async function inspect() {
+	async function inspect(expectedRepo?: string) {
 		const root = await git(["rev-parse", "--show-toplevel"], [0, 128]);
 		const evidence = ["Machine: Git available", "Machine: Use and agent Work"];
 		if (root.code === 128 && root.stderr.startsWith("fatal: not a git repository (or any")) {
+			if (expectedRepo) throw forbidden("Expected a Git project");
 			return { head: "", dirty: false, evidence: [...evidence, "Repository: none"] };
 		}
 		if (root.code !== 0 || root.stdout !== `${folder}\n`) throw forbidden("Choose the repository root");
 		// A checkout may select different conditional includes than its source. Refuse rather than run filters.
 		const config = await git(["config", "--name-only", "--get-regexp", "^(filter|include|includeif)\\."], [0, 1]);
 		if (config.code !== 1 || config.stderr) throw forbidden("Unsupported repository configuration");
+		if (expectedRepo) {
+			// Check locally, never return or send the configured URL. Reject alternate hosts and multiple origins.
+			const origin = await git(["config", "--local", "--get-all", "remote.origin.url"]);
+			const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([a-z0-9_.-]+\/[a-z0-9_.-]+?)(?:\.git)?\n$/i.exec(origin.stdout);
+			if (!match || match[1].toLowerCase() !== expectedRepo.toLowerCase()) throw forbidden("Repository mismatch");
+			evidence.push(originPrefix + expectedRepo);
+		}
 		const head = (await git(["rev-parse", "--verify", "HEAD^{commit}"])).stdout.trim();
 		if (!commit.test(head)) throw forbidden("Cannot verify repository revision");
 		const status = await git([
@@ -154,8 +166,8 @@ export function routeRepo(self: Pick<Self, "get" | "registry">) {
 			return repository(host.env, folder, ctx);
 		}
 		return {
-			async inspectRepo(ctx: Context, location: Location) {
-				return (await open(ctx, location)).inspect();
+			async inspectRepo(ctx: Context, location: Location, expectedRepo?:string) {
+				return (await open(ctx, location)).inspect(expectedRepo);
 			},
 			async provision(ctx: Context, location: Location, head: string, id: string) {
 				return (await open(ctx, location)).provision(head, id);

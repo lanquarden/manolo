@@ -30,8 +30,28 @@ test('explicit constraints stay separate from the summary and conflicting inputs
 test('steps use observed markers, worktree constraints and dirty-state caveats', () => {
   const probe = { head: '1234567890abcdef', dirty: true, evidence: ['Tracked: AGENTS.md', 'Tracked: Cargo.toml'] };
   const plan = evidencePlan(3, 'Fix connection handling', probe, true, 'test');
-  assert.match(plan.steps.join(' '), /AGENTS.md.*connection handling.*1234567890ab/);
+  assert.match(plan.steps.join(' '), /AGENTS.md.*expected versus observed.*1234567890ab/);
   assert.match(plan.checks.join(' '), /Cargo/);
   assert.match(plan.risk, /Local edits/);
   assert.throws(() => evidencePlan(3, 'Fix browser', { ...probe, head: '' }, true, 'test'));
+});
+
+test('a named machine must uniquely match the fixed destination, never a local fallback', async () => {
+  const {matchesMachine} = await import('./plugin/route-plan.ts');
+  const rows = [{machine:'remote',name:'beast'}, {machine:'local',name:'This device'}];
+  const hint = hints('Use Beast and lanquarden/manolo.');
+  assert.equal(hint.project,'manolo');
+  assert.equal(hint.repository,'lanquarden/manolo');
+  assert.ok(matchesMachine(rows,hint.machine,'remote'));
+  assert.ok(!matchesMachine(rows,hint.machine,'local'));
+  assert.ok(!matchesMachine([...rows,{machine:'second',name:'Beast'}],hint.machine,'remote'));
+  assert.throws(()=>hints('project:general Use Beast and lanquarden/manolo.'));
+});
+test('bounded diagnostic plans specify checks without quoting the prompt', () => {
+  const probe = {head:'1234567890abcdef',dirty:false,evidence:['tasks.tsx','orchestration-server.ts'].map(f=>'Tracked: assistant/plugin/'+f)};
+  const route = evidencePlan(0,'Fix handoff PRIVATE',probe,false,'fixture');
+  assert.match(route.steps.join(' '),/planHandoff/);
+  assert.doesNotMatch(route.steps.join(' '),/PRIVATE/);
+  const calendar = evidencePlan(0,'Investigate calendar access',probe,false,'fixture');
+  assert.match(calendar.checks.join(' '),/denied read/);
 });
