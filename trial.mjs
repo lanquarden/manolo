@@ -6,8 +6,9 @@ import { resolve } from 'node:path';
 const node = process.execPath;
 const root = resolve(import.meta.dirname);
 const out = resolve(root, '.check/roam');
+const assistant = process.argv.includes('--checked-assistant') ? [] : ['assistant/*.spec.mjs'];
 const cases = {
-  controls: [node, '--test', 'home/work.spec.mjs', 'assistant/*.spec.mjs', 'household/checks/h1.spec.mjs',
+  controls: [node, '--test', 'home/work.spec.mjs', ...assistant, 'household/checks/h1.spec.mjs',
     'cost/gateway.test.mjs', 'memory/adapter.test.mjs', 'updates/harness/updater.test.mjs',
     'test/roam-household.test.mjs'],
   pilot: ['bash', 'pilots/roam/run.sh'],
@@ -19,7 +20,8 @@ const cases = {
   identity: ['bash', 'identity/run.sh'],
   updates: ['bash', 'updates/harness/run.sh'],
 };
-const selected = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(cases);
+const names = process.argv.slice(2).filter(name => name !== '--checked-assistant');
+const selected = names.length ? names : Object.keys(cases);
 if (selected.some(key => !Object.hasOwn(cases, key))) {
   console.error(`Usage: npm run roam -- [${Object.keys(cases).join(' ')}]`);
   process.exit(2);

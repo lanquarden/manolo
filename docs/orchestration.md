@@ -1,0 +1,46 @@
+# Replay a Manolo branch
+
+Use a trusted, disposable Linux x86-64 checkout with full history on Beast. The feedback upgrade test reads `e25bbfd547a18c2fc62bd48e9d39add41b47f82f` with `git archive`. Use the [local prerequisites](roam-results.md#run-locally), including `prlimit` from util-linux. No cluster, real channel, account, model key or home directory is required. Review a branch before running it: these are functional tests, not a sandbox for untrusted code.
+
+```sh
+# Once per checkout, after selecting the revision
+mise install
+mise exec -- npm ci --ignore-scripts
+
+# One command for the whole deterministic suite
+mise exec -- node scripts/orchestration.mjs
+```
+
+[CI](../.github/workflows/ci.yaml) invokes this same [runner](../scripts/orchestration.mjs) through `npm run check -- --ci`. The [trial runner](../trial.mjs) still includes assistant specs when invoked directly with `npm run roam -- controls`. During `check` they run only in orchestration. The other Roam trials, Helm, image and release checks are not part of this focused command.
+
+## Coverage matrix
+
+Each row is independently replayable. Rows use separate owners and homes, not one shared transcript.
+
+| Group | What to expect | Evidence boundary |
+| --- | --- | --- |
+| `controls` | [Dispatch](../assistant/dispatch.spec.mjs): native private Coding, shared consent, stale approval, model catalog timeout, concurrent approval and a SQLite failure **after** submit. Even a failed receipt can mean one delivered prompt; retry must not replay it. [Queue](../assistant/queue.spec.mjs) and [board](../assistant/board.spec.mjs): cancellation, restart, duplicate and consumed proposals, owner separation. Also runs the other assistant specs and [offline proxy checks](../scripts/model-smoke.test.mjs). | Real orchestration and SQLite; scripted provider, injected deadline and stalled catalog watch. Reopening durable records does not prove active worker recovery. |
+| `isolation` | Gateway and private home tests plus [two homes in Chromium](../test/entrypoint.test.mjs): account switch, cross-home refusal, reload and revocation. | Local TLS, fixture identities and keys, not live Google or ingress. |
+| `plan` | [Today → Coding](../assistant/task-form.browser.mjs): retarget the proposal, stale model response, empty catalog/retry, Auto vs explicit, shared consent reset, Prepare plan → revise → review v2. No new session before approval; Approve & Build adds exactly one sent run and one session. Verify revised text and scripted reply in Coding after reload. | Includes an unrelated legacy claim; compares session identities, not just the visible count. |
+| `lifecycle` | [Phone journey](../assistant/browser.mjs): feedback, same-title proposals, schedule cancellation, interrupted approval and resubmit, blocker, deduplicated updates, result, close/reopen, browser-closed supervisor wake and linked follow-up review/decline without redispatch. | Worker reports are scripted; this does not authorize or execute a second project. |
+| `cards` | [Report stack](../assistant/reports.browser.mjs): arrival during editing, selection, layout, linked responses and Coding navigation. | Chromium viewports, not hardware. |
+| `clipboard` | [Today and steering](../assistant/clipboard.browser.mjs): keyboard copy/paste, PNG bytes, vision gating, retry, reopened attachments, separate task guidance and a model rejection with no extra run. | Stock adapter against loopback; the rejection is HTTP 400, not a live outage. |
+| `orbit` | [Status animation](../assets/brand/orbit/browser.mjs): mobile and desktop, theme, reduced motion, hidden tab and frame budget. | Demo states; the clipboard test also checks the actual task model label. |
+
+## Reproduce, reset and collect evidence
+
+1. Record `git rev-parse HEAD`, `git status --short`, the failed group and `.check/orchestration.json` before retrying. Each invocation replaces the summary. Check every selected group has a result. Nonzero means failure; unknown or duplicate groups exit 2.
+2. Repeat only the failing group(s), for example `mise exec -- node scripts/orchestration.mjs plan lifecycle`. The runner emits status, elapsed milliseconds, numeric test counts when available and matching repository stack locations. Standalone browser scripts report by exit status. Do not publish raw browser logs, key material, screenshots or sign-in URLs.
+3. Each group starts with private temporary HOME and TMPDIR, a minimal environment, disposable loopback services and synthetic inputs. Groups run serially, at most two Node test files concurrently. Each group has a 180 s wall deadline; processes inherit 120 CPU seconds and Node gets a 768 MiB old-space limit. These are not aggregate host memory or network limits. The runner kills the process group on interruption or timeout and removes its temporary directory. Fixtures also clean their own checkout-local scratch directories on normal exit. After a hard kill discard the disposable checkout rather than reusing leftover fixture data. Never replay a real worker request to reproduce a failure.
+
+## Manual proxy smoke only
+
+Skip unless an operator has **already** approved a protected nonproduction path to the [internal proxy](../helm/manolo/README.md) and a disposable credential limited to the exact model below, one request, a small server-side token/time budget and no fallback or paid upgrade. The fixed cluster service uses HTTP: only use an isolated trusted route with protected transport. Never use a home key, a production pod, an installation's mounted secret or a public port forward. The client cannot verify opaque key privileges or enforce downstream billing. Do not create access just to run this test.
+
+From a reviewed checkout in that environment, pass the credential through a private, already-open input descriptor, not a command argument or shell variable. Do not enable tracing or debug logging.
+
+```sh
+node scripts/model-smoke.mjs --live --scoped-nonproduction opencode-go/deepseek-v4.1-flash <&3
+```
+
+The [smoke client](../scripts/model-smoke.mjs) sends only “Reply with exactly OK.” No tools, history, retries or redirects. One request, 64 completion tokens requested, 16 KiB response cap and a 15 s deadline including stdin. `PASS` (0) requires the requested model and one stopped OK reply. `FAIL` (1) includes transport, budget and response mismatches; `REFUSED` (2) means missing opt-in or invalid input. A timeout does not prove the proxy stopped generating. Never automatically retry. This tests proxy compatibility, not autonomous task quality. CI uses only injected transports.

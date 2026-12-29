@@ -2,6 +2,8 @@
 
 [PR #223](https://github.com/lanquarden/manolo/pull/223) demonstrated two independent Pi Roam installations with synthetic users. It did **not** deploy them. The [current architecture](roam-architecture.md) adds an authenticated entry point to personal installations. The trial plugins remain disposable fixtures.
 
+For Today, Coding and task orchestration, use the [one-command branch replay and coverage matrix](orchestration.md).
+
 ## Run locally
 
 Use Linux x86-64, a merged `/usr` layout like Arch's, unprivileged nested user namespaces, bubblewrap, Git, OpenSSH including `sshd`, OpenSSL, and [mise](https://mise.jdx.dev/). Use only disposable data and test identities. Install the system libraries required by Chrome Headless Shell (including `libnspr4.so`); mise supplies the browser, not its shared libraries. `--include=dev` keeps the pinned test Node binary and Playwright installed even when npm defaults to production.

@@ -51,8 +51,8 @@ try {
   const hideProvider = (shown) =>
     store.setSwitch({ workspace: quiet, item: { kind: 'thing', thing: provider }, shown }, context);
   await hideProvider(false);
-  const sessionCount = async () =>
-    (await dashboard.projects(context)).find((p) => p.workspace === general)?.sessions.length ?? 0;
+  const sessionIds = async () =>
+    (await dashboard.projects(context)).flatMap(p => p.sessions.map(s => s.session)).sort();
   const coordinatorThing = async () =>
     (await store.placesIn(main.session, context)).find((row) => row.kind === Coordinator.name).thing;
   const propose = async (draft) => {
@@ -171,7 +171,7 @@ try {
     await handoff(linked.id).getByLabel('Coding project').selectOption(general);
     await handoff(linked.id).locator('select').nth(2).locator('option', { hasText: 'faux-1 · Faux' }).waitFor({ state: 'attached' });
     await handoff(linked.id).getByLabel('Execution model').selectOption({ label: 'faux-1 · Faux' });
-    const before = await sessionCount();
+    const before = await sessionIds();
     await handoff(linked.id).getByRole('button', { name: 'Prepare plan' }).click();
     await app.getByRole('button', { name: 'Approve & Build' }).waitFor();
     const after = await board.read(context);
@@ -181,7 +181,7 @@ try {
     assert.equal(plan.model, 'faux-1');
     assert.equal(plan.automatic, false);
     assert.deepEqual(after.runs, []);
-    assert.equal(await sessionCount(), before);
+    assert.deepEqual(await sessionIds(), before);
 
     // A shared project is selectable, but a review is not consent to dispatch.
     await show(sharedHint.id);
@@ -231,8 +231,61 @@ try {
     await handoff(linked.id).getByText(/previous folder unknown/).waitFor();
     assert.match(await handoff(linked.id).innerText(), /Claimed · no session recorded/);
     assert.ok(await handoff(linked.id).getByRole('button', {name:'Approve & Build'}).isEnabled());
-    assert.equal(await sessionCount(), before);
-    console.log('PASS shared consent and revision reset, guarded task destinations, retarget and reload, stale model response, no-model recovery, explicit model and no preapproval dispatch');
+    assert.deepEqual(await sessionIds(), before);
+    const linkedCard = handoff(linked.id);
+    const revisedBrief = 'Check only the revised fixture inventory';
+    await linkedCard.getByRole('button', { name: 'Revise' }).click();
+    await linkedCard.getByLabel('Brief to send').fill(revisedBrief);
+    await linkedCard.getByRole('button', { name: 'Prepare plan' }).click();
+    await linkedCard.getByRole('button', { name: /Review updated v2/ }).click();
+    const reviewed = await board.read(context);
+    const revision = reviewed.plans.find(p => p.proposal === linked.id);
+    assert.equal(revision.id, plan.id);
+    assert.equal(revision.revision, 2);
+    assert.equal(revision.brief, revisedBrief);
+    assert.equal(revision.provider, provider);
+    assert.equal(revision.model, 'faux-1');
+    assert.equal(revision.automatic, false);
+    assert.equal(reviewed.runs.length, 1);
+    const [legacy] = reviewed.runs;
+    assert.equal(legacy.title, 'Earlier work');
+    assert.deepEqual(await sessionIds(), before);
+
+    await linkedCard.getByRole('button', { name: 'Approve & Build' }).click();
+    await app.getByText(/See Tasks for progress/).waitFor();
+    await linkedCard.waitFor({ state: 'detached' });
+    const checkDispatch = async () => {
+      const snapshot = await board.read(context);
+      assert.deepEqual(snapshot.proposals, []);
+      assert.deepEqual(snapshot.runs.filter(r => r.id === legacy.id), [legacy]);
+      const dispatched = snapshot.runs.filter(r => r.id !== legacy.id);
+      assert.equal(dispatched.length, 1);
+      const [run] = dispatched;
+      assert.equal(run.id, revision.id);
+      assert.equal(run.status, 'sent');
+      assert.equal(run.workspace, general);
+      const project = (await dashboard.projects(context)).find(p => p.workspace === general);
+      assert.deepEqual(await sessionIds(), [...before, run.session].sort());
+      assert.ok(project.sessions.some(s => s.session === run.session));
+      return run.session;
+    };
+    const session = await checkDispatch();
+    await app.getByRole('button', { name: 'Tasks', exact: true }).click();
+    const tracking = app.locator('[data-task-board]');
+    await tracking.getByRole('button', { name: 'Inspect task: Linked follow-up' }).click();
+    const link = tracking.getByRole('link', { name: /Open task in Coding/ });
+    assert.ok((await link.getAttribute('href')).includes(session));
+    await link.click();
+    await page.waitForURL(/pi\.coding\.app/);
+    await page.getByText(revisedBrief).waitFor();
+    await page.getByText('ok', { exact: true }).waitFor();
+    assert.ok(page.url().includes(session));
+    await page.reload();
+    await page.getByText(revisedBrief).waitFor();
+    await page.getByText('ok', { exact: true }).waitFor();
+    assert.ok(page.url().includes(session));
+    assert.equal(await checkDispatch(), session);
+    console.log('PASS shared consent and revision reset, guarded task destinations, retarget and reload, stale model response, no-model recovery, explicit model, no preapproval dispatch and one revised Coding session after reload');
   } catch (error) {
     if (!page.isClosed() && (await app.count())) console.error((await app.innerText()).slice(0, 1200));
     throw error;

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { BACKGROUND_CONTEXT, until, withAbortSignal, Workspace, withTicks } from '@earendil-works/pi-roam/v1';
 import { InstructionsKind } from '@earendil-works/pi-roam/v1/prompt';
@@ -570,5 +571,64 @@ test(
         else assert.equal(await read().catch(e => { if (e.code !== 'forbidden') throw e; }), undefined);
       } finally { await peer.close(context); }
     }
+
+    // Lose the sent receipt after native submit succeeded. A failed dispatch is not proof of non-delivery.
+    const [uncertain] = (await board.act({ ...sharedAction, workspace: general, requestId: 'receipt-plan' }, context)).plans;
+    const retry = {
+      op: 'approve', id: uncertain.id, revision: uncertain.revision, digest: uncertain.digest, requestId: 'receipt-build',
+    };
+    const db = new DatabaseSync(join(server.dataDir, 'manolo-tasks.sqlite'));
+    const approve = async () => (await board.act(retry, context)).runs.find(r => r.id === uncertain.id);
+    try {
+      db.exec(`CREATE TRIGGER fail_sent BEFORE UPDATE OF body ON queue_receipts
+        WHEN NEW.requestId = 'receipt-build' AND json_extract(NEW.body, '$.status') = 'sent'
+        BEGIN SELECT RAISE(ABORT, 'Injected receipt write failure'); END`);
+      const raced = await Promise.all([approve(), approve()]);
+      assert.ok(raced.some(r => r.status === 'failed'));
+      assert.ok(raced.every(r => ['claimed', 'bound', 'failed'].includes(r.status)));
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS fail_sent');
+      db.close();
+    }
+    const failed = (await board.read(context)).runs.find(r => r.id === uncertain.id);
+    assert.equal(failed.status, 'failed');
+    assert.ok(failed.session);
+    assert.deepEqual(await approve(), failed);
+    await assert.rejects(board.act({ ...retry, requestId: 'receipt-other-tab' }, context));
+    assert.equal((await store.children(general, context)).length, 1);
+    const delivered = withTicks(
+      await client.get(AgentConversation, { session: failed.session, conversation: ROOT_MAIN }, context), 'read',
+    );
+    const prompts = (await delivered.entries({ limit: 30 }, context)).items.filter(e => e.kind === 'pi.harness.input');
+    assert.equal(prompts.length, 1);
+    assert.ok(JSON.stringify(prompts[0]).includes(uncertain.brief));
+    const history = await supervision.detail({ id: failed.id, before: 0 }, context);
+    assert.deepEqual(history.events.filter(e => e.kind === 'dispatch').map(e => e.dispatch), ['failed', 'bound', 'claimed']);
   },
 );
+
+test('model discovery times out on an incomplete catalog and releases its watch', async t => {
+  const { models } = await import('./plugin/dispatch.ts');
+  const clock = new AbortController();
+  let stopped = 0;
+  let started = false;
+  const deadline = t.mock.method(AbortSignal, 'timeout', () => clock.signal);
+  const complete = {
+    watch: async ({ abortSignal }) => ({
+      value: false,
+      closed: new Promise(resolve => abortSignal.addEventListener('abort', () => resolve({ kind: 'closed' }))),
+      start() {
+        started = true;
+        clock.abort(new DOMException('Catalog stalled', 'TimeoutError'));
+      },
+      async stop() { stopped++; },
+    }),
+  };
+  const caller = Object.assign(Object.create(BACKGROUND_CONTEXT), {
+    principal: { kind: 'person', signIn: 'fixture' }, get: async () => ({ complete }),
+  });
+  await assert.rejects(models(caller, 'fixture', assert.fail), { name: 'TimeoutError' });
+  assert.deepEqual(deadline.mock.calls.map(c => c.arguments), [[8000]]);
+  assert.equal(started, true);
+  assert.equal(stopped, 1);
+});

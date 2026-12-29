@@ -60,7 +60,7 @@ External messaging bridges and autonomous task execution would have different cr
 
 ## Verify without installing
 
-After the [local setup](../docs/roam-results.md), run:
+Use the [one-command branch replay](../docs/orchestration.md) for all CI assistant gates. Individual checks after [local setup](../docs/roam-results.md):
 
 ```sh
 mise exec -- node --test assistant/*.spec.mjs

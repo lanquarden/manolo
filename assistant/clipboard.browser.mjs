@@ -24,6 +24,7 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
   const plugin = join(dir, 'manolo.assistant');
   cpSync(join(import.meta.dirname, 'plugin'), plugin, { recursive: true });
   const requests = [];
+  let rejectModel = false;
   const model = createServer(async (req, res) => {
     if (req.method !== 'POST' || req.url !== '/v1/chat/completions') return res.writeHead(404).end();
     try {
@@ -41,6 +42,10 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
           return parsed ? [digest(Buffer.from(parsed[1], 'base64'))] : [];
         }),
       });
+      if (rejectModel) {
+        return res.writeHead(400, { 'content-type': 'application/json' })
+          .end(JSON.stringify({ error: { message: 'Fixture model rejected request', type: 'invalid_request_error' } }));
+      }
       const text = `Local provider response ${requests.length}`;
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       for (const [delta, finish_reason] of [[{ role: 'assistant', content: text }, null], [{}, 'stop']]) {
@@ -165,7 +170,10 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
   await chat.getByText('Clipboard Vision',{exact:true}).first().waitFor();
   await choose('Clipboard Text','Clipboard Vision');
   await page.waitForFunction(() => !document.querySelector('[data-manolo-chat] textarea')?.readOnly);
-  await page.evaluate(() => navigator.clipboard.writeText('Research this screenshot'));
+  await input.fill('Research this screenshot');
+  await input.press('ControlOrMeta+A');
+  await input.press('ControlOrMeta+C');
+  await input.fill('');
   await input.press('ControlOrMeta+V');
   await page.waitForFunction(() => document.querySelector('[data-manolo-chat] textarea')?.value === 'Research this screenshot');
   await paste([{ url: fixtures.green, type: 'image/gif' }, { size: 8 * 1024 * 1024 + 1 }]);
@@ -379,4 +387,16 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
     assert.ok(await usage.evaluate(el => el.scrollWidth <= el.clientWidth));
     if (process.env.USAGE_PREVIEW) await app.locator(':scope > div').first().screenshot({path: `assistant/usage-${width}.png`});
   }
+
+  // The provider can fail after acceptance. Never mistake a dispatch receipt for a result.
+  const sender = withTicks(await client.get(AgentConversation, task, context), 'send');
+  rejectModel = true;
+  await sender.submit({ parts: ['Exercise provider rejection'], whenBusy: 'followUp', requestId: 'reject-model' }, context);
+  const errors = async () => (await worker.entries({ limit: 30 }, context)).items
+    .filter(e => e.kind === 'pi.assistant' && e.model[0]?.stopReason === 'error');
+  for (let i = 0; i < 100 && !(await errors()).length; i++) await page.waitForTimeout(100);
+  assert.equal((await errors()).length, 1);
+  assert.equal(requests.length, 5);
+  assert.equal((await messages(worker)).length, 3);
+  assert.deepEqual((await (await client.get(Orchestration, {}, context)).read(context)).runs, runs);
 });
