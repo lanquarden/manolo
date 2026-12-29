@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { hostVersion, sha256, verifyArtifact } from '../release.mjs';
 
 const name = 'manolo.kurowire';
-const version = '0.3.0';
+const version = '0.4.0';
 const upstream = 'pasevin.kurowire';
 
 export async function kurowireArtifact(root) {

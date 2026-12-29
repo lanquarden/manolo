@@ -20,7 +20,7 @@ The single Orbit groups activity, not individuals. Questions take precedence ove
 
 ## Managed canary build
 
-The [publisher](../../updates/scripts/kurowire.mjs) also produces a single opt-in plugin `manolo.kurowire` (0.3.0) from the locked Kurowire 0.16.1 and this Today view. The managed edition uses its own namespace for settings, tools, grids and the app (`?app=manolo.kurowire.overview`), retains the MIT notice and disables the old upstream grid migration. Do not mix it with the standalone pair. No runtime npm install, chart change or Pi Roam upgrade is required for a working 1.11.0 updater. The existing assistant stays in the catalog for homes that have not opted in.
+The [publisher](../../updates/scripts/kurowire.mjs) also produces a single opt-in plugin `manolo.kurowire` (0.4.0) from the locked Kurowire 0.16.1 and this Today view. The managed edition uses its own namespace for settings, tools, grids and the app (`?app=manolo.kurowire.overview`), retains the MIT notice and disables the old upstream grid migration. Do not mix it with the standalone pair. No runtime npm install, chart change or Pi Roam upgrade is required for a working 1.11.0 updater. The existing assistant stays in the catalog for homes that have not opted in.
 
 Run `mise exec -- npm run test:kurowire -- --managed` for the packaged browser journey and `mise exec -- node --test updates/controller.test.mjs` for disposable signed registry, grant swap, health and restoration tests. Verify release digest and version with the home CLI, not just the image or commit. See [signed capability updates](../../docs/capabilities.md).
 
