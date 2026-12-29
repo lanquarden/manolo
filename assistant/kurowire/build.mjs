@@ -8,15 +8,35 @@ import { build } from 'esbuild';
 export async function assemble(root) {
   const grid = join(root, 'pasevin.kurowire');
   const app = join(root, 'manolo.assistant');
-  await mkdir(root, { recursive: true });
+  await mkdir(dirname(root), { recursive: true });
+  await mkdir(root);
   await mkdir(app);
-  await writeFile(join(app,'package.json'), JSON.stringify({type:'module', version:JSON.parse(await readFile(join(import.meta.dirname,'plugin.json'),'utf8')).version, devDependencies:{'@earendil-works/pi-roam':'1.11.0'}, peerDependencies:{'@earendil-works/pi-roam':'1.11.0'}}));
+  await writeFile(
+    join(app, 'package.json'),
+    JSON.stringify({
+      type: 'module',
+      version: JSON.parse(await readFile(join(import.meta.dirname, 'plugin.json'), 'utf8')).version,
+      devDependencies: { '@earendil-works/pi-roam': '1.11.0' },
+      peerDependencies: { '@earendil-works/pi-roam': '1.11.0' },
+    }),
+  );
   await mkdir(grid);
   const contract = fileURLToPath(import.meta.resolve('kurowire/contract'));
   await cp(dirname(contract), grid, { recursive: true });
   const src = import.meta.dirname;
-  for (const file of ['plugin.ts', 'orbit.tsx', 'orbit.module.css', 'orbit-painter.ts', 'constellation.ts',
-    'gloves.ts', 'pulse.tsx', 'pulse.module.css', 'satellites.ts', 'watch.ts', 'tsconfig.json']) {
+  for (const file of [
+    'plugin.ts',
+    'orbit.tsx',
+    'orbit.module.css',
+    'orbit-painter.ts',
+    'constellation.ts',
+    'gloves.ts',
+    'pulse.tsx',
+    'pulse.module.css',
+    'satellites.ts',
+    'watch.ts',
+    'tsconfig.json',
+  ]) {
     await cp(join(src, '../plugin', file), join(app, file));
   }
   for (const file of ['web.tsx', 'web.module.css', 'README.md', 'plugin.json', 'summary.ts']) {
@@ -24,8 +44,14 @@ export async function assemble(root) {
   }
   // Roam plugins are self-contained. Include only the exported data contract,
   // never Kurowire's execution facets in the Today bundle.
-  const result = await build({ entryPoints: [contract], external: ['@earendil-works/*'],
-    format: 'esm', bundle: true, write: false, treeShaking: true });
+  const result = await build({
+    entryPoints: [contract],
+    external: ['@earendil-works/*'],
+    format: 'esm',
+    bundle: true,
+    write: false,
+    treeShaking: true,
+  });
   await writeFile(join(app, 'grid.ts'), result.outputFiles[0].contents);
   await cp(join(grid, 'LICENSE'), join(app, 'LICENSE'));
   return { grid, app };

@@ -12,7 +12,7 @@ mise exec -- npm run build:kurowire -- .check/fresh-pair
 mise exec -- npm run test:kurowire
 ```
 
-Use a new output directory. The test assembles a separate disposable pair, starts stock Roam and opens Today in Chromium. A private team has a Lead linked to an Analyst. Choose Lead, ask for a letter count and answer the Analyst's punctuation question on Today. The test checks a frozen grid, duplicate refusal, one completed delegated task and one Orbit after reload. Only scripted models and a temporary owner are used.
+The build refuses any existing output directory. Both Kurowire and the bundler are pinned development dependencies, not runtime image dependencies. The test assembles a separate disposable pair, starts stock Roam and opens Today in Chromium. Two private grids share one Orbit: a Lead linked to an Analyst, and a separate personal Assistant. A third grid in a shared project is excluded. Choose Lead, ask for a letter count and answer the Analyst's punctuation question on Today. The test checks a frozen grid, duplicate refusal, one completed delegated task and one Orbit after reload. Only scripted models and a temporary owner are used.
 
 Today lists accessible grids in private Coding projects administered by the signed-in home owner. Open a grid to manage links, roles, sectors and schedules. Messages go to the explicitly selected session, not a second coordinator. The registered Kurowire question form handles answers. A question is not an approval to use external services. Do not retry an uncertain submission without checking the transcript.
 

@@ -11,8 +11,11 @@ type Grid = {
 // Questions, open tasks and background jobs overlap. Count people-facing states
 // once per session, and sector reports separately (they have no session ID).
 export function summarize(grids: readonly Grid[], activity: ReadonlyMap<string, string>) {
-  const members = new Set<string>(), asking = new Set<string>(), active = new Set<string>();
-  let blocked = 0, review = 0;
+  const members = new Set<string>(),
+    asking = new Set<string>(),
+    active = new Set<string>();
+  let blocked = 0,
+    review = 0;
   for (const grid of grids) {
     for (const agent of grid.agents) members.add(agent.id);
     for (const q of grid.questions) if (!q.closed) asking.add(q.session);
@@ -35,11 +38,26 @@ export function summarize(grids: readonly Grid[], activity: ReadonlyMap<string, 
   }
   // Orbit has four seats. Each represents a category, not an arbitrary sample
   // of four sessions. Snapshot refreshes must never animate a new dispatch.
-  const groups: [State, number][] = [['blocked', blocked + counts.failed], ['waiting', counts.waiting],
-    ['finished', review], ['running', counts.running], ['idle', counts.idle], ['unknown', counts.unknown]];
-  const stars = groups.filter(([, n]) => n > 0).slice(0, 4).map(([state]) => ({
-    id: state, session: '', state, sent: false, serial: 0, answeredAt: 0, report: 0,
-  }));
+  const groups: [State, number][] = [
+    ['blocked', blocked + counts.failed],
+    ['waiting', counts.waiting],
+    ['finished', review],
+    ['running', counts.running],
+    ['idle', counts.idle],
+    ['unknown', counts.unknown],
+  ];
+  const stars = groups
+    .filter(([, n]) => n > 0)
+    .slice(0, 4)
+    .map(([state]) => ({
+      id: state,
+      session: '',
+      state,
+      sent: false,
+      serial: 0,
+      answeredAt: 0,
+      report: 0,
+    }));
   const sky: Sky = { stars, total: stars.length, cursor: 0 };
   return { ...counts, agents: members.size, blocked, review, sky };
 }

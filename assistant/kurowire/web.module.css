@@ -1,10 +1,62 @@
-.today { margin:auto; width:min(100%,44rem); height:100%; overflow:auto; box-sizing:border-box; padding:1.25rem; text-align:center; }
-.today header { display:flex; align-items:center; justify-content:space-between; }
-.today h1 { font-size:1.25rem; }
-.orbit { width:min(100%,38vh,22rem); aspect-ratio:1; margin:auto; }
-.today section,.today > label { display:block; margin:1rem 0; padding:1rem; border-block-start:1px solid color-mix(in srgb,currentColor 18%,transparent); overflow-wrap:anywhere; }
-.today > section > button,.today > label > select,.today > section > form > button,.today > section > form > textarea { max-width:100%; font:inherit; color:inherit; padding:.65rem; margin:.25rem; border:1px solid color-mix(in srgb,currentColor 24%,transparent); border-radius:.75rem; background:transparent; }
-.today button { cursor:pointer; }
-.today button:disabled { opacity:.5; cursor:default; }
-.today > section > form > textarea { display:block; width:95%; min-height:4rem; box-sizing:border-box; }
-.history { height:36vh; display:flex; flex-direction:column; text-align:start; }
+.today {
+  margin: auto;
+  width: min(100%, 44rem);
+  height: 100%;
+  overflow: auto;
+  box-sizing: border-box;
+  padding: 1.25rem;
+  text-align: center;
+}
+.today header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.today h1 {
+  font-size: 1.25rem;
+}
+.orbit {
+  width: min(100%, 38vh, 22rem);
+  aspect-ratio: 1;
+  margin: auto;
+}
+.today section,
+.today > label {
+  display: block;
+  margin: 1rem 0;
+  padding: 1rem;
+  border-block-start: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  overflow-wrap: anywhere;
+}
+.today > section > button,
+.today > label > select,
+.today > section > form > button,
+.today > section > form > textarea {
+  max-width: 100%;
+  font: inherit;
+  color: inherit;
+  padding: 0.65rem;
+  margin: 0.25rem;
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  border-radius: 0.75rem;
+  background: transparent;
+}
+.today button {
+  cursor: pointer;
+}
+.today button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.today > section > form > textarea {
+  display: block;
+  width: 95%;
+  min-height: 4rem;
+  box-sizing: border-box;
+}
+.history {
+  height: 36vh;
+  display: flex;
+  flex-direction: column;
+  text-align: start;
+}
