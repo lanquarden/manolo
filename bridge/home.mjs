@@ -66,7 +66,7 @@ export function homeReceiver({ home, kind, key, revision, path, model, apiKey, b
         if (kind !== 'adult' || text !== 'Buenas Manolo') throw Error();
         return '¡Buenas! Prueba de WhatsApp recibida. — Manolo';
       }
-      const audio = { speech, fetchImpl, origin: url.origin, apiKey, permitted: () => handlers.permitted(kind, revision) };
+      const audio = { speech, fetchImpl, permitted: () => handlers.permitted(kind, revision) };
       const complete = async () => {
         const content = attachment ? await modelInput(attachment, audio) : text;
         if (!audio.permitted()) throw Error();

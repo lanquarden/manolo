@@ -45,7 +45,15 @@ test('synthetic file bytes through signed receiver, real codecs and PDF extracti
   const spoken = token(), response = token(), text = token(), caption = token();
   const receiver = homeReceiver({ ...config, family:true, model:'fixture',apiKey:token(), path:join(dir,'db'),
     permitted:()=>true, baseUrl:'https://mock.invalid', speech:{stt:'fixture',tts:'fixture',voice:'mock'},
-    fetchImpl:async (url,{body}) => {
+    fetchImpl:async (url,{body,headers,redirect}) => {
+      assert.equal(redirect,'error');
+      if (url.includes('/audio/')) {
+        assert.equal(new Headers(headers).has('authorization'),false);
+        assert.equal(new URL(url).origin, 'http://manolo-speech.ai.svc.cluster.local:' + (url.endsWith('/speech') ? '8022' : '8021'));
+      } else {
+        assert.equal(url,'https://mock.invalid/v1/chat/completions');
+        assert.ok(new Headers(headers).has('authorization'));
+      }
       if (url.endsWith('/transcriptions')) {
         const wav = Buffer.from(await body.get('file').arrayBuffer());
         assert.equal(wav.toString('ascii',0,4),'RIFF'); assert.ok(wav.length>20000);

@@ -57,15 +57,17 @@ function ff(data, format, output, max) {
 }
 async function audioRequest(path, body, ctx, json) {
   check(ctx.permitted());
-  const res = await ctx.fetchImpl(`${ctx.origin}/v1/audio/${path}`, { method:'POST', redirect:'error',
-    signal: AbortSignal.timeout(12000), headers: { authorization: `Bearer ${ctx.apiKey}`,
-      ...(json ? { 'content-type':'application/json' } : {}) }, body });
+  // Separate, operator-managed speech service. Never forward the chat credential.
+  const port = json ? 8022 : 8021;
+  const res = await ctx.fetchImpl(`http://manolo-speech.ai.svc.cluster.local:${port}/v1/audio/${path}`, {
+    method:'POST', redirect:'error', signal: AbortSignal.timeout(16000),
+    headers: json ? { 'content-type':'application/json' } : {}, body });
   if (!res.ok) { await res.body?.cancel(); throw Error('Speech unavailable'); }
   return bounded(res.body, json ? 6000000 : 32768);
 }
 async function transcribe(bytes, format, ctx) {
   check(ctx.speech?.stt);
-  const wav = await ff(bytes, format, ['-vn','-ar','16000','-ac','1','-f','wav'], 32000 * 60 + 128);
+  const wav = await ff(bytes, format, ['-vn','-ar','16000','-ac','1','-bitexact','-f','wav'], 32000 * 60 + 128);
   // ffmpeg writes unknown RIFF lengths to a streaming output. Finalize before STT.
   const offset = wav.indexOf('data', 12);
   check(offset > 0 && offset < 1024 && wav.length > offset + 8);

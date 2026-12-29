@@ -178,7 +178,8 @@ export async function serve({ root = '/run/whatsapp', dir = '/state', host = '0.
     const { home, kind, revision, model } = config;
     check(dns(home));
     if (config.family) check(permitted(home, kind, revision));
-    const receiver = homeReceiver({ family: config.family === true, speech: config.speech, home, kind, revision, model, probe: config.probeHome !== undefined, privateChat: config.privateChat === true, key: key(config.key), path: join(dir, 'claims.sqlite'),
+    const receiver = homeReceiver({ family: config.family === true, speech: config.family === true ? { stt:'qwen3-asr-1.7b', tts:'qwen3-tts-1.7b', voice:'jarvis' } : undefined,
+      home, kind, revision, model, probe: config.probeHome !== undefined, privateChat: config.privateChat === true, key: key(config.key), path: join(dir, 'claims.sqlite'),
       baseUrl: 'http://model-proxy.ai.svc.cluster.local:8317/v1', apiKey: readFileSync('/etc/manolo-model/api-key', 'utf8').trim(),
       permitted: (role, rev) => permitted(home, role, rev) });
     service = { handle: receiver.receive, stop: receiver.close };
