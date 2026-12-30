@@ -94,7 +94,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
         <summary style={{ cursor: 'pointer' }}>Cross-grid grants</summary>
         <p>
           The source agent can read the target grid’s summary. Delegation also lets it send work to the
-          operator and read its replies. Trust everyone who can direct either agent. Saving replaces any
+          operator and read its replies and intermediate reports. Trust everyone who can direct either agent. Saving replaces any
           previous grant for this source and target grid and retires its receipts.
         </p>
         <form
@@ -110,6 +110,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
                 operator: target.agent.id,
                 delegate,
                 wake: delegate && wake,
+                milestoneWake: delegate && wake,
               },
               false,
             );
@@ -167,7 +168,8 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
               onChange={(e) => setWake(e.target.checked)}
             />{' '}
             Wake source agent automatically (uses model calls). Blocking Lead questions and explicit Lead
-            completion, blocker and follow-up reports start tool-free turns. Leave unchecked for manual tracking.
+            milestone, completion, blocker and follow-up reports start tool-free turns. Milestones can wake
+            up to eight times per request. Leave unchecked for manual tracking.
           </label>
           <button style={control} disabled={!target || frozen || action.pending}>
             Save grant
@@ -189,6 +191,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
                     : 'Read + delegate'}
               </strong>
               {grant.delegate && <span>{grant.wake ? 'Automatic wakeups enabled' : 'Manual tracking'}</span>}
+              {grant.wake && !grant.milestoneWake && <span>Milestones: manual only</span>}
               <button style={control} disabled={action.pending} onClick={() => void change(grant, true)}>
                 Revoke
               </button>

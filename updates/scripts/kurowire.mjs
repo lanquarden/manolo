@@ -83,5 +83,5 @@ export async function kurowireArtifact(root) {
   files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return verifyArtifact({ name, version, kind: 'plugin', files, requiresRoam: hostVersion,
     apiVersion: 1, storageVersion: 1, capabilities: ['assistant', 'orchestration'],
-    changes: 'Read-only sector preview, Today decision inbox and opt-in sealed Discord channels. Durable Lead FIFO, optional queue deadlines and actionable wakeups retained. Optional one-time status check with independent owner confirmation, disabled by default. Use instead of manolo.assistant.' });
+    changes: 'Read-only sector preview and explicit Lead milestones with separate wake consent. Today decision inbox and opt-in sealed Discord channels. Durable Lead FIFO, optional queue deadlines and actionable wakeups retained. Optional one-time status check with independent owner confirmation, disabled by default. Use instead of manolo.assistant.' });
 }

@@ -13,7 +13,11 @@ export function owns(trace: Trace, session: SessionId, input: string) {
   return trace.graph.links.some(
     (l) =>
       l.session === session &&
-      (l.input === input || (l.kind === 'question' && input.startsWith(`kurowire:asked:${l.id}:`))),
+      // Only a native input establishes lineage. A status or report never
+      // establishes a second claim on an unrelated active request.
+      ((['root', 'task', 'return', 'job'].includes(l.kind) && l.input === input) ||
+        (l.kind === 'question' && input.startsWith(`kurowire:asked:${l.id}:`) &&
+          /^\d+$/.test(input.slice(`kurowire:asked:${l.id}:`.length)))),
   );
 }
 export async function activeFor(session: SessionId, root: Root) {
