@@ -585,6 +585,195 @@ export async function checkCoordination({
   console.log(
     'PASS Lead-only actionable wakes, no implicit acknowledgement, exact native question and task returns',
   );
+  console.log('managedGrid stage: lineage');
+  const releaseA = join(temp, 'lineage-release-a');
+  const releaseC = join(temp, 'lineage-release-c');
+  const lineage = await destination(workspace, [
+    callAnswer('assign_task', { tasks: [{ to: 'Worker A', title: 'One', details: 'Hold A' }] }),
+    'First assigned',
+    callAnswer('assign_task', { tasks: [{ to: 'Worker B', title: 'Two', details: 'Finish B' }] }),
+    'Second assigned',
+    milestone({ milestone: 'second', outcome: 'Second worker returned one finding.' }),
+    outcome('complete'),
+    'Second final',
+    milestone({ milestone: 'first', outcome: 'First worker returned one finding.' }),
+    outcome('complete'),
+    'First final',
+    callAnswer('assign_task', { tasks: [{ to: 'Worker C', title: 'Three', details: 'Hold C' }] }),
+    'Third assigned',
+    outcome('complete'),
+    'Third local final',
+  ]);
+  const hold = (name, file, words) =>
+    testModelProvider(
+      server,
+      {
+        workspace,
+        by,
+        name,
+        script: [
+          callAnswer('bash', {
+            command: `until test -f '${file}'; do sleep 0.1; done`,
+            timeout: 45,
+          }),
+          words,
+        ],
+      },
+      ctx,
+    );
+  const lineageWorkers = await Promise.all([
+    hold('Worker A', releaseA, 'First report'),
+    testModelProvider(server, { workspace, by, name: 'Worker B', script: ['Second report'] }, ctx),
+    hold('Worker C', releaseC, 'Third report'),
+  ]);
+  for (const [name, provider] of [
+    ['Worker A', lineageWorkers[0]],
+    ['Worker B', lineageWorkers[1]],
+    ['Worker C', lineageWorkers[2]],
+  ])
+    await lineage.dest.addAgent(
+      { name, model: { provider, model: 'faux-1', thinking: 'off' } },
+      ctx,
+    );
+  const lineageProvider = await testModelProvider(
+    server,
+    { workspace: source, by, name: 'Lineage Lead', script: ['Idle', 'Idle', 'Idle', 'Idle'] },
+    ctx,
+  );
+  const lineageLead = await grid.addAgent(
+    { name: 'Lineage Lead', model: { provider: lineageProvider, model: 'faux-1', thinking: 'off' } },
+    ctx,
+  );
+  const lineageGrant = {
+    source: thing,
+    agent: lineageLead.id,
+    target: lineage.target,
+    operator: lineage.operator,
+    delegate: true,
+    wake: true,
+    remove: false,
+  };
+  await owner.setGrant(lineageGrant, ctx);
+  const lineageBridge = await (
+    await server.client({ kind: 'worker', session: lineageLead.id }, ctx)
+  ).get(GridBridge, {}, ctx);
+  const lineageA = { grid: lineage.target, request: 'lineage-a' };
+  const lineageB = { grid: lineage.target, request: 'lineage-b' };
+  assert.equal(
+    (await lineageBridge.delegate({ ...lineageA, task: 'Run lineage A' }, ctx)).state,
+    'accepted',
+  );
+  await waitFor(async () => (await lineageBridge.track(lineageA, ctx)).state === 'waits');
+  assert.equal(
+    (await lineageBridge.delegate({ ...lineageB, task: 'Run lineage B' }, ctx)).state,
+    'accepted',
+  );
+  await waitFor(async () => (await lineageBridge.track(lineageB, ctx)).answer === 'Second final');
+  const secondFinding = { ...finding, milestone: 'second', outcome: 'Second worker returned one finding.' };
+  const firstFinding = { ...finding, milestone: 'first', outcome: 'First worker returned one finding.' };
+  assert.deepEqual((await lineageBridge.track(lineageB, ctx)).milestones, [secondFinding]);
+  assert.equal((await lineageBridge.track(lineageA, ctx)).state, 'waits');
+  assert.equal((await lineageBridge.track(lineageA, ctx)).milestones, undefined);
+  await writeFile(releaseA, '');
+  await waitFor(async () => (await lineageBridge.track(lineageA, ctx)).answer === 'First final');
+  assert.deepEqual((await lineageBridge.track(lineageA, ctx)).milestones, [firstFinding]);
+  const lineageFeed = withTicks(
+    await client.get(AgentConversation, { session: lineage.operator, conversation: ROOT_MAIN }, ctx),
+    'read',
+  );
+  assert.doesNotMatch(
+    (await lineageFeed.entries({ order: 'descending', limit: 100 }, ctx)).items
+      .map((entry) => JSON.stringify(entry.model ?? []))
+      .join(' '),
+    /Ambiguous delegation|Cross-grid access unavailable/,
+  );
+  await waitFor(async () => (await notices(lineageLead.id)).length === 2);
+  const lineageNotices = await notices(lineageLead.id);
+  assert.equal(lineageNotices.filter((text) => text.includes('lineage-a')).length, 1);
+  assert.equal(lineageNotices.filter((text) => text.includes('lineage-b')).length, 1);
+  assert.ok(lineageNotices.every((text) => text.includes('complete')));
+  const { GrantStore: LineageGrants } = await import(join(dir, 'coordination-store.ts'));
+  const { Traces: LineageTraces } = await import(join(dir, 'trace-store.ts'));
+  const { owns } = await import(join(dir, 'trace-links.ts'));
+  const lineageGeneration = await server.host.root(async (c) => {
+    const binding = await (await c.get(LineageGrants, {})).getGrant(
+      { agent: lineageLead.id, target: lineage.target },
+      c,
+    );
+    const traces = await c.get(LineageTraces, {});
+    const reqA = `manolo:grid:${binding.generation}:lineage-a`;
+    const reqB = `manolo:grid:${binding.generation}:lineage-b`;
+    const traceA = await traces.find({ request: reqA }, c);
+    const traceB = await traces.find({ request: reqB }, c);
+    for (const [trace, other, ownReq, otherReq] of [
+      [traceA, traceB, reqA, reqB],
+      [traceB, traceA, reqB, reqA],
+    ]) {
+      const markers = trace.graph.links.filter((link) => link.kind.startsWith('lead-v1-'));
+      assert.deepEqual(markers.map((link) => link.kind).sort(), [
+        'lead-v1-complete',
+        'lead-v1-milestone',
+      ]);
+      for (const marker of markers) {
+        assert.equal(marker.session, lineage.operator);
+        assert.equal(marker.input, marker.parent);
+        assert.equal(owns(trace, lineage.operator, marker.input), true);
+        assert.ok(
+          trace.graph.links.some(
+            (link) =>
+              ['root', 'task', 'return', 'job'].includes(link.kind) &&
+              link.session === lineage.operator &&
+              link.input === marker.input,
+          ),
+        );
+        assert.equal(owns(other, lineage.operator, marker.input), false);
+      }
+      assert.equal(owns(trace, lineage.operator, ownReq), true);
+      assert.equal(owns(trace, lineage.operator, otherReq), false);
+      assert.equal(owns(other, lineage.operator, ownReq), false);
+    }
+    return binding.generation;
+  }, ctx);
+  console.log('PASS exact marker ownership and one wake per authorized overlapping request');
+  const lineageC = { grid: lineage.target, request: 'lineage-c' };
+  assert.equal(
+    (await lineageBridge.delegate({ ...lineageC, task: 'Run lineage C' }, ctx)).state,
+    'accepted',
+  );
+  await waitFor(async () => (await lineageBridge.track(lineageC, ctx)).state === 'waits');
+  await owner.setGrant({ ...lineageGrant, remove: true }, ctx);
+  await writeFile(releaseC, '');
+  const lineageLog = async () =>
+    (await lineageFeed.entries({ order: 'descending', limit: 100 }, ctx)).items
+      .map((entry) => JSON.stringify(entry.model ?? []))
+      .join(' ');
+  await waitFor(async () => {
+    const log = await lineageLog();
+    return log.includes('Cross-grid access unavailable') && log.includes('Third local final');
+  });
+  assert.ok((await lineageLog()).includes('Third report'));
+  await assert.rejects(lineageBridge.track(lineageC, ctx), /Cross-grid access unavailable/);
+  await waitFor(async () =>
+    server.host.root(async (c) => {
+      const trace = await (await c.get(LineageTraces, {})).find(
+        { request: `manolo:grid:${lineageGeneration}:lineage-c` },
+        c,
+      );
+      return trace !== null && !trace.active;
+    }, ctx),
+  );
+  await delay(5500);
+  const finalNotices = await notices(lineageLead.id);
+  assert.equal(finalNotices.length, 2);
+  assert.equal(finalNotices.filter((text) => text.includes('lineage-c')).length, 0);
+  await server.host.root(async (c) => {
+    const request = `manolo:grid:${lineageGeneration}:lineage-c`;
+    const traces = await c.get(LineageTraces, {});
+    const trace = await traces.find({ request }, c);
+    assert.equal(trace.graph.links.some((link) => link.kind.startsWith('lead-v1-')), false);
+    assert.deepEqual(await traces.reports({ request }, c), []);
+  }, ctx);
+  console.log('PASS revoked delayed return stays local with missing attribution and no wake');
   console.log('managedGrid stage: fifo');
   const first = await destination(workspace);
   await dest.updateAgent({ id: operator, name: 'Lead · Operator' }, ctx);
@@ -959,6 +1148,61 @@ export async function checkCoordination({
     assert.deepEqual(await events([blocked, complete]), ['lead-v1-complete:2']);
     assert.deepEqual(await events([complete, blocked]), ['lead-v1-blocked:2']);
     assert.deepEqual(await events([{ ...blocked, kind: 'lead-v1-decision', id: 'closed' }]), []);
+    // Lineage is exact native input ownership. Report/status markers stay on
+    // their own trace; simultaneous inputs and ambiguous native matches refuse.
+    const { owns, current } = await import(join(dir, 'trace-links.ts'));
+    const single = { ...row, graph: { links: [rootLink], delivered: [] } };
+    const only = (...links) => ({ ...single, graph: { links, delivered: [] } });
+    const markerLinks = [
+      'review',
+      'blocked',
+      'follow-up',
+      'lead-v1-blocked',
+      'lead-v1-follow-up',
+      'lead-v1-milestone',
+      'lead-v1-complete',
+    ];
+    for (const kind of markerLinks)
+      assert.equal(owns(only({ ...rootLink, kind }), first.operator, request), false);
+    assert.equal(owns(single, first.operator, request), true);
+    assert.equal(owns(single, first.operator, 'other-input'), false);
+    assert.equal(
+      owns(only(rootLink, { ...rootLink, kind: 'lead-v1-milestone', id: '1' }), first.operator, request),
+      true,
+    );
+    const taskInput = 'inputs:agent:worker:kurowire:task';
+    const backInput = 'inputs:agent:worker:kurowire:back:task';
+    const jobKey = 'inputs:plugin:manolo.kurowire:kurowire:run:1';
+    for (const [kind, input, id] of [
+      ['task', taskInput, 'task'],
+      ['return', backInput, 'task'],
+      ['job', jobKey, '1'],
+    ])
+      assert.equal(owns(only({ ...rootLink, kind, input, id }), first.operator, input), true);
+    const asked = { ...rootLink, kind: 'question', id: 'q1', input: request, parent: request };
+    assert.equal(owns(only(asked), first.operator, 'kurowire:asked:q1:0'), true);
+    assert.equal(owns(only(asked), first.operator, 'kurowire:asked:q1:0:bad'), false);
+    assert.equal(owns(only(asked), first.operator, 'kurowire:asked:missing:0'), false);
+    // Defense invariant: even a marker carrying another live input string is
+    // never ownership; only the exact native link binds the sole input.
+    const atInput = (items, inputs) =>
+      current(first.operator, {
+        get: (store) => {
+          if (store === Traces)
+            return { pending: { all: { page: async () => ({ items }) } } };
+          assert.equal(store, Queue);
+          return { context: async () => ({ inputs, main: single.destination }) };
+        },
+      });
+    const foreignMarker = { ...only({ ...rootLink, kind: 'review' }), request: 'unrelated' };
+    assert.equal((await atInput([foreignMarker, single], [request])).trace.request, request);
+    assert.equal(await atInput([only({ ...rootLink, kind: 'lead-v1-milestone', id: '1' })], [request]), undefined);
+    await assert.rejects(atInput([single], [request, 'unrelated steer']), /Ambiguous delegation/);
+    await assert.rejects(
+      atInput([single, { ...only(rootLink), request: 'other' }], [request]),
+      /Ambiguous delegation/,
+    );
+    console.log('PASS exact marker ownership, simultaneous-input refusal and missing-attribution denial');
     // Two native questions from one input. Simulate independent answer
     // snapshots without putting fictitious requests in the person's Inbox.
     const { AskedStore } = await import(join(dir, 'questions/store.ts'));
@@ -1280,6 +1524,11 @@ export async function checkCoordination({
       await waitFor(async () => (await revived.track(mixed, ctx)).state === 'ended');
       assert.equal((await revived.track(mixed, ctx)).answer, '');
       assert.equal((await revived.track(mixed, ctx)).milestones, undefined);
+      assert.ok(
+        (await resumedFeed.entries({ order: 'descending', limit: 20 }, ctx)).items.some((entry) =>
+          JSON.stringify(entry.model ?? []).includes('Ambiguous delegation'),
+        ),
+      );
       console.log('PASS legacy input cannot be adopted, mixed operator answers redacted');
       const manual = await (
         await next.client({ kind: 'worker', session: lead.id }, ctx)
