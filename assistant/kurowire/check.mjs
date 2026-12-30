@@ -19,6 +19,8 @@ import {
   until,
   withAbortSignal,
 } from '@earendil-works/pi-roam/v1';
+import { setRowFacts, Things } from '@earendil-works/pi-roam/v1/server';
+import { ROOT_MAIN, SessionWorkspace } from '@earendil-works/pi-roam/v1/sessions';
 import { SignIns } from '@earendil-works/pi-roam/v1/server/sign-in';
 import {
   owner,
@@ -41,6 +43,8 @@ assert.deepEqual(
   [summary.agents, summary.running, summary.waiting, summary.review, summary.blocked],
   [2, 1, 1, 1, 0],
 );
+const failed = summarize([data, data], new Map([['a', 'failed'], ['b', 'failed']]));
+assert.deepEqual([failed.failed, failed.running, failed.waiting], [2, 0, 0]);
 console.log('PASS aggregate state');
 await mkdir(join(import.meta.dirname, '../../.check'), { recursive: true });
 process.umask(0o077);
@@ -175,6 +179,30 @@ try {
   assert.equal(grid.tasks.value.length, 1);
   assert.equal(await app.locator('canvas').count(), 1);
   console.log('PASS Today → delegation → result → reload, one Orbit and one task');
+  // Publish only synthetic row facts on a fresh, unused session. No model or
+  // transcript is needed for an owner to see (or lose) the notice.
+  if (!managed || (!trial && !process.argv.includes('--decisions'))) {
+    const probe = await agent('Failure probe', ['Unexpected prompt']);
+    const notice = app.locator('[data-session-failure]');
+    const facts = (run, reason) => server.host.root(async c =>
+      setRowFacts(await c.get(Things, {}), SessionWorkspace, {
+        row: probe.id, touchedAt: Date.now(), attention: run === 'failed' ? 'failed' : 'none',
+        summary: { run, reason, main: ROOT_MAIN, busy: 0, answeredAt: 0 },
+      }, c), ctx);
+    await facts('failed', 'model_error');
+    await notice.getByText(/Failure probe: Model request failed/).waitFor();
+    await facts('failed', '503 PRIVATE_SYNTHETIC_DETAIL');
+    await notice.getByText(/Failure probe: Session failed/).waitFor();
+    assert.doesNotMatch(await notice.innerText(), /503|PRIVATE_SYNTHETIC_DETAIL/);
+    assert.equal(await notice.getByRole('button').count(), 1);
+    await facts('busy', 'model_error');
+    await notice.waitFor({state:'detached'});
+    await facts('failed', 'model_error');
+    await notice.waitFor();
+    await grid.remove({ids:[probe.id], archive:false}, ctx);
+    await notice.waitFor({state:'detached'});
+    console.log('PASS live sanitized terminal notice, recovery and grid removal');
+  }
   if (managed) await checkBroker({page,dir:plugins[0],server,client,by,app,ctx,lead,agent:assistant,thing:second.thing,workspace,grid:personal,temp,trial});
   if (managed && process.argv.includes('--decisions')) await checkDecisions({
     dir: plugins[0], server, client, by, page, ctx, grid, thing, workspace, root, temp, shared,
