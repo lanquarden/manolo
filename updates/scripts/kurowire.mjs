@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { hostVersion, sha256, verifyArtifact } from '../release.mjs';
 
 const name = 'manolo.kurowire';
-const version = '0.10.0';
+const version = '0.12.0';
 const upstream = 'pasevin.kurowire';
 
 export async function kurowireArtifact(root) {
@@ -65,7 +65,10 @@ export async function kurowireArtifact(root) {
       if (text.split('const centralDecisions = false;').length !== 2 || text.split('{grids.map((g) => (').length !== 2)
         throw Error('Review Today forms');
       text = text.replace('const centralDecisions = false;', 'const centralDecisions = true;');
-      text = `import { Decisions } from '../decision-view.tsx';\nimport { CoordinationView } from '../coordination-view.tsx';\n` +
+      const sectors = '{g.data.sectors.map((sec) =>';
+      if (text.split(sectors).length !== 2) throw Error('Review sector preview placement');
+      text = text.replace(sectors, '<LifecycleView grid={g} />\n          ' + sectors);
+      text = `import { LifecycleView } from '../lifecycle-view.tsx';\nimport { Decisions } from '../decision-view.tsx';\nimport { CoordinationView } from '../coordination-view.tsx';\n` +
         text.replace('{grids.map((g) => (', '<Decisions grids={grids} partial={partial} activity={activity} />\n      <CoordinationView grids={grids} />\n      {grids.map((g) => (');
     }
     add('today/' + path, text);
@@ -73,12 +76,12 @@ export async function kurowireArtifact(root) {
   add('today/grid.ts', 'export { GridKind } from "../contract.ts";');
   add('today/plugin.ts', 'export { kurowirePlugin as assistant } from "../plugin.ts";');
   for (const path of ['web.tsx', 'server.ts', 'coordination.ts', 'coordination-store.ts',
-    'decision.ts', 'decision-server.ts', 'decision-view.tsx', 'broker-site.ts', 'broker.ts', 'broker-server.ts', 'broker-view.tsx', 'notice-lock.ts', 'trace-store.ts', 'trace-links.ts', 'notifications.ts',
+    'lifecycle.ts', 'lifecycle-evidence.ts', 'lifecycle-server.ts', 'lifecycle-view.tsx', 'decision.ts', 'decision-server.ts', 'decision-view.tsx', 'broker-site.ts', 'broker.ts', 'broker-server.ts', 'broker-view.tsx', 'notice-lock.ts', 'trace-store.ts', 'trace-links.ts', 'notifications.ts',
     'coordination-server.ts', 'coordination-tools.ts', 'coordination-view.tsx', 'dm.ts', 'dm-server.ts', 'dm-worker.ts', 'dm-view.tsx', 'discord.ts', 'discord-view.tsx', 'discord-server.ts']) add(path, await readFile(join(today, 'managed', path)));
   for (const path of ['wire.mjs', 'transport.mjs', 'discord-agent.mjs']) add(path, await readFile(join(root, 'bridge', path), 'utf8'));
   for (const path of ['protocol.mjs','https.mjs']) add(path, await readFile(join(root,'assistant/broker/external',path),'utf8'));
   files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return verifyArtifact({ name, version, kind: 'plugin', files, requiresRoam: hostVersion,
     apiVersion: 1, storageVersion: 1, capabilities: ['assistant', 'orchestration'],
-    changes: 'Today decision inbox and opt-in sealed Discord channels. Durable Lead FIFO, optional queue deadlines and actionable wakeups retained. Optional one-time status check with independent owner confirmation, disabled by default. Use instead of manolo.assistant.' });
+    changes: 'Read-only sector preview, Today decision inbox and opt-in sealed Discord channels. Durable Lead FIFO, optional queue deadlines and actionable wakeups retained. Optional one-time status check with independent owner confirmation, disabled by default. Use instead of manolo.assistant.' });
 }
