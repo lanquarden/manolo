@@ -3,8 +3,9 @@ import { writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { withTicks, Workspace } from '@earendil-works/pi-roam/v1';
-import { AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
+import { SessionAccess } from '@earendil-works/pi-roam/v1/server';
+import { callerKeyOf, withTicks, Workspace } from '@earendil-works/pi-roam/v1';
+import { AgentConversation, AgentKind, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
 import { callAnswer, person, testModelProvider, thingsStore } from '@earendil-works/pi-roam/v1/testing';
 
 export async function checkCoordination({
@@ -559,7 +560,15 @@ export async function checkCoordination({
     'PASS Lead-only actionable wakes, no implicit acknowledgement, exact native question and task returns',
   );
   console.log('managedGrid stage: fifo');
-  const first = await destination(workspace);
+  const first = await destination(workspace, [
+    'Remote result',
+    callAnswer('ask_person', {
+      about: 'Switched main sentinel',
+      meanwhile: 'Continue other work',
+      questions: [{ question: 'Choose a colour?' }],
+    }),
+    'Pinned main result',
+  ]);
   await dest.updateAgent({ id: operator, name: 'Lead · Operator' }, ctx);
   const place = withTicks(await client.get(Workspace, { workspace }, ctx), 'rename');
   await place.renameThing({ thing: first.target, name: 'Remote team · Lead' }, ctx);
@@ -1412,6 +1421,112 @@ export async function checkCoordination({
         /Never runs/,
       );
       console.log('PASS operator stop marker cannot restart work');
+    }, ctx);
+
+    // Age just the claim, not the native form. Keep delivery capped until
+    // the operator's selected main has switched away from the admission.
+    const switched = { ...laterGrant, target: first.target, operator: first.operator };
+    await control.setGrant(switched, ctx);
+    await home.setSettings({ hourly: 1 }, ctx);
+    await next.host.root(async (c) => {
+      const session = first.operator;
+      const access = await c.get(SessionAccess, {
+        session,
+        callerKey: callerKeyOf({ kind: 'person', person: by.person }),
+      });
+      const settings = withTicks(
+        await reader.get(
+          AgentKind.contract,
+          { thing: access.answer.value.agentThing, workspace: session },
+          ctx,
+        ),
+        'setMain',
+      );
+      const agent = coordinator.id;
+      const target = first.target;
+      const { generation } = await (await c.get(GrantStore, {})).getGrant({ agent, target }, c);
+      const request = `manolo:grid:${generation}:switched`;
+      const traces = await c.get(Traces, {});
+      const queue = await c.get(Queue, { session });
+      const { main, cursor } = await queue.context({}, c);
+      const probe = { requests: [request], main, strict: true };
+      assert.deepEqual(await queue.stands(probe, c), []);
+      const created = Date.now() - 120_000;
+      const task = 'One prompt on the pinned main';
+      await traces.begin(
+        {
+          request,
+          task,
+          created,
+          agent,
+          target,
+          operator: session,
+          generation,
+          origin: ROOT_MAIN,
+          destination: main,
+          revision: 0,
+          active: true,
+          graph: { links: [{ session, input: request, parent: '', kind: 'root', id: '' }], delivered: [] },
+        },
+        c,
+      );
+      assert.equal(await traces.claim({ request, now: created }, c), task);
+      assert.equal(
+        await queue.say(
+          {
+            request,
+            text: task,
+            main,
+            cursor,
+            alone: true,
+            since: null,
+            wakes: false,
+            author: { kind: 'plugin', plugin: 'manolo.kurowire', name: 'Cross-grid delegation' },
+          },
+          c,
+        ),
+        'said',
+      );
+      await traces.resolve({ request, phase: 'accepted' }, c);
+      const lookup = { grid: target, request: 'switched' };
+      await waitFor(async () => (await revived.track(lookup, ctx)).answer === 'Pinned main result');
+      const find = () => traces.find({ request }, c);
+      assert.ok((await find()).graph.links.some((l) => l.kind === 'question'));
+      const select = async (conversation) => {
+        await settings.setMain({ conversation }, ctx);
+        // Conversation 2 is intentionally absent. context() cannot open it;
+        // the pinned worker read itself tells us when the switch took effect.
+        await waitFor(async () =>
+          (await queue.stands({ requests: [request], main }, c)).length === (conversation === main ? 1 : 0),
+        );
+      };
+      await select('2');
+      assert.deepEqual(await queue.stands({ requests: [request], main }, c), []);
+      await assert.rejects(queue.stands(probe, c), /Pinned queue unavailable/);
+      await home.setSettings({ hourly: 0 }, ctx);
+      await delay(5500);
+      await assert.rejects(revived.track(lookup, ctx), /Conversation 2 does not exist/);
+      assert.equal((await find()).active, true);
+      assert.deepEqual((await find()).graph.delivered, []);
+      await waitForNotices(before + 5, next, reader);
+      await select(main);
+      assert.equal((await queue.stands(probe, c))[0]?.stand.kind, 'answered');
+      await waitForNotices(before + 6, next, reader);
+      await waitFor(async () => (await find()).graph.delivered.length === 1);
+      assert.equal((await revived.track(lookup, ctx)).answer, 'Pinned main result');
+      await select('2');
+      await control.setGrant({ ...switched, remove: true }, ctx);
+      await waitFor(async () => !(await find()).active);
+      await select(main);
+      await delay(5500);
+      const noticesForMain = (await notices(agent, reader)).filter((text) => text.includes('switched'));
+      assert.equal(noticesForMain.length, 1);
+      assert.match(noticesForMain[0], /decision/);
+      assert.doesNotMatch(noticesForMain[0], /sentinel|colour|Pinned main result/);
+      assert.equal((await find()).active, false);
+      console.log(
+        'PASS aged accepted Lead question paused on main switch, restored once and retired under revocation',
+      );
     }, ctx);
   } finally {
     await next.close(ctx);

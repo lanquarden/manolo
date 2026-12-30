@@ -392,15 +392,21 @@ async function reconcile(trace: Trace, check: Check, root: Root, sending: Sendin
   }
   if (ticket && ticket.phase !== 'claiming' && ticket.phase !== 'accepted') return;
   const { events, finished, receipt } = await progress(trace, root);
-  // No submission after a crash between reservation and admission: never
-  // retry the prompt. Keep the uncertain key as a non-live tombstone.
+  // stands() also returns [] when a different main is selected or the
+  // worker is unavailable. Neither invalidates an acknowledged admission.
+  // Only an uncertain reservation can become a tombstone: verify absence
+  // again on the pinned main. Never replay a prompt or adopt a new main.
   if (receipt.state === 'unknown') {
     if (
-      !admitting.has(operator) &&
-      !sending(request) &&
-      epochNow() - (ticket?.claimed ?? trace.created) > 60_000
+      ticket?.phase === 'accepted' ||
+      admitting.has(operator) ||
+      sending(request) ||
+      epochNow() - (ticket?.claimed ?? trace.created) <= 60_000
     )
-      await settle(true);
+      return;
+    const queue = await root.get(Queue, { session: operator });
+    const pinned = await queue.stands({ requests: [request], main: trace.destination, strict: true }, root);
+    if (!pinned.length) await settle(true);
     return;
   }
   if (ticket?.phase === 'claiming') {

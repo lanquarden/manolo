@@ -25,7 +25,7 @@ export function connectDelegations(path, source) {
     replace('alone: bool(),', 'alone: bool(), main: opt(str()), cursor: opt(int()), expires: opt(num()),');
     replace(
       'stands: method(obj({ requests: arr(str()) })',
-      'stands: method(obj({ requests: arr(str()), main: opt(str()) })',
+      'stands: method(obj({ requests: arr(str()), main: opt(str()), strict: opt(bool()) })',
     );
   }
   if (path === 'stands.ts') {
@@ -44,7 +44,7 @@ export function connectDelegations(path, source) {
   }
   if (path === 'queue.ts') {
     source =
-      `import { proves } from './question-invocation.ts';\nimport { markedBy } from './runs/marks.ts';\nimport { reserved } from './dm-worker.ts';\n` + source;
+      `import { forbidden } from '@earendil-works/pi-roam/v1';\nimport { proves } from './question-invocation.ts';\nimport { markedBy } from './runs/marks.ts';\nimport { reserved } from './dm-worker.ts';\n` + source;
     replace(
       'sayIn(at.durable, at.id, asked, ctx)',
       `sayIn(at.durable, at.id, asked, ctx, runtime.value.dir, () => {
@@ -64,7 +64,12 @@ export function connectDelegations(path, source) {
     );
     replace(
       'const all: { request: string; stand: Stand }[] = [];',
-      `if (reserved(runtime.value.dir)) return [];
+      `if (strict) {
+         const s = settings.value;
+         if (reserved(runtime.value.dir) || at.open.closing || harness.value !== at.open ||
+             !s?.known || s.ended || s.main !== expected || !(await tx.conversation(id)))
+           throw forbidden('Pinned queue unavailable');
+       } else if (reserved(runtime.value.dir)) return [];
        const all: { request: string; stand: Stand }[] = [];`,
     );
     // Durable applies queued writes before users. They can otherwise become
@@ -134,7 +139,14 @@ export function connectDelegations(path, source) {
       `if (asked.main !== undefined && asked.main !== conversationKey(at.id)) return 'lost';
           await at.open.ready(ctx);`,
     );
-    replace('stands: async ({ requests }, ctx)', 'stands: async ({ requests, main: expected }, ctx)');
+    // Only uncertain-claim retirement needs positive absence. Ordinary reads
+    // still redact a missing or switched main as an empty result.
+    replace('stands: async ({ requests }, ctx)', 'stands: async ({ requests, main: expected, strict }, ctx)');
+    replace(
+      'if (at === undefined) {\n\t\t\t\t\t\treturn [];',
+      `if (strict && (!at || conversationKey(at.id) !== expected)) throw forbidden('Pinned queue unavailable');
+          if (at === undefined) { return [];`,
+    );
     replace(
       '// In one commit:',
       `if (expected !== undefined && expected !== conversationKey(id)) return [];
