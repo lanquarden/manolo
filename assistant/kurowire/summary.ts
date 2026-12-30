@@ -30,9 +30,9 @@ export function summarize(grids: readonly Grid[], activity: ReadonlyMap<string, 
   const counts = { waiting: 0, running: 0, failed: 0, idle: 0, unknown: 0 };
   for (const id of members) {
     const run = activity.get(id);
-    if (asking.has(id)) counts.waiting++;
+    if (run === 'failed') counts.failed++;
+    else if (asking.has(id)) counts.waiting++;
     else if (active.has(id) || run === 'busy') counts.running++;
-    else if (run === 'failed') counts.failed++;
     else if (run === 'idle' || run === 'stopped') counts.idle++;
     else counts.unknown++;
   }

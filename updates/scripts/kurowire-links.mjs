@@ -10,16 +10,22 @@ export function connectDelegations(path, source) {
       source;
     replace('serveQueue(host);', 'self.contribute(HarnessPlugins, [noticeLock]);\n  serveQueue(host);');
   }
+  if (path === 'tools/on-grid.ts') {
+    replace('export interface Told {', 'export interface Told { readonly api: Parameters<HarnessTool["execute"]>[1];');
+    replace('api: { readonly taskId: unknown }', 'api: Told["api"]');
+    replace('{ use, desk, ctx, call:', '{ use, desk, ctx, api, call:');
+  }
   if (path === 'queue-contract.ts') {
     replace(
       'methods: {',
       `methods: {
-      context: method(obj({mark: opt(str())}), obj({ marked:bool(), main: str(), inputs: arr(str()), cursor:int(), busy:bool(), stopped:bool() })),`,
+      proveQuestion: method(obj({ nonce:str(), main:str(), owner:str(), call:str() }),bool()),
+      context: method(obj({mark: opt(str()), report: opt(obj({ nonce:str(), call:str() }))}), obj({ verified:bool(), marked:bool(), main: str(), submission:str(), inputs: arr(str()), cursor:int(), busy:bool(), stopped:bool() })),`,
     );
     replace('alone: bool(),', 'alone: bool(), main: opt(str()), cursor: opt(int()), expires: opt(num()),');
     replace(
       'stands: method(obj({ requests: arr(str()) })',
-      'stands: method(obj({ requests: arr(str()), main: opt(str()) })',
+      'stands: method(obj({ requests: arr(str()), main: opt(str()), strict: opt(bool()) })',
     );
   }
   if (path === 'stands.ts') {
@@ -38,7 +44,7 @@ export function connectDelegations(path, source) {
   }
   if (path === 'queue.ts') {
     source =
-      `import { markedBy } from './runs/marks.ts';\nimport { reserved } from './dm-worker.ts';\n` + source;
+      `import { forbidden } from '@earendil-works/pi-roam/v1';\nimport { proves, provesReport } from './question-invocation.ts';\nimport { markedBy } from './runs/marks.ts';\nimport { reserved } from './dm-worker.ts';\n` + source;
     replace(
       'sayIn(at.durable, at.id, asked, ctx)',
       `sayIn(at.durable, at.id, asked, ctx, runtime.value.dir, () => {
@@ -58,7 +64,12 @@ export function connectDelegations(path, source) {
     );
     replace(
       'const all: { request: string; stand: Stand }[] = [];',
-      `if (reserved(runtime.value.dir)) return [];
+      `if (strict) {
+         const s = settings.value;
+         if (reserved(runtime.value.dir) || at.open.closing || harness.value !== at.open ||
+             !s?.known || s.ended || s.main !== expected || !(await tx.conversation(id)))
+           throw forbidden('Pinned queue unavailable');
+       } else if (reserved(runtime.value.dir)) return [];
        const all: { request: string; stand: Stand }[] = [];`,
     );
     // Durable applies queued writes before users. They can otherwise become
@@ -95,14 +106,33 @@ export function connectDelegations(path, source) {
     replace('conversationId, type InputAuthor', 'conversationKey, conversationId, type InputAuthor');
     replace(
       'withdraw: async',
-      `context: async ({mark}, ctx) => {
+      `proveQuestion:async (proof,ctx)=>{
+          const at=sure(await main(ctx));
+          if (reserved(runtime.value.dir) || conversationKey(at.id)!==proof.main) return false;
+          return at.durable.commit(async tx=>{
+            const run=(await tx.doc(LiveDoc,at.id)).run;
+            if(!run || run.first===undefined || run.inputs.length!==1 || (await tx.doc(InboxDoc,at.id)).items.length) return false;
+            const author=inputAuthor(await tx.entry(run.first));
+            const sub=await tx.submission(run.inputs[0]!);
+            const s=settings.value;
+            return !!sub && sub.type==='input' && sub.entry===run.first && author?.kind==='person' && author.person===proof.owner &&
+              !at.open.closing && harness.value===at.open && s?.known===true && !s.ended && conversationId(s.main)===at.id &&
+              proves(proof,String(run.inputs[0]),run.first);
+          },ctx);
+        },
+        context: async ({mark,report}, ctx) => {
           const at = sure(await main(ctx));
           return at.durable.commit(async tx => {
             const live = await tx.doc(LiveDoc, at.id);
             const inputs = [];
             for (const id of live.run?.inputs ?? []) inputs.push((await tx.submission(id))?.requestId ?? '');
             const last = await tx.scanEntries({conversationId:at.id, order:'descending'},1);
-            return { marked: !!mark && inputs.length === 1 && markedBy(mark, at.id, inputs[0]), main: conversationKey(at.id), inputs, cursor:last.items[0]?.id ?? -1,
+            const submission=live.run?.inputs.length===1 ? String(live.run.inputs[0]) : '';
+            const s=settings.value;
+            const verified=!!report && !!submission && !at.open.closing && harness.value===at.open &&
+              s?.known===true && !s.ended && conversationId(s.main)===at.id &&
+              provesReport(report,conversationKey(at.id),submission);
+            return { submission, verified, marked: !!mark && inputs.length === 1 && markedBy(mark, at.id, inputs[0]), main: conversationKey(at.id), inputs, cursor:last.items[0]?.id ?? -1,
               busy:!!live.run || !!live.runFailure || !!(await tx.doc(InboxDoc,at.id)).items.length,
               stopped:!live.run && live.runFailure?.reason==='aborted' };
           }, ctx);
@@ -114,7 +144,14 @@ export function connectDelegations(path, source) {
       `if (asked.main !== undefined && asked.main !== conversationKey(at.id)) return 'lost';
           await at.open.ready(ctx);`,
     );
-    replace('stands: async ({ requests }, ctx)', 'stands: async ({ requests, main: expected }, ctx)');
+    // Only uncertain-claim retirement needs positive absence. Ordinary reads
+    // still redact a missing or switched main as an empty result.
+    replace('stands: async ({ requests }, ctx)', 'stands: async ({ requests, main: expected, strict }, ctx)');
+    replace(
+      'if (at === undefined) {\n\t\t\t\t\t\treturn [];',
+      `if (strict && (!at || conversationKey(at.id) !== expected)) throw forbidden('Pinned queue unavailable');
+          if (at === undefined) { return [];`,
+    );
     replace(
       '// In one commit:',
       `if (expected !== undefined && expected !== conversationKey(id)) return [];
@@ -356,12 +393,33 @@ export function connectDelegations(path, source) {
       put: (asked, ctx) =>`,
     );
   }
+  // scope:main permits any top-level conversation. Capture the actual tool
+  // invocation, never an identity from Matter or the currently selected tab.
+  if (path === 'contract.ts') {
+    replace('ask: method(obj({ id: AskedId, at: EpochMs,',
+      'ask: method(obj({ origin: obj({ main: str(), submission: str() }), id: AskedId, at: EpochMs,');
+  }
+  if (path === 'questions/tool.ts') {
+    source = `import { conversationKey } from '@earendil-works/pi-roam/v1/harness';
+      import { LiveDoc } from '@earendil-works/pi-roam/v1/worker';
+      import { topLevel } from '@earendil-works/pi-roam/v1/worker/harness';\n` + source;
+    replace('run: async (matter, { use, ctx, raising }) => {',
+      `run: async (matter, { use, ctx, raising, api }) => {
+        const main = conversationKey(api.conversationId);
+        const submission = await topLevel(api, raising) ? await api.commit(async tx => {
+          const { run } = await tx.doc(LiveDoc, api.conversationId);
+          return run?.inputs.length === 1 ? String(run.inputs[0]) : '';
+        }, raising) : '';`);
+    replace('await use.ask({ id: request,', 'await use.ask({ origin: {main, submission}, id: request,');
+  }
   if (path === 'questions/calls.ts') {
     source = `import { signal } from '../trace-links.ts';\n` + source;
+    replace('ask: ({ id, at, about, waits, questions }, ctx)',
+      'ask: ({ origin, id, at, about, waits, questions }, ctx)');
     replace(
       'const task = await taskAtHand(session, root);',
       `const task = await taskAtHand(session, root);
-        await signal(grid, session, 'question', id, root, waits);`,
+        await signal(grid, session, 'question', id, root, waits, origin);`,
     );
   }
   // Operators with outstanding delegations, like native task takers, need

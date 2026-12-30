@@ -1,3 +1,4 @@
+import { checkQuestionAccess, installQuestionBarrier } from './check-question-access.mjs';
 import { tmpdir } from 'node:os';
 import { assertArtifact, cleanup, checkBroker } from '../broker/check.mjs';
 import { checkDecisions } from './check-decisions.mjs';
@@ -19,6 +20,8 @@ import {
   until,
   withAbortSignal,
 } from '@earendil-works/pi-roam/v1';
+import { setRowFacts, Things } from '@earendil-works/pi-roam/v1/server';
+import { AgentConversation, ROOT_MAIN, SessionWorkspace } from '@earendil-works/pi-roam/v1/sessions';
 import { SignIns } from '@earendil-works/pi-roam/v1/server/sign-in';
 import {
   owner,
@@ -41,6 +44,8 @@ assert.deepEqual(
   [summary.agents, summary.running, summary.waiting, summary.review, summary.blocked],
   [2, 1, 1, 1, 0],
 );
+const failed = summarize([data, data], new Map([['a', 'failed'], ['b', 'failed']]));
+assert.deepEqual([failed.failed, failed.running, failed.waiting], [2, 0, 0]);
 console.log('PASS aggregate state');
 await mkdir(join(import.meta.dirname, '../../.check'), { recursive: true });
 process.umask(0o077);
@@ -53,6 +58,7 @@ try {
   const output = join(temp, 'plugins');
   const managed = process.argv.includes('--managed');
   const trial = managed && process.argv.includes('--broker');
+  const barrier = managed && process.argv.includes('--question-barrier');
   // Never read installation policy or credentials from the environment in a test.
   process.env.MANOLO_STATUS_V1=trial?'enabled':'disabled';
   process.env.MANOLO_STATUS_DIR=join(sockets,'site');
@@ -70,6 +76,7 @@ try {
       await writeFile(join(dir,path), Buffer.from(content,'base64'), {flag:'wx'});
     }
     await assertArtifact(component,dir);
+    if (barrier) await installQuestionBarrier(dir, temp);
     plugins.splice(0, 2, dir);
   }
   const { GridKind } = await import(join(plugins[0], 'contract.ts'));
@@ -175,8 +182,57 @@ try {
   assert.equal(grid.tasks.value.length, 1);
   assert.equal(await app.locator('canvas').count(), 1);
   console.log('PASS Today → delegation → result → reload, one Orbit and one task');
+  // Publish only synthetic row facts on a fresh, unused session. No model or
+  // transcript is needed for an owner to see (or lose) the notice.
+  if (!managed || (!trial && !process.argv.includes('--decisions'))) {
+    const probe = await agent('Failure probe', ['Unexpected prompt']);
+    const notice = app.locator('[data-session-failure]');
+    const facts = (run, reason) => server.host.root(async c =>
+      setRowFacts(await c.get(Things, {}), SessionWorkspace, {
+        row: probe.id, touchedAt: Date.now(), attention: run === 'failed' ? 'failed' : 'none',
+        summary: { run, reason, main: ROOT_MAIN, busy: 0, answeredAt: 0 },
+      }, c), ctx);
+    await facts('failed', 'model_error');
+    await notice.getByText(/Failure probe: Model request failed/).waitFor();
+    await facts('failed', '503 PRIVATE_SYNTHETIC_DETAIL');
+    await notice.getByText(/Failure probe: Session failed/).waitFor();
+    assert.doesNotMatch(await notice.innerText(), /503|PRIVATE_SYNTHETIC_DETAIL/);
+    assert.equal(await notice.getByRole('button').count(), 1);
+    await facts('busy', 'model_error');
+    await notice.waitFor({state:'detached'});
+    await facts('failed', 'model_error');
+    await notice.waitFor();
+    await facts('stopped', 'aborted');
+    await notice.waitFor({state:'detached'});
+    await facts('failed', 'model_error');
+    const today = page.url();
+    await notice.getByRole('button', {name: /Inspect session/}).click();
+    await page.waitForURL(url => url.href !== today);
+    await page.goto(today);
+    await app.getByText(/4 agents/).waitFor();
+    const feed = withTicks(
+      await client.get(AgentConversation, { session: probe.id, conversation: ROOT_MAIN }, ctx), 'read',
+    );
+    const prompts = async () => (await feed.entries({ order: 'descending', limit: 30 }, ctx)).items
+      .filter(e => e.model?.some(message => message.role === 'user')).length;
+    assert.equal(await prompts(), 0);
+    await facts('failed', 'model_error');
+    await notice.waitFor();
+    const store = await thingsStore(server.host, ctx);
+    await store.setPrivate({ workspace, private: false }, ctx);
+    await notice.waitFor({state:'detached'});
+    await store.setPrivate({ workspace, private: true }, ctx);
+    await grid.remove({ ids: [probe.id], archive: false }, ctx);
+    await page.reload();
+    await app.getByText(/3 agents/).waitFor();
+    assert.equal(await notice.count(), 0);
+    console.log('PASS sanitized terminal notice, inspection without prompts, recovery, stopped and lost visibility');
+  }
   if (managed) await checkBroker({page,dir:plugins[0],server,client,by,app,ctx,lead,agent:assistant,thing:second.thing,workspace,grid:personal,temp,trial});
-  if (managed && process.argv.includes('--decisions')) await checkDecisions({
+  if (managed && (barrier || process.argv.includes('--question-access'))) await checkQuestionAccess({
+    dir: plugins[0], workspace, server, client, by, app, page, ctx, analyst, thing, grid, root, temp, barrier,
+  });
+  else if (managed && process.argv.includes('--decisions')) await checkDecisions({
     dir: plugins[0], server, client, by, page, ctx, grid, thing, workspace, root, temp, shared,
   });
   else if (managed && !trial) await checkCoordination({dir:plugins[0],server,client,by,app,page,ctx,lead,analyst,thing,grid,root,temp,shared});

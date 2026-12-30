@@ -1,3 +1,4 @@
+import { QuestionAccess, QuestionHistory } from './question-access-view.tsx';
 import type { SessionId, ThingId, WorkspaceId } from '@earendil-works/pi-roam/v1';
 import { useHeld, useLinks, useRequest } from '@earendil-works/pi-roam/v1/web';
 import { useMainConversation } from '@earendil-works/pi-roam/v1/web/sessions';
@@ -35,6 +36,7 @@ export function Decisions({
   return (
     <section aria-label="Decision inbox" className={s.inbox}>
       <h2>Decisions · {rows.length}</h2>
+      <QuestionHistory />
       {limited ? (
         <p>Partial view · check your grids for more questions.</p>
       ) : (
@@ -47,7 +49,13 @@ export function Decisions({
         const member = grid.data.agents.find((a) => a.id === q.session);
         const key = [grid.workspace, grid.thing, q.session, q.id].join(':');
         return member ? (
-          <Card key={key} grid={grid} q={q} agent={member.name} stopped={activity.get(q.session) === 'stopped'} />
+          <Card
+            key={key}
+            grid={grid}
+            q={q}
+            agent={member.name}
+            stopped={activity.get(q.session) === 'stopped'}
+          />
         ) : (
           <p key={key}>Source unavailable</p>
         );
@@ -115,7 +123,9 @@ function Question({ grid, q }: { grid: Source; q: OpenMatter }) {
   )
     return (
       <p>
-        {!view && !request.unavailable ? 'Checking question…' : 'Question unavailable · check the source grid.'}
+        {!view && !request.unavailable
+          ? 'Checking question…'
+          : 'Question unavailable · check the source grid.'}
       </p>
     );
   return (
@@ -125,6 +135,12 @@ function Question({ grid, q }: { grid: Source; q: OpenMatter }) {
         {asked.left.length} of {asked.all} open
         {asked.sendings.some((s) => !s.delivered) ? ' · Previous answer recorded, delivery pending' : ''}
       </p>
+      <QuestionAccess
+        key={JSON.stringify([asked.left, view.input])}
+        project={grid.workspace}
+        expected={{ id, session, grid: grid.thing, left: asked.left }}
+        matter={view.input as Matter}
+      />
       <MatterForm
         key={asked.left.join(',')}
         project={grid.workspace}
