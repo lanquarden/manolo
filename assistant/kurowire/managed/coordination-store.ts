@@ -28,14 +28,38 @@ export type Binding = Static<typeof Binding>;
 // The server alone mints generation IDs. Old UUIDs and omitted consent
 // remain manual even after upgrade; no migration or separate mutable flag.
 const WAKE = 'wake-v1.';
-// v2 opted into the same base notices plus milestones, never meanwhile.
 const MILESTONE = 'wake-v2.';
 const QUESTIONS = 'wake-v3.';
-export const newGeneration = (wake?: boolean, questionWake?: boolean) =>
-  (wake === true ? (questionWake === true ? QUESTIONS : WAKE) : '') + randomUUID();
-export const wakesQuestions = (generation: string) => generation.startsWith(QUESTIONS);
+const BOTH = 'wake-v4.';
+export function newGeneration({
+  wake,
+  milestoneWake,
+  questionWake,
+}: {
+  wake?: boolean;
+  milestoneWake?: boolean;
+  questionWake?: boolean;
+}) {
+  if (wake !== true) {
+    if (milestoneWake || questionWake) throw forbidden('Automatic wake consent required');
+    return randomUUID();
+  }
+  const prefix =
+    milestoneWake === true
+      ? questionWake === true
+        ? BOTH
+        : MILESTONE
+      : questionWake === true
+        ? QUESTIONS
+        : WAKE;
+  return prefix + randomUUID();
+}
+export const wakesMilestones = (generation: string) =>
+  generation.startsWith(MILESTONE) || generation.startsWith(BOTH);
+export const wakesQuestions = (generation: string) =>
+  generation.startsWith(QUESTIONS) || generation.startsWith(BOTH);
 export const wakes = (generation: string) =>
-  generation.startsWith(WAKE) || generation.startsWith(MILESTONE) || wakesQuestions(generation);
+  generation.startsWith(WAKE) || wakesMilestones(generation) || wakesQuestions(generation);
 const Table = kurowirePlugin.table('grid-grants', {
   version: 1,
   columns,
@@ -70,7 +94,9 @@ export const GrantStore = kurowirePlugin.local('grant-store', {
   params: {},
   members: {
     grants: queries(Binding, { byOwner: obj({ owner: PersonId }), byAgent: obj({ agent: SessionId }) }),
-    excludeChannel: method(obj({ session: SessionId, primary: SessionId, reserve: bool(), discord: opt(str()) })),
+    excludeChannel: method(
+      obj({ session: SessionId, primary: SessionId, reserve: bool(), discord: opt(str()) }),
+    ),
     requireOrdinary: method(obj({ session: SessionId })),
     getGrant: method(obj({ agent: SessionId, target: ThingId }), nullable(Binding)),
     put: method(obj({ binding: Binding, replace: nullable(str()) })),
@@ -110,7 +136,8 @@ export function serveGrants(host: PluginHost) {
           )
             throw forbidden('Another primary');
           if (!known && discord !== undefined) {
-            for await (const _ of tx.rows(channels, query(Channels))) throw forbidden('Reconfirm WhatsApp first');
+            for await (const _ of tx.rows(channels, query(Channels)))
+              throw forbidden('Reconfirm WhatsApp first');
           }
           const prior = await tx.get(channels, { session });
           const source = await tx.get(sources, { session });

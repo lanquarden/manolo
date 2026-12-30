@@ -1,7 +1,7 @@
 import { serveQuestionAccess } from './question-access-server.ts';
 import { admit, progress, serveNotifications } from './notifications.ts';
 import { current, noticePrefix } from './trace-links.ts';
-import { leadPrefix, Traces } from './trace-store.ts';
+import { leadPrefix, milestoneKind, Traces } from './trace-store.ts';
 import {
   allow,
   callerKeyOf,
@@ -20,7 +20,7 @@ import { SessionWorkspace } from '@earendil-works/pi-roam/v1/sessions';
 import { runAsServer } from './as-server.ts';
 import { agentOf, type Board } from './board.ts';
 import { GridKind } from './contract.ts';
-import { Coordination, type Grant, GridBridge } from './coordination.ts';
+import { Coordination, type Grant, type Milestone, GridBridge } from './coordination.ts';
 import {
   type Binding,
   GrantStore,
@@ -30,6 +30,7 @@ import {
   serveGrants,
   wakes,
   wakesQuestions,
+  wakesMilestones,
 } from './coordination-store.ts';
 import { Queue } from './queue-contract.ts';
 import { AskedStore } from './questions/store.ts';
@@ -39,6 +40,27 @@ import { boardOf, KurowireStore } from './store.ts';
 import { runNow } from './transcript.ts';
 
 const denied = () => forbidden('Cross-grid access unavailable');
+
+// No arbitrary links or attached worker material. Reject rather than
+// silently truncate or mutate a finding. This is not a DLP guarantee.
+export function cleanReport(input: Milestone): Milestone {
+  function line(text: string) {
+    const value = text.normalize('NFKC').replace(/ +/g, ' ').trim();
+    if (!value || /[\p{C}\p{Zl}\p{Zp}]/u.test(text) ||
+        /[<>@`{}\\=]|:\/\/|\b(?:www\.|bearer\b|password|passphrase|secret|token|authorization|cookie|api[-_ ]?key|private key|gh[pousr]_|github_pat_|sk-|AKIA)|[\w+/-]{28,}/i.test(value))
+      throw denied();
+    return value;
+  }
+  const milestone = line(input.milestone).toLowerCase();
+  const outcome = line(input.outcome);
+  const next = line(input.next);
+  const evidence = input.evidence;
+  if (!/^[a-z][a-z0-9_-]{0,31}$/.test(milestone) || outcome.length > 320 || next.length > 200 ||
+      !/^(?:#[1-9]\d{0,9}|[a-f0-9]{7,40}|(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)+(?::[1-9]\d{0,6})?)$/.test(evidence) ||
+      (!/^[a-f0-9]{7,40}$/.test(evidence) && (line(evidence) !== evidence || /\.(?:pem|key|env|p12|pfx)(?:$|:)/i.test(evidence))))
+    throw denied();
+  return { milestone, outcome, evidence, next };
+}
 
 export async function endpoint(
   owner: PersonId,
@@ -242,16 +264,24 @@ async function transact(
       const [prior] = await queue.stands({ requests: [request], main: trace.destination }, root);
       return { ...empty, state: prior ? 'accepted' : 'unknown' };
     }
-    const { receipt } = await progress(trace, root);
+    const { receipt, lineage } = await progress(trace, root);
+    const reports = await traces.reports({ request }, root);
+    const markers = trace.graph.links.filter((l) => l.kind === milestoneKind);
+    const valid = reports.length === markers.length && markers.every((l, index) =>
+      l.session === trace.operator && l.input === l.parent && lineage.has(l.input) && l.id === String(index + 1));
     const now = await traces.find({ request }, root);
     const live = await queue.context({}, root);
     if ((await origin.context({}, root)).main !== trace.origin) throw denied();
     await permitted(binding, root);
     if (live.main !== trace.destination) return { ...empty, state: 'unknown' };
     if (now?.graph.links.length !== trace.graph.links.length) return { ...empty, state: 'waits' };
-    if (receipt.state === 'waits' && live.inputs.length === 1 && live.inputs[0] === request)
-      return { ...empty, state: 'running' };
-    return receipt;
+    const running = receipt.state === 'waits' && live.inputs.length === 1 && live.inputs[0] === request;
+    return {
+      ...receipt,
+      state: running ? 'running' : receipt.state,
+      ...(valid && reports.length && !['unknown', 'ended', 'stopped'].includes(receipt.state)
+        ? { milestones: reports } : {}),
+    };
   }
   // Legacy queue entries have no trustworthy origin pin or task graph.
   return { ...empty, state: 'unknown' };
@@ -278,14 +308,15 @@ export function serveCoordination(host: PluginHost) {
             operator,
             delegate,
             wake: delegate && wakes(generation),
+            ...(delegate && wakesMilestones(generation) ? { milestoneWake: true } : {}),
             ...(delegate && wakesQuestions(generation) ? { questionWake: true } : {}),
           })),
         ),
-        setGrant: async ({ remove, wake, questionWake, ...grant }, ctx) => {
+        setGrant: async ({ remove, wake, milestoneWake, questionWake, ...grant }, ctx) => {
           if (ctx.principal?.kind !== 'person' || !ctx.principal.signIn || ctx.principal.person !== owner)
             throw denied();
           if (remove) return store.remove({ ...grant, owner }, ctx);
-          if ((wake && !grant.delegate) || (questionWake && !wake)) throw denied();
+          if ((wake && !grant.delegate) || ((questionWake || milestoneWake) && !wake)) throw denied();
           const old = await store.getGrant({ agent: grant.agent, target: grant.target }, ctx);
           const { from, to } = await runAsServer(
             runtime.value.host,
@@ -310,7 +341,7 @@ export function serveCoordination(host: PluginHost) {
                 owner,
                 from: from.place,
                 to: to.place,
-                generation: newGeneration(wake, questionWake),
+                generation: newGeneration({wake, milestoneWake, questionWake}),
               },
               replace: old?.generation ?? null,
             },
@@ -338,7 +369,7 @@ export function serveCoordination(host: PluginHost) {
           ctx,
         );
       }
-      function report(outcome: string, ctx: Root, workerSignal = false) {
+      function report(outcome: string, ctx: Root, workerSignal = false, milestone?: Milestone) {
         return runAsServer(
           runtime.value.host,
           async (root) => {
@@ -348,7 +379,7 @@ export function serveCoordination(host: PluginHost) {
             const binding = await store.getGrant({ agent: trace.agent, target: trace.target }, root);
             if (
               !binding?.delegate ||
-              !wakes(binding.generation) ||
+              (!milestone && !wakes(binding.generation)) ||
               binding.generation !== trace.generation ||
               binding.operator !== trace.operator ||
               (await permitted(binding, root)).capped
@@ -360,6 +391,8 @@ export function serveCoordination(host: PluginHost) {
             if (outcome === 'complete' && !status.canFinish(parent)) throw denied();
             const id = outcome === 'decision' ? status.decisions.get(parent)?.at(-1) : '';
             if (id === undefined) throw denied();
+            const origin = await root.get(Queue, { session: trace.agent });
+            if ((await origin.context({}, root)).main !== trace.origin) throw denied();
             const now = await current(agent, root);
             if (
               now?.trace.request !== trace.request ||
@@ -367,6 +400,12 @@ export function serveCoordination(host: PluginHost) {
               (await permitted(binding, root)).capped
             )
               throw denied();
+            if (milestone) {
+              await (await root.get(Traces, {})).report(
+                { request: trace.request, size: trace.graph.links.length, parent, report: milestone }, root,
+              );
+              return {};
+            }
             const kind = lead ? leadPrefix + outcome : 'follow-up';
             await (
               await root.get(Traces, {})
@@ -406,6 +445,7 @@ export function serveCoordination(host: PluginHost) {
                     delegate: binding.delegate && !to.capped,
                     wake: binding.delegate && wakes(binding.generation),
                     ...(binding.delegate && wakesQuestions(binding.generation) ? { questionWake: true } : {}),
+                    ...(binding.delegate && wakesMilestones(binding.generation) ? { milestoneWake: true } : {}),
                   });
               }
               return visible;
@@ -423,6 +463,7 @@ export function serveCoordination(host: PluginHost) {
           withGrant(grid, ctx, (binding, root) => transfer(binding, request, root, task, queueMinutes)),
         cancel: ({ grid, request }, ctx) =>
           withGrant(grid, ctx, (binding, root) => transact(binding, request, root, undefined, true)),
+        milestone: (args, ctx) => report('milestone', ctx, false, cleanReport(args)),
         outcome: ({ outcome }, ctx) => report(outcome, ctx),
         followUp: (_, ctx) => report('follow-up', ctx, true),
         track: ({ grid, request }, ctx) =>

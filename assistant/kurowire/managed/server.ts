@@ -1,3 +1,4 @@
+import { serveLifecycle } from "./lifecycle-server.ts";
 import { serveDiscord } from "./discord-server.ts";
 import { serveDecisions } from "./decision-server.ts";
 import { serveStatus } from './broker-server.ts';
@@ -11,6 +12,7 @@ import { GridKind } from './contract.ts';
 export default defineFacet((host, self) => {
   grid.setup(host, self);
   serveDecisions(host);
+  serveLifecycle(host);
   serveCoordination(host);
   servePersonalDM(host);
   serveDiscord(host);

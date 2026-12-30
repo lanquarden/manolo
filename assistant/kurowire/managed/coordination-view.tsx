@@ -34,6 +34,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
   const id = useId();
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
+  const [milestoneWake, setMilestoneWake] = useState(false);
   const [questionWake, setQuestionWake] = useState(false);
   const [wake, setWake] = useState(false);
   const [delegate, setDelegate] = useState(false);
@@ -81,6 +82,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
     setDelegate(false);
     setWake(false);
     setQuestionWake(false);
+    setMilestoneWake(false);
   }
   async function change(grant: (typeof grants)[number], remove: boolean) {
     const result = await action.run((ctx) => plain.setGrant({ ...grant, remove }, ctx));
@@ -96,8 +98,8 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
         <summary style={{ cursor: 'pointer' }}>Cross-grid grants</summary>
         <p>
           The source agent can read the target grid’s summary. Delegation also lets it send work to the
-          operator and read its replies. Trust everyone who can direct either agent. Saving replaces any
-          previous grant for this source and target grid and retires its receipts.
+          operator and read its replies and intermediate reports. Trust everyone who can direct either agent.
+          Saving replaces any previous grant for this source and target grid and retires its receipts.
         </p>
         <form
           style={row}
@@ -113,6 +115,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
                 delegate,
                 wake: delegate && wake,
                 questionWake: delegate && wake && questionWake,
+                milestoneWake: delegate && wake && milestoneWake,
               },
               false,
             );
@@ -143,6 +146,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
                 setDelegate(false);
                 setWake(false);
                 setQuestionWake(false);
+                setMilestoneWake(false);
               }}
             >
               <option value="">
@@ -160,6 +164,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
                 setDelegate(e.target.checked);
                 setWake(false);
                 setQuestionWake(false);
+                setMilestoneWake(false);
               }}
             />{' '}
             Allow delegation (busy operators can start queued work later)
@@ -172,11 +177,21 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
               onChange={(e) => {
                 setWake(e.target.checked);
                 setQuestionWake(false);
+                setMilestoneWake(false);
               }}
             />{' '}
             Wake source agent automatically (uses model calls). Blocking Lead questions and explicit Lead
-            completion, blocker and follow-up reports start tool-free turns. Leave unchecked for manual
-            tracking.
+            completion, blocker and follow-up reports and queue expiry start tool-free turns. Leave unchecked
+            for manual tracking.
+          </label>
+          <label style={{ flex: '1 0 100%' }}>
+            <input
+              type="checkbox"
+              checked={milestoneWake}
+              disabled={!wake || !delegate || !target || frozen || action.pending}
+              onChange={(e) => setMilestoneWake(e.target.checked)}
+            />{' '}
+            Also wake for Lead milestones (up to eight additional model calls per request).
           </label>
           <label style={{ flex: '1 0 100%' }}>
             <input
@@ -209,6 +224,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
               </strong>
               {grant.delegate && <span>{grant.wake ? 'Automatic wakeups enabled' : 'Manual tracking'}</span>}
               {grant.questionWake && <span>Nonblocking question wakeups enabled</span>}
+              {grant.wake && <span>Milestones: {grant.milestoneWake ? 'automatic' : 'manual only'}</span>}
               <button style={control} disabled={action.pending} onClick={() => void change(grant, true)}>
                 Revoke
               </button>
