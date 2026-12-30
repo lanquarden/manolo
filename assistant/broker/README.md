@@ -46,3 +46,5 @@ The [ledger](external/ledger.mjs) commits consumption and an audit row with SQLi
 ## Separate legacy evidence
 
 Home Ops #1012 (`859757e867dfa09a3fd6186f395cec4359cf3c81`, Beast `1d7481e`) remains a **disabled synthetic fixture**, not this service. Its [worker](worker.mjs) blob `052ca1f6ee2f4e29271cb6a96161f7b3ef8222fc`, [policy](policy.json) and [tests](broker.test.mjs) are unchanged. The earlier #285 [pipe harness](peer.mjs) and [child](service.mjs) are historical offline tests only. Nothing here changes Home Ops or provisions a real home.
+
+**Deployment blocker:** the [protected workload boundary](workload/README.md) is a refusal and a synthetic contract only. Do not deploy the shared home credential path or leave the #288 workload listener as an alternate route.
