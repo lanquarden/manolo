@@ -8,10 +8,19 @@ tmp=$(mktemp -d)
 trap 'chmod -R u+w "$tmp"; rm -rf "$tmp"' EXIT
 mkdir "$tmp/empty"
 chmod 0555 "$tmp/empty"
-opts=(--rm --pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --ulimit core=0 \
-  --tmpfs /run/status-probe:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700 \
-  --tmpfs /var/lib/status-v1:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700)
-if [[ $engine == podman ]]; then opts+=(--http-proxy=false); fi
+opts=(--rm --pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --ulimit core=0)
+if [[ ${engine##*/} == podman ]]; then
+  # Podman 6 rejects uid/gid tmpfs options. Map the caller to the image
+  # identity instead; never chown (:U) or relabel anything outside $tmp.
+  test "$(id -u)" -ne 0
+  mkdir -m 0700 "$tmp/probe" "$tmp/ledger"
+  opts+=(--http-proxy=false --read-only-tmpfs=false --userns=keep-id:uid=1000,gid=1000 --user 1000:1000
+    -v "$tmp/probe:/run/status-probe:rw,noexec,nosuid,nodev,Z"
+    -v "$tmp/ledger:/var/lib/status-v1:rw,noexec,nosuid,nodev,Z")
+else
+  opts+=(--tmpfs /run/status-probe:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700
+    --tmpfs /var/lib/status-v1:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700)
+fi
 # Absence and an empty mount must both return the service refusal, not an engine failure.
 for mode in absent empty; do
   mount=()
@@ -25,12 +34,16 @@ node assistant/broker/image-fixture.mjs "$tmp"
   -i --entrypoint node "$image" --input-type=module - <<'JS'
 import {fork,spawnSync} from 'node:child_process';
 import {once} from 'node:events';
-import {readFileSync,readdirSync,writeFileSync,unlinkSync} from 'node:fs';
+import {readFileSync,readdirSync,writeFileSync,unlinkSync,statSync} from 'node:fs';
 import assert from 'node:assert/strict';
 assert.equal(process.version,'v26.15.1');
 assert.equal(process.getuid(),1000);assert.equal(process.getgid(),1000);
 const dir='/run/manolo-status',file='/var/lib/status-v1/ledger.sqlite';
 const entry='assistant/broker/external/';
+for(const path of ['/run/status-probe','/var/lib/status-v1']){
+  const st=statSync(path);
+  assert.equal(st.uid,1000);assert.equal(st.gid,1000);assert.equal(st.mode&0o777,0o700);
+}
 assert.ok(!readdirSync(dir).includes('connect.token'));
 assert.throws(()=>writeFileSync(dir+'/policy.json','bad'));
 const ready=()=>spawnSync(process.execPath,[entry+'ready.mjs'],{env:{},timeout:3000,stdio:'ignore'}).status;
