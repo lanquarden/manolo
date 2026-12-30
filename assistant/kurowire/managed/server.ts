@@ -1,3 +1,4 @@
+import { serveDecisions } from "./decision-server.ts";
 import { serveStatus } from './broker-server.ts';
 import { servePersonalDM } from './dm-server.ts';
 import { serveCoordination } from './coordination-server.ts';
@@ -8,6 +9,7 @@ import { GridKind } from './contract.ts';
 
 export default defineFacet((host, self) => {
   grid.setup(host, self);
+  serveDecisions(host);
   serveCoordination(host);
   servePersonalDM(host);
   serveStatus(host);
