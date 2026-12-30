@@ -1,3 +1,4 @@
+import { checkQuestionAccess, installQuestionBarrier } from './check-question-access.mjs';
 import { tmpdir } from 'node:os';
 import { assertArtifact, cleanup, checkBroker } from '../broker/check.mjs';
 import { checkDecisions } from './check-decisions.mjs';
@@ -57,6 +58,7 @@ try {
   const output = join(temp, 'plugins');
   const managed = process.argv.includes('--managed');
   const trial = managed && process.argv.includes('--broker');
+  const barrier = managed && process.argv.includes('--question-barrier');
   // Never read installation policy or credentials from the environment in a test.
   process.env.MANOLO_STATUS_V1=trial?'enabled':'disabled';
   process.env.MANOLO_STATUS_DIR=join(sockets,'site');
@@ -74,6 +76,7 @@ try {
       await writeFile(join(dir,path), Buffer.from(content,'base64'), {flag:'wx'});
     }
     await assertArtifact(component,dir);
+    if (barrier) await installQuestionBarrier(dir, temp);
     plugins.splice(0, 2, dir);
   }
   const { GridKind } = await import(join(plugins[0], 'contract.ts'));
@@ -226,7 +229,10 @@ try {
     console.log('PASS sanitized terminal notice, inspection without prompts, recovery, stopped and lost visibility');
   }
   if (managed) await checkBroker({page,dir:plugins[0],server,client,by,app,ctx,lead,agent:assistant,thing:second.thing,workspace,grid:personal,temp,trial});
-  if (managed && process.argv.includes('--decisions')) await checkDecisions({
+  if (managed && (barrier || process.argv.includes('--question-access'))) await checkQuestionAccess({
+    dir: plugins[0], workspace, server, client, by, app, page, ctx, analyst, thing, grid, root, temp, barrier,
+  });
+  else if (managed && process.argv.includes('--decisions')) await checkDecisions({
     dir: plugins[0], server, client, by, page, ctx, grid, thing, workspace, root, temp, shared,
   });
   else if (managed && !trial) await checkCoordination({dir:plugins[0],server,client,by,app,page,ctx,lead,analyst,thing,grid,root,temp,shared});

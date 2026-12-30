@@ -3,8 +3,9 @@ import { writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { withTicks, Workspace } from '@earendil-works/pi-roam/v1';
-import { AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
+import { SessionAccess } from '@earendil-works/pi-roam/v1/server';
+import { callerKeyOf, withTicks, Workspace } from '@earendil-works/pi-roam/v1';
+import { AgentConversation, AgentKind, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
 import { callAnswer, person, testModelProvider, thingsStore } from '@earendil-works/pi-roam/v1/testing';
 
 export async function checkCoordination({
@@ -222,7 +223,10 @@ export async function checkCoordination({
   await assert.rejects(bridge.inspect(lookup, ctx));
   await app.getByText('Cross-grid grants', { exact: true }).click();
   await assert.rejects(owner.setGrant({ ...grant, wake: true }, ctx));
+  await assert.rejects(owner.setGrant({ ...grant, delegate: true, questionWake: true }, ctx));
   await assert.rejects(owner.setGrant({ ...grant, delegate: true, milestoneWake: true }, ctx));
+  await assert.rejects(owner.setGrant({...grant,delegate:true,wake:false,questionWake:true,milestoneWake:true},ctx));
+  await assert.rejects(owner.setGrant({...grant,wake:true,questionWake:true,milestoneWake:true},ctx));
   await assert.rejects(async () => owner.setGrant({ ...grant, delegate: true, wake: 'true' }, ctx));
   async function save(delegate) {
     await app.getByLabel('Source agent', { exact: true }).selectOption({ label: 'Home team · Lead' });
@@ -338,7 +342,7 @@ export async function checkCoordination({
         callAnswer('write', { path: join(temp, 'forbidden'), content: 'must not run' }),
         callAnswer('codemode', { code: code.replace('daemon', 'loop') }),
         'Status noted',
-        ...Array(6).fill('Status noted'),
+        ...Array(7).fill('Status noted'),
         // A later ordinary turn, never the locked status turn, reads the report.
         callAnswer('codemode', { code: `const routes = await tools.manolo__kurowire__grid__list_grids({});
           for (const {grid} of routes) {
@@ -363,7 +367,22 @@ export async function checkCoordination({
   await app.getByLabel('Allow delegation').check();
   const wake = app.getByLabel(/Wake source agent automatically/);
   assert.equal(await wake.isChecked(), false);
+  const extraWake = app.getByLabel(/Also wake for nonblocking Lead questions/);
+  const reports = app.getByLabel(/Also wake for Lead milestones/);
+  assert.equal(await reports.isDisabled(), true);
+  assert.equal(await extraWake.isDisabled(), true);
   await wake.check();
+  assert.equal(await extraWake.isChecked(), false);
+  assert.equal(await reports.isChecked(), false);
+  await extraWake.check();
+  assert.equal(await reports.isChecked(), false);
+  await reports.check();
+  await wake.uncheck();
+  await wake.check();
+  assert.equal(await extraWake.isChecked(), false);
+  assert.equal(await reports.isChecked(), false);
+  await reports.check();
+  assert.equal(await extraWake.isChecked(), false);
   await app.getByRole('button', { name: 'Save grant' }).click();
   await app.getByText('Automatic wakeups enabled', { exact: true }).waitFor();
   assert.equal(await wake.isChecked(), false);
@@ -454,8 +473,10 @@ export async function checkCoordination({
   );
   assert.equal(existsSync(join(temp, 'forbidden')), false);
   assert.equal((await watch.track({ ...lookup, request: 'loop' }, ctx)).state, 'unknown');
-  await assert.rejects(watch.followUp({}, ctx));
-  await assert.rejects(watch.milestone(finding, ctx));
+  const forged = { nonce: '0'.repeat(36) };
+  await assert.rejects(watch.followUp(forged, ctx));
+  await assert.rejects(watch.milestone({ ...forged, item: finding }, ctx));
+  await assert.rejects(watch.outcome({ ...forged, item: { outcome: 'complete' } }, ctx));
   assert.equal((await watch.list({}, ctx))[0].milestoneWake, true);
   console.log('managedGrid stage: worker');
   const late = { ...lookup, request: 'late' };
@@ -586,7 +607,15 @@ export async function checkCoordination({
     'PASS Lead-only actionable wakes, no implicit acknowledgement, exact native question and task returns',
   );
   console.log('managedGrid stage: fifo');
-  const first = await destination(workspace);
+  const first = await destination(workspace, [
+    'Remote result',
+    callAnswer('ask_person', {
+      about: 'Switched main sentinel',
+      meanwhile: 'Continue other work',
+      questions: [{ question: 'Choose a colour?' }],
+    }),
+    'Pinned main result',
+  ]);
   await dest.updateAgent({ id: operator, name: 'Lead · Operator' }, ctx);
   const place = withTicks(await client.get(Workspace, { workspace }, ctx), 'rename');
   await place.renameThing({ thing: first.target, name: 'Remote team · Lead' }, ctx);
@@ -595,13 +624,32 @@ export async function checkCoordination({
   for (const id of [first.operator, operator]) {
     await picker.selectOption({ label: `Remote team · Lead · Operator (${id.slice(-8)})` });
     assert.ok((await picker.inputValue()).endsWith(id));
+    assert.equal(await extraWake.isChecked(), false);
+    assert.equal(await reports.isChecked(), false);
+    await app.getByLabel('Allow delegation').check();
+    await wake.check();
+    await reports.check();
+    await extraWake.check();
   }
-  // Keep the worker's native question open across restart. Only after
-  // the worker returns does the Lead need an owner decision, without
-  // calling report_grid_outcome. Neither acknowledgement is completion.
-  const ask = (about) =>
+  await app.getByLabel('Allow delegation').uncheck();
+  assert.equal(await extraWake.isChecked(), false);
+  assert.equal(await reports.isChecked(), false);
+  await app.getByLabel('Allow delegation').check();
+  await wake.check();
+  await reports.check();
+  await extraWake.check();
+  await app.getByLabel('Source agent', { exact: true }).selectOption({ label: 'Home team · Coordinator' });
+  assert.equal(await picker.inputValue(), '');
+  assert.equal(await extraWake.isChecked(), false);
+  assert.equal(await reports.isChecked(), false);
+  assert.equal(await wake.isChecked(), false);
+  // Keep a worker question and an unrelated Lead form open across restart.
+  // After the worker returns, the Lead asks twice on one input and also
+  // reports a decision. Neither acknowledgement is completion.
+  const ask = (about, meanwhile) =>
     callAnswer('ask_person', {
       about,
+      ...(meanwhile ? { meanwhile } : {}),
       questions: [{ question: 'Review?', choices: ['Yes', 'No'], suggested: [] }],
     });
   const later = await destination(workspace, [
@@ -623,6 +671,7 @@ export async function checkCoordination({
     callAnswer('codemode', {
       code: `return await tools.manolo__kurowire__grid__background({name:'Wrong job',state:'done'})`,
     }),
+    ask('Optional before restart', 'Continue independently'),
     'Unrelated while job running',
     milestone(),
     milestone(),
@@ -631,11 +680,16 @@ export async function checkCoordination({
     'Research returned, still waiting for review',
     outcome('complete'),
     'Background finished',
+    ask('Optional after worker', 'Continue after review'),
     milestone({ milestone: 'alias-again' }), // same finding from another return after restart
     milestone({ milestone: 'review', outcome: 'Review found one outstanding choice.' }),
     ask('Queue and broker draft PRs'),
+    outcome('decision'),
     'Waiting on draft review',
     'Owner response received',
+    'Independent FIFO receipt',
+    'Optional decisions received',
+    'Earlier decision received',
     callAnswer('bash', {
       command: `until test -f '${temp}/release-paused'; do sleep 0.1; done`,
       timeout: 45,
@@ -647,7 +701,7 @@ export async function checkCoordination({
       command: `until test -f '${temp}/release-question'; do sleep 0.1; done`,
       timeout: 45,
     }),
-    ask('Revoked question'),
+    ask('Revoked question', 'Proceed independently'),
     'Revoked waiting',
   ]);
   const reviewerModel = await testModelProvider(
@@ -681,9 +735,13 @@ export async function checkCoordination({
     agent: coordinator.id,
     delegate: true,
     wake: true,
+    questionWake: true,
     milestoneWake: true,
   };
   await owner.setGrant(laterGrant, ctx);
+  const combined = (await watch.list({}, ctx)).find(row => row.grid === later.target);
+  assert.equal(combined.milestoneWake, true);
+  assert.equal(combined.questionWake, true);
   const drafts = { grid: later.target, request: 'draft-review' };
   const submitDrafts = { ...drafts, task: 'Coordinate both drafts' };
   assert.equal((await watch.delegate(submitDrafts, ctx)).state, 'accepted');
@@ -702,10 +760,14 @@ export async function checkCoordination({
   assert.equal((await watch.delegate({ ...third, task: 'Independent work' }, ctx)).state, 'accepted');
   await waitFor(async () => (await watch.track(third, ctx)).answer === 'Unrelated while job running');
   assert.equal((await watch.track(job, ctx)).state, 'waits');
+  await waitForNotices(7);
+  const preRestart = await client.get(Asking, { session: later.operator }, ctx);
+  await waitFor(() => preRestart.open.value.length === 1);
+  const earlier = preRestart.open.value[0].id;
   assert.equal((await watch.track(drafts, ctx)).milestones, undefined);
   await writeFile(join(temp, 'research-end'), '');
   await waitFor(async () => (await watch.track(drafts, ctx)).milestones?.length === 1);
-  await waitForNotices(7);
+  await waitForNotices(8);
   const openResearch = await watch.track(drafts, ctx);
   assert.equal(openResearch.state, 'waits');
   assert.equal(openResearch.answer, '');
@@ -865,7 +927,24 @@ export async function checkCoordination({
   await dest.setSettings({ frozen: false }, ctx);
   await waitFor(async () => (await watch.track(after, ctx)).state === 'answered');
   const before = (await notices(coordinator.id)).length;
-  assert.equal(before, 7);
+  assert.equal(before, 8);
+  // Simulate process loss after coordinator admission and before acknowledgement.
+  await server.host.root(async (c) => {
+    const traces = await c.get(Traces, {});
+    const trace = await traces.forQuestion({ id: earlier }, c);
+    assert.ok(trace.active && trace.request.endsWith(':while-job'));
+    assert.equal(trace.graph.delivered.length, 1);
+    const question = trace.graph.links.find((l) => l.kind === 'question');
+    await traces.append({ request: trace.request, links: [question] }, c);
+    await assert.rejects(
+      traces.append({ request: trace.request, links: [{ ...question, input: 'wrong', parent: 'wrong' }] }, c),
+      /Conflicting question claim/,
+    );
+    await traces.settle(
+      { request: trace.request, revision: trace.revision, delivered: [], finished: false },
+      c,
+    );
+  }, ctx);
   // Crash image: keep the actual admitted notice, forget only its acknowledgement.
   await server.host.root(async (c) => {
     const binding = await (await c.get(GrantStore, {})).getGrant({ agent: coordinator.id, target: later.target }, c);
@@ -964,8 +1043,13 @@ export async function checkCoordination({
     const { AskedStore } = await import(join(dir, 'questions/store.ts'));
     const { KurowireStore } = await import(join(dir, 'store.ts'));
     const open = new Set(['q1', 'q2']);
+    const { RequestOutcomeOf } = await import('@earendil-works/pi-roam/v1/server');
+    let outcomeKind = 'open';
+    let at = Date.now();
     const questions = {
       get: (store) => {
+        if (store === RequestOutcomeOf)
+          return { state: { value: { kind: 'live' } }, outcome: { value: { kind: outcomeKind } } };
         if (store === AskedStore)
           return {
             one: async ({ id }) =>
@@ -973,6 +1057,7 @@ export async function checkCoordination({
                 ? null
                 : {
                     id,
+                    at,
                     session: first.operator,
                     grid: first.target,
                     waits: id !== 'nonblocking',
@@ -988,7 +1073,12 @@ export async function checkCoordination({
             ],
           };
         assert.equal(store, KurowireStore);
-        return {};
+        return {
+          task: async ({ id }) => ({
+            grid: first.target,
+            task: { id, from: reviewer.id, to: first.operator, state: 'done' },
+          }),
+        };
       },
     };
     const links = [
@@ -1018,6 +1108,113 @@ export async function checkCoordination({
       );
     }
     assert.deepEqual(await decisions(), []);
+    const { newGeneration, wakes, wakesMilestones, wakesQuestions } = await import(join(dir, 'coordination-store.ts'));
+    for (const token of ['wake-v1.', 'wake-v2.', '']) {
+      assert.equal(wakes(token), token !== '');
+      assert.equal(wakesQuestions(token), false);
+    }
+    for (const [options, prefix] of [
+      [{}, ''], [{wake:true}, 'wake-v1.'], [{wake:true,milestoneWake:true}, 'wake-v2.'],
+      [{wake:true,questionWake:true}, 'wake-v3.'], [{wake:true,milestoneWake:true,questionWake:true}, 'wake-v4.'],
+    ]) {
+      const token = newGeneration(options);
+      assert.equal(token.slice(0,-36),prefix);
+      assert.equal(wakes(token),!!options.wake);
+      assert.equal(wakesMilestones(token),!!options.milestoneWake);
+      assert.equal(wakesQuestions(token),!!options.questionWake);
+    }
+    const generation = newGeneration({wake:true,questionWake:true,milestoneWake:true});
+    const question = links.find((l) => l.id === 'nonblocking' && l.kind === 'question');
+    const recovered = async (...extra) =>
+      progress(
+        { ...row, generation, graph: { ...row.graph, links: [rootLink, question, ...extra] } },
+        questions,
+      );
+    const report = {...blocked, kind:'lead-v1-milestone', id:'1'};
+    assert.deepEqual([...(await recovered(report)).events.keys()], ['lead-v1-milestone:2', 'lead-v1-decision:1']);
+    assert.deepEqual([...(await recovered(report,complete)).events.keys()], ['lead-v1-complete:3','lead-v1-decision:1']);
+    const missingMarker = await recovered(complete);
+    assert.equal(missingMarker.receipt.state, 'answered');
+    assert.equal(missingMarker.finished, false);
+    assert.deepEqual([...missingMarker.leadQuestions.keys()], ['nonblocking']);
+    assert.deepEqual([...missingMarker.events.keys()], ['lead-v1-complete:2', 'lead-v1-decision:1']);
+    assert.deepEqual(
+      [...(await recovered({ ...question, kind: 'lead-v1-decision' })).events.keys()],
+      ['lead-v1-decision:1'],
+    );
+    const back = 'inputs:agent:worker:task';
+    const backAssignment = await progress(
+      {
+        ...row,
+        generation,
+        graph: {
+          ...row.graph,
+          links: [
+            rootLink,
+            { ...rootLink, kind: 'task', input: back, id: 'task', parent: request },
+            { ...question, input: back, parent: back },
+            { ...question, input: back, parent: back, kind: 'lead-v1-decision' },
+          ],
+        },
+      },
+      questions,
+    );
+    assert.equal(backAssignment.leadQuestions.size, 0);
+    assert.equal(backAssignment.events.size, 0);
+    outcomeKind = 'closed';
+    assert.equal((await recovered()).leadQuestions.size, 0);
+    outcomeKind = 'open';
+    at -= 90 * 86_400_000;
+    assert.equal((await recovered()).finished, true);
+    const { owns: linkOwns, current: linkCurrent, signal } = await import(join(dir, 'trace-links.ts'));
+    // Two active requests, one real native input. A foreign status marker
+    // must not turn a single-input call into an ambiguous delegation.
+    const unrelated = {
+      ...row,
+      request: 'other',
+      graph: { ...row.graph, links: [{ ...rootLink, kind: 'review' }] },
+    };
+    const liveInput = (...inputs) =>
+      linkCurrent(first.operator, {
+        get: (store) => {
+          if (store === Traces)
+            return { pending: { all: { page: async () => ({ items: [unrelated, row] }) } } };
+          assert.equal(store, Queue);
+          return { context: async () => ({ inputs, main: row.destination }) };
+        },
+      });
+    // A parallel top-level fork gets the same tool. Even with the selected
+    // main actively holding a delegated request it cannot claim that parent.
+    const staged = [];
+    const parallel = {
+      get: (store) => {
+        if (store === Traces)
+          return {
+            pending: { all: { page: async () => ({ items: [row] }) } },
+            append: async (args) => staged.push(args),
+          };
+        assert.equal(store, Queue);
+        return { context: async () => ({ inputs: [request], main: row.destination, submission: 'sole' }) };
+      },
+    };
+    assert.equal(await linkCurrent(first.operator, parallel, undefined, forged), undefined);
+    const register = (origin) =>
+      signal(first.target, first.operator, 'question', 'q-fork', parallel, true, origin);
+    await register({ main: 'other-conversation', submission: 'sole' });
+    await register({ main: row.destination, submission: 'old' });
+    await register({ main: row.destination, submission: '' });
+    await register(undefined);
+    assert.equal(staged.length, 0);
+    await register({ main: row.destination, submission: 'sole' });
+    assert.equal(staged.length, 1);
+    assert.equal(staged[0].links[0].parent, request);
+    assert.equal((await liveInput(request)).trace.request, request);
+    await assert.rejects(liveInput(request, 'unrelated steer'), /Ambiguous delegation/);
+    assert.equal(linkOwns(row, first.operator, 'kurowire:asked:missing:0'), false);
+    assert.equal(
+      linkOwns({ ...row, graph: { ...row.graph, links } }, first.operator, 'kurowire:asked:q1:0:bad'),
+      false,
+    );
     console.log(
       'PASS multiple decisions per input, supersession, and marker append across receipt-only revisions',
     );
@@ -1101,7 +1298,8 @@ export async function checkCoordination({
     console.log('managedGrid stage: decision');
     const countDraftNotices = async () =>
       (await notices(coordinator.id, reader)).filter((text) => text.includes(later.target));
-    assert.equal((await countDraftNotices()).length, 1);
+    assert.equal((await countDraftNotices()).length, 2);
+    assert.ok((await countDraftNotices()).some(text => text.includes('while-job')));
     assert.deepEqual((await revived.track(drafts, ctx)).milestones, [finding]);
     assert.equal((await revived.track(job, ctx)).state, 'waits');
     await home.setSettings({ hourly: 1 }, ctx);
@@ -1113,9 +1311,10 @@ export async function checkCoordination({
     await waitFor(async () => (await revived.track(job, ctx)).answer === 'Background finished');
     assert.equal((await revived.track(drafts, ctx)).state, 'waits');
     await waitForNotices(before + 3, next, reader);
-    const jobNotices = (await countDraftNotices()).filter((text) => text.includes('job'));
+    const jobNotices = (await countDraftNotices()).filter((text) => text.includes('job') && !text.includes('while-job'));
     assert.equal(jobNotices.length, 1);
     assert.ok(jobNotices[0].includes('complete'));
+    assert.ok(jobNotices[0].includes('job'));
     // Even a stale native wake flag after graph settlement cannot enqueue another turn.
     const { RunStore, runsOf } = await import(join(dir, 'runs/store.ts'));
     await next.host.root(async (c) => {
@@ -1129,7 +1328,11 @@ export async function checkCoordination({
       await waitFor(async () => !(await runsOf(later.target, c)).find((k) => k.run.id === id).wake);
     }, ctx);
     console.log('PASS isolated background wake after restart while earlier delegated worker waits');
-    const skip = ({ id, session, grid, left }) => ({ id, expected: { id, session, grid, left }, reply: null });
+    const skip = ({ id, session, grid, left }) => ({
+      id,
+      expected: { id, session, grid, left },
+      reply: null,
+    });
     const resumedCheckpoint = await reader.get(Asking, { session: reviewer.id }, ctx);
     await waitFor(() => resumedCheckpoint.open.value.length === 1);
     await resumedCheckpoint.answer(skip(resumedCheckpoint.open.value[0]), ctx);
@@ -1139,18 +1342,26 @@ export async function checkCoordination({
     const pending = await revived.track(drafts, ctx);
     assert.ok(pending.signals.some((s) => s.event === 'task-done' && s.reporter === reviewer.id));
     assert.ok(pending.signals.some((s) => s.event === 'question' && s.reporter === later.operator));
+    await waitForNotices(before + 6, next, reader);
     for (const result of await Promise.all([
       revived.delegate(submitDrafts, ctx),
       revived.delegate(submitDrafts, ctx),
     ]))
       assert.equal(result.state, 'accepted');
-    await waitForNotices(before + 5, next, reader);
+    await waitForNotices(before + 6, next, reader);
     await delay(5500);
     const draftEvents = (await countDraftNotices()).filter((text) => text.includes('draft-review'));
     const native = draftEvents.filter((text) => text.includes('decision'));
     assert.equal(draftEvents.filter((text) => text.includes('milestone')).length, 2);
     assert.deepEqual(pending.milestones, [finding, { ...finding, milestone: 'review', outcome: 'Review found one outstanding choice.' }]);
-    assert.equal(native.length, 1, 'linked late Lead question must wake coordinator exactly once');
+    assert.equal(native.length, 2, 'one late notice per distinct native Lead question');
+    assert.ok(
+      native.every(
+        (text) =>
+          text.includes('decision') &&
+          !/Optional after worker|Queue and broker|Review\?|Continue after review|Yes/.test(text),
+      ),
+    );
     assert.ok(
       native[0].includes('draft-review') &&
         native[0].includes('decision') &&
@@ -1160,10 +1371,38 @@ export async function checkCoordination({
       native[0],
       /Queue and broker|Both drafts reviewed|Review\?|Yes|Waiting on draft review/,
     );
-    await waitForNotices(before + 5, next, reader);
-    assert.equal(decisions.open.value.length, 1);
-    await decisions.answer(skip(decisions.open.value[0]), ctx);
+    await waitForNotices(before + 6, next, reader);
+    assert.equal(decisions.open.value.length, 3);
+    const blocking = decisions.open.value.find((q) => q.waits);
+    const optional = decisions.open.value.find((q) => !q.waits && q.id !== earlier);
+    await decisions.answer(skip(blocking), ctx);
     await waitFor(async () => (await revived.track(drafts, ctx)).answer === 'Owner response received');
+    const independent = { grid: later.target, request: 'between-questions' };
+    assert.equal(
+      (await revived.delegate({ ...independent, task: 'Continue with optional forms open' }, ctx)).state,
+      'accepted',
+    );
+    await waitFor(async () => (await revived.track(independent, ctx)).answer === 'Independent FIFO receipt');
+    for (const id of [optional.id, earlier]) {
+      await next.host.root(async (c) => {
+        const traces = await c.get(Traces, {});
+        const trace = await traces.forQuestion({ id }, c);
+        assert.ok(trace.active);
+        assert.equal(trace.graph.delivered.length, id === earlier ? 1 : 4);
+        assert.equal(new Set(trace.graph.delivered.filter(key=>key.startsWith('lead-v1-decision:'))).size,id===earlier?1:2);
+        assert.ok(trace.request.endsWith(id === earlier ? ':while-job' : ':draft-review'));
+        await decisions.answer(skip(decisions.open.value.find((q) => q.id === id)), ctx);
+        await waitFor(async () => !(await traces.forQuestion({ id }, c)).active);
+        const queue = await c.get(Queue, { session: later.operator });
+        await waitFor(
+          async () =>
+            (await queue.stands({ requests: [`kurowire:asked:${id}:0`] }, c))[0]?.stand.kind === 'answered',
+        );
+      }, ctx);
+    }
+    console.log(
+      'PASS distinct blocking and meanwhile decisions, lost acknowledgement restart, FIFO and retirement',
+    );
     const nextDraft = { grid: later.target, request: 'paused-question' };
     await revived.delegate({ ...nextDraft, task: 'No stale wake after thaw' }, ctx);
     const laterFeed = withTicks(
@@ -1193,7 +1432,7 @@ export async function checkCoordination({
     await writeFile(join(temp, 'release-question'), '');
     await waitFor(() => decisions.open.value.some((q) => q.about === 'Revoked question'));
     await delay(5500);
-    assert.equal((await countDraftNotices()).length, 4);
+    assert.equal((await countDraftNotices()).length, 6);
     await assert.rejects(revived.track(drafts, ctx));
     await (await reader.get(Coordination, {}, ctx)).setGrant(laterGrant, ctx);
     assert.equal((await revived.track(drafts, ctx)).milestones, undefined);
@@ -1234,7 +1473,7 @@ export async function checkCoordination({
     await home.setSettings({ hourly: 0 }, ctx);
     await assert.rejects(revived.track(revoked, ctx));
     await delay(5500);
-    assert.equal((await notices(coordinator.id, reader)).length, before + 5);
+    assert.equal((await notices(coordinator.id, reader)).length, before + 6);
     const transcript = (await resumedFeed.entries({ order: 'ascending', limit: 100 }, ctx)).items
       .map((e) => JSON.stringify(e.model ?? []))
       .join(' ');
@@ -1296,7 +1535,7 @@ export async function checkCoordination({
       );
       await delay(5500);
       assert.equal((await notices(lead.id, reader)).length, 0);
-      assert.equal((await notices(coordinator.id, reader)).length, before + 5);
+      assert.equal((await notices(coordinator.id, reader)).length, before + 6);
       console.log(
         'PASS unmarked v1 grant after restart and replacement without consent: track only, no follow-up or notices',
       );
@@ -1345,6 +1584,112 @@ export async function checkCoordination({
         /Never runs/,
       );
       console.log('PASS operator stop marker cannot restart work');
+    }, ctx);
+
+    // Age just the claim, not the native form. Keep delivery capped until
+    // the operator's selected main has switched away from the admission.
+    const switched = { ...laterGrant, target: first.target, operator: first.operator };
+    await control.setGrant(switched, ctx);
+    await home.setSettings({ hourly: 1 }, ctx);
+    await next.host.root(async (c) => {
+      const session = first.operator;
+      const access = await c.get(SessionAccess, {
+        session,
+        callerKey: callerKeyOf({ kind: 'person', person: by.person }),
+      });
+      const settings = withTicks(
+        await reader.get(
+          AgentKind.contract,
+          { thing: access.answer.value.agentThing, workspace: session },
+          ctx,
+        ),
+        'setMain',
+      );
+      const agent = coordinator.id;
+      const target = first.target;
+      const { generation } = await (await c.get(GrantStore, {})).getGrant({ agent, target }, c);
+      const request = `manolo:grid:${generation}:switched`;
+      const traces = await c.get(Traces, {});
+      const queue = await c.get(Queue, { session });
+      const { main, cursor } = await queue.context({}, c);
+      const probe = { requests: [request], main, strict: true };
+      assert.deepEqual(await queue.stands(probe, c), []);
+      const created = Date.now() - 120_000;
+      const task = 'One prompt on the pinned main';
+      await traces.begin(
+        {
+          request,
+          task,
+          created,
+          agent,
+          target,
+          operator: session,
+          generation,
+          origin: ROOT_MAIN,
+          destination: main,
+          revision: 0,
+          active: true,
+          graph: { links: [{ session, input: request, parent: '', kind: 'root', id: '' }], delivered: [] },
+        },
+        c,
+      );
+      assert.equal(await traces.claim({ request, now: created }, c), task);
+      assert.equal(
+        await queue.say(
+          {
+            request,
+            text: task,
+            main,
+            cursor,
+            alone: true,
+            since: null,
+            wakes: false,
+            author: { kind: 'plugin', plugin: 'manolo.kurowire', name: 'Cross-grid delegation' },
+          },
+          c,
+        ),
+        'said',
+      );
+      await traces.resolve({ request, phase: 'accepted' }, c);
+      const lookup = { grid: target, request: 'switched' };
+      await waitFor(async () => (await revived.track(lookup, ctx)).answer === 'Pinned main result');
+      const find = () => traces.find({ request }, c);
+      assert.ok((await find()).graph.links.some((l) => l.kind === 'question'));
+      const select = async (conversation) => {
+        await settings.setMain({ conversation }, ctx);
+        // Conversation 2 is intentionally absent. context() cannot open it;
+        // the pinned worker read itself tells us when the switch took effect.
+        await waitFor(async () =>
+          (await queue.stands({ requests: [request], main }, c)).length === (conversation === main ? 1 : 0),
+        );
+      };
+      await select('2');
+      assert.deepEqual(await queue.stands({ requests: [request], main }, c), []);
+      await assert.rejects(queue.stands(probe, c), /Pinned queue unavailable/);
+      await home.setSettings({ hourly: 0 }, ctx);
+      await delay(5500);
+      await assert.rejects(revived.track(lookup, ctx), /Conversation 2 does not exist/);
+      assert.equal((await find()).active, true);
+      assert.deepEqual((await find()).graph.delivered, []);
+      await waitForNotices(before + 6, next, reader);
+      await select(main);
+      assert.equal((await queue.stands(probe, c))[0]?.stand.kind, 'answered');
+      await waitForNotices(before + 7, next, reader);
+      await waitFor(async () => (await find()).graph.delivered.length === 1);
+      assert.equal((await revived.track(lookup, ctx)).answer, 'Pinned main result');
+      await select('2');
+      await control.setGrant({ ...switched, remove: true }, ctx);
+      await waitFor(async () => !(await find()).active);
+      await select(main);
+      await delay(5500);
+      const noticesForMain = (await notices(agent, reader)).filter((text) => text.includes('switched'));
+      assert.equal(noticesForMain.length, 1);
+      assert.match(noticesForMain[0], /decision/);
+      assert.doesNotMatch(noticesForMain[0], /sentinel|colour|Pinned main result/);
+      assert.equal((await find()).active, false);
+      console.log(
+        'PASS aged accepted Lead question paused on main switch, restored once and retired under revocation',
+      );
     }, ctx);
   } finally {
     await next.close(ctx);

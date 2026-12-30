@@ -1,4 +1,4 @@
-import { DiscordView } from "./discord-view.tsx";
+import { DiscordView } from './discord-view.tsx';
 import { StatusView } from './broker-view.tsx';
 import { DMView } from './dm-view.tsx';
 import type { SessionId, ThingId } from '@earendil-works/pi-roam/v1';
@@ -34,6 +34,8 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
   const id = useId();
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
+  const [milestoneWake, setMilestoneWake] = useState(false);
+  const [questionWake, setQuestionWake] = useState(false);
   const [wake, setWake] = useState(false);
   const [delegate, setDelegate] = useState(false);
   if (!held) return <p>{hold.kind === 'loading' ? 'Loading grants…' : 'Cross-grid grants unavailable'}</p>;
@@ -79,6 +81,8 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
     setTo('');
     setDelegate(false);
     setWake(false);
+    setQuestionWake(false);
+    setMilestoneWake(false);
   }
   async function change(grant: (typeof grants)[number], remove: boolean) {
     const result = await action.run((ctx) => plain.setGrant({ ...grant, remove }, ctx));
@@ -94,8 +98,8 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
         <summary style={{ cursor: 'pointer' }}>Cross-grid grants</summary>
         <p>
           The source agent can read the target grid’s summary. Delegation also lets it send work to the
-          operator and read its replies and intermediate reports. Trust everyone who can direct either agent. Saving replaces any
-          previous grant for this source and target grid and retires its receipts.
+          operator and read its replies and intermediate reports. Trust everyone who can direct either agent.
+          Saving replaces any previous grant for this source and target grid and retires its receipts.
         </p>
         <form
           style={row}
@@ -110,7 +114,8 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
                 operator: target.agent.id,
                 delegate,
                 wake: delegate && wake,
-                milestoneWake: delegate && wake,
+                questionWake: delegate && wake && questionWake,
+                milestoneWake: delegate && wake && milestoneWake,
               },
               false,
             );
@@ -140,6 +145,8 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
                 setTo(e.target.value);
                 setDelegate(false);
                 setWake(false);
+                setQuestionWake(false);
+                setMilestoneWake(false);
               }}
             >
               <option value="">
@@ -156,6 +163,8 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
               onChange={(e) => {
                 setDelegate(e.target.checked);
                 setWake(false);
+                setQuestionWake(false);
+                setMilestoneWake(false);
               }}
             />{' '}
             Allow delegation (busy operators can start queued work later)
@@ -165,11 +174,34 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
               type="checkbox"
               checked={wake}
               disabled={!delegate || !target || frozen || action.pending}
-              onChange={(e) => setWake(e.target.checked)}
+              onChange={(e) => {
+                setWake(e.target.checked);
+                setQuestionWake(false);
+                setMilestoneWake(false);
+              }}
             />{' '}
             Wake source agent automatically (uses model calls). Blocking Lead questions and explicit Lead
-            milestone, completion, blocker and follow-up reports start tool-free turns. Milestones can wake
-            up to eight times per request. Leave unchecked for manual tracking.
+            completion, blocker and follow-up reports and queue expiry start tool-free turns. Leave unchecked
+            for manual tracking.
+          </label>
+          <label style={{ flex: '1 0 100%' }}>
+            <input
+              type="checkbox"
+              checked={milestoneWake}
+              disabled={!wake || !delegate || !target || frozen || action.pending}
+              onChange={(e) => setMilestoneWake(e.target.checked)}
+            />{' '}
+            Also wake for Lead milestones (up to eight additional model calls per request).
+          </label>
+          <label style={{ flex: '1 0 100%' }}>
+            <input
+              type="checkbox"
+              checked={questionWake}
+              disabled={!wake || !delegate || !target || frozen || action.pending}
+              onChange={(e) => setQuestionWake(e.target.checked)}
+            />{' '}
+            Also wake for nonblocking Lead questions (meanwhile). Uses additional model calls, even after a
+            final report. No permission to answer.
           </label>
           <button style={control} disabled={!target || frozen || action.pending}>
             Save grant
@@ -191,7 +223,8 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
                     : 'Read + delegate'}
               </strong>
               {grant.delegate && <span>{grant.wake ? 'Automatic wakeups enabled' : 'Manual tracking'}</span>}
-              {grant.wake && !grant.milestoneWake && <span>Milestones: manual only</span>}
+              {grant.questionWake && <span>Nonblocking question wakeups enabled</span>}
+              {grant.wake && <span>Milestones: {grant.milestoneWake ? 'automatic' : 'manual only'}</span>}
               <button style={control} disabled={action.pending} onClick={() => void change(grant, true)}>
                 Revoke
               </button>
