@@ -1,4 +1,4 @@
-# Owner-reviewed question access · managed 0.13.0
+# Owner-reviewed question access · managed 0.14.0
 
 **Only a person can answer.** Use **Today → Decisions → Send** or the native Inbox. Sending or skipping may wake a session. Neither a notification, a grant to delegate work, a message nor an operator role is consent to disclose a form. No grant here permits a deployment, purchase, credential use, permission change, or other external action.
 
