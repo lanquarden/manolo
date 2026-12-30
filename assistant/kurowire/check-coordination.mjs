@@ -451,13 +451,13 @@ export async function checkCoordination({
   // turn has ended. A simulated coordinator call during it must be denied.
   // Check in that order so an idle sample cannot precede the notice.
   const { Queue } = await import(join(dir, 'queue-contract.ts'));
-  async function waitForNotices(count, instance = server, reader = client) {
-    await waitFor(async () => (await notices(coordinator.id, reader)).length === count);
+  async function waitForNotices(count, instance = server, reader = client, session = coordinator.id) {
+    await waitFor(async () => (await notices(session, reader)).length === count);
     await instance.host.root(async (c) => {
-      const queue = await c.get(Queue, { session: coordinator.id });
+      const queue = await c.get(Queue, { session });
       await waitFor(async () => !(await queue.context({}, c)).busy);
     }, ctx);
-    assert.equal((await notices(coordinator.id, reader)).length, count);
+    assert.equal((await notices(session, reader)).length, count);
   }
   console.log('managedGrid stage: notice');
   await waitForNotices(1);
@@ -708,7 +708,7 @@ export async function checkCoordination({
       .join(' '),
     /Ambiguous delegation|Cross-grid access unavailable/,
   );
-  await waitFor(async () => (await notices(lineageLead.id)).length === 2);
+  await waitForNotices(2, server, client, lineageLead.id);
   const lineageNotices = await notices(lineageLead.id);
   assert.equal(lineageNotices.filter((text) => text.includes('lineage-a')).length, 1);
   assert.equal(lineageNotices.filter((text) => text.includes('lineage-b')).length, 1);
