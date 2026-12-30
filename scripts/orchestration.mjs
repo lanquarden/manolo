@@ -71,7 +71,7 @@ for (const name of selected) {
     // checkpoints and exception categories, never error text or arguments.
     const result = { name, status, exit, ms: Date.now() - start, counts, sites };
     if (name === 'managedGrid' && status !== 'pass') {
-      result.stage = [...tail.matchAll(/^managedGrid stage: (grants|manual|daemon|notice|worker|outcomes|fifo|restart|decision|revocation)$/gm)].at(-1)?.[1] ?? 'setup';
+      result.stage = [...tail.matchAll(/^managedGrid stage: (grants|manual|daemon|notice|worker|outcomes|lineage|fifo|restart|decision|revocation)$/gm)].at(-1)?.[1] ?? 'setup';
       result.category = /\bERR_ASSERTION\b/.test(tail) ? 'assertion'
         : /^  code: 'forbidden',?$/m.test(tail) ? 'forbidden'
         : /\bTimeoutError\b/.test(tail) ? 'timeout' : 'other';
