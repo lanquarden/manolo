@@ -20,7 +20,7 @@ import {
   withAbortSignal,
 } from '@earendil-works/pi-roam/v1';
 import { setRowFacts, Things } from '@earendil-works/pi-roam/v1/server';
-import { ROOT_MAIN, SessionWorkspace } from '@earendil-works/pi-roam/v1/sessions';
+import { AgentConversation, ROOT_MAIN, SessionWorkspace } from '@earendil-works/pi-roam/v1/sessions';
 import { SignIns } from '@earendil-works/pi-roam/v1/server/sign-in';
 import {
   owner,
@@ -199,9 +199,31 @@ try {
     await notice.waitFor({state:'detached'});
     await facts('failed', 'model_error');
     await notice.waitFor();
-    await grid.remove({ids:[probe.id], archive:false}, ctx);
+    await facts('stopped', 'aborted');
     await notice.waitFor({state:'detached'});
-    console.log('PASS live sanitized terminal notice, recovery and grid removal');
+    await facts('failed', 'model_error');
+    const today = page.url();
+    await notice.getByRole('button', {name: /Inspect session/}).click();
+    await page.waitForURL(url => url.href !== today);
+    await page.goto(today);
+    await app.getByText(/4 agents/).waitFor();
+    const feed = withTicks(
+      await client.get(AgentConversation, { session: probe.id, conversation: ROOT_MAIN }, ctx), 'read',
+    );
+    const prompts = async () => (await feed.entries({ order: 'descending', limit: 30 }, ctx)).items
+      .filter(e => e.model?.some(message => message.role === 'user')).length;
+    assert.equal(await prompts(), 0);
+    await facts('failed', 'model_error');
+    await notice.waitFor();
+    const store = await thingsStore(server.host, ctx);
+    await store.setPrivate({ workspace, private: false }, ctx);
+    await notice.waitFor({state:'detached'});
+    await store.setPrivate({ workspace, private: true }, ctx);
+    await grid.remove({ ids: [probe.id], archive: false }, ctx);
+    await page.reload();
+    await app.getByText(/3 agents/).waitFor();
+    assert.equal(await notice.count(), 0);
+    console.log('PASS sanitized terminal notice, inspection without prompts, recovery, stopped and lost visibility');
   }
   if (managed) await checkBroker({page,dir:plugins[0],server,client,by,app,ctx,lead,agent:assistant,thing:second.thing,workspace,grid:personal,temp,trial});
   if (managed && process.argv.includes('--decisions')) await checkDecisions({
