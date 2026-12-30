@@ -60,3 +60,21 @@
   flex-direction: column;
   text-align: start;
 }
+.inbox {
+  text-align: start;
+}
+.inbox article {
+  margin-block: 1rem;
+  padding: clamp(.6rem, 3vw, 1.25rem);
+  border: 1px solid var(--semantic-color-border-secondary);
+  border-radius: .85rem;
+  background: var(--semantic-color-background-surface);
+}
+.inbox h2, .inbox h3 {
+  font-size: 1rem;
+  margin-block: .75rem .25rem;
+}
+.inbox p {
+  color: var(--semantic-color-text-secondary);
+  font-size: .88rem;
+}

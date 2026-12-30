@@ -27,6 +27,8 @@ import { ManoloIcon } from './pulse.tsx';
 import { summarize } from './summary.ts';
 import s from './web.module.css';
 
+// The managed artifact supplies its own source-scoped native forms.
+const centralDecisions = false;
 const Overview = assistant.app('overview');
 const labels = assistant.messages({ en: { app: 'Manolo' } }, 'today');
 export default defineFacet((_host, self) => {
@@ -102,7 +104,7 @@ function Today() {
       ? []
       : list.held.data.list.rows
           .filter((row) => row.letIn && !row.hidden)
-          .map(({ thing, name }) => ({ workspace: roots[i].workspace, thing, name })),
+          .map(({ thing, name }) => ({ workspace: roots[i].workspace, project: roots[i].name, thing, name })),
   );
   const holds = useHeldEach(
     GridKind.contract,
@@ -170,7 +172,7 @@ function Today() {
             Open grid · {g.name} ↗
           </button>
           {g.data.settings.frozen && <strong> Frozen</strong>}
-          {g.data.questions
+          {!centralDecisions && g.data.questions
             .filter((q) => !q.closed)
             .map((q) => (
               <button key={q.id} onClick={() => select(`${g.thing}:${q.session}`)}>
@@ -227,7 +229,7 @@ function Conversation({ session, frozen }: { session: SessionId; frozen: boolean
       <div className={s.history}>
         <Transcript session={session} conversation={conversation} onShown={onShown} />
       </div>
-      {Questions && (
+      {!centralDecisions && Questions && (
         <Questions
           where={{ workspace: session, session, conversation }}
           insert={() => {}}

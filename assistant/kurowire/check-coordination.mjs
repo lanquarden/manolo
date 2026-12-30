@@ -427,7 +427,7 @@ export async function checkCoordination({
   console.log('managedGrid stage: worker');
   const late = { ...lookup, request: 'late' };
   assert.equal((await watch.delegate({ ...late, task: 'Assign Builder' }, ctx)).state, 'accepted');
-  await app.getByRole('button', { name: 'Answer · Remote choice' }).waitFor();
+  await app.getByRole('heading', { name: 'Remote choice' }).waitFor();
   await waitFor(() => reportedEarly());
   async function reportedEarly() {
     return (await feed.entries({ order: 'descending', limit: 12 }, ctx)).items.some((e) =>
@@ -478,7 +478,6 @@ export async function checkCoordination({
   );
   await dest.runDaemon({ id: unaffiliated.id }, ctx);
   await waitFor(() => dest.sectors.value.some((s) => s.report?.text === 'Other work only'));
-  await app.getByRole('button', { name: 'Answer · Remote choice' }).click();
   await app.locator('[data-kurowire-choice="Yes"] input').check();
   await app.locator('[data-kurowire-send]').click();
   await waitFor(() => dest.tasks.value.some((t) => t.state === 'done'));
@@ -502,7 +501,7 @@ export async function checkCoordination({
     ctx,
   );
   await dest.runDaemon({ id: decision.id }, ctx);
-  await app.getByRole('button', { name: 'Answer · Lead decision' }).waitFor();
+  await app.getByRole('heading', { name: 'Lead decision' }).waitFor();
   const reported = async (text) =>
     (await feed.entries({ order: 'descending', limit: 10 }, ctx)).items.some((e) =>
       JSON.stringify(e.model ?? []).includes(text),
@@ -516,7 +515,6 @@ export async function checkCoordination({
   await delay(5500);
   assert.equal((await watch.track(waiting, ctx)).state, 'queued');
   assert.equal((await watch.cancel(waiting, ctx)).state, 'cancelled');
-  await app.getByRole('button', { name: 'Answer · Lead decision' }).click();
   await app.locator('[data-kurowire-choice="Yes"] input').check();
   await app.locator('[data-kurowire-send]').click();
   await waitFor(() => reported('Decision received'));
@@ -536,11 +534,10 @@ export async function checkCoordination({
   await waitForNotices(4);
   const question = { ...lookup, request: 'choice' };
   await watch.delegate({ ...question, task: 'Ask owner' }, ctx);
-  await app.getByRole('button', { name: 'Answer · Lead escalation' }).waitFor();
+  await app.getByRole('heading', { name: 'Lead escalation' }).waitFor();
   await waitFor(() => reported('Needs decision'));
   await waitForNotices(5);
   assert.equal((await watch.track(question, ctx)).state, 'waits');
-  await app.getByRole('button', { name: 'Answer · Lead escalation' }).click();
   await app.locator('[data-kurowire-choice="Yes"] input').check();
   await app.locator('[data-kurowire-send]').click();
   await waitFor(async () => (await watch.track(question, ctx)).answer === 'After decision');
@@ -1026,9 +1023,10 @@ export async function checkCoordination({
       await waitFor(async () => !(await runsOf(later.target, c)).find((k) => k.run.id === id).wake);
     }, ctx);
     console.log('PASS isolated background wake after restart while earlier delegated worker waits');
+    const skip = ({ id, session, grid, left }) => ({ id, expected: { id, session, grid, left }, reply: null });
     const resumedCheckpoint = await reader.get(Asking, { session: reviewer.id }, ctx);
     await waitFor(() => resumedCheckpoint.open.value.length === 1);
-    await resumedCheckpoint.answer({ id: resumedCheckpoint.open.value[0].id, reply: null }, ctx);
+    await resumedCheckpoint.answer(skip(resumedCheckpoint.open.value[0]), ctx);
     const decisions = await reader.get(Asking, { session: later.operator }, ctx);
     await waitFor(() => decisions.open.value.some((q) => q.about === 'Queue and broker draft PRs'));
     await waitFor(async () => (await revived.track(drafts, ctx)).state === 'waits');
@@ -1054,7 +1052,7 @@ export async function checkCoordination({
     );
     await waitForNotices(before + 4, next, reader);
     assert.equal(decisions.open.value.length, 1);
-    await decisions.answer({ id: decisions.open.value[0].id, reply: null }, ctx);
+    await decisions.answer(skip(decisions.open.value[0]), ctx);
     await waitFor(async () => (await revived.track(drafts, ctx)).answer === 'Owner response received');
     const nextDraft = { grid: later.target, request: 'paused-question' };
     await revived.delegate({ ...nextDraft, task: 'No stale wake after thaw' }, ctx);
@@ -1071,7 +1069,7 @@ export async function checkCoordination({
     await writeFile(join(temp, 'release-paused'), '');
     await waitFor(() => decisions.open.value.some((q) => q.about === 'Answered while paused'));
     await waitFor(async () => (await revived.track(nextDraft, ctx)).state === 'waits');
-    await decisions.answer({ id: decisions.open.value[0].id, reply: null }, ctx);
+    await decisions.answer(skip(decisions.open.value[0]), ctx);
     await waitFor(async () => (await revived.track(nextDraft, ctx)).answer === 'Resolved before thaw');
     await home.setSettings({ hourly: 0 }, ctx);
     await revived.delegate(
