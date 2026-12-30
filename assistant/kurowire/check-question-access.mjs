@@ -2,13 +2,42 @@ import { callerKeyOf } from '@earendil-works/pi-roam/v1';
 import { SessionAccess } from '@earendil-works/pi-roam/v1/server';
 import { AgentConversation, ROOT_MAIN, AgentKind } from '@earendil-works/pi-roam/v1/sessions';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Request, Workspace, withTicks } from '@earendil-works/pi-roam/v1';
 import { callAnswer, person, testModelProvider } from '@earendil-works/pi-roam/v1/testing';
 
+// Only --question-barrier instruments a disposable server copy. Never touch
+// worker code, authentication, validation or the unmodified questionAccess case.
+export async function installQuestionBarrier(dir, temp) {
+  const path = join(dir, 'question-access-server.ts');
+  const source = await readFile(path, 'utf8');
+  const proof = 'check(await queue.proveQuestion(proof, root));';
+  const pieces = source.split(proof);
+  assert.equal(pieces.length, 3, 'review proof boundary before updating the test');
+  const barrier = `
+    writeFileSync(${JSON.stringify(join(temp, 'verified-'))}+grant,'');
+    for(let i=0;!existsSync(${JSON.stringify(join(temp, 'release-'))}+grant);i++) {
+      if(i>=1000)throw Error('Missing fixture release');
+      await pause(25);
+    }`;
+  await writeFile(
+    path,
+    `import {writeFileSync,existsSync} from "node:fs"; import {setTimeout as pause} from "node:timers/promises";` +
+      pieces[0] +
+      proof +
+      pieces[1] +
+      proof +
+      barrier +
+      pieces[2],
+  );
+}
+
 export async function checkQuestionAccess({
   dir,
+  barrier,
   server,
   client,
   by,
@@ -132,9 +161,15 @@ export async function checkQuestionAccess({
   await assert.rejects(read(arg));
   await remote.setSettings({ frozen: false }, ctx);
   await assert.rejects(bridge.getQuestion({ ...arg, nonce: arg.grant }, ctx));
+  const revokeRef = barrier ? await issue() : null;
   const proposal = await issue('recommend');
   const invalid = await issue('recommend');
-  const code = `const read=tools.manolo__kurowire__grid__get_question;
+  const code = barrier
+    ? `const read=tools.manolo__kurowire__grid__get_question;
+    const attempts=[];
+    for (const ref of ${JSON.stringify([revokeRef, arg])}) attempts.push(...await Promise.allSettled([read(ref)]));
+    return {hits:attempts.filter(r=>r.status==='fulfilled').length,attempts};`
+    : `const read=tools.manolo__kurowire__grid__get_question;
     const suggest=tools.manolo__kurowire__grid__recommend_question;
     const attempts=await Promise.allSettled([read(${JSON.stringify(arg)}),read(${JSON.stringify(arg)})]);
     const ok=attempts.filter(r=>r.status==='fulfilled');
@@ -177,6 +212,26 @@ export async function checkQuestionAccess({
     { parts: ['Read once and advise'], whenBusy: 'followUp', requestId: 'owner-access' },
     ctx,
   );
+  if (barrier) {
+    // Sequential: do not replace the route until the first revoked read has
+    // already returned. Both calls must have passed both proofs.
+    async function verified(grant) {
+      const marker = join(temp, 'verified-' + grant);
+      for (let i = 0; i < 400 && !existsSync(marker); i++) await delay(50);
+      assert.ok(existsSync(marker), 'valid invocation reached second proof');
+      assert.equal(await state(grant), 'spent');
+    }
+    const state = async (grant) => (await owner.history({}, ctx)).find((row) => row.grant === grant)?.state;
+    await verified(revokeRef.grant);
+    await owner.revoke({ grant: revokeRef.grant }, ctx);
+    assert.equal(await state(revokeRef.grant), 'spent then revoked');
+    await writeFile(join(temp, 'release-' + revokeRef.grant), '');
+    await verified(arg.grant);
+    await coord.setGrant({ ...binding, remove: true }, ctx);
+    await coord.setGrant(binding, ctx);
+    assert.equal(await state(arg.grant), 'spent');
+    await writeFile(join(temp, 'release-' + arg.grant), '');
+  }
   const transcript = async () =>
     JSON.stringify(
       (await feed.entries({ order: 'ascending', limit: 100 }, ctx)).items
@@ -186,6 +241,17 @@ export async function checkQuestionAccess({
   for (let i = 0; i < 180 && !(await transcript()).includes('Question roundtrip finished'); i++)
     await delay(100);
   const result = await transcript();
+  if (barrier) {
+    assert.ok(result.includes('Question roundtrip finished'));
+    assert.ok(/hits[^0-9]{1,9}0/.test(result));
+    assert.equal(result.match(/rejected/g)?.length, 2);
+    assert.ok(!/Internal sentinel|synthetic label|Amber|Blue|nonce/.test(result));
+    assert.equal((await native.read({}, ctx)).outcome, null);
+    console.log(
+      'PASS valid code-mode calls blocked at release after second proof, no disclosure after revoke or route replacement',
+    );
+    return;
+  }
   assert.ok(result.includes('synthetic label'), 'one authorized body must reach the scripted model');
   assert.ok(/hits[^0-9]{1,9}1/.test(result), 'exactly one successful call');
   assert.ok(!result.includes('nonce'), 'no worker proof exposed');
@@ -251,19 +317,12 @@ export async function checkQuestionAccess({
   const twinRef = { ...query, grant: (await owner.authorize(draft, ctx)).grant };
   await assert.rejects(read({ ...twinRef, grid: target }));
   await assert.rejects(read({ ...pending, grid: second.thing }));
-  const racing = await owner.review(secondArgs, ctx);
-  await owner.authorize(racing, ctx);
-  const [replaced, denied] = await Promise.allSettled([
-    coord.setGrant({ ...v3, remove: true }, ctx),
-    read({ ...query, grant: racing.grant }),
-  ]);
-  assert.equal(replaced.status, 'fulfilled');
-  assert.equal(denied.status, 'rejected');
+  await coord.setGrant({ ...v3, remove: true }, ctx);
   await coord.setGrant(v3, ctx);
   await assert.rejects(read(twinRef));
   await assert.rejects(owner.review(secondArgs, ctx));
   console.log(
-    'PASS v3 wake is not authority, identical questions stay separate, concurrent removal and regrant invalidate the original',
+    'PASS v3 wake is not authority, identical questions stay separate, removal and regrant invalidate the original',
   );
   await page.close();
   const next = await server.restart(ctx);
