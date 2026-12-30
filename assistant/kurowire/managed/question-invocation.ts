@@ -52,3 +52,31 @@ export async function invoke<T>(
     raising.abortSignal?.removeEventListener('abort', clear);
   }
 }
+
+// A report needs a live native turn, not an owner input. The nonce never
+// enters the model schema. Bind each in-flight RPC to its own payload.
+const reports = new Map<string, (main: string, submission: string, call: string) => boolean>();
+export function provesReport(proof: { nonce: string; call: string }, main: string, submission: string) {
+  return reports.get(proof.nonce)?.(main, submission, proof.call) === true;
+}
+export async function invokeReport<T>(
+  { api, raising }: Told,
+  call: string,
+  send: (nonce: string) => Promise<T>,
+) {
+  if (!(await topLevel(api, raising))) throw forbidden('Cross-grid access unavailable');
+  const run = (await api.snapshot(LiveDoc, api.conversationId, raising))?.run;
+  if (run?.inputs.length !== 1 || raising.abortSignal?.aborted) throw forbidden('Ambiguous delegation');
+  const nonce = randomUUID();
+  const main = conversationKey(api.conversationId),
+    submission = String(run.inputs[0]);
+  reports.set(
+    nonce,
+    (at, id, action) => !raising.abortSignal?.aborted && main === at && submission === id && call === action,
+  );
+  try {
+    return await send(nonce);
+  } finally {
+    reports.delete(nonce);
+  }
+}

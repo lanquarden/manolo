@@ -20,7 +20,7 @@ export function connectDelegations(path, source) {
       'methods: {',
       `methods: {
       proveQuestion: method(obj({ nonce:str(), main:str(), owner:str(), call:str() }),bool()),
-      context: method(obj({mark: opt(str())}), obj({ marked:bool(), main: str(), submission:str(), inputs: arr(str()), cursor:int(), busy:bool(), stopped:bool() })),`,
+      context: method(obj({mark: opt(str()), report: opt(obj({ nonce:str(), call:str() }))}), obj({ verified:bool(), marked:bool(), main: str(), submission:str(), inputs: arr(str()), cursor:int(), busy:bool(), stopped:bool() })),`,
     );
     replace('alone: bool(),', 'alone: bool(), main: opt(str()), cursor: opt(int()), expires: opt(num()),');
     replace(
@@ -44,7 +44,7 @@ export function connectDelegations(path, source) {
   }
   if (path === 'queue.ts') {
     source =
-      `import { forbidden } from '@earendil-works/pi-roam/v1';\nimport { proves } from './question-invocation.ts';\nimport { markedBy } from './runs/marks.ts';\nimport { reserved } from './dm-worker.ts';\n` + source;
+      `import { forbidden } from '@earendil-works/pi-roam/v1';\nimport { proves, provesReport } from './question-invocation.ts';\nimport { markedBy } from './runs/marks.ts';\nimport { reserved } from './dm-worker.ts';\n` + source;
     replace(
       'sayIn(at.durable, at.id, asked, ctx)',
       `sayIn(at.durable, at.id, asked, ctx, runtime.value.dir, () => {
@@ -120,14 +120,19 @@ export function connectDelegations(path, source) {
               proves(proof,String(run.inputs[0]),run.first);
           },ctx);
         },
-        context: async ({mark}, ctx) => {
+        context: async ({mark,report}, ctx) => {
           const at = sure(await main(ctx));
           return at.durable.commit(async tx => {
             const live = await tx.doc(LiveDoc, at.id);
             const inputs = [];
             for (const id of live.run?.inputs ?? []) inputs.push((await tx.submission(id))?.requestId ?? '');
             const last = await tx.scanEntries({conversationId:at.id, order:'descending'},1);
-            return { submission:live.run?.inputs.length===1 ? String(live.run.inputs[0]) : '', marked: !!mark && inputs.length === 1 && markedBy(mark, at.id, inputs[0]), main: conversationKey(at.id), inputs, cursor:last.items[0]?.id ?? -1,
+            const submission=live.run?.inputs.length===1 ? String(live.run.inputs[0]) : '';
+            const s=settings.value;
+            const verified=!!report && !!submission && !at.open.closing && harness.value===at.open &&
+              s?.known===true && !s.ended && conversationId(s.main)===at.id &&
+              provesReport(report,conversationKey(at.id),submission);
+            return { submission, verified, marked: !!mark && inputs.length === 1 && markedBy(mark, at.id, inputs[0]), main: conversationKey(at.id), inputs, cursor:last.items[0]?.id ?? -1,
               busy:!!live.run || !!live.runFailure || !!(await tx.doc(InboxDoc,at.id)).items.length,
               stopped:!live.run && live.runFailure?.reason==='aborted' };
           }, ctx);

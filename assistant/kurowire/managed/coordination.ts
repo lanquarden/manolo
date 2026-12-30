@@ -71,6 +71,8 @@ export const Milestone = obj({
   next: str({ min: 1, max: 200 }),
 });
 export type Milestone = Static<typeof Milestone>;
+export const reportCall = (action: string, item?: Milestone) =>
+  JSON.stringify([action, item?.milestone, item?.outcome, item?.evidence, item?.next]);
 export const Receipt = obj({
   milestones: opt(arr(Milestone)),
   state: str(),
@@ -97,9 +99,9 @@ export const GridBridge = kurowirePlugin.remote('grid-bridge', {
     list: method(obj({}), Directory),
     inspect: method(Destination, Snapshot),
     delegate: method(Dispatch, Receipt),
-    milestone: method(Milestone, obj({})),
-    outcome: method(Outcome, obj({})),
-    followUp: method(obj({}), obj({})),
+    milestone: method(obj({ item: Milestone, nonce }), obj({})),
+    outcome: method(obj({ item: Outcome, nonce }), obj({})),
+    followUp: method(obj({ nonce }), obj({})),
     cancel: method(Ticket, Receipt),
     track: method(Ticket, Receipt),
   },

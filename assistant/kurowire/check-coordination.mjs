@@ -473,8 +473,10 @@ export async function checkCoordination({
   );
   assert.equal(existsSync(join(temp, 'forbidden')), false);
   assert.equal((await watch.track({ ...lookup, request: 'loop' }, ctx)).state, 'unknown');
-  await assert.rejects(watch.followUp({}, ctx));
-  await assert.rejects(watch.milestone(finding, ctx));
+  const forged = { nonce: '0'.repeat(36) };
+  await assert.rejects(watch.followUp(forged, ctx));
+  await assert.rejects(watch.milestone({ ...forged, item: finding }, ctx));
+  await assert.rejects(watch.outcome({ ...forged, item: { outcome: 'complete' } }, ctx));
   assert.equal((await watch.list({}, ctx))[0].milestoneWake, true);
   console.log('managedGrid stage: worker');
   const late = { ...lookup, request: 'late' };
@@ -629,6 +631,18 @@ export async function checkCoordination({
     await reports.check();
     await extraWake.check();
   }
+  await app.getByLabel('Allow delegation').uncheck();
+  assert.equal(await extraWake.isChecked(), false);
+  assert.equal(await reports.isChecked(), false);
+  await app.getByLabel('Allow delegation').check();
+  await wake.check();
+  await reports.check();
+  await extraWake.check();
+  await app.getByLabel('Source agent', { exact: true }).selectOption({ label: 'Home team · Coordinator' });
+  assert.equal(await picker.inputValue(), '');
+  assert.equal(await extraWake.isChecked(), false);
+  assert.equal(await reports.isChecked(), false);
+  assert.equal(await wake.isChecked(), false);
   // Keep a worker question and an unrelated Lead form open across restart.
   // After the worker returns, the Lead asks twice on one input and also
   // reports a decision. Neither acknowledgement is completion.
@@ -1183,6 +1197,7 @@ export async function checkCoordination({
         return { context: async () => ({ inputs: [request], main: row.destination, submission: 'sole' }) };
       },
     };
+    assert.equal(await linkCurrent(first.operator, parallel, undefined, forged), undefined);
     const register = (origin) =>
       signal(first.target, first.operator, 'question', 'q-fork', parallel, true, origin);
     await register({ main: 'other-conversation', submission: 'sole' });

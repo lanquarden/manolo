@@ -20,7 +20,7 @@ import { SessionWorkspace } from '@earendil-works/pi-roam/v1/sessions';
 import { runAsServer } from './as-server.ts';
 import { agentOf, type Board } from './board.ts';
 import { GridKind } from './contract.ts';
-import { Coordination, type Grant, type Milestone, GridBridge } from './coordination.ts';
+import { Coordination, type Grant, type Milestone, GridBridge, reportCall } from './coordination.ts';
 import {
   type Binding,
   GrantStore,
@@ -369,11 +369,13 @@ export function serveCoordination(host: PluginHost) {
           ctx,
         );
       }
-      function report(outcome: string, ctx: Root, workerSignal = false, milestone?: Milestone) {
+      function report(outcome: string, nonce: string, ctx: Root, workerSignal = false, item?: Milestone) {
+        const proof = { nonce, call: reportCall(workerSignal ? 'worker-follow-up' : outcome, item) };
+        const milestone = item && cleanReport(item);
         return runAsServer(
           runtime.value.host,
           async (root) => {
-            const at = await current(agent, root);
+            const at = await current(agent, root, undefined, proof);
             if (!at) throw denied();
             const { trace, parent } = at;
             const binding = await store.getGrant({ agent: trace.agent, target: trace.target }, root);
@@ -393,7 +395,7 @@ export function serveCoordination(host: PluginHost) {
             if (id === undefined) throw denied();
             const origin = await root.get(Queue, { session: trace.agent });
             if ((await origin.context({}, root)).main !== trace.origin) throw denied();
-            const now = await current(agent, root);
+            const now = await current(agent, root, undefined, proof);
             if (
               now?.trace.request !== trace.request ||
               now.parent !== parent ||
@@ -463,9 +465,9 @@ export function serveCoordination(host: PluginHost) {
           withGrant(grid, ctx, (binding, root) => transfer(binding, request, root, task, queueMinutes)),
         cancel: ({ grid, request }, ctx) =>
           withGrant(grid, ctx, (binding, root) => transact(binding, request, root, undefined, true)),
-        milestone: (args, ctx) => report('milestone', ctx, false, cleanReport(args)),
-        outcome: ({ outcome }, ctx) => report(outcome, ctx),
-        followUp: (_, ctx) => report('follow-up', ctx, true),
+        milestone: ({ item, nonce }, ctx) => report('milestone', nonce, ctx, false, item),
+        outcome: ({ item, nonce }, ctx) => report(item.outcome, nonce, ctx),
+        followUp: ({ nonce }, ctx) => report('follow-up', nonce, ctx, true),
         track: ({ grid, request }, ctx) =>
           withGrant(grid, ctx, (binding, root) => transfer(binding, request, root)),
       };

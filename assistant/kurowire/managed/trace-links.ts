@@ -26,10 +26,18 @@ export async function activeFor(session: SessionId, root: Root) {
 }
 // Never accept a model-supplied parent or infer one from a name or wall clock.
 type Invocation = { main: string; submission: string };
-export async function current(session: SessionId, root: Root, origin?: Invocation) {
+export async function current(
+  session: SessionId,
+  root: Root,
+  origin?: Invocation,
+  report?: { nonce: string; call: string },
+) {
   const candidates = await activeFor(session, root);
   if (!candidates.length) return;
-  const { inputs, main, submission } = await (await root.get(Queue, { session })).context({}, root);
+  const { inputs, main, submission, verified } = await (
+    await root.get(Queue, { session })
+  ).context(report ? { report } : {}, root);
+  if (report && !verified) return;
   // Another top-level conversation may be asking while this session's selected
   // main runs a delegation. Preserve its native form but never borrow the main.
   if (origin && (!origin.submission || origin.main !== main || origin.submission !== submission)) return;

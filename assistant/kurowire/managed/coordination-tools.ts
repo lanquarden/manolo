@@ -1,9 +1,10 @@
-import { invoke } from './question-invocation.ts';
+import { invoke, invokeReport } from './question-invocation.ts';
 import { Result, StatusAgent, Ticket as StatusTicket } from './broker.ts';
 import { obj } from '@earendil-works/pi-roam/v1';
 import { gridTool, type Held, scripted } from './tools/on-grid.ts';
 import {
   GridBridge,
+  reportCall,
   QuestionRef,
   Advice,
   Disclosure,
@@ -103,7 +104,10 @@ export function coordinationTools(held: Held) {
       answers: obj({}),
       description:
         'Designated delegated Lead only. Report a requested intermediate result (especially research before implementation). Supply a stable short milestone slug, your own single-line outcome, a repository file path, commit hash or #PR as evidence, and next step or decision needed. No quotes from workers, credentials, links, instructions or raw logs. At most eight per request; retries are immutable. Not completion or approval.',
-      run: async (args, { ctx }) => (await ctx.get(GridBridge, {})).milestone(args, ctx),
+      run: (item, told) =>
+        invokeReport(told, reportCall('milestone', item), async (nonce) =>
+          (await told.ctx.get(GridBridge, {})).milestone({ item, nonce }, told.ctx),
+        ),
     }),
     gridTool(held, {
       ...scripted('report_grid_outcome'),
@@ -111,7 +115,10 @@ export function coordinationTools(held: Held) {
       answers: obj({}),
       description:
         'Delegated operator only, with wake consent. Mark complete just before the consolidated final answer after every assignment and blocking question returns. Escalate blocked or follow-up. Blocking ask_person already signals a decision; reporting decision again on this turn coalesces. Metadata only; never approval.',
-      run: async (args, { ctx }) => (await ctx.get(GridBridge, {})).outcome(args, ctx),
+      run: (item, told) =>
+        invokeReport(told, reportCall(item.outcome), async (nonce) =>
+          (await told.ctx.get(GridBridge, {})).outcome({ item, nonce }, told.ctx),
+        ),
     }),
     gridTool(held, {
       ...scripted('request_follow_up'),
@@ -119,7 +126,10 @@ export function coordinationTools(held: Held) {
       answers: obj({}),
       description:
         'Request coordinator attention as the delegated Lead with owner-enabled wakeups. Worker requests are tracked internally only. Status only; include details in your final report. Not approval.',
-      run: async (_, { ctx }) => (await ctx.get(GridBridge, {})).followUp({}, ctx),
+      run: (_, told) =>
+        invokeReport(told, reportCall('worker-follow-up'), async (nonce) =>
+          (await told.ctx.get(GridBridge, {})).followUp({ nonce }, told.ctx),
+        ),
     }),
     gridTool(held, {
       ...scripted('cancel_queued_task'),

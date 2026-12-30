@@ -394,7 +394,7 @@ export async function checkQuestionAccess({
 // A concurrent top-level fork must not borrow a real owner's live selected main,
 // even if submission and first entry match. Exercise the packaged invocation guard.
 async function checkInvocation(dir) {
-  const { invoke, proves } = await import(join(dir, 'question-invocation.ts'));
+  const { invoke, proves, invokeReport, provesReport } = await import(join(dir, 'question-invocation.ts'));
   const { inputDraft } = await import('@earendil-works/pi-roam/v1/harness');
   const by = { kind: 'person', person: 'owner', name: 'Owner' };
   const args = { grant: 'grant', grid: 'grid', request: 'slug' };
@@ -414,6 +414,19 @@ async function checkInvocation(dir) {
   }
   const main = invocation(1),
     fork = invocation(2);
+  const action = 'milestone';
+  let staleReport;
+  await invokeReport(main, action, async (nonce) => {
+    staleReport = { nonce, call: action };
+    await invokeReport(fork, action, async (other) => {
+      assert.equal(provesReport({ nonce: other, call: action }, '1', '1'), false);
+      assert.equal(provesReport(staleReport, '1', '1'), true);
+      assert.equal(provesReport(staleReport, '1', '2'), false);
+      assert.equal(provesReport({ ...staleReport, call: 'complete' }, '1', '1'), false);
+    });
+  });
+  assert.equal(provesReport(staleReport, '1', '1'), false);
+  await assert.rejects(invokeReport(invocation(1, [1, 2]), action, async () => assert.fail()));
   let stale;
   await invoke(main, 'read', args, async (nonce) => {
     stale = { ...proof, nonce };
