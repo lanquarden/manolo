@@ -4,6 +4,8 @@
 
 For Today, Coding and task orchestration, use the [one-command branch replay and coverage matrix](orchestration.md).
 
+The [external status broker](../assistant/broker/README.md) is disabled by default. Offline tests install its nested lockfile and exercise the separate approval origin with disposable keys, not live 1Password access. Workload isolation, shutdown and rotation are external prerequisites. Home Ops #1012 remains separate.
+
 ## Run locally
 
 Use Linux x86-64, a merged `/usr` layout like Arch's, unprivileged nested user namespaces, bubblewrap, Git, OpenSSH including `sshd`, OpenSSL, and [mise](https://mise.jdx.dev/). Use only disposable data and test identities. Install the system libraries required by Chrome Headless Shell (including `libnspr4.so`); mise supplies the browser, not its shared libraries. `--include=dev` keeps the pinned test Node binary and Playwright installed even when npm defaults to production.
@@ -13,6 +15,7 @@ Use a private checkout and temporary directory. If Roam refuses a world-writable
 ```sh
 mise install
 mise exec -- npm ci --include=dev --ignore-scripts
+mise exec -- npm ci --prefix assistant/broker/external --ignore-scripts
 mise exec -- npm run check                 # docs, sign-in, clipboard browser, capabilities, Helm and all nine journeys
 mise exec -- npm run check -- --ci         # same, but only controls and question from the journeys
 mise exec -- npm run roam -- family engineering  # run selected journeys

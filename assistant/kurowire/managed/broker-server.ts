@@ -10,7 +10,8 @@ import {
 } from '@earendil-works/pi-roam/v1';
 import { admitOwner, OwnerAccess, ServerRuntime } from '@earendil-works/pi-roam/v1/server';
 import { ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
-import { action, signedOwner, StatusAgent, StatusOwner } from './broker.ts';
+import { snapshot } from './protocol.mjs';
+import { signedOwner, StatusAgent, StatusOwner } from './broker.ts';
 import { enabled, site } from './broker-site.ts';
 import { endpoint } from './coordination-server.ts';
 import { Queue } from './queue-contract.ts';
@@ -32,7 +33,7 @@ type Peer = {
   owner: (frame: object) => Promise<{ status: string; review?: string }>;
 };
 function requireThat(ok: unknown): asserts ok {
-  if (!ok) throw forbidden('Synthetic status unavailable');
+  if (!ok) throw forbidden('Status unavailable');
 }
 const uuid = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id);
 
@@ -54,7 +55,7 @@ async function verify(root: Root, peer: Peer, revoking = false) {
 export function serveStatus(host: PluginHost) {
   if (!enabled) {
     // Explicit refusal: a hold on an unserved contract can wait indefinitely.
-    const disabled = () => constant(deny('Synthetic status disabled'));
+    const disabled = () => constant(deny('Status disabled'));
     host.serve(
       StatusAgent,
       () => {
@@ -93,14 +94,14 @@ export function serveStatus(host: PluginHost) {
       return {
         request: async (args, ctx) => {
           requireThat(!Object.keys(args).length);
-          const answer = await send({ type: 'request', ...action }, ctx);
+          const answer = await send({ type: 'request' }, ctx);
           requireThat(answer.status === 'pending' && uuid(answer.id));
           return { id: answer.id };
         },
         execute: async ({ id }, ctx) => {
           requireThat(uuid(id));
           const { status } = await send({ type: 'execute', id }, ctx);
-          requireThat(status === 'ok' || status === 'failed' || status === 'denied');
+          requireThat(status === 'ok' || status === 'failed' || status === 'denied' || status === 'unknown');
           return { status };
         },
       };
@@ -129,7 +130,10 @@ export function serveStatus(host: PluginHost) {
             async (peer) => {
               const { status, review } = await peer.owner({ type: revokeOnly ? 'inspect' : 'review' });
               requireThat(
-                (status === 'reviewed' || status === 'approved' || (revokeOnly && status === 'inspect')) &&
+                (status === 'reviewed' ||
+                  status === 'approved' ||
+                  status === 'intent' ||
+                  status === 'inspect') &&
                   review,
               );
               const { id, expires } = JSON.parse(review);
@@ -137,7 +141,7 @@ export function serveStatus(host: PluginHost) {
                 uuid(id) &&
                   Number.isSafeInteger(expires) &&
                   expires > Date.now() &&
-                  review === JSON.stringify({ ...peer.binding, ...action, id, expires }, null, 2),
+                  review === snapshot(peer.binding, id, expires),
               );
               return { review, status };
             },
@@ -148,7 +152,12 @@ export function serveStatus(host: PluginHost) {
             ctx,
             async (peer) => {
               const { status } = await peer.owner({ type: decision, review });
-              requireThat(status === (decision === 'approve' ? 'approved' : 'revoked'));
+              requireThat(
+                status === 'unknown' ||
+                  (decision === 'revoke' && status === 'too-late') ||
+                  status === (decision === 'intent' ? 'intent' : 'revoked'),
+              );
+              return { status };
             },
             decision === 'revoke',
           ),

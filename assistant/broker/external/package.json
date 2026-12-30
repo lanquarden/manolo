@@ -1,0 +1,7 @@
+{
+  "name": "manolo-status-broker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": { "@simplewebauthn/server": "14.2.1" }
+}

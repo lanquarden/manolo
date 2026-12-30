@@ -1,5 +1,5 @@
 import { tmpdir } from 'node:os';
-import { trialFile, assertArtifact, cleanup, checkBroker } from '../broker/check.mjs';
+import { assertArtifact, cleanup, checkBroker } from '../broker/check.mjs';
 import { checkCoordination } from './check-coordination.mjs';
 import { build } from '../../updates/scripts/publish.mjs';
 import { healthCheck } from '../../updates/controller.mjs';
@@ -52,6 +52,9 @@ try {
   const output = join(temp, 'plugins');
   const managed = process.argv.includes('--managed');
   const trial = managed && process.argv.includes('--broker');
+  // Never read installation policy or credentials from the environment in a test.
+  process.env.MANOLO_STATUS_V1=trial?'enabled':'disabled';
+  process.env.MANOLO_STATUS_DIR=join(sockets,'site');
   const pair = await assemble(output);
   await assert.rejects(assemble(output), { code: 'EEXIST' });
   const plugins = [pair.grid, pair.app];
@@ -61,9 +64,9 @@ try {
     const dir = join(temp, component.name);
     for (const {path,content} of component.files) {
       await mkdir(dirname(join(dir,path)), {recursive:true});
-      await writeFile(join(dir,path), trialFile(path,Buffer.from(content,'base64'),trial), {flag:'wx'});
+      await writeFile(join(dir,path), Buffer.from(content,'base64'), {flag:'wx'});
     }
-    await assertArtifact(component,dir,trial);
+    await assertArtifact(component,dir);
     plugins.splice(0, 2, dir);
   }
   const { GridKind } = await import(join(plugins[0], 'contract.ts'));

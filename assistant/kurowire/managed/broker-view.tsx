@@ -9,18 +9,30 @@ export function StatusView() {
   const [snapshot, show] = useState<{ review: string; status: string }>();
   const [receipt, setReceipt] = useState('');
   if (!held) return null;
-  async function decide(decision: 'approve' | 'revoke') {
+  async function decide(decision: 'intent' | 'revoke') {
     if (!snapshot || !held) return;
     setReceipt('');
     const result = await action.run((ctx) => held.plain.decide({ review: snapshot.review, decision }, ctx));
     if (result.kind !== 'done') return;
-    show(decision === 'approve' ? { ...snapshot, status: 'approved' } : undefined);
-    setReceipt(decision === 'approve' ? 'Approved once' : 'Revoked');
+    if (result.value.status === 'too-late' || result.value.status === 'unknown') {
+      show(undefined);
+      setReceipt(
+        result.value.status === 'too-late'
+          ? 'Too late to revoke: dispatch committed.'
+          : 'Outcome unknown. Do not retry.',
+      );
+      return;
+    }
+    show(decision === 'intent' ? { ...snapshot, status: 'intent' } : undefined);
+    setReceipt(decision === 'intent' ? 'Awaiting separate confirmation' : 'Revoked');
   }
   return (
     <details>
-      <summary>Synthetic status trial</summary>
-      <p>Simulated only. Anyone directing this session could use the approval once before expiry.</p>
+      <summary>One-time status check</summary>
+      <p>
+        The home server attests to the session. Anyone directing it or holding the workload key can use this
+        once before expiry. Compare the details on the independent approval site.
+      </p>
       {[false, true].map((revokeOnly) => (
         <button
           key={String(revokeOnly)}
@@ -38,11 +50,19 @@ export function StatusView() {
       {snapshot && (
         <>
           <pre style={{ whiteSpace: 'pre-wrap' }}>{snapshot.review}</pre>
-          {snapshot.status === 'inspect' ? null : snapshot.status === 'approved' ? (
+          {snapshot.status === 'inspect' ? null : snapshot.status === 'intent' ? (
+            <a
+              href={JSON.parse(snapshot.review).approval + '/#' + JSON.parse(snapshot.review).id}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Open independent approval
+            </a>
+          ) : snapshot.status === 'approved' ? (
             'Already approved'
           ) : (
-            <button disabled={action.pending} onClick={() => decide('approve')}>
-              Approve status once
+            <button disabled={action.pending} onClick={() => decide('intent')}>
+              Prepare one-time approval
             </button>
           )}
           <button disabled={action.pending} onClick={() => decide('revoke')}>
