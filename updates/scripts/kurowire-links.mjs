@@ -14,7 +14,7 @@ export function connectDelegations(path, source) {
     replace(
       'methods: {',
       `methods: {
-      context: method(obj({}), obj({ main: str(), inputs: arr(str()), cursor:int(), busy:bool(), stopped:bool() })),`,
+      context: method(obj({mark: opt(str())}), obj({ marked:bool(), main: str(), inputs: arr(str()), cursor:int(), busy:bool(), stopped:bool() })),`,
     );
     replace('alone: bool(),', 'alone: bool(), main: opt(str()), cursor: opt(int()), expires: opt(num()),');
     replace(
@@ -37,7 +37,8 @@ export function connectDelegations(path, source) {
     );
   }
   if (path === 'queue.ts') {
-    source = `import { reserved } from './dm-worker.ts';\n` + source;
+    source =
+      `import { markedBy } from './runs/marks.ts';\nimport { reserved } from './dm-worker.ts';\n` + source;
     replace(
       'sayIn(at.durable, at.id, asked, ctx)',
       `sayIn(at.durable, at.id, asked, ctx, runtime.value.dir, () => {
@@ -68,13 +69,13 @@ export function connectDelegations(path, source) {
     replace(
       'const { run, runFailure } = await tx.doc(LiveDoc, id);',
       `const { run, runFailure } = await tx.doc(LiveDoc, id);
-        if (request.startsWith('manolo:') && !run && runFailure?.reason === 'aborted') return 'stopped';
+        if ((request.startsWith('manolo:') || words.cursor !== undefined) && !run && runFailure?.reason === 'aborted') return 'stopped';
         if (words.cursor !== undefined) {
           if (run || runFailure || !alone || since !== null || wakes) return 'busy';
           const last = await tx.scanEntries({conversationId:id, order:'descending'},1);
           if ((last.items[0]?.id ?? -1) !== words.cursor) return 'busy';
         }
-        const isolated = request.startsWith('manolo:') || (alone && since === null &&
+        const isolated = words.cursor !== undefined || request.startsWith('manolo:') || (alone && since === null &&
           (request.includes('kurowire:back:') || request.startsWith('kurowire:asked:')));
         if (isolated && (await tx.doc(InboxDoc, id)).items.length) return 'busy';`,
     );
@@ -94,14 +95,14 @@ export function connectDelegations(path, source) {
     replace('conversationId, type InputAuthor', 'conversationKey, conversationId, type InputAuthor');
     replace(
       'withdraw: async',
-      `context: async (_, ctx) => {
+      `context: async ({mark}, ctx) => {
           const at = sure(await main(ctx));
           return at.durable.commit(async tx => {
             const live = await tx.doc(LiveDoc, at.id);
             const inputs = [];
             for (const id of live.run?.inputs ?? []) inputs.push((await tx.submission(id))?.requestId ?? '');
             const last = await tx.scanEntries({conversationId:at.id, order:'descending'},1);
-            return { main: conversationKey(at.id), inputs, cursor:last.items[0]?.id ?? -1,
+            return { marked: !!mark && inputs.length === 1 && markedBy(mark, at.id, inputs[0]), main: conversationKey(at.id), inputs, cursor:last.items[0]?.id ?? -1,
               busy:!!live.run || !!live.runFailure || !!(await tx.doc(InboxDoc,at.id)).items.length,
               stopped:!live.run && live.runFailure?.reason==='aborted' };
           }, ctx);
@@ -118,6 +119,67 @@ export function connectDelegations(path, source) {
       '// In one commit:',
       `if (expected !== undefined && expected !== conversationKey(id)) return [];
           // In one commit:`,
+    );
+  }
+  // A process name, PID or observation time cannot establish parentage. Keep
+  // bounded worker-local launch evidence until explicit registration. A restart
+  // before registration loses evidence; a committed graph link survives it.
+  if (path === 'runs/marks.ts') {
+    source =
+      `import { SessionHarness, SessionSettings } from '@earendil-works/pi-roam/v1/worker/harness';
+      import { LiveDoc } from '@earendil-works/pi-roam/v1/worker';
+      import { conversationId } from '@earendil-works/pi-roam/v1/harness';
+      const launches = new Map<string,{main:string,input:string}>();
+      export function markedBy(mark:string,main:string,input:string) {
+        const launch = launches.get(mark);
+        return !!launch && launch.main === main && launch.input === input;
+      }
+      const tools = new WeakMap<object, {main:string,submission:string}>();
+      export function launching(context:object,main:string,submission:string) {
+        tools.set(context,{main,submission});
+      }
+      let remember: ((mark:string,context:object) => Promise<void>) | undefined;
+    ` + source;
+    replace(
+      'const done = await exec(',
+      `if (context.abortSignal) await remember?.(mark, context.abortSignal).catch(nothing);
+      const done = await exec(`,
+    );
+    replace(
+      'const envs = self.registry(MachineEnvs);',
+      `const envs = self.registry(MachineEnvs);
+      const harness = self.registry(SessionHarness), settings = self.registry(SessionSettings);
+      remember = async (mark,context) => {
+        const tool = tools.get(context);
+        if (!tool) return;
+        const s = settings.value, open = harness.value;
+        if (!s?.known || !open || open.closing) return;
+        const main = conversationId(s.main);
+        if (main !== tool.main) return;
+        const input = await open.durable.commit(async tx => {
+          const run = (await tx.doc(LiveDoc, main)).run;
+          if (run?.inputs.length === 1 && run.inputs[0] === tool.submission) return (await tx.submission(run.inputs[0]!))?.requestId;
+        }, BACKGROUND_CONTEXT);
+        if (!input) return;
+        if (launches.size >= 512) launches.delete(launches.keys().next().value!);
+        launches.set(mark,{main,input});
+      };`,
+    );
+  }
+  if (path === 'server/runs.ts') {
+    source = `import { registerJob } from '../trace-links.ts';\n` + source;
+    replace(
+      'const ended = state === undefined',
+      `if (await registerJob(site.grid, run, wake, state !== undefined, site.root)) wake = false;
+      const ended = state === undefined`,
+    );
+  }
+  if (path === 'runs/watching.ts') {
+    source = `import { Traces } from '../trace-store.ts';\n` + source;
+    replace(
+      'await wakeFor(kept, board, root);',
+      `if (!(await (await root.get(Traces, {})).job({id:kept.run.id},root)))
+      await wakeFor(kept, board, root);`,
     );
   }
   if (path === 'store.ts') {
@@ -227,7 +289,10 @@ export function connectDelegations(path, source) {
       'await inTurn(wanted, async ({ id, from, name, role }) => {',
       `await protect(root,wanted.map(a=>a.id),()=>inTurn(wanted, async ({ id, from, name, role }) => {`,
     );
-    replace('await nameSession(id, name, root);\n\t\t\t\t});', 'await nameSession(id, name, root);\n        }));');
+    replace(
+      'await nameSession(id, name, root);\n\t\t\t\t});',
+      'await nameSession(id, name, root);\n        }));',
+    );
   }
   if (path === 'server/whole.ts') {
     source = `import { protect } from '../coordination-store.ts';\n` + source;
@@ -251,7 +316,10 @@ export function connectDelegations(path, source) {
       `return protect(root,[from,...targets.map(t=>t.target.id)],async () => {
        await checkHourly(grid, board, tasks.length, root);`,
     );
-    replace('return { tasks: given.map(({ id }) => id) };', 'return { tasks: given.map(({ id }) => id) }; });');
+    replace(
+      'return { tasks: given.map(({ id }) => id) };',
+      'return { tasks: given.map(({ id }) => id) }; });',
+    );
     replace(
       'const run = await runNow(target.id, root);',
       `await ordinary(root, sessionOfAgent(caller), target.id);
