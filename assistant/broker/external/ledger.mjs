@@ -40,17 +40,25 @@ export function ledger({ file, scope, credential, ttl, digest, current, operate 
     active,
     closed = false;
   function record(actor, event, trace = null) {
+    if (!db.isTransaction) return tx(() => record(actor, event, trace));
     const added = db.prepare('INSERT INTO audit VALUES(NULL,?,?,?,?)').run(Date.now(), actor, event, trace);
-    check(added.lastInsertRowid > highWater);
+    check(
+      added.lastInsertRowid === highWater + 1 &&
+        db
+          .prepare('UPDATE site SET audit_head=? WHERE id=1 AND audit_head=?')
+          .run(added.lastInsertRowid, highWater).changes === 1,
+    );
     highWater = added.lastInsertRowid;
   }
   function tx(work) {
+    const prior = highWater;
     db.exec('BEGIN IMMEDIATE');
     try {
       const answer = work();
       db.exec('COMMIT');
       return answer;
     } catch (error) {
+      highWater = prior;
       db.exec('ROLLBACK');
       throw error;
     }
@@ -58,19 +66,21 @@ export function ledger({ file, scope, credential, ttl, digest, current, operate 
   tx(() => {
     check(current() && verify(db, digest) === initial);
     check(db.prepare('UPDATE site SET boot=? WHERE digest=?').run(boot, digest).changes === 1);
-    db.exec(`INSERT INTO audit(at,actor,event,trace)
-      SELECT unixepoch('subsec')*1000,'broker','unknown',trace FROM requests WHERE state IN ('consumed','dispatched');
-      UPDATE requests SET state='unknown' WHERE state IN ('consumed','dispatched');
+    for (const { trace } of db
+      .prepare("SELECT trace FROM requests WHERE state IN ('consumed','dispatched')")
+      .all())
+      record('broker', 'unknown', trace);
+    db.exec(`UPDATE requests SET state='unknown' WHERE state IN ('consumed','dispatched');
       UPDATE requests SET state='retired' WHERE state IN ('approved','reviewed','intent','pending')`);
     record('broker', 'started');
+    check(verify(db, digest) === highWater);
   });
-  highWater = db.prepare('SELECT max(seq) n FROM audit').get().n;
   const site = () => db.prepare('SELECT * FROM site WHERE id=1').get();
   function ready() {
     const now = Date.now();
     if (now < last || !current()) closed = true;
     const row = site();
-    check(!closed && row?.boot === boot && row.digest === digest);
+    check(!closed && row?.boot === boot && row.digest === digest && row.audit_head === highWater);
     last = now;
   }
   function live(row) {

@@ -31,6 +31,9 @@ export async function supervise(dir, file, run = runtime) {
     closing = false,
     pending,
     online = false;
+  // Linux CLOCK_MONOTONIC is shared by the child in this PID/time namespace.
+  const now = () => Number(process.hrtime.bigint() / 1000000n);
+  const startBy = now() + 8000;
   const probes = new Set();
   const server = createServer((socket) => {
     if (!online || probes.size >= 4) {
@@ -73,8 +76,15 @@ export async function supervise(dir, file, run = runtime) {
       return;
     }
     const id = randomBytes(16).toString('hex');
-    pending = { id, socket, nonce, wait: [], deadline: performance.now() + 1200, timer: setTimeout(fail, 1200) };
-    if (!child.connected || !child.send(id)) fail();
+    pending = {
+      id,
+      socket,
+      nonce,
+      wait: [],
+      deadline: online ? now() + 1200 : Math.min(startBy, now() + 1200),
+      timer: setTimeout(fail, 1200),
+    };
+    if (!child.connected || !child.send({ id, deadline: pending.deadline })) fail();
   }
   process.on('SIGTERM', () => stop(0)).on('SIGINT', () => stop(0));
   process.on('uncaughtException', fail).on('unhandledRejection', fail);
@@ -106,7 +116,14 @@ export async function supervise(dir, file, run = runtime) {
         }
         const live = lstatSync(path);
         check(live.dev === endpoint.dev && live.ino === endpoint.ino && server.listening && child.connected);
-        check(pending && message === pending.id && performance.now() < pending.deadline);
+        check(pending && now() < pending.deadline);
+        if (!pending.ack) {
+          check(message === pending.id);
+          pending.ack = true;
+          check(child.send('activate:' + pending.id));
+          return;
+        }
+        check(message === 'active:' + pending.id);
         const { timer, socket, nonce, wait } = pending;
         clearTimeout(timer);
         pending = undefined;

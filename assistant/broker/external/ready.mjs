@@ -28,6 +28,7 @@ export function environment() {
 // Mode 0700 on the private directory is the boundary, not the nonce. Never
 // expose this volume, exec or shared UID to sibling workloads or agents.
 export async function probe(dir = runtime) {
+  const deadline = performance.now() + 1800;
   const path = privatePath(dir);
   const st = lstatSync(path);
   check(st.isSocket() && st.uid === process.getuid() && (st.mode & 0o077) === 0);
@@ -42,7 +43,7 @@ export async function probe(dir = runtime) {
       else reply = Buffer.concat([reply, data]);
     });
     socket.on('error', () => reject(Error()));
-    socket.on('end', () => (reply.equals(nonce) ? resolve() : reject(Error())));
+    socket.on('end', () => (performance.now() < deadline && reply.equals(nonce) ? resolve() : reject(Error())));
     socket.on('close', () => {
       clearTimeout(timer);
       reject(Error());

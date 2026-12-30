@@ -84,8 +84,11 @@ export function provision(dir, file) {
   const config = Object.fromEntries(names.map((name) => [name, readFileSync(join(dir, name), 'utf8')]));
   const db = new DatabaseSync(file);
   try {
-    db.exec(tables.join(';'));
-    db.prepare('INSERT INTO site VALUES(1,?,0,?)').run(digest(JSON.stringify(config)).toString('hex'), 'fixture');
+    db.exec('PRAGMA user_version=2;' + tables.join(';'));
+    db.prepare('INSERT INTO site VALUES(1,?,0,?,1)').run(
+      digest(JSON.stringify(config)).toString('hex'),
+      'fixture',
+    );
     db.prepare("INSERT INTO audit VALUES(1,?,'broker','provisioned',NULL)").run(Date.now());
   } finally {
     db.close();

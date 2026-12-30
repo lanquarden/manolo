@@ -20,6 +20,8 @@ import { createServer } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fixture, provision } from './fixture.mjs';
+import { lock } from './external/retained.mjs';
+import { closeSync } from 'node:fs';
 import { probe } from './external/ready.mjs';
 
 // Linux process / flock semantics. Disposable loopback mocks only. Never log
@@ -244,4 +246,79 @@ test('blocked startup expires, unlinks no ledger and never respawns', async (t) 
   await assert.rejects(probe(run));
   assert.equal(await p.first, 1);
   assert.deepEqual(readFileSync(f.ledger), original);
+});
+
+test('parent withholding initial ACK cannot enable either real mTLS listener; late ACK expires', async (t) => {
+  const { f } = await trial(t);
+  provision(f.secure, f.ledger);
+  const fd = lock(f.ledger);
+  const child = fork(new URL('./external/server.mjs', import.meta.url), [f.secure, f.ledger], {
+    env: {},
+    execArgv: [],
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc', fd],
+  });
+  const exit = once(child, 'exit');
+  t.after(() => {
+    child.kill('SIGKILL');
+    closeSync(fd);
+  });
+  const next=()=>Promise.race([once(child,'message'),exit]);
+  assert.equal((await next())[0], 'bound');
+  const id = 'a'.repeat(32);
+  child.send({ id, deadline: Number(process.hrtime.bigint() / 1000000n) + 500 });
+  assert.equal((await next())[0], id);
+  for (const role of ['workload', 'owner']) await assert.rejects(f.post(role, { type: 'request' }));
+  await delay(550);
+  child.send('activate:' + id);
+  assert.equal((await exit)[0], 1);
+});
+
+test('restart rejects old format, lost tails, duplicate fences and terminal contradictions before any boot write', async (t) => {
+  const { f, launch, start, db } = await trial(t);
+  provision(f.secure, f.ledger);
+  const first = await start();
+  const work = (message) => f.post('workload', message);
+  const { id } = await work({ type: 'request' });
+  const { review } = await work({ type: 'review' });
+  await work({ type: 'intent', review });
+  const { challenge } = await f.post('owner', { type: 'challenge', id });
+  assert.deepEqual(await f.post('owner', { type: 'approve', review, assertion: f.signChallenge(challenge) }), {
+    status: 'approved',
+  });
+  await work({ type: 'review' });
+  await work({ type: 'inspect' });
+  assert.deepEqual(await work({ type: 'invalid' }), { status: 'denied' });
+  first.child.kill('SIGTERM');
+  assert.equal(await first.exit, 0);
+  const good = readFileSync(f.ledger);
+  const consumed = `INSERT INTO audit SELECT NULL,1,'workload','consumed',trace FROM requests;`;
+  const dispatch = consumed + `INSERT INTO audit SELECT NULL,1,'broker','dispatched',trace FROM requests;`;
+  const unknown = dispatch + `INSERT INTO audit SELECT NULL,1,'broker','unknown',trace FROM requests;`;
+  const head = 'UPDATE site SET audit_head=(SELECT max(seq) FROM audit);';
+  for (const sql of [
+    `PRAGMA user_version=0;ALTER TABLE site DROP COLUMN audit_head;ALTER TABLE requests RENAME TO old;
+    CREATE TABLE requests (key TEXT PRIMARY KEY, expires INTEGER NOT NULL, state TEXT NOT NULL, trace TEXT NOT NULL);
+    INSERT INTO requests SELECT * FROM old;DROP TABLE old;`,
+    `UPDATE site SET audit_head='invalid'`,
+    `DELETE FROM audit WHERE seq=(SELECT max(seq) FROM audit)`,
+    `INSERT INTO audit SELECT NULL,at,actor,event,trace FROM audit WHERE event='requested';` + head,
+    consumed + consumed + head + `UPDATE requests SET state='consumed'`,
+    dispatch + head,
+    dispatch + head + `UPDATE requests SET state='finished'`,
+    unknown + head + `UPDATE requests SET state='finished'`,
+    unknown + head + `UPDATE requests SET state='unknown';DELETE FROM audit WHERE event='unknown'`,
+    unknown + head + `UPDATE requests SET state='approved'`,
+    `UPDATE requests SET state='finished'`,
+    `UPDATE audit SET actor='today' WHERE event='approved'`,
+  ]) {
+    db(sql);
+    const broken = readFileSync(f.ledger);
+    assert.equal(await launch().first, 1);
+    assert.deepEqual(readFileSync(f.ledger), broken);
+    writeFileSync(f.ledger, good);
+  }
+  const valid = await start();
+  assert.equal((await work({ type: 'execute', id })).status, 'denied');
+  valid.child.kill('SIGTERM');
+  assert.equal(await valid.exit, 0);
 });

@@ -219,13 +219,35 @@ if (import.meta.main) {
     setInterval(() => {
       if (!lease()) stop();
     }, 250);
-    process.on('message', (nonce) => {
-      check(lease() && typeof nonce === 'string' && /^[a-f0-9]{32}$/.test(nonce));
-      service.health();
+    const now = () => Number(process.hrtime.bigint() / 1000000n);
+    let pending;
+    process.on('message', (message) => {
       check(lease());
+      if (!pending) {
+        const { id, deadline } = message;
+        check(
+          typeof id === 'string' &&
+            /^[a-f0-9]{32}$/.test(id) &&
+            Number.isSafeInteger(deadline) &&
+            deadline > now() &&
+            deadline <= now() + 1200,
+        );
+        pending = { id, deadline };
+        service.health();
+        check(lease() && now() < deadline);
+        process.send(id);
+        return;
+      }
+      // A timely health response alone never starts or extends admission.
+      // The parent must validate it and acknowledge on the same live channel.
+      const { id, deadline } = pending;
+      check(message === 'activate:' + id && now() < deadline);
+      service.health();
+      check(lease() && now() < deadline);
+      pending = undefined;
       until = performance.now() + 3000;
       service.activate();
-      process.send(nonce);
+      process.send('active:' + id);
     });
     process.send('bound');
   } catch {
