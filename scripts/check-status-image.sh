@@ -9,7 +9,10 @@ trap 'chmod -R u+w "$tmp"; rm -rf "$tmp"' EXIT
 mkdir "$tmp/empty"
 chmod 0555 "$tmp/empty"
 opts=(--rm --pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --ulimit core=0)
-if [[ ${engine##*/} == podman ]]; then
+# Wrappers with another basename must identify themselves explicitly.
+kind=${CONTAINER_ENGINE_KIND:-${engine##*/}}
+case "$kind" in docker|podman) ;; *) echo 'Set CONTAINER_ENGINE_KIND to docker or podman' >&2; exit 2 ;; esac
+if [[ $kind == podman ]]; then
   # Podman 6 rejects uid/gid tmpfs options. Map the caller to the image
   # identity instead; never chown (:U) or relabel anything outside $tmp.
   test "$(id -u)" -ne 0
