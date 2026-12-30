@@ -19,6 +19,7 @@ import {
   str,
   ThingId,
 } from '@earendil-works/pi-roam/v1';
+import { Milestone } from './coordination.ts';
 import { Channels, wakes } from './coordination-store.ts';
 import { kurowirePlugin } from './plugin.ts';
 import type { PluginHost } from './root.ts';
@@ -78,7 +79,15 @@ const Jobs = kurowirePlugin.table('delegation-jobs', {
   columns: { id: str(), request: str() },
   key: ['id'],
 });
+// Reports never enter the graph, live queries or the notice body. Their
+// immutable one-based ordinal is the only link to this private receipt.
+const Reports = kurowirePlugin.table('delegation-reports', {
+  version: 1,
+  columns: { request: str(), reports: json(arr(Milestone), { version: 1 }) },
+  key: ['request'],
+});
 export const leadPrefix = 'lead-v1-';
+export const milestoneKind = leadPrefix + 'milestone';
 export const MAX_WAITING = 8;
 export const MAX_ACTIVE = 128;
 const active = () => query(Table).where((row) => eq(row.active, true));
@@ -106,6 +115,8 @@ export const Traces = kurowirePlugin.local('delegation-store', {
     claim: method(obj({ ...key, now: EpochMs }), nullable(str())),
     resolve: method(obj({ ...key, phase: Phase, task: opt(str()) }), bool()),
     refused: method(obj(key)),
+    reports: method(obj(key), arr(Milestone)),
+    report: method(obj({ ...key, size: int(), parent: str(), report: Milestone })),
     append: method(obj({ ...key, size: opt(int()), links: arr(Link) })),
     settle: method(obj({ ...key, revision: int(), delivered: arr(str()), finished: bool() })),
   },
@@ -113,6 +124,7 @@ export const Traces = kurowirePlugin.local('delegation-store', {
 export function serveTraces(host: PluginHost) {
   host.serve(Traces, (_, self) => {
     const table = self.table(Table),
+      reports = self.table(Reports),
       jobs = self.table(Jobs),
       deadlines = self.table(Deadlines),
       tickets = self.table(Tickets),
@@ -265,10 +277,31 @@ export function serveTraces(host: PluginHost) {
           if (row?.revision === 0 && !(await tx.get(tickets, key))) tx.delete(table, key);
           return null;
         }, ctx),
+      reports: (key, ctx) => self.tx(async (tx) => (await tx.get(reports, key))?.reports ?? [], ctx),
+      report: ({ request, size, parent, report }, ctx) =>
+        self.tx(async (tx) => {
+          const row = await tx.get(table, { request });
+          if (!row?.active || (await tx.get(channels, { session: row.operator })))
+            throw forbidden('Inactive delegation');
+          const { links } = row.graph;
+          if (links.some((l) => l.kind === leadPrefix + 'complete' && l.input === parent))
+            throw forbidden('Completion already reported');
+          const prior = (await tx.get(reports, { request }))?.reports ?? [];
+          const same = prior.find((r) => r.milestone === report.milestone);
+          if (same && (same.outcome !== report.outcome || same.evidence !== report.evidence || same.next !== report.next))
+            throw forbidden('Milestone already used');
+          if (prior.some((r) => r.outcome.toLowerCase() === report.outcome.toLowerCase())) return null;
+          if (links.length !== size || links.length >= 512 || prior.length >= 8)
+            throw forbidden('Delegation changed or full');
+          const link = { session: row.operator, input: parent, parent, kind: milestoneKind, id: String(prior.length + 1) };
+          tx.put(reports, { request, reports: [...prior, report] });
+          tx.put(table, { ...row, revision: row.revision + 1, graph: { ...row.graph, links: [...links, link] } });
+          return null;
+        }, ctx),
       append: ({ request, links, size }, ctx) =>
         self.tx(async (tx) => {
           const row = await tx.get(table, { request });
-          if (!row?.active) throw forbidden('Inactive delegation');
+          if (!row?.active || links.some((l) => l.kind === milestoneKind)) throw forbidden('Inactive delegation');
           for (const session of new Set(links.map((l) => l.session)))
             if (await tx.get(channels, { session })) throw forbidden('Private channel');
           const claims = links.filter((link) => link.kind === 'job');

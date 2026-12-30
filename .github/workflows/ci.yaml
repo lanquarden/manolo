@@ -47,6 +47,7 @@ jobs:
       - run: npm ci --prefix assistant/broker/external --ignore-scripts --no-audit --no-fund
       - run: npm ci --prefix bridge --ignore-scripts --no-audit --no-fund && npm test --prefix bridge
       - run: node --import @earendil-works/pi-roam/v1/testing/register bridge/discord-agent-check.mjs
+      - run: node --import @earendil-works/pi-roam/v1/testing/register assistant/kurowire/check-lifecycle.mjs
       - run: node --import @earendil-works/pi-roam/v1/testing/register assistant/personal-dm.test.mjs
       - run: node --import @earendil-works/pi-roam/v1/testing/register assistant/personal-dm.test.mjs --worker-loss
       - run: npm run check -- --ci

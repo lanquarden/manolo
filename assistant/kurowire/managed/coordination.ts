@@ -21,7 +21,8 @@ export const endpoints = {
   operator: SessionId,
   delegate: bool(),
 };
-export const Grant = obj({ ...endpoints, wake: opt(bool()) });
+const consent = { wake: opt(bool()), milestoneWake: opt(bool()) };
+export const Grant = obj({ ...endpoints, ...consent });
 export type Grant = Static<typeof Grant>;
 export const Coordination = kurowirePlugin.remote('coordination', {
   version: 1,
@@ -29,12 +30,12 @@ export const Coordination = kurowirePlugin.remote('coordination', {
   hostAddress: () => Server(),
   admission: obj({}),
   state: { grants: arr(Grant) },
-  methods: { setGrant: method(obj({ ...endpoints, wake: opt(bool()), remove: bool() })) },
+  methods: { setGrant: method(obj({ ...endpoints, ...consent, remove: bool() })) },
 });
 
 export const Destination = obj({ grid: ThingId });
 export const Directory = arr(
-  obj({ grid: ThingId, name: str(), project: str(), operator: str(), delegate: bool(), wake: bool() }),
+  obj({ grid: ThingId, name: str(), project: str(), operator: str(), delegate: bool(), wake: bool(), milestoneWake: opt(bool()) }),
 );
 export const Snapshot = obj({
   agents: arr(obj({ name: str(), operator: bool(), status: str() })),
@@ -54,7 +55,15 @@ export const Dispatch = obj({
   queueMinutes: opt(int({ min: 1, max: 10_080 })),
 });
 export const Outcome = obj({ outcome: oneOf('complete', 'blocked', 'decision', 'follow-up') });
+export const Milestone = obj({
+  milestone: str({ min: 1, max: 32 }),
+  outcome: str({ min: 1, max: 320 }),
+  evidence: str({ min: 1, max: 120 }),
+  next: str({ min: 1, max: 200 }),
+});
+export type Milestone = Static<typeof Milestone>;
 export const Receipt = obj({
+  milestones: opt(arr(Milestone)),
   state: str(),
   answer: str(),
   truncated: bool(),
@@ -69,6 +78,7 @@ export const GridBridge = kurowirePlugin.remote('grid-bridge', {
     list: method(obj({}), Directory),
     inspect: method(Destination, Snapshot),
     delegate: method(Dispatch, Receipt),
+    milestone: method(Milestone, obj({})),
     outcome: method(Outcome, obj({})),
     followUp: method(obj({}), obj({})),
     cancel: method(Ticket, Receipt),
