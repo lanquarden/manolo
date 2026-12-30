@@ -13,3 +13,5 @@
 **/test_*
 updates/*publish*
 updates/*sign*
+
+bridge/discord*.mjs

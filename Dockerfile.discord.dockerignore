@@ -1,0 +1,7 @@
+*
+!bridge/
+bridge/*
+!bridge/discord*.mjs
+!bridge/wire.mjs
+bridge/*test.mjs
+bridge/*check.mjs
