@@ -38,7 +38,13 @@ import { runNow } from './transcript.ts';
 
 const denied = () => forbidden('Cross-grid access unavailable');
 
-export async function endpoint(owner: PersonId, grid: ThingId, session: SessionId, root: Root, allowFrozen = false) {
+export async function endpoint(
+  owner: PersonId,
+  grid: ThingId,
+  session: SessionId,
+  root: Root,
+  allowFrozen = false,
+) {
   await ordinary(root, session);
   const { board, place } = await boardOf(grid, root);
   const member = agentOf(board, session);
@@ -146,11 +152,11 @@ async function snapshot(grid: ThingId, board: Board, root: Root) {
 // Coalesce simultaneous retries through the first admission attempt.
 // A second caller (including after restart) only inspects an existing reservation.
 const inflight = new Map<string, Promise<void>>();
-async function transfer(binding: Binding, slug: string, root: Root, task?: string) {
+async function transfer(binding: Binding, slug: string, root: Root, task?: string, queueMinutes?: number) {
   if (task === undefined) return transact(binding, slug, root);
   const key = `manolo:grid:${binding.generation}:${slug}`;
   const prior = inflight.get(key);
-  const work = Promise.resolve(prior).then(() => transact(binding, slug, root, task));
+  const work = Promise.resolve(prior).then(() => transact(binding, slug, root, task, false, queueMinutes));
   const done = work.then(
     () => {},
     () => {},
@@ -162,7 +168,14 @@ async function transfer(binding: Binding, slug: string, root: Root, task?: strin
     if (inflight.get(key) === done) inflight.delete(key);
   }
 }
-async function transact(binding: Binding, slug: string, root: Root, task?: string, cancel = false) {
+async function transact(
+  binding: Binding,
+  slug: string,
+  root: Root,
+  task?: string,
+  cancel = false,
+  queueMinutes?: number,
+) {
   if (!binding.delegate || !/^[a-zA-Z0-9_-]+$/.test(slug) || (task !== undefined && !task.trim()))
     throw denied();
   await permitted(binding, root, cancel);
@@ -195,6 +208,7 @@ async function transact(binding: Binding, slug: string, root: Root, task?: strin
     const trace = await traces.begin(
       {
         task,
+        ...(queueMinutes === undefined ? {} : { queueMinutes }),
         created: epochNow(),
         request,
         agent: binding.agent,
@@ -389,8 +403,8 @@ export function serveCoordination(host: PluginHost) {
             await permitted(binding, root);
             return result;
           }),
-        delegate: ({ grid, request, task }, ctx) =>
-          withGrant(grid, ctx, (binding, root) => transfer(binding, request, root, task)),
+        delegate: ({ grid, request, task, queueMinutes }, ctx) =>
+          withGrant(grid, ctx, (binding, root) => transfer(binding, request, root, task, queueMinutes)),
         cancel: ({ grid, request }, ctx) =>
           withGrant(grid, ctx, (binding, root) => transact(binding, request, root, undefined, true)),
         outcome: ({ outcome }, ctx) => report(outcome, ctx),

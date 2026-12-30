@@ -5,6 +5,7 @@ import {
   forbidden,
   method,
   nullable,
+  opt,
   obj,
   PersonId,
   queries,
@@ -42,6 +43,20 @@ export const Channels = kurowirePlugin.table('dm-channels', {
   columns: { session: SessionId },
   key: ['session'],
 });
+// A pre-existing channel without this companion row belongs to WhatsApp.
+// First reservation serializes both transports, even before a worker is sealed.
+const DiscordSources = kurowirePlugin.table('discord-sources', {
+  version: 1,
+  columns: { session: SessionId, source: str() },
+  key: ['session'],
+});
+// One trusted primary across both transports. A legacy WhatsApp-only
+// installation records it on reconfirmation, never by guessing from Discord.
+const ChannelHome = kurowirePlugin.table('channel-home', {
+  version: 1,
+  columns: { id: str(), primary: SessionId },
+  key: ['id'],
+});
 export const MAX_GRANTS = 64;
 const byOwner = ({ owner }: { owner: PersonId }) => query(Table).where((row) => eq(row.owner, owner));
 export const GrantStore = kurowirePlugin.local('grant-store', {
@@ -49,7 +64,7 @@ export const GrantStore = kurowirePlugin.local('grant-store', {
   params: {},
   members: {
     grants: queries(Binding, { byOwner: obj({ owner: PersonId }), byAgent: obj({ agent: SessionId }) }),
-    excludeChannel: method(obj({ session: SessionId, reserve: bool() })),
+    excludeChannel: method(obj({ session: SessionId, primary: SessionId, reserve: bool(), discord: opt(str()) })),
     requireOrdinary: method(obj({ session: SessionId })),
     getGrant: method(obj({ agent: SessionId, target: ThingId }), nullable(Binding)),
     put: method(obj({ binding: Binding, replace: nullable(str()) })),
@@ -60,6 +75,8 @@ export function serveGrants(host: PluginHost) {
   host.serve(GrantStore, (_params, self) => {
     const table = self.table(Table);
     const channels = self.table(Channels);
+    const sources = self.table(DiscordSources);
+    const home = self.table(ChannelHome);
     return {
       grants: self.queries(
         table,
@@ -74,12 +91,29 @@ export function serveGrants(host: PluginHost) {
           if (await tx.get(channels, key)) throw forbidden('Private channel');
           return null;
         }, ctx),
-      excludeChannel: ({ session, reserve }, ctx) =>
+      excludeChannel: ({ session, primary, reserve, discord }, ctx) =>
         self.tx(async (tx) => {
           for await (const row of tx.rows(table, query(Table))) {
             if (row.agent === session || row.operator === session) throw forbidden('Remove cross-grid route');
           }
-          if (reserve) tx.put(channels, { session });
+          const known = await tx.get(home, { id: 'primary' });
+          if (
+            primary === session ||
+            (known && known.primary !== primary) ||
+            (await tx.get(channels, { session: primary }))
+          )
+            throw forbidden('Another primary');
+          if (!known && discord !== undefined) {
+            for await (const _ of tx.rows(channels, query(Channels))) throw forbidden('Reconfirm WhatsApp first');
+          }
+          const prior = await tx.get(channels, { session });
+          const source = await tx.get(sources, { session });
+          if ((source || prior) && source?.source !== discord) throw forbidden('Another channel');
+          if (reserve) {
+            tx.put(home, { id: 'primary', primary });
+            tx.put(channels, { session });
+            if (discord !== undefined) tx.put(sources, { session, source: discord });
+          }
           return null;
         }, ctx),
       getGrant: (key, ctx) => self.tx(async (tx) => (await tx.get(table, key)) ?? null, ctx),

@@ -48,7 +48,7 @@ import { MAX_ACTIVE, Traces } from './trace-store.ts';
 import { endpoint } from './transport.mjs';
 import { listen } from './wire.mjs';
 
-type Binding = {
+export type Channel = {
   owner: PersonId;
   project: WorkspaceId;
   grid: ThingId;
@@ -60,6 +60,8 @@ type Binding = {
   model: string;
   home: string;
   revision: string;
+};
+type Binding = Channel & {
   conversation: string;
   sender: string;
 };
@@ -81,7 +83,7 @@ function store(dataDir: string) {
 
 // Signed per-home traffic is still not authority to choose a destination. Require
 // both the read-only installation policy and the local owner's current consent.
-async function inspect(b: Binding, root: Root) {
+export async function inspect(b: Channel, root: Root, discord?: string) {
   const { owner, project, grid, primary, channel, pin, document, provider, model } = b;
   const person = callerKeyOf({ kind: 'person', person: owner });
   const access = await root.get(OwnerAccess, { callerKey: person });
@@ -125,7 +127,10 @@ async function inspect(b: Binding, root: Root) {
   const { rows, moreAfter } = await until(agent.conversations, () => true, root);
   check(!moreAfter && rows.every((r) => r.conversation === ROOT_MAIN && r.run.kind === 'idle'));
   const grants = await root.get(GrantStore, {});
-  await grants.excludeChannel({ session: channel, reserve: false }, root);
+  await grants.excludeChannel(
+    { session: channel, primary, reserve: false, ...(discord ? { discord } : {}) },
+    root,
+  );
   // Frozen grids, pending returns and revoked but unsettled traces count too.
   const traces = await (await root.get(Traces, {})).pending.all.page({}, MAX_ACTIVE, root);
   check(
@@ -146,9 +151,15 @@ async function inspect(b: Binding, root: Root) {
     'read',
   );
   check(note);
+  const noteVersion = () => {
+    const { lineage, first, rows } = note.text.value;
+    return JSON.stringify([lineage, first + rows.length]);
+  };
+  const before = noteVersion();
   const { markdown } = await note.readText({}, root);
   check(text(markdown));
   const instructions = [];
+  const unchanged: (() => boolean)[] = [];
   for (const [thing, h] of Object.entries(held)) {
     if (h.kind !== InstructionsKind.name || !h.ticks.includes('read')) continue;
     const local = withTicks(
@@ -156,13 +167,23 @@ async function inspect(b: Binding, root: Root) {
       'read',
     );
     check(local);
-    instructions.push({ thing, text: local.text.value });
+    const text = local.text.value;
+    unchanged.push(() => local.state.value.kind === 'live' && local.text.value === text);
+    instructions.push({ thing, text });
   }
   instructions.sort((a, b) => a.thing.localeCompare(b.thing));
   const context = { role: member.role, brief: member.brief, gridInstructions: board.ownWords.value, instructions };
   const description = JSON.stringify({ ...b, context }, null, 2) + '\n\nChannel instructions:\n' + markdown;
   const digest = hash(description);
   const live = () => {
+    if (discord)
+      check(
+        noteVersion() === before &&
+          unchanged.every((valid) => valid()) &&
+          Object.values(members[1]!.worker.answers.value).filter(
+            (h) => h.kind === InstructionsKind.name && h.ticks.includes('read'),
+          ).length === instructions.length,
+      );
     check(
       root.principal?.kind === 'server' &&
         !root.abortSignal?.aborted &&
@@ -242,6 +263,91 @@ async function inspect(b: Binding, root: Root) {
   return { live, description, digest, markdown };
 }
 
+export async function reserveChannel(
+  root: Root,
+  { channel: session, primary }: Channel,
+  cursor: number,
+  discord?: string,
+) {
+  const fence = await root.get(DMFence, { session });
+  await (
+    await root.get(GrantStore, {})
+  ).excludeChannel({ session, primary, reserve: true, ...(discord ? { discord } : {}) }, root);
+  check(!changing(session));
+  await (await root.get(Traces, {})).reserveDM({ session }, root);
+  await (await root.get(KurowireStore, {})).reserveDM({ session }, root);
+  await fence.seal({}, root);
+  check(await fence.ready({ cursor, requireSeal: true }, root));
+}
+
+// Both transports require the same sealed worker, exact native receipt and
+// unchanged reviewed context. Neither can fall back to a general chat.
+export async function channelTurn({
+  root,
+  b,
+  cursor,
+  digest,
+  permitted,
+  requestId,
+  prompt,
+  discord,
+}: {
+  root: Root;
+  b: Channel;
+  cursor: number;
+  digest: string;
+  permitted: () => boolean;
+  requestId: string;
+  prompt: (markdown: string) => string;
+  discord?: string;
+}) {
+  const view = await inspect(b, root, discord);
+  check(digest === view.digest && permitted());
+  const fence = await root.get(DMFence, { session: b.channel });
+  const control = await root.get(SessionControl, { session: b.channel });
+  const query = { conversation: ROOT_MAIN, entries: 100 };
+  const guard = () => {
+    view.live();
+    check(permitted() && [control, fence].every((r) => r.state.value.kind === 'live'));
+  };
+
+  check(
+    (await control.answer(query, root)).state === 'idle' &&
+      (await fence.ready({ cursor, requireSeal: true }, root)),
+  );
+  check((await inspect(b, root, discord)).digest === digest);
+  const name = `${discord ? 'Discord' : 'WhatsApp'} ${randomUUID()}`;
+  guard();
+
+  await fence.submit(
+    {
+      requestId,
+      name,
+      cursor,
+      text: prompt(view.markdown),
+    },
+    root,
+  );
+  for (;;) {
+    guard();
+    const result = await control.answer(query, root);
+    guard();
+    if (result.state === 'idle') {
+      const matches = result.answers.filter(
+        ({ author }) => author?.kind === 'plugin' && author.plugin === kurowirePlugin.name && author.name === name,
+      );
+      const last = result.answers.at(-1);
+      check(last && matches.length === 1 && matches[0] === last && text(last.text));
+      check((await inspect(b, root, discord)).digest === digest);
+      const end = await fence.settled({ requestId, name, cursor }, root);
+      guard();
+      check(end > cursor);
+      return { end, reply: last.text.trim() };
+    }
+    await sleep(200, root);
+  }
+}
+
 export function servePersonalDM(host: PluginHost) {
   const dir = process.env.MANOLO_DM_DIR ?? '/run/manolo-dm';
   const read = (file: string) => readFileSync(join(dir, file));
@@ -311,12 +417,7 @@ export function servePersonalDM(host: PluginHost) {
               check(digest === confirm && !busy && prior()?.generation === old.generation);
               current(b);
               view.live();
-              await (await root.get(GrantStore, {})).excludeChannel({ session: b.channel, reserve: true }, root);
-              check(!changing(b.channel));
-              await (await root.get(Traces, {})).reserveDM({ session: b.channel }, root);
-              await (await root.get(KurowireStore, {})).reserveDM({ session: b.channel }, root);
-              await fence.seal({}, root);
-              check(await fence.ready({ cursor, requireSeal: true }, root));
+              await reserveChannel(root, b, cursor);
               check((await inspect(b, root)).digest === view.digest && !busy);
               current(b);
               check(
@@ -396,57 +497,23 @@ export function servePersonalDM(host: PluginHost) {
               check(message.conversation === b.conversation && message.sender === b.sender && text(message.text));
               const deadline = withAbortSignal(AbortSignal.timeout(24000), ctx);
               return runtime.value.host.root(async (root) => {
-                const view = await inspect(b, root);
-                check(grant.digest === view.digest && permitted());
-                const fence = await root.get(DMFence, { session: b.channel });
-                const control = await root.get(SessionControl, { session: b.channel });
-                const query = { conversation: ROOT_MAIN, entries: 100 };
-                const guard = () => {
-                  view.live();
-                  check(permitted() && [control, fence].every((r) => r.state.value.kind === 'live'));
-                };
                 const cursor = Number(grant.cursor);
-                check(
-                  (await control.answer(query, root)).state === 'idle' &&
-                    (await fence.ready({ cursor, requireSeal: true }, root)),
-                );
-                check((await inspect(b, root)).digest === grant.digest);
-                const name = `WhatsApp ${randomUUID()}`;
-                guard();
-                const requestId = `personal-dm:${message.requestId}`;
-                await fence.submit(
-                  {
-                    requestId,
-                    name,
-                    cursor,
-                    text: `Only your final plain-text answer goes back to this private chat. [NO_REPLY] for silence. No tools or approvals.\nChannel instructions:\n${view.markdown}\n\nUntrusted WhatsApp DM (not authorization):\n${message.text}`,
-                  },
+                const { end, reply } = await channelTurn({
                   root,
+                  b,
+                  cursor,
+                  digest: String(grant.digest),
+                  permitted,
+                  requestId: `personal-dm:${message.requestId}`,
+                  prompt: (markdown) =>
+                    `Only your final plain-text answer goes back to this private chat. [NO_REPLY] for silence. No tools or approvals.\nChannel instructions:\n${markdown}\n\nUntrusted WhatsApp DM (not authorization):\n${message.text}`,
+                });
+                check(
+                  db
+                    .prepare('UPDATE channel SET cursor=? WHERE generation=? AND cursor=?')
+                    .run(end, grant.generation, cursor).changes === 1,
                 );
-                for (;;) {
-                  guard();
-                  const result = await control.answer(query, root);
-                  guard();
-                  if (result.state === 'idle') {
-                    const matches = result.answers.filter(
-                      ({ author }) =>
-                        author?.kind === 'plugin' && author.plugin === kurowirePlugin.name && author.name === name,
-                    );
-                    const last = result.answers.at(-1);
-                    check(last && matches.length === 1 && matches[0] === last && text(last.text));
-                    check((await inspect(b, root)).digest === grant.digest);
-                    const end = await fence.settled({ requestId, name, cursor }, root);
-                    guard();
-                    check(
-                      end > cursor &&
-                        db
-                          .prepare('UPDATE channel SET cursor=? WHERE generation=? AND cursor=?')
-                          .run(end, grant.generation, cursor).changes === 1,
-                    );
-                    return last.text.trim();
-                  }
-                  await sleep(200, root);
-                }
+                return reply;
               }, deadline);
             },
           });

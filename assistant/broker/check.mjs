@@ -195,6 +195,20 @@ export async function checkBroker({
   await store.setOwner({ person: by.person, owner: false }, ctx);
   await assert.rejects(bridge.execute(outstanding, ctx));
   await assert.rejects(owner.review({ revokeOnly: false }, ctx));
+  // Both WhatsApp and Discord reserve the same permanent Channels tombstone
+  // before worker sealing. Even an already-approved ticket is now unusable.
+  await store.setOwner({ person: by.person, owner: true }, ctx);
+  const { GrantStore } = await import(join(dir, 'coordination-store.ts'));
+  await server.host.root(async (root) => {
+    const grants = await root.get(GrantStore, {});
+    await grants.excludeChannel({ session: agent.id, primary: lead.id, reserve: true, discord: 'fixture' }, root);
+  }, ctx);
+  await assert.rejects(bridge.execute(outstanding, ctx), /Private channel/);
+  await assert.rejects(bridge.request({}, ctx), /Private channel/);
+  const restored = await client.get(StatusOwner, {}, ctx);
+  await assert.rejects(restored.review({ revokeOnly: false }, ctx), /Private channel/);
+  const blocked = await restored.review({ revokeOnly: true }, ctx);
+  assert.equal((await restored.decide({ review: blocked.review, decision: 'revoke' }, ctx)).status, 'revoked');
   assert.deepEqual(broker.calls, { connect: 1, target: 1, correct: true });
   assert.doesNotMatch(
     JSON.stringify(events()) + homeText + (await independent.locator('body').innerText()) + broker.logs,

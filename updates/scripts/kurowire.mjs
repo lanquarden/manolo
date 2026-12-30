@@ -1,3 +1,4 @@
+import { decisions } from './kurowire-decisions.mjs';
 // The deployed chart and release verifier allow only manolo.* plugin IDs.
 // Keep the grid engine and its Today UI in one atomic, opt-in component.
 import { connectDelegations } from './kurowire-links.mjs';
@@ -7,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { hostVersion, sha256, verifyArtifact } from '../release.mjs';
 
 const name = 'manolo.kurowire';
-const version = '0.9.0';
+const version = '0.10.0';
 const upstream = 'pasevin.kurowire';
 
 export async function kurowireArtifact(root) {
@@ -45,7 +46,7 @@ export async function kurowireArtifact(root) {
         text = `import { coordinationTools } from './coordination-tools.ts';\n` +
           text.replace(marker, marker + ' ...coordinationTools(held),');
       }
-      add(path === 'web.tsx' || path === 'server.ts' ? 'engine-' + path : path, connectDelegations(path, text));
+      add(path === 'web.tsx' || path === 'server.ts' ? 'engine-' + path : path, decisions(path, connectDelegations(path, text)));
     }
   }
   await collect(source);
@@ -59,20 +60,25 @@ export async function kurowireArtifact(root) {
   for (const path of ['web.tsx', 'web.module.css', 'summary.ts']) {
     let text = (await readFile(join(today, path), 'utf8')).replaceAll(upstream, name);
     if (path === 'web.tsx') {
-      text = `import { CoordinationView } from '../coordination-view.tsx';\n` +
-        text.replace('{grids.map((g) => (', '<CoordinationView grids={grids} />\n      {grids.map((g) => (');
+      // The standalone stock pair has no guarded decision surface. Only the
+      // atomic artifact replaces its jump buttons and session-wide composer.
+      if (text.split('const centralDecisions = false;').length !== 2 || text.split('{grids.map((g) => (').length !== 2)
+        throw Error('Review Today forms');
+      text = text.replace('const centralDecisions = false;', 'const centralDecisions = true;');
+      text = `import { Decisions } from '../decision-view.tsx';\nimport { CoordinationView } from '../coordination-view.tsx';\n` +
+        text.replace('{grids.map((g) => (', '<Decisions grids={grids} partial={partial} activity={activity} />\n      <CoordinationView grids={grids} />\n      {grids.map((g) => (');
     }
     add('today/' + path, text);
   }
   add('today/grid.ts', 'export { GridKind } from "../contract.ts";');
   add('today/plugin.ts', 'export { kurowirePlugin as assistant } from "../plugin.ts";');
   for (const path of ['web.tsx', 'server.ts', 'coordination.ts', 'coordination-store.ts',
-    'broker-site.ts', 'broker.ts', 'broker-server.ts', 'broker-view.tsx', 'notice-lock.ts', 'trace-store.ts', 'trace-links.ts', 'notifications.ts',
-    'coordination-server.ts', 'coordination-tools.ts', 'coordination-view.tsx', 'dm.ts', 'dm-server.ts', 'dm-worker.ts', 'dm-view.tsx']) add(path, await readFile(join(today, 'managed', path)));
-  for (const path of ['wire.mjs', 'transport.mjs']) add(path, await readFile(join(root, 'bridge', path), 'utf8'));
+    'decision.ts', 'decision-server.ts', 'decision-view.tsx', 'broker-site.ts', 'broker.ts', 'broker-server.ts', 'broker-view.tsx', 'notice-lock.ts', 'trace-store.ts', 'trace-links.ts', 'notifications.ts',
+    'coordination-server.ts', 'coordination-tools.ts', 'coordination-view.tsx', 'dm.ts', 'dm-server.ts', 'dm-worker.ts', 'dm-view.tsx', 'discord.ts', 'discord-view.tsx', 'discord-server.ts']) add(path, await readFile(join(today, 'managed', path)));
+  for (const path of ['wire.mjs', 'transport.mjs', 'discord-agent.mjs']) add(path, await readFile(join(root, 'bridge', path), 'utf8'));
   for (const path of ['protocol.mjs','https.mjs']) add(path, await readFile(join(root,'assistant/broker/external',path),'utf8'));
   files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return verifyArtifact({ name, version, kind: 'plugin', files, requiresRoam: hostVersion,
     apiVersion: 1, storageVersion: 1, capabilities: ['assistant', 'orchestration'],
-    changes: 'Optional one-time status check with independent owner confirmation. Disabled without separate operator provisioning. Use instead of manolo.assistant.' });
+    changes: 'Today decision inbox and opt-in sealed Discord channels. Durable Lead FIFO, optional queue deadlines and actionable wakeups retained. Optional one-time status check with independent owner confirmation, disabled by default. Use instead of manolo.assistant.' });
 }

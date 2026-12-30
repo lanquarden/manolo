@@ -55,7 +55,7 @@ export function coordinationTools(held: Held) {
       parameters: Dispatch,
       answers: Receipt,
       description:
-        'Send a task to the designated operator of a delegable grid. Only for owner-authorized work. Queued is durable but not admitted; cancel_queued_task only before admission. Accepted is not completion. Use a fresh request slug (letters, digits, hyphens, underscores) per task. Never repeat uncertain sends: use track_task with the same grid and request. Status notices return only if list_grids reports wake: true. Otherwise check track_task manually.',
+        'Send a task to the designated operator of a delegable grid. Only for owner-authorized work. Optional queueMinutes (1–10080) expires only waiting work; omit for no deadline. Queued is durable but not admitted; cancel_queued_task only before admission. Accepted is not completion. Use a fresh request slug (letters, digits, hyphens, underscores) per task. Never repeat uncertain sends: use track_task with the same grid and request. Status notices return only if list_grids reports wake: true. Otherwise check track_task manually.',
       run: async (args, { ctx }) => (await ctx.get(GridBridge, {})).delegate(args, ctx),
     }),
     gridTool(held, {

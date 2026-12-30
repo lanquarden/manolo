@@ -1,3 +1,4 @@
+import { DiscordView } from "./discord-view.tsx";
 import { StatusView } from './broker-view.tsx';
 import { DMView } from './dm-view.tsx';
 import type { SessionId, ThingId } from '@earendil-works/pi-roam/v1';
@@ -88,6 +89,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
     <section style={{ textAlign: 'start' }}>
       <StatusView />
       <DMView />
+      <DiscordView />
       <details>
         <summary style={{ cursor: 'pointer' }}>Cross-grid grants</summary>
         <p>

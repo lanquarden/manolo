@@ -1,5 +1,6 @@
 import { tmpdir } from 'node:os';
 import { assertArtifact, cleanup, checkBroker } from '../broker/check.mjs';
+import { checkDecisions } from './check-decisions.mjs';
 import { checkCoordination } from './check-coordination.mjs';
 import { build } from '../../updates/scripts/publish.mjs';
 import { healthCheck } from '../../updates/controller.mjs';
@@ -55,6 +56,8 @@ try {
   // Never read installation policy or credentials from the environment in a test.
   process.env.MANOLO_STATUS_V1=trial?'enabled':'disabled';
   process.env.MANOLO_STATUS_DIR=join(sockets,'site');
+  process.env.MANOLO_DISCORD_DIR=join(sockets,'no-discord');
+  process.env.MANOLO_DM_DIR=join(sockets,'no-dm');
   const pair = await assemble(output);
   await assert.rejects(assemble(output), { code: 'EEXIST' });
   const plugins = [pair.grid, pair.app];
@@ -135,7 +138,7 @@ try {
       encoding: 'utf8',
     }).trim(),
   });
-  const page = await browser.newPage();
+  const page = await (await browser.newContext()).newPage();
   page.setDefaultTimeout(25000);
   const origin = `http://127.0.0.1:${server.port}`;
   await page.goto(`${origin}/_pi-roam/signed-in`);
@@ -154,7 +157,8 @@ try {
   await app.getByLabel('Message').fill('Have Analyst count the letters in cat.');
   await app.getByRole('button', { name: 'Send', exact: true }).click();
   await app.getByText('Sent', { exact: true }).waitFor();
-  await app.getByRole('button', { name: 'Answer · Counting' }).click();
+  if (!managed) await app.getByRole('button', { name: 'Answer · Counting' }).click();
+  else await app.locator('[data-decision]').getByText('Counting', {exact:true}).first().waitFor();
   await app.locator('[data-kurowire-choice="Exclude"] input').check();
   await app.locator('[data-kurowire-send]').click();
   console.log('PASS inline Kurowire question');
@@ -172,7 +176,10 @@ try {
   assert.equal(await app.locator('canvas').count(), 1);
   console.log('PASS Today → delegation → result → reload, one Orbit and one task');
   if (managed) await checkBroker({page,dir:plugins[0],server,client,by,app,ctx,lead,agent:assistant,thing:second.thing,workspace,grid:personal,temp,trial});
-  if (managed && !trial) await checkCoordination({dir:plugins[0],server,client,by,app,page,ctx,lead,analyst,thing,grid,root,temp,shared});
+  if (managed && process.argv.includes('--decisions')) await checkDecisions({
+    dir: plugins[0], server, client, by, page, ctx, grid, thing, workspace, root, temp, shared,
+  });
+  else if (managed && !trial) await checkCoordination({dir:plugins[0],server,client,by,app,page,ctx,lead,analyst,thing,grid,root,temp,shared});
 } finally {
   await cleanup();
   await browser?.close();

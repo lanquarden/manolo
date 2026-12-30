@@ -13,6 +13,7 @@ import { ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
 import { snapshot } from './protocol.mjs';
 import { signedOwner, StatusAgent, StatusOwner } from './broker.ts';
 import { enabled, site } from './broker-site.ts';
+import { protect } from './coordination-store.ts';
 import { endpoint } from './coordination-server.ts';
 import { Queue } from './queue-contract.ts';
 import { noticePrefix } from './trace-links.ts';
@@ -88,7 +89,9 @@ export function serveStatus(host: PluginHost) {
         );
         return runtime.value.host.root(async (root) => {
           await verify(root, peer);
-          return peer.agent(frame);
+          // A concurrent channel reservation must either precede this final
+          // eligibility check or wait for the broker exchange to finish.
+          return protect(root, [session], () => peer.agent(frame));
         }, ctx);
       }
       return {
@@ -120,7 +123,7 @@ export function serveStatus(host: PluginHost) {
         requireThat(peer && signedOwner(peer.binding.owner, principal, ctx.principal));
         return runtime.value.host.root(async (root) => {
           await verify(root, peer, revoke);
-          return run(peer);
+          return revoke ? run(peer) : protect(root, [peer.binding.session], () => run(peer));
         }, ctx);
       }
       return {

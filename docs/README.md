@@ -12,5 +12,6 @@
 - [Remaining work](roam-plan.md) — adoption gates beyond the first personal homes.
 - [Private browser trial](../test/seat/README.md) — synthetic sign-in, exclusive takeover and explicit handback.
 - [WhatsApp routing trial](../gateway/whatsapp.md) — offline admin API, provider limits and cutover gates.
+- [Discord gateway trial](../gateway/discord.md) — isolated v10 adapter, incident routing and Home Ops contract.
 - [Personal assistant research tracker](research/README.md) — dated upstream comparisons, decisions and manual refresh instructions.
 - [Brand artwork](../assets/brand/README.md)
