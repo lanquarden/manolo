@@ -24,6 +24,32 @@ else
   opts+=(--tmpfs /run/status-probe:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700
     --tmpfs /var/lib/status-v1:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700)
 fi
+# Verify the unmodified image launch contract too: keep-id sets --user and
+# an overridden entrypoint alone would not detect a broken CMD or image USER.
+"$engine" image inspect --format '{{json .Config}}' "$image" | node -e '
+const c=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
+if(c.User!=="1000:1000" || c.WorkingDir!=="/opt/manolo" ||
+   JSON.stringify(c.Entrypoint)!==JSON.stringify(["node","assistant/broker/external/supervisor.mjs"]) ||
+   JSON.stringify(c.Cmd)!==JSON.stringify(["/run/manolo-status","/var/lib/status-v1/ledger.sqlite"])) process.exit(1);'
+# No fixture mounted here. Execute real imports, including the child's dependencies,
+# and run the same environment gate before interpreting an exit 1 as refusal.
+"$engine" run "${opts[@]}" -i --entrypoint node "$image" <<'JS'
+const fs=require('node:fs'),assert=require('node:assert/strict');
+(async()=>{
+  assert.equal(process.getuid(),1000);assert.equal(process.getgid(),1000);
+  assert.equal(process.cwd(),'/opt/manolo');assert.equal(process.version,'v26.15.1');
+  const base='./assistant/broker/external/';
+  for(const name of ['.','assistant','assistant/broker',base,...fs.readdirSync(base,{recursive:true}).map(n=>base+n)]){
+    const st=fs.lstatSync(name);
+    if(st.isSymbolicLink())continue;
+    assert.equal(st.uid,0);assert.equal(st.gid,0);
+    assert.equal(st.mode&0o777,st.isDirectory()?0o555:0o444);
+  }
+  (await import(base+'ready.mjs')).environment();
+  assert.equal(typeof (await import(base+'supervisor.mjs')).supervise,'function');
+  assert.equal(typeof (await import(base+'server.mjs')).serve,'function');
+})().catch(()=>{console.error('Image identity, permissions, environment or imports failed');process.exit(1)});
+JS
 # Absence and an empty mount must both return the service refusal, not an engine failure.
 for mode in absent empty; do
   mount=()
@@ -50,7 +76,7 @@ for(const path of ['/run/status-probe','/var/lib/status-v1']){
 assert.ok(!readdirSync(dir).includes('connect.token'));
 assert.throws(()=>writeFileSync(dir+'/policy.json','bad'));
 const ready=()=>spawnSync(process.execPath,[entry+'ready.mjs'],{env:{},timeout:3000,stdio:'ignore'}).status;
-const launch=()=>fork(entry+'supervisor.mjs',[dir,file],{env:{},execArgv:[],stdio:'ignore'});
+const launch=()=>fork(entry+'supervisor.mjs',[dir,file],{execArgv:[],stdio:'ignore'});
 assert.equal(ready(),1);
 const absent=launch();assert.equal((await once(absent,'exit'))[0],1);
 assert.deepEqual(readdirSync('/var/lib/status-v1'),[]);
