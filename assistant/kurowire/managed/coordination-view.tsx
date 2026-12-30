@@ -1,3 +1,4 @@
+import { DiscordView } from "./discord-view.tsx";
 import { enabled } from './broker-site.ts';
 import { StatusView } from './broker-view.tsx';
 import { DMView } from './dm-view.tsx';
@@ -89,6 +90,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
     <section style={{ textAlign: 'start' }}>
       {enabled && <StatusView />}
       <DMView />
+      <DiscordView />
       <details>
         <summary style={{ cursor: 'pointer' }}>Cross-grid grants</summary>
         <p>
