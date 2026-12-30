@@ -1,0 +1,7 @@
+# Standalone offline-buildable adapter, never part of a home or Google gateway.
+FROM docker.io/library/node:26.15.1-bookworm@sha256:a5ad957cf0f92452b28bf3bdc9ef1094070a18408402d3cdd6f5afd38ceb6413
+WORKDIR /opt/manolo
+COPY bridge/discord.mjs bridge/discord-policy.mjs bridge/discord-rest.mjs bridge/discord-socket.mjs bridge/discord-service.mjs bridge/discord-agent.mjs bridge/wire.mjs ./bridge/
+USER 10001:10001
+EXPOSE 8443
+CMD ["node", "bridge/discord-service.mjs"]

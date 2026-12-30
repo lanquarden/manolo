@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { hostVersion, sha256, verifyArtifact } from '../release.mjs';
 
 const name = 'manolo.kurowire';
-const version = '0.8.0';
+const version = '0.9.0';
 const upstream = 'pasevin.kurowire';
 
 export async function kurowireArtifact(root) {
@@ -74,10 +74,10 @@ export async function kurowireArtifact(root) {
   add('today/plugin.ts', 'export { kurowirePlugin as assistant } from "../plugin.ts";');
   for (const path of ['web.tsx', 'server.ts', 'coordination.ts', 'coordination-store.ts',
     'decision.ts', 'decision-server.ts', 'decision-view.tsx', 'broker-site.ts', 'broker.ts', 'broker-server.ts', 'broker-view.tsx', 'notice-lock.ts', 'trace-store.ts', 'trace-links.ts', 'notifications.ts',
-    'coordination-server.ts', 'coordination-tools.ts', 'coordination-view.tsx', 'dm.ts', 'dm-server.ts', 'dm-worker.ts', 'dm-view.tsx']) add(path, await readFile(join(today, 'managed', path)));
-  for (const path of ['wire.mjs', 'transport.mjs']) add(path, await readFile(join(root, 'bridge', path), 'utf8'));
+    'coordination-server.ts', 'coordination-tools.ts', 'coordination-view.tsx', 'dm.ts', 'dm-server.ts', 'dm-worker.ts', 'dm-view.tsx', 'discord.ts', 'discord-view.tsx', 'discord-server.ts']) add(path, await readFile(join(today, 'managed', path)));
+  for (const path of ['wire.mjs', 'transport.mjs', 'discord-agent.mjs']) add(path, await readFile(join(root, 'bridge', path), 'utf8'));
   files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return verifyArtifact({ name, version, kind: 'plugin', files, requiresRoam: hostVersion,
     apiVersion: 1, storageVersion: 1, capabilities: ['assistant', 'orchestration'],
-    changes: 'Today decision inbox. Busy-operator FIFO, queued cancellation and Lead-only decision wakeups retained. Synthetic status trial inert; no broker enrollment or activation. Use instead of manolo.assistant.' });
+    changes: 'Today decision inbox and opt-in sealed Discord channels. Durable Lead FIFO, optional queue deadlines and actionable wakeups retained. Synthetic status trial inert; no broker enrollment or activation. Use instead of manolo.assistant.' });
 }

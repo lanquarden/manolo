@@ -1,3 +1,4 @@
+import { serveDiscord } from "./discord-server.ts";
 import { serveDecisions } from "./decision-server.ts";
 import { serveStatus } from './broker-server.ts';
 import { servePersonalDM } from './dm-server.ts';
@@ -12,6 +13,7 @@ export default defineFacet((host, self) => {
   serveDecisions(host);
   serveCoordination(host);
   servePersonalDM(host);
+  serveDiscord(host);
   serveStatus(host);
   self.contribute(Http, { routes: {
     'GET /__manolo/health/manolo.kurowire': {
