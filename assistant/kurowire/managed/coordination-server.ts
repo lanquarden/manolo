@@ -1,3 +1,4 @@
+import { serveQuestionAccess } from './question-access-server.ts';
 import { admit, progress, serveNotifications } from './notifications.ts';
 import { current, noticePrefix } from './trace-links.ts';
 import { leadPrefix, Traces } from './trace-store.ts';
@@ -28,6 +29,7 @@ import {
   ordinary,
   serveGrants,
   wakes,
+  wakesQuestions,
 } from './coordination-store.ts';
 import { Queue } from './queue-contract.ts';
 import { AskedStore } from './questions/store.ts';
@@ -141,7 +143,7 @@ async function snapshot(grid: ThingId, board: Board, root: Root) {
     pendingQuestions: questions.items
       .slice(0, limit)
       .filter((q) => !q.closed && q.left.length)
-      .map((q) => q.about),
+      .map(() => 'pending'),
     runningJobs: runs.items.slice(0, limit).filter(({ kept }) => kept.run.state === 'running').length,
     limited: [tasks.items, questions.items, runs.items, board.agents, board.sectors].some(
       (rows) => rows.length > limit,
@@ -257,6 +259,7 @@ async function transact(
 
 export function serveCoordination(host: PluginHost) {
   serveGrants(host);
+  const useQuestion = serveQuestionAccess(host, permitted);
   serveNotifications(host, permitted, (request) => inflight.has(request));
   host.serve(
     Coordination,
@@ -275,13 +278,14 @@ export function serveCoordination(host: PluginHost) {
             operator,
             delegate,
             wake: delegate && wakes(generation),
+            ...(delegate && wakesQuestions(generation) ? { questionWake: true } : {}),
           })),
         ),
-        setGrant: async ({ remove, wake, ...grant }, ctx) => {
+        setGrant: async ({ remove, wake, questionWake, ...grant }, ctx) => {
           if (ctx.principal?.kind !== 'person' || !ctx.principal.signIn || ctx.principal.person !== owner)
             throw denied();
           if (remove) return store.remove({ ...grant, owner }, ctx);
-          if (wake === true && !grant.delegate) throw denied();
+          if ((wake && !grant.delegate) || (questionWake && !wake)) throw denied();
           const old = await store.getGrant({ agent: grant.agent, target: grant.target }, ctx);
           const { from, to } = await runAsServer(
             runtime.value.host,
@@ -301,7 +305,13 @@ export function serveCoordination(host: PluginHost) {
           );
           return store.put(
             {
-              binding: { ...grant, owner, from: from.place, to: to.place, generation: newGeneration(wake) },
+              binding: {
+                ...grant,
+                owner,
+                from: from.place,
+                to: to.place,
+                generation: newGeneration(wake, questionWake),
+              },
               replace: old?.generation ?? null,
             },
             ctx,
@@ -374,6 +384,11 @@ export function serveCoordination(host: PluginHost) {
         );
       }
       return {
+        getQuestion: (args, ctx) =>
+          runtime.value.host.root((root) => useQuestion(agent, args, 'read', ctx, root), ctx),
+        recommendQuestion: (args, ctx) =>
+          runtime.value.host.root((root) => useQuestion(agent, args, 'recommend', ctx, root), ctx),
+        answerQuestion: async () => ({ status: 'owner-required' as const }),
         list: (_, ctx) =>
           runAsServer(
             runtime.value.host,
@@ -390,6 +405,7 @@ export function serveCoordination(host: PluginHost) {
                     operator: to.member.name,
                     delegate: binding.delegate && !to.capped,
                     wake: binding.delegate && wakes(binding.generation),
+                    ...(binding.delegate && wakesQuestions(binding.generation) ? { questionWake: true } : {}),
                   });
               }
               return visible;

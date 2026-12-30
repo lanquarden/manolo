@@ -10,6 +10,7 @@ const cases = {
   brokerToday: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--broker"],
   gridChannel: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/whatsapp-grid.test.mjs"],
   decisions: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--decisions"],
+  questionAccess: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--question-access"],
   managedGrid: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed"],
   kurowire: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs"],
   controls: tests('assistant/*.spec.mjs', 'scripts/model-smoke.test.mjs'),

@@ -1,3 +1,4 @@
+import { checkQuestionAccess } from './check-question-access.mjs';
 import { tmpdir } from 'node:os';
 import { assertArtifact, cleanup, checkBroker } from '../broker/check.mjs';
 import { checkDecisions } from './check-decisions.mjs';
@@ -176,7 +177,8 @@ try {
   assert.equal(await app.locator('canvas').count(), 1);
   console.log('PASS Today → delegation → result → reload, one Orbit and one task');
   if (managed) await checkBroker({page,dir:plugins[0],server,client,by,app,ctx,lead,agent:assistant,thing:second.thing,workspace,grid:personal,temp,trial});
-  if (managed && process.argv.includes('--decisions')) await checkDecisions({
+  if (managed && process.argv.includes('--question-access')) await checkQuestionAccess({dir:plugins[0],workspace,server,client,by,app,page,ctx,lead,analyst,thing,grid,root,temp});
+  else if (managed && process.argv.includes('--decisions')) await checkDecisions({
     dir: plugins[0], server, client, by, page, ctx, grid, thing, workspace, root, temp, shared,
   });
   else if (managed && !trial) await checkCoordination({dir:plugins[0],server,client,by,app,page,ctx,lead,analyst,thing,grid,root,temp,shared});

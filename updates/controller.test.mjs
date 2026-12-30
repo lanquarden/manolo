@@ -146,7 +146,7 @@ test('real home pulls signed OCI, reloads without restart, gates grants, pins an
   const { 'manolo.assistant': _legacy, ...other } = grants;
   await configure('stable', undefined, { ...other, 'manolo.kurowire': ['assistant', 'orchestration'] });
   const swapped = await cli('apply');
-  assert.equal(swapped.active?.versions['manolo.kurowire'], '0.10.0');
+  assert.equal(swapped.active?.versions['manolo.kurowire'], '0.13.0');
   assert.equal(swapped.active.versions['manolo.assistant'], undefined);
   await configure('stable');
   const restored = await cli('apply');
