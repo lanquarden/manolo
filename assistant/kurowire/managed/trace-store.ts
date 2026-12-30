@@ -14,12 +14,14 @@ import {
   oneOf,
   queries,
   query,
+  type RequestId,
   SessionId,
   type Static,
   str,
   ThingId,
 } from '@earendil-works/pi-roam/v1';
 import { Channels, wakes } from './coordination-store.ts';
+import { AskedId } from './questions/kept.ts';
 import { kurowirePlugin } from './plugin.ts';
 import type { PluginHost } from './root.ts';
 
@@ -72,6 +74,13 @@ const Deadlines = kurowirePlugin.table('delegation-deadlines', {
   columns: { request: str(), expires: EpochMs },
   key: ['request'],
 });
+// Only new native registrations are indexed. Never guess historical provenance
+// from timestamps, sessions or a search of unbounded settled graph history.
+const QuestionClaims = kurowirePlugin.table('delegation-questions', {
+  version: 1,
+  columns: { id: AskedId, request: str(), session: SessionId, input: str() },
+  key: ['id'],
+});
 // A job can never be reassigned, even after settlement or revocation.
 const Jobs = kurowirePlugin.table('delegation-jobs', {
   version: 1,
@@ -88,6 +97,7 @@ export const Traces = kurowirePlugin.local('delegation-store', {
   params: {},
   members: {
     pending: queries(Trace, { all: obj({}) }),
+    forQuestion: method(obj({ id: AskedId }), nullable(Trace)),
     job: method(obj({ id: str() }), nullable(str())),
     find: method(obj(key), nullable(Trace)),
     reserveDM: method(obj({ session: SessionId })),
@@ -114,6 +124,7 @@ export function serveTraces(host: PluginHost) {
   host.serve(Traces, (_, self) => {
     const table = self.table(Table),
       jobs = self.table(Jobs),
+      questions = self.table(QuestionClaims),
       deadlines = self.table(Deadlines),
       tickets = self.table(Tickets),
       counters = self.table(Counters);
@@ -126,6 +137,21 @@ export function serveTraces(host: PluginHost) {
         { map: (row) => ({ ...row }), reads: [...Object.keys(fields), 'graph'] as (keyof Trace)[] },
         { all: (_args: Record<never, never>) => active() },
       ),
+      forQuestion: (key, ctx) =>
+        self.tx(async (tx) => {
+          const claim = await tx.get(questions, key);
+          if (!claim) return null;
+          const row = await tx.get(table, { request: claim.request });
+          const links = row?.graph.links.filter((l) => l.kind === 'question' && l.id === key.id);
+          const link = links?.[0];
+          return row &&
+            links?.length === 1 &&
+            link?.session === claim.session &&
+            link.input === claim.input &&
+            link.parent === claim.input
+            ? row
+            : null;
+        }, ctx),
       job: (key, ctx) => self.tx(async (tx) => (await tx.get(jobs, key))?.request ?? null, ctx),
       find: (key, ctx) => self.tx(async (tx) => (await tx.get(table, key)) ?? null, ctx),
       reserveDM: ({ session }, ctx) =>
@@ -276,6 +302,24 @@ export function serveTraces(host: PluginHost) {
             const prior = await tx.get(jobs, { id });
             if (prior && prior.request !== request) throw forbidden('Job already assigned');
           }
+          const forms = new Map<string, Link>();
+          for (const link of links) {
+            if (link.kind !== 'question') continue;
+            const { id, session, input, parent } = link;
+            const prior = await tx.get(questions, { id: id as RequestId });
+            const other = forms.get(id);
+            if (
+              !id ||
+              !input ||
+              input !== parent ||
+              (prior && (prior.request !== request || prior.session !== session || prior.input !== input)) ||
+              (other && (other.session !== session || other.input !== input))
+            )
+              throw forbidden('Conflicting question claim');
+            forms.set(id, link);
+          }
+          for (const { id, session, input } of forms.values())
+            tx.put(questions, { id: id as RequestId, request, session, input });
           for (const { id } of claims) tx.put(jobs, { id, request });
           const all = [...row.graph.links];
           for (const link of links) {

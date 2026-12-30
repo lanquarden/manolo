@@ -28,8 +28,14 @@ export type Binding = Static<typeof Binding>;
 // The server alone mints generation IDs. Old UUIDs and omitted consent
 // remain manual even after upgrade; no migration or separate mutable flag.
 const WAKE = 'wake-v1.';
-export const newGeneration = (wake?: boolean) => (wake === true ? WAKE : '') + randomUUID();
-export const wakes = (generation: string) => generation.startsWith(WAKE);
+// v2 opted into the same base notices plus milestones, never meanwhile.
+const MILESTONE = 'wake-v2.';
+const QUESTIONS = 'wake-v3.';
+export const newGeneration = (wake?: boolean, questionWake?: boolean) =>
+  (wake === true ? (questionWake === true ? QUESTIONS : WAKE) : '') + randomUUID();
+export const wakesQuestions = (generation: string) => generation.startsWith(QUESTIONS);
+export const wakes = (generation: string) =>
+  generation.startsWith(WAKE) || generation.startsWith(MILESTONE) || wakesQuestions(generation);
 const Table = kurowirePlugin.table('grid-grants', {
   version: 1,
   columns,

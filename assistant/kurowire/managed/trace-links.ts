@@ -5,7 +5,7 @@ import { Queue } from './queue-contract.ts';
 import type { Root } from './root.ts';
 import type { Run } from './runs/shape.ts';
 import type { Task } from './shapes.ts';
-import { wakes } from './coordination-store.ts';
+import { wakes, wakesQuestions } from './coordination-store.ts';
 import { leadPrefix, MAX_ACTIVE, Traces, type Trace } from './trace-store.ts';
 
 export const noticePrefix = 'manolo:notice:';
@@ -13,7 +13,11 @@ export function owns(trace: Trace, session: SessionId, input: string) {
   return trace.graph.links.some(
     (l) =>
       l.session === session &&
-      (l.input === input || (l.kind === 'question' && input.startsWith(`kurowire:asked:${l.id}:`))),
+      // Reports and status markers never create another claim on a live input.
+      ((['root', 'task', 'return', 'job'].includes(l.kind) && l.input === input) ||
+        (l.kind === 'question' &&
+          input.startsWith(`kurowire:asked:${l.id}:`) &&
+          /^\d+$/.test(input.slice(`kurowire:asked:${l.id}:`.length)))),
   );
 }
 export async function activeFor(session: SessionId, root: Root) {
@@ -21,10 +25,14 @@ export async function activeFor(session: SessionId, root: Root) {
   return items.filter((t) => t.graph.links.some((l) => l.session === session));
 }
 // Never accept a model-supplied parent or infer one from a name or wall clock.
-export async function current(session: SessionId, root: Root) {
+type Invocation = { main: string; submission: string };
+export async function current(session: SessionId, root: Root, origin?: Invocation) {
   const candidates = await activeFor(session, root);
   if (!candidates.length) return;
-  const { inputs, main } = await (await root.get(Queue, { session })).context({}, root);
+  const { inputs, main, submission } = await (await root.get(Queue, { session })).context({}, root);
+  // Another top-level conversation may be asking while this session's selected
+  // main runs a delegation. Preserve its native form but never borrow the main.
+  if (origin && (!origin.submission || origin.main !== main || origin.submission !== submission)) return;
   const matches = candidates.filter((t) => inputs.some((input) => owns(t, session, input)));
   const [trace] = matches;
   if (!trace) return;
@@ -60,8 +68,10 @@ export async function signal(
   id: string,
   root: Root,
   waits = false,
+  origin?: Invocation,
 ) {
-  const at = await current(session, root);
+  if (kind === 'question' && !origin) return;
+  const at = await current(session, root, origin);
   if (!at || at.trace.target !== grid) return;
   const { trace, parent } = at;
   const link = { session, input: parent, parent, kind, id };
@@ -69,7 +79,11 @@ export async function signal(
   // Stage both or neither before AskedStore.put. The live question and
   // exact Lead lineage must still match in progress() before any wake.
   // Reuse the explicit marker tuple so retries have the same delivery key.
-  if (kind === 'question' && waits && session === trace.operator && wakes(trace.generation))
+  if (
+    kind === 'question' &&
+    session === trace.operator &&
+    (waits ? wakes(trace.generation) : wakesQuestions(trace.generation))
+  )
     links.push({ ...link, kind: leadPrefix + 'decision' });
   await (await root.get(Traces, {})).append({ request: trace.request, links }, root);
 }
