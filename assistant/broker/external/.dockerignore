@@ -1,0 +1,12 @@
+*
+!package.json
+!package-lock.json
+!approval.mjs
+!connect.mjs
+!https.mjs
+!ledger.mjs
+!protocol.mjs
+!ready.mjs
+!retained.mjs
+!server.mjs
+!supervisor.mjs

@@ -71,10 +71,7 @@ test('exact mTLS roles, origin, home, immutable approval, WebAuthn UV and no rep
   }
   const first = await owner(frame);
   await owner(frame);
-  assert.deepEqual(
-    await owner({ type: 'approve', review, assertion: f.signChallenge(first.challenge) }),
-    denied,
-  );
+  assert.deepEqual(await owner({ type: 'approve', review, assertion: f.signChallenge(first.challenge) }), denied);
   const { challenge } = await owner(frame);
   const decision = { type: 'approve', review, assertion: f.signChallenge(challenge) };
   assert.deepEqual(await owner({ ...decision, review: review.replace('red', 'blue') }), denied);
@@ -156,15 +153,12 @@ for (const scenario of ['revoke', 'expiry', 'drift', 'crash'])
     const { execute, review } = await approve();
     const delayed = Promise.withResolvers();
     f.mocks.connect = (res, body) =>
-      delayed.resolve(() =>
-        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body)),
-      );
+      delayed.resolve(() => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body)));
     const result = work(execute).catch(() => ({ status: 'closed' }));
     const release = await delayed.promise;
     assert.equal(f.events().at(-1).event, 'consumed');
     if (scenario === 'crash') await f.start();
-    if (scenario === 'revoke')
-      assert.deepEqual(await work({ type: 'revoke', review }), { status: 'revoked' });
+    if (scenario === 'revoke') assert.deepEqual(await work({ type: 'revoke', review }), { status: 'revoked' });
     if (scenario === 'drift') f.write('policy.json', { ...f.policy, enabled: false });
     if (scenario === 'expiry') await delay(1250);
     release();
@@ -203,10 +197,9 @@ test('closed provisioning, independent token and TLS server pins', async (t) => 
     const { review } = await f.post('workload', { type: 'review' });
     await f.post('workload', { type: 'intent', review });
     const { challenge } = await f.post('owner', { type: 'challenge', id });
-    assert.deepEqual(
-      await f.post('owner', { type: 'approve', review, assertion: f.signChallenge(challenge) }),
-      { status: 'approved' },
-    );
+    assert.deepEqual(await f.post('owner', { type: 'approve', review, assertion: f.signChallenge(challenge) }), {
+      status: 'approved',
+    });
     assert.deepEqual(await f.post('workload', { type: 'execute', id }), { status: 'failed' });
   }
   assert.deepEqual(f.calls, { connect: 0, target: 0, correct: true });
@@ -231,7 +224,13 @@ for (const scenario of ['slow', 'lost', 'audit', 'expiry'])
     if (scenario === 'lost') res.destroy();
     else res.writeHead(204).end();
     assert.deepEqual(await response, { status: scenario === 'slow' ? 'ok' : 'unknown' });
-    if (scenario === 'audit') await f.start();
+    if (scenario === 'audit') {
+      // A foreign trigger is not the retained schema. Remove only the injected
+      // fault in this disposable fixture before exercising crash recovery.
+      await assert.rejects(f.start());
+      f.db.exec('DROP TRIGGER broken');
+      await f.start();
+    }
     if (scenario !== 'slow') assert.deepEqual(await work({ type: 'request' }), denied);
     assert.ok(f.events().some((e) => e.event === (scenario === 'slow' ? 'succeeded' : 'unknown')));
     assert.deepEqual(await work(execute), denied);
