@@ -1,3 +1,4 @@
+import { serveQuestionAccess } from './question-access-server.ts';
 import { admit, progress, serveNotifications } from './notifications.ts';
 import { current, noticePrefix } from './trace-links.ts';
 import { leadPrefix, milestoneKind, Traces } from './trace-store.ts';
@@ -19,7 +20,7 @@ import { SessionWorkspace } from '@earendil-works/pi-roam/v1/sessions';
 import { runAsServer } from './as-server.ts';
 import { agentOf, type Board } from './board.ts';
 import { GridKind } from './contract.ts';
-import { Coordination, type Grant, type Milestone, GridBridge } from './coordination.ts';
+import { Coordination, type Grant, type Milestone, GridBridge, reportCall } from './coordination.ts';
 import {
   type Binding,
   GrantStore,
@@ -28,6 +29,7 @@ import {
   ordinary,
   serveGrants,
   wakes,
+  wakesQuestions,
   wakesMilestones,
 } from './coordination-store.ts';
 import { Queue } from './queue-contract.ts';
@@ -163,7 +165,7 @@ async function snapshot(grid: ThingId, board: Board, root: Root) {
     pendingQuestions: questions.items
       .slice(0, limit)
       .filter((q) => !q.closed && q.left.length)
-      .map((q) => q.about),
+      .map(() => 'pending'),
     runningJobs: runs.items.slice(0, limit).filter(({ kept }) => kept.run.state === 'running').length,
     limited: [tasks.items, questions.items, runs.items, board.agents, board.sectors].some(
       (rows) => rows.length > limit,
@@ -287,6 +289,7 @@ async function transact(
 
 export function serveCoordination(host: PluginHost) {
   serveGrants(host);
+  const useQuestion = serveQuestionAccess(host, permitted);
   serveNotifications(host, permitted, (request) => inflight.has(request));
   host.serve(
     Coordination,
@@ -305,14 +308,15 @@ export function serveCoordination(host: PluginHost) {
             operator,
             delegate,
             wake: delegate && wakes(generation),
-            ...(wakesMilestones(generation) ? { milestoneWake: true } : {}),
+            ...(delegate && wakesMilestones(generation) ? { milestoneWake: true } : {}),
+            ...(delegate && wakesQuestions(generation) ? { questionWake: true } : {}),
           })),
         ),
-        setGrant: async ({ remove, wake, milestoneWake, ...grant }, ctx) => {
+        setGrant: async ({ remove, wake, milestoneWake, questionWake, ...grant }, ctx) => {
           if (ctx.principal?.kind !== 'person' || !ctx.principal.signIn || ctx.principal.person !== owner)
             throw denied();
           if (remove) return store.remove({ ...grant, owner }, ctx);
-          if ((wake === true && !grant.delegate) || (milestoneWake && !wake)) throw denied();
+          if ((wake && !grant.delegate) || ((questionWake || milestoneWake) && !wake)) throw denied();
           const old = await store.getGrant({ agent: grant.agent, target: grant.target }, ctx);
           const { from, to } = await runAsServer(
             runtime.value.host,
@@ -332,7 +336,13 @@ export function serveCoordination(host: PluginHost) {
           );
           return store.put(
             {
-              binding: { ...grant, owner, from: from.place, to: to.place, generation: newGeneration(wake, milestoneWake) },
+              binding: {
+                ...grant,
+                owner,
+                from: from.place,
+                to: to.place,
+                generation: newGeneration({wake, milestoneWake, questionWake}),
+              },
               replace: old?.generation ?? null,
             },
             ctx,
@@ -359,11 +369,13 @@ export function serveCoordination(host: PluginHost) {
           ctx,
         );
       }
-      function report(outcome: string, ctx: Root, workerSignal = false, milestone?: Milestone) {
+      function report(outcome: string, nonce: string, ctx: Root, workerSignal = false, item?: Milestone) {
+        const proof = { nonce, call: reportCall(workerSignal ? 'worker-follow-up' : outcome, item) };
+        const milestone = item && cleanReport(item);
         return runAsServer(
           runtime.value.host,
           async (root) => {
-            const at = await current(agent, root);
+            const at = await current(agent, root, undefined, proof);
             if (!at) throw denied();
             const { trace, parent } = at;
             const binding = await store.getGrant({ agent: trace.agent, target: trace.target }, root);
@@ -383,7 +395,7 @@ export function serveCoordination(host: PluginHost) {
             if (id === undefined) throw denied();
             const origin = await root.get(Queue, { session: trace.agent });
             if ((await origin.context({}, root)).main !== trace.origin) throw denied();
-            const now = await current(agent, root);
+            const now = await current(agent, root, undefined, proof);
             if (
               now?.trace.request !== trace.request ||
               now.parent !== parent ||
@@ -413,6 +425,11 @@ export function serveCoordination(host: PluginHost) {
         );
       }
       return {
+        getQuestion: (args, ctx) =>
+          runtime.value.host.root((root) => useQuestion(agent, args, 'read', ctx, root), ctx),
+        recommendQuestion: (args, ctx) =>
+          runtime.value.host.root((root) => useQuestion(agent, args, 'recommend', ctx, root), ctx),
+        answerQuestion: async () => ({ status: 'owner-required' as const }),
         list: (_, ctx) =>
           runAsServer(
             runtime.value.host,
@@ -429,7 +446,8 @@ export function serveCoordination(host: PluginHost) {
                     operator: to.member.name,
                     delegate: binding.delegate && !to.capped,
                     wake: binding.delegate && wakes(binding.generation),
-                    ...(wakesMilestones(binding.generation) ? { milestoneWake: true } : {}),
+                    ...(binding.delegate && wakesQuestions(binding.generation) ? { questionWake: true } : {}),
+                    ...(binding.delegate && wakesMilestones(binding.generation) ? { milestoneWake: true } : {}),
                   });
               }
               return visible;
@@ -447,9 +465,9 @@ export function serveCoordination(host: PluginHost) {
           withGrant(grid, ctx, (binding, root) => transfer(binding, request, root, task, queueMinutes)),
         cancel: ({ grid, request }, ctx) =>
           withGrant(grid, ctx, (binding, root) => transact(binding, request, root, undefined, true)),
-        milestone: (args, ctx) => report('milestone', ctx, false, cleanReport(args)),
-        outcome: ({ outcome }, ctx) => report(outcome, ctx),
-        followUp: (_, ctx) => report('follow-up', ctx, true),
+        milestone: ({ item, nonce }, ctx) => report('milestone', nonce, ctx, false, item),
+        outcome: ({ item, nonce }, ctx) => report(item.outcome, nonce, ctx),
+        followUp: ({ nonce }, ctx) => report('follow-up', nonce, ctx, true),
         track: ({ grid, request }, ctx) =>
           withGrant(grid, ctx, (binding, root) => transfer(binding, request, root)),
       };

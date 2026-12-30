@@ -9,19 +9,29 @@ import {
   withTicks,
   Workspace,
 } from '@earendil-works/pi-roam/v1';
-import { ServerRuntime } from '@earendil-works/pi-roam/v1/server';
+import { RequestOutcomeOf, ServerRuntime } from '@earendil-works/pi-roam/v1/server';
 import { runAsServer } from './as-server.ts';
-import { GrantStore, ordinary, wakes, wakesMilestones, type Binding } from './coordination-store.ts';
+import { GrantStore, ordinary, wakes, wakesMilestones, wakesQuestions, type Binding } from './coordination-store.ts';
 import { kurowireAuthor, requestsOf } from './deliver.ts';
 import { kurowirePlugin } from './plugin.ts';
 import { Queue } from './queue-contract.ts';
 import { runsOf } from './runs/store.ts';
+import type { Asked } from './questions/kept.ts';
 import { AskedStore } from './questions/store.ts';
 import type { PluginHost, Root } from './root.ts';
 import { KurowireStore, whole } from './store.ts';
 import { leadPrefix, milestoneKind, MAX_ACTIVE, Traces, type Trace, serveTraces } from './trace-store.ts';
+import { DAY } from './time.ts';
 import { runNow, runOf } from './transcript.ts';
 import { jobInput, noticePrefix } from './trace-links.ts';
+
+// Kurowire questions/kept.ts caps the native request at 90 days. An Inbox
+// cleanup pass may not yet have recorded expiry when the server restarts.
+async function openForm(q: Asked, root: Root) {
+  if (q.closed || !q.left.length || epochNow() >= q.at + 90 * DAY) return false;
+  const outcome = await root.get(RequestOutcomeOf, { request: q.id });
+  return outcome.state.value.kind === 'live' && outcome.outcome.value.kind === 'open';
+}
 
 const empty = { answer: '', truncated: false };
 // Exact durable queue keys only. Never expand a time window over a grid or
@@ -43,6 +53,8 @@ export async function progress(trace: Trace, root: Root) {
   // Walk only from the root, never by session equality. A worker can
   // assign back to the operator; that is a task input, NOT Lead authority.
   const lineage = new Set([request]);
+  const candidates = new Map<number, Asked>();
+  const leadQuestions = new Map<RequestId, Asked>();
   const decisions = new Map<string, string[]>();
   const groups = [[request]];
   const replies: string[] = [];
@@ -51,7 +63,7 @@ export async function progress(trace: Trace, root: Root) {
   let pending = false,
     closed = false;
   const tasks = await root.get(KurowireStore, {});
-  for (const link of graph.links) {
+  for (const [index, link] of graph.links.entries()) {
     const { session, input, kind, id } = link;
     if (kind === 'task') {
       const row = await tasks.task({ id }, root);
@@ -82,12 +94,13 @@ export async function progress(trace: Trace, root: Root) {
     } else if (kind === 'question') {
       const store = await root.get(AskedStore, {});
       const q = await store.one({ id: id as RequestId }, root);
-      if (!q || q.session !== session || q.grid !== trace.target) continue;
+      if (!q || q.id !== id || q.session !== session || q.grid !== trace.target) continue;
       if (q.left.length) signals.set(`question:${id}`, session);
       if (q.closed) signals.set(`question-closed:${id}`, session);
       if (q.waits && q.left.length) unsettled = true;
-      if (q.waits && session === operator && lineage.has(input)) {
-        if (q.left.length) decisions.set(input, [...(decisions.get(input) ?? []), id]);
+      if (session !== operator || link.parent !== input || !lineage.has(input)) continue;
+      if (await openForm(q, root)) candidates.set(index, q);
+      if (q.waits) {
         if (q.closed) closed = true;
         if (q.left.length) pending = true;
         q.sendings.forEach((_, n) => {
@@ -128,6 +141,33 @@ export async function progress(trace: Trace, root: Root) {
   const state = !stands.some((s) => s.request === request)
     ? 'unknown'
     : ended || (pending ? 'waits' : closed ? 'ended' : 'answered');
+  // Check the actual submission, not just an alias staged before a native write.
+  // Passive reads still require independent grant, ticket and main checks.
+  const questionEvents = new Map<string, SessionId>();
+  for (const [index, q] of candidates) {
+    const { input } = graph.links[index]!;
+    if (
+      leadQuestions.has(q.id) ||
+      !stands.some((s) => s.request === input && (s.stand.kind === 'answered' || s.stand.kind === 'waits'))
+    )
+      continue;
+    leadQuestions.set(q.id, q);
+    if (!q.waits && !wakesQuestions(trace.generation)) continue;
+    decisions.set(input, [...(decisions.get(input) ?? []), q.id]);
+    // Preserve existing delivery keys. Recover a missing marker only on a newly
+    // opted-in route; never reinterpret an old implicit record as consent.
+    const kind = leadPrefix + 'decision';
+    const marker = graph.links.findIndex(
+      (l) =>
+        l.kind === kind && l.session === operator && l.input === input && l.parent === input && l.id === q.id,
+    );
+    if (marker < 0 && !wakesQuestions(trace.generation)) continue;
+    // v3 and v4 keys always use the native link index: appending a late explicit
+    // marker after recovery must not move an already admitted wake.
+    const key = `${kind}:${wakesQuestions(trace.generation) ? index : marker}`;
+    questionEvents.set(key, operator);
+    signals.set(key, operator);
+  }
   // The allowlist is intentionally separate from pollable metadata.
   // Old worker and implicit completion records cannot wake on upgrade.
   const events = new Map<string, SessionId>();
@@ -140,9 +180,8 @@ export async function progress(trace: Trace, root: Root) {
     )
       continue;
     const event = l.kind.slice(leadPrefix.length);
-    if (!['blocked', 'decision', 'follow-up', 'complete', 'milestone'].includes(event)) continue;
+    if (!['blocked', 'follow-up', 'complete', 'milestone'].includes(event)) continue;
     if (l.kind === milestoneKind && !/^[1-8]$/.test(l.id)) continue;
-    if (event === 'decision' && !decisions.get(l.input)?.includes(l.id)) continue;
     if (event === 'complete') {
       if (state !== 'answered' || unsettled || l.input !== latest || index !== graph.links.length - 1)
         continue;
@@ -152,6 +191,9 @@ export async function progress(trace: Trace, root: Root) {
     if (l.kind !== milestoneKind || wakesMilestones(trace.generation)) events.set(key, operator);
     signals.set(key, operator);
   }
+  // A consolidated report never closes a native form. These events survive
+  // completion, but meanwhile is not a barrier to a receipt or the FIFO.
+  for (const [key, reporter] of questionEvents) events.set(key, reporter);
   const receipt = {
     ...(state === 'answered'
       ? { state, answer: answer.slice(0, 4000), truncated: answer.length > 4000 }
@@ -163,7 +205,15 @@ export async function progress(trace: Trace, root: Root) {
   };
   const canFinish = (input: string) =>
     !ended && !closed && !unsettled && waiting.length === 1 && waiting[0]!.includes(input);
-  return { receipt, events, lineage, decisions, canFinish, finished: !pending && state !== 'unknown' };
+  return {
+    receipt,
+    events,
+    lineage,
+    decisions,
+    leadQuestions,
+    canFinish,
+    finished: !(wakesQuestions(trace.generation) && leadQuestions.size) && !pending && state !== 'unknown',
+  };
 }
 
 type Check = (binding: Binding, root: Root) => Promise<{ capped: boolean }>;
@@ -343,15 +393,21 @@ async function reconcile(trace: Trace, check: Check, root: Root, sending: Sendin
   }
   if (ticket && ticket.phase !== 'claiming' && ticket.phase !== 'accepted') return;
   const { events, finished, receipt } = await progress(trace, root);
-  // No submission after a crash between reservation and admission: never
-  // retry the prompt. Keep the uncertain key as a non-live tombstone.
+  // stands() also returns [] when a different main is selected or the
+  // worker is unavailable. Neither invalidates an acknowledged admission.
+  // Only an uncertain reservation can become a tombstone: verify absence
+  // again on the pinned main. Never replay a prompt or adopt a new main.
   if (receipt.state === 'unknown') {
     if (
-      !admitting.has(operator) &&
-      !sending(request) &&
-      epochNow() - (ticket?.claimed ?? trace.created) > 60_000
+      ticket?.phase === 'accepted' ||
+      admitting.has(operator) ||
+      sending(request) ||
+      epochNow() - (ticket?.claimed ?? trace.created) <= 60_000
     )
-      await settle(true);
+      return;
+    const queue = await root.get(Queue, { session: operator });
+    const pinned = await queue.stands({ requests: [request], main: trace.destination, strict: true }, root);
+    if (!pinned.length) await settle(true);
     return;
   }
   if (ticket?.phase === 'claiming') {
@@ -384,8 +440,28 @@ async function reconcile(trace: Trace, check: Check, root: Root, sending: Sendin
     return;
   const milestone = kind === milestoneKind ? Number(trace.graph.links[Number(index)]!.id) : undefined;
   if (milestone && (!wakesMilestones(binding.generation) || !(await traces.reports({ request }, root))[milestone - 1])) return;
-  if ((await (await root.get(Queue, { session: operator })).context({}, root)).main !== trace.destination) return;
-  if ((await check(binding, root)).capped || (await traces.find({ request }, root))?.revision !== revision) return;
+  if ((await check(binding, root)).capped) return;
+  if (
+    (await (await root.get(Queue, { session: operator })).context({}, root)).main !== trace.destination ||
+    (await queue.context({}, root)).main !== origin
+  )
+    return;
+  // Native settlement does not change the trace revision. Check the form
+  // again after asynchronous eligibility and conversation lookups.
+  if (event === 'decision') {
+    const id = trace.graph.links[Number(index)]!.id as RequestId;
+    const form = await (await root.get(AskedStore, {})).one({ id }, root);
+    if (
+      !form ||
+      form.id !== id ||
+      form.session !== operator ||
+      form.grid !== target ||
+      (!form.waits && !wakesQuestions(trace.generation)) ||
+      !(await openForm(form, root))
+    )
+      return;
+  }
+  if ((await traces.find({ request }, root))?.revision !== revision) return;
   const state = await queue.say(
     {
       main: origin,
