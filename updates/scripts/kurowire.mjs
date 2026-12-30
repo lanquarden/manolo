@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { hostVersion, sha256, verifyArtifact } from '../release.mjs';
 
 const name = 'manolo.kurowire';
-const version = '0.12.0';
+const version = '0.13.0';
 const upstream = 'pasevin.kurowire';
 
 export async function kurowireArtifact(root) {
@@ -83,5 +83,5 @@ export async function kurowireArtifact(root) {
   files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return verifyArtifact({ name, version, kind: 'plugin', files, requiresRoam: hostVersion,
     apiVersion: 1, storageVersion: 1, capabilities: ['assistant', 'orchestration'],
-    changes: 'Read-only sector preview and explicit Lead milestones with separate wake consent. Today decision inbox and opt-in sealed Discord channels. Durable Lead FIFO, optional queue deadlines and actionable wakeups retained. Optional one-time status check with independent owner confirmation, disabled by default. Use instead of manolo.assistant.' });
+    changes: 'Today shows sanitized terminal session failures with an inspect-only link and no prompt replay. Read-only sector preview and explicit Lead milestones with separate wake consent. Today decision inbox and opt-in sealed Discord channels. Durable Lead FIFO, optional queue deadlines and actionable wakeups retained. Optional one-time status check with independent owner confirmation, disabled by default. Use instead of manolo.assistant.' });
 }

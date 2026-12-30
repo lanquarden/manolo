@@ -123,10 +123,15 @@ function Today() {
     ['activity'],
   );
   const activity = new Map<string, string>();
+  // Rebuild solely from current private grid and session holds. Never cache a
+  // failure across revocation, open a transcript automatically or echo detail.
+  const failures = new Map<SessionId, { agent: (typeof agents)[number]; model: boolean }>();
   sessions.forEach((h, i) => {
-    if (h.kind !== 'ready') return;
+    if (h.kind !== 'ready' || !h.held.can.present) return;
     const summary = h.held.data.activity.summary as SessionSummary | null;
-    activity.set(agents[i].id, summary?.run ?? 'idle');
+    const agent = agents[i];
+    activity.set(agent.id, summary?.run ?? 'idle');
+    if (summary?.run === 'failed') failures.set(agent.id, { agent, model: summary.reason === 'model_error' });
   });
   const total = summarize(
     grids.map((g) => g.data),
@@ -145,6 +150,13 @@ function Today() {
         <h1>Today</h1>
         <FinishPicker finish={finish} change={change} />
       </header>
+      {[...failures.values()].map(({ agent, model }) => (
+        <section key={agent.id} role="alert" data-session-failure>
+          <strong>{agent.grid.name} · {agent.name}: {model ? 'Model request failed.' : 'Session failed.'}</strong>
+          <p>Work may already have run. Check the last turn and any tool results before sending more instructions.</p>
+          <button onClick={() => links.open({ kind: 'workspace', workspace: agent.id })}>Inspect session ↗</button>
+        </section>
+      ))}
       <div className={s.orbit}>
         <Orbit
           finish={finish}
@@ -160,7 +172,6 @@ function Today() {
         <p>
           {total.agents} agents · {total.running} active · {total.waiting} need input · {total.idle} idle
         </p>
-        {!!total.failed && <p>{total.failed} failed sessions</p>}
         {!!total.unknown && <p>{total.unknown} unknown</p>}
         <p>
           {total.blocked} blocked sectors · {total.review} for review
