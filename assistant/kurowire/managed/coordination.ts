@@ -47,7 +47,12 @@ export const Snapshot = obj({
 // A request is scoped to the current grant generation. Never accept a raw queue key.
 const Request = str({ min: 1, max: 64 });
 export const Ticket = obj({ grid: ThingId, request: Request });
-export const Dispatch = obj({ grid: ThingId, request: Request, task: str({ min: 1, max: 4000 }) });
+export const Dispatch = obj({
+  grid: ThingId,
+  request: Request,
+  task: str({ min: 1, max: 4000 }),
+  queueMinutes: opt(int({ min: 1, max: 10_080 })),
+});
 export const Outcome = obj({ outcome: oneOf('complete', 'blocked', 'decision', 'follow-up') });
 export const Receipt = obj({
   state: str(),
