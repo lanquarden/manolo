@@ -113,6 +113,10 @@ export async function checkCoordination({
           callAnswer('report_status', { state: 'review', text: 'Operator review' }),
           outcome('complete'), // must fail with child work outstanding
           'Early acknowledgement',
+          callAnswer('assign_task', { tasks: [{ to: 'Second', title: 'Second', details: 'Finish first' }] }),
+          'Second acknowledgement',
+          outcome('complete'),
+          'Second report',
           outcome('complete'),
           'Final operator report',
           callAnswer('ask_person', {
@@ -146,6 +150,7 @@ export async function checkCoordination({
           'Restart report',
           'FIFO answer one',
           'FIFO answer two',
+          'Old answer',
           outcome('complete'),
           callAnswer('bash', {
             command: `until test -f '${temp}/release2'; do sleep 0.1; done`,
@@ -431,10 +436,34 @@ export async function checkCoordination({
   }
   await delay(5500);
   assert.equal((await watch.track(late, ctx)).state, 'waits');
+  const secondModel = await testModelProvider(
+    server,
+    {
+      workspace,
+      by,
+      name: 'Second',
+      script: ['Second worker finished'],
+    },
+    ctx,
+  );
+  const second = await dest.addAgent(
+    { name: 'Second', model: { provider: secondModel, model: 'faux-1', thinking: 'off' } },
+    ctx,
+  );
+  await owner.setGrant({ ...grant, agent: analyst.id, delegate: true, wake: true }, ctx);
   const blocked = { ...lookup, request: 'behind-worker' };
-  assert.equal((await watch.delegate({ ...blocked, task: 'Never runs while blocked' }, ctx)).state, 'queued');
-  assert.equal((await watch.track(blocked, ctx)).state, 'queued');
-  assert.equal((await watch.cancel(blocked, ctx)).state, 'cancelled');
+  assert.equal((await other.delegate({ ...blocked, task: 'Assign Second' }, ctx)).state, 'accepted');
+  await waitFor(async () => (await other.track(blocked, ctx)).answer === 'Second report');
+  await waitFor(async () => (await notices(analyst.id)).length === 1);
+  assert.ok((await notices(analyst.id))[0].includes('behind-worker'));
+  assert.ok((await notices(analyst.id))[0].includes('complete'));
+  assert.ok(
+    (await other.track(blocked, ctx)).signals.some(
+      (s) => s.event === 'task-done' && s.reporter === second.id,
+    ),
+  );
+  assert.equal((await watch.track(blocked, ctx)).state, 'unknown');
+  assert.equal((await watch.track(late, ctx)).state, 'waits');
   const interim = (await notices(coordinator.id)).filter((text) => text.includes('\\"late\\"'));
   assert.equal(interim.length, 0);
   const tracked = (await watch.track(late, ctx)).signals;
@@ -463,7 +492,8 @@ export async function checkCoordination({
       !completed[0].includes(builder.id),
   );
   assert.equal((await notices(lead.id)).length, 0);
-  assert.equal((await notices(analyst.id)).length, 0);
+  assert.equal((await notices(analyst.id)).length, 1);
+  assert.equal((await other.track(blocked, ctx)).answer, 'Second report');
   console.log('PASS internal worker signals and acknowledgement stay silent, one consolidated Lead outcome');
   // No parent graph and no live run: the native blocking question itself is the barrier.
   const decision = await dest.putDaemon(
@@ -542,6 +572,22 @@ export async function checkCoordination({
   const later = await destination(workspace, [
     callAnswer('assign_task', { tasks: [{ to: 'Reviewer', title: 'Review', details: 'Check both drafts' }] }),
     'Assigned both drafts',
+    callAnswer('bash', {
+      command: `nohup sh -c 'for i in $(seq 1 300); do test -f "${temp}/job-end" && exit; sleep 1; done' </dev/null >/dev/null 2>&1 &`,
+    }),
+    callAnswer('codemode', {
+      code: `return await tools.manolo__kurowire__grid__background({name:'Trial job',wake:true})`,
+    }),
+    'Background acknowledged',
+    callAnswer('codemode', {
+      code: `return await tools.manolo__kurowire__grid__background({run:'Trial job',wake:true})`,
+    }),
+    callAnswer('codemode', {
+      code: `return await tools.manolo__kurowire__grid__background({name:'Wrong job',state:'done'})`,
+    }),
+    'Unrelated while job running',
+    outcome('complete'),
+    'Background finished',
     ask('Queue and broker draft PRs'),
     'Waiting on draft review',
     'Owner response received',
@@ -590,6 +636,16 @@ export async function checkCoordination({
   await waitFor(() => checkpoint.open.value.length === 1);
   await waitFor(async () => (await watch.track(drafts, ctx)).state === 'waits');
   assert.equal((await notices(coordinator.id)).length, 6);
+  const job = { grid: later.target, request: 'job' };
+  assert.equal((await watch.delegate({ ...job, task: 'Coordinate background job' }, ctx)).state, 'accepted');
+  await waitFor(async () => (await watch.inspect({ grid: later.target }, ctx)).runningJobs === 1);
+  await waitFor(async () => (await watch.track(job, ctx)).state !== 'running');
+  assert.equal((await watch.track(job, ctx)).state, 'waits');
+  assert.equal((await watch.track(drafts, ctx)).state, 'waits');
+  const third = { grid: later.target, request: 'while-job' };
+  assert.equal((await watch.delegate({ ...third, task: 'Independent work' }, ctx)).state, 'accepted');
+  await waitFor(async () => (await watch.track(third, ctx)).answer === 'Unrelated while job running');
+  assert.equal((await watch.track(job, ctx)).state, 'waits');
   // An admitted but capped return survives an actual server restart. Revoke
   // another route under the cap, and verify it never wakes its old source.
   const after = { ...lookup, request: 'restart' };
@@ -602,7 +658,7 @@ export async function checkCoordination({
   assert.equal((await watch.track(after, ctx)).state, 'running');
   assert.equal((await watch.cancel(after, ctx)).state, 'accepted');
   const { GrantStore } = await import(join(dir, 'coordination-store.ts'));
-  const { Traces, MAX_WAITING, QUEUE_TTL } = await import(join(dir, 'trace-store.ts'));
+  const { Traces, MAX_WAITING } = await import(join(dir, 'trace-store.ts'));
   await owner.setGrant({ ...grant, delegate: true }, ctx);
   await owner.setGrant({ ...grant, agent: analyst.id, delegate: true }, ctx);
   const lost = { ...lookup, request: 'lost' };
@@ -664,7 +720,8 @@ export async function checkCoordination({
         ...original,
         request,
         task: 'Never runs expired',
-        created: Date.now() - QUEUE_TTL - 10,
+        queueMinutes: 30,
+        created: Date.now() - 3_600_000,
         graph: {
           links: [{ session: operator, input: request, parent: '', kind: 'root', id: '' }],
           delivered: [],
@@ -674,6 +731,41 @@ export async function checkCoordination({
     );
     assert.equal(await traces.claim({ request, now: Date.now() }, c), null);
     await waitFor(async () => (await traces.status({ request }, c)).phase === 'expired');
+    const wake = await (await c.get(GrantStore, {})).getGrant({ agent: coordinator.id, target }, c);
+    const expired = `manolo:grid:${wake.generation}:timed-out`;
+    await traces.begin(
+      {
+        ...original,
+        agent: coordinator.id,
+        generation: wake.generation,
+        request: expired,
+        task: 'Never runs deadline',
+        queueMinutes: 1,
+        created: Date.now() - 120_000,
+        graph: {
+          links: [{ session: operator, input: expired, parent: '', kind: 'root', id: '' }],
+          delivered: [],
+        },
+      },
+      c,
+    );
+    assert.equal(await traces.resolve({ request: expired, phase: 'cancelled' }, c), false);
+    assert.equal((await traces.status({ request: expired }, c)).phase, 'expired');
+    assert.equal((await traces.find({ request: expired }, c)).active, true);
+    const old = prefix + 'old';
+    await traces.begin(
+      {
+        ...original,
+        request: old,
+        created: Date.now() - 3_600_000,
+        task: 'Durable old prompt',
+        graph: {
+          links: [{ session: operator, input: old, parent: '', kind: 'root', id: '' }],
+          delivered: [],
+        },
+      },
+      c,
+    );
   }, ctx);
   await writeFile(join(temp, 'release1'), '');
   await waitFor(() => reported('Restart report'));
@@ -851,12 +943,16 @@ export async function checkCoordination({
       await next.client({ kind: 'worker', session: analyst.id }, ctx)
     ).get(GridBridge, {}, ctx);
     assert.equal((await firstBridge.track({ ...lookup, request: 'expire' }, ctx)).state, 'expired');
+    assert.equal((await firstBridge.track({ ...lookup, request: 'old' }, ctx)).state, 'queued');
     assert.equal((await firstBridge.track(one, ctx)).state, 'queued');
     assert.equal((await secondBridge.track(two, ctx)).state, 'queued');
     assert.equal((await firstBridge.track(lost, ctx)).state, 'unknown');
     await home.setSettings({ hourly: 0 }, ctx);
     await waitFor(async () => (await firstBridge.track(one, ctx)).answer === 'FIFO answer one');
     await waitFor(async () => (await secondBridge.track(two, ctx)).answer === 'FIFO answer two');
+    await waitFor(
+      async () => (await firstBridge.track({ ...lookup, request: 'old' }, ctx)).answer === 'Old answer',
+    );
     assert.equal(
       (await firstBridge.delegate({ ...lost, task: 'Never runs uncertain retry' }, ctx)).state,
       'unknown',
@@ -886,15 +982,47 @@ export async function checkCoordination({
     assert.equal(entries.match(/Pre-ack prompt/g)?.length, 1);
     assert.doesNotMatch(entries, /Never runs/);
     console.log('PASS claimed worker admission recovered once after server ack loss, no legacy wakes');
-    await waitForNotices(before + 1, next, reader);
+    await waitForNotices(before + 2, next, reader);
     const revived = await (
       await next.client({ kind: 'worker', session: coordinator.id }, ctx)
     ).get(GridBridge, {}, ctx);
+    const deadlineNotices = (await notices(coordinator.id, reader)).filter((text) =>
+      text.includes('timed-out'),
+    );
+    assert.equal(deadlineNotices.length, 1);
+    assert.match(deadlineNotices[0], /expired/);
+    assert.doesNotMatch(deadlineNotices[0], /Never runs/);
+    assert.equal((await revived.track({ ...lookup, request: 'timed-out' }, ctx)).state, 'expired');
     assert.equal((await revived.track(after, ctx)).answer, 'Restart report');
     console.log('managedGrid stage: decision');
     const countDraftNotices = async () =>
       (await notices(coordinator.id, reader)).filter((text) => text.includes(later.target));
     assert.equal((await countDraftNotices()).length, 0);
+    assert.equal((await revived.track(job, ctx)).state, 'waits');
+    await home.setSettings({ hourly: 1 }, ctx);
+    await writeFile(join(temp, 'job-end'), '');
+    await waitFor(async () => (await revived.inspect({ grid: later.target }, ctx)).runningJobs === 0);
+    await delay(5500);
+    assert.equal((await revived.track(job, ctx)).state, 'waits');
+    await home.setSettings({ hourly: 0 }, ctx);
+    await waitFor(async () => (await revived.track(job, ctx)).answer === 'Background finished');
+    assert.equal((await revived.track(drafts, ctx)).state, 'waits');
+    await waitForNotices(before + 3, next, reader);
+    assert.ok((await countDraftNotices())[0].includes('complete'));
+    assert.ok((await countDraftNotices())[0].includes('job'));
+    // Even a stale native wake flag after graph settlement cannot enqueue another turn.
+    const { RunStore, runsOf } = await import(join(dir, 'runs/store.ts'));
+    await next.host.root(async (c) => {
+      const traces = await c.get(Traces, {});
+      const [kept] = (await runsOf(later.target, c)).filter((k) => k.words.name === 'Trial job');
+      const id = kept.run.id;
+      const request = await traces.job({ id }, c);
+      assert.ok(request.endsWith(':job'));
+      await waitFor(async () => !(await traces.find({ request }, c)).active);
+      await (await c.get(RunStore, {})).change({ id, wake: true }, c);
+      await waitFor(async () => !(await runsOf(later.target, c)).find((k) => k.run.id === id).wake);
+    }, ctx);
+    console.log('PASS isolated background wake after restart while earlier delegated worker waits');
     const skip = ({ id, session, grid, left }) => ({ id, expected: { id, session, grid, left }, reply: null });
     const resumedCheckpoint = await reader.get(Asking, { session: reviewer.id }, ctx);
     await waitFor(() => resumedCheckpoint.open.value.length === 1);
@@ -911,7 +1039,7 @@ export async function checkCoordination({
     ]))
       assert.equal(result.state, 'accepted');
     await delay(5500);
-    const native = await countDraftNotices();
+    const native = (await countDraftNotices()).filter((text) => text.includes('draft-review'));
     assert.equal(native.length, 1, 'linked late Lead question must wake coordinator exactly once');
     assert.ok(
       native[0].includes('draft-review') &&
@@ -922,7 +1050,7 @@ export async function checkCoordination({
       native[0],
       /Queue and broker|Both drafts reviewed|Review\?|Yes|Waiting on draft review/,
     );
-    await waitForNotices(before + 2, next, reader);
+    await waitForNotices(before + 4, next, reader);
     assert.equal(decisions.open.value.length, 1);
     await decisions.answer(skip(decisions.open.value[0]), ctx);
     await waitFor(async () => (await revived.track(drafts, ctx)).answer === 'Owner response received');
@@ -950,12 +1078,13 @@ export async function checkCoordination({
     );
     await waitFor(async () => (await laterTranscript()).includes('release-question'));
     assert.equal((await laterTranscript()).match(/Coordinate both drafts/g)?.length, 1);
+    assert.equal((await laterTranscript()).match(/Over: Trial job/g)?.length, 1);
     await (await reader.get(Coordination, {}, ctx)).setGrant({ ...laterGrant, remove: true }, ctx);
     await writeFile(join(temp, 'release-question'), '');
     await waitFor(() => decisions.open.value.some((q) => q.about === 'Revoked question'));
     await delay(5500);
-    assert.equal((await countDraftNotices()).length, 1);
-    assert.equal((await notices(analyst.id, reader)).length, 0);
+    assert.equal((await countDraftNotices()).length, 2);
+    assert.equal((await notices(analyst.id, reader)).length, 1);
     assert.equal((await notices(lead.id, reader)).length, 0);
     console.log(
       'PASS native Lead decision after restart and worker return, duplicate retries and revoked route',
@@ -991,7 +1120,7 @@ export async function checkCoordination({
     await home.setSettings({ hourly: 0 }, ctx);
     await assert.rejects(revived.track(revoked, ctx));
     await delay(5500);
-    assert.equal((await notices(coordinator.id, reader)).length, before + 2);
+    assert.equal((await notices(coordinator.id, reader)).length, before + 4);
     const transcript = (await resumedFeed.entries({ order: 'ascending', limit: 100 }, ctx)).items
       .map((e) => JSON.stringify(e.model ?? []))
       .join(' ');
@@ -1051,7 +1180,7 @@ export async function checkCoordination({
       );
       await delay(5500);
       assert.equal((await notices(lead.id, reader)).length, 0);
-      assert.equal((await notices(coordinator.id, reader)).length, before + 2);
+      assert.equal((await notices(coordinator.id, reader)).length, before + 4);
       console.log(
         'PASS unmarked v1 grant after restart and replacement without consent: track only, no follow-up or notices',
       );

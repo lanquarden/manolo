@@ -19,7 +19,7 @@ import {
   str,
   ThingId,
 } from '@earendil-works/pi-roam/v1';
-import { Channels } from './coordination-store.ts';
+import { Channels, wakes } from './coordination-store.ts';
 import { kurowirePlugin } from './plugin.ts';
 import type { PluginHost } from './root.ts';
 
@@ -66,7 +66,18 @@ const Counters = kurowirePlugin.table('delegation-counters', {
   columns: { operator: SessionId, sequence: int() },
   key: ['operator'],
 });
-export const QUEUE_TTL = 30 * 60_000;
+// Absence, including tickets from before the upgrade, means no deadline.
+const Deadlines = kurowirePlugin.table('delegation-deadlines', {
+  version: 1,
+  columns: { request: str(), expires: EpochMs },
+  key: ['request'],
+});
+// A job can never be reassigned, even after settlement or revocation.
+const Jobs = kurowirePlugin.table('delegation-jobs', {
+  version: 1,
+  columns: { id: str(), request: str() },
+  key: ['id'],
+});
 export const leadPrefix = 'lead-v1-';
 export const MAX_WAITING = 8;
 export const MAX_ACTIVE = 128;
@@ -77,11 +88,20 @@ export const Traces = kurowirePlugin.local('delegation-store', {
   params: {},
   members: {
     pending: queries(Trace, { all: obj({}) }),
+    job: method(obj({ id: str() }), nullable(str())),
     find: method(obj(key), nullable(Trace)),
     reserveDM: method(obj({ session: SessionId })),
-    begin: method(obj({ ...fields, graph: Graph, task: opt(str({ min: 1, max: 4000 })) }), Trace),
+    begin: method(
+      obj({
+        ...fields,
+        graph: Graph,
+        queueMinutes: opt(int({ min: 1, max: 10_080 })),
+        task: opt(str({ min: 1, max: 4000 })),
+      }),
+      Trace,
+    ),
     sweep: method(obj({ stopped: opt(SessionId) })),
-    status: method(obj(key), nullable(obj({ phase: Phase, claimed: EpochMs }))),
+    status: method(obj(key), nullable(obj({ phase: Phase, claimed: EpochMs, expires: opt(EpochMs) }))),
     head: method(obj({ operator: SessionId }), nullable(str())),
     claim: method(obj({ ...key, now: EpochMs }), nullable(str())),
     resolve: method(obj({ ...key, phase: Phase, task: opt(str()) }), bool()),
@@ -93,6 +113,8 @@ export const Traces = kurowirePlugin.local('delegation-store', {
 export function serveTraces(host: PluginHost) {
   host.serve(Traces, (_, self) => {
     const table = self.table(Table),
+      jobs = self.table(Jobs),
+      deadlines = self.table(Deadlines),
       tickets = self.table(Tickets),
       counters = self.table(Counters);
     // Chord tables belong to one local object: keep this exclusion beside
@@ -104,6 +126,7 @@ export function serveTraces(host: PluginHost) {
         { map: (row) => ({ ...row }), reads: [...Object.keys(fields), 'graph'] as (keyof Trace)[] },
         { all: (_args: Record<never, never>) => active() },
       ),
+      job: (key, ctx) => self.tx(async (tx) => (await tx.get(jobs, key))?.request ?? null, ctx),
       find: (key, ctx) => self.tx(async (tx) => (await tx.get(table, key)) ?? null, ctx),
       reserveDM: ({ session }, ctx) =>
         self.tx(async (tx) => {
@@ -118,7 +141,7 @@ export function serveTraces(host: PluginHost) {
           tx.put(channels, { session });
           return null;
         }, ctx),
-      begin: ({ task, ...trace }, ctx) =>
+      begin: ({ task, queueMinutes, ...trace }, ctx) =>
         self.tx(async (tx) => {
           for (const session of new Set([
             trace.agent,
@@ -141,6 +164,8 @@ export function serveTraces(host: PluginHost) {
           }
           if (task) {
             const sequence = ((await tx.get(counters, { operator }))?.sequence ?? 0) + 1;
+            if (queueMinutes !== undefined)
+              tx.put(deadlines, { request, expires: (created + queueMinutes * 60_000) as EpochMs });
             tx.put(counters, { operator, sequence });
             tx.put(tickets, { request, sequence, phase: 'queued', task, claimed: created });
           }
@@ -154,21 +179,24 @@ export function serveTraces(host: PluginHost) {
           const now = epochNow();
           const retire = [];
           for await (const row of tx.rows(table, active())) {
-            const expired = now >= row.created + QUEUE_TTL;
+            const expired = now >= ((await tx.get(deadlines, { request: row.request }))?.expires ?? Infinity);
             if (!expired && row.operator !== stopped) continue;
             const ticket = await tx.get(tickets, { request: row.request });
             if (ticket?.phase === 'queued') retire.push({ row, ticket, expired });
           }
           for (const { row, ticket, expired } of retire) {
             tx.put(tickets, { ...ticket, phase: expired ? 'expired' : 'stopped', task: '' });
-            tx.put(table, { ...row, revision: row.revision + 1, active: false });
+            tx.put(table, { ...row, revision: row.revision + 1, active: expired && wakes(row.generation) });
           }
           return null;
         }, ctx),
       status: (key, ctx) =>
         self.tx(async (tx) => {
           const ticket = await tx.get(tickets, key);
-          return ticket ? { phase: ticket.phase, claimed: ticket.claimed } : null;
+          const deadline = await tx.get(deadlines, key);
+          return ticket
+            ? { phase: ticket.phase, claimed: ticket.claimed, ...(deadline && { expires: deadline.expires }) }
+            : null;
         }, ctx),
       head: ({ operator }, ctx) =>
         self.tx(async (tx) => {
@@ -189,7 +217,11 @@ export function serveTraces(host: PluginHost) {
         self.tx(async (tx) => {
           const row = await tx.get(table, { request });
           const ticket = await tx.get(tickets, { request });
-          if (!row?.active || epochNow() >= row.created + QUEUE_TTL || ticket?.phase !== 'queued')
+          if (
+            !row?.active ||
+            epochNow() >= ((await tx.get(deadlines, { request }))?.expires ?? Infinity) ||
+            ticket?.phase !== 'queued'
+          )
             return null;
           for await (const other of tx.rows(table, active())) {
             if (other.operator !== row.operator) continue;
@@ -211,12 +243,21 @@ export function serveTraces(host: PluginHost) {
           const ticket = await tx.get(tickets, { request });
           if (!row?.active || !ticket || ticket.phase !== (phase === 'cancelled' ? 'queued' : 'claiming'))
             return false;
-          if (phase === 'claiming' || (phase === 'queued' && !task)) return false;
-          if (phase === 'queued' && epochNow() >= row.created + QUEUE_TTL) phase = 'expired';
+          if (phase === 'expired' || phase === 'claiming' || (phase === 'queued' && !task)) return false;
+          const cancelling = phase === 'cancelled';
+          if (
+            (phase === 'queued' || cancelling) &&
+            epochNow() >= ((await tx.get(deadlines, { request }))?.expires ?? Infinity)
+          )
+            phase = 'expired';
           tx.put(tickets, { ...ticket, phase, task: phase === 'queued' ? task! : '' });
           if (phase !== 'queued')
-            tx.put(table, { ...row, revision: row.revision + 1, active: phase === 'accepted' });
-          return true;
+            tx.put(table, {
+              ...row,
+              revision: row.revision + 1,
+              active: phase === 'accepted' || (phase === 'expired' && wakes(row.generation)),
+            });
+          return !cancelling || phase === 'cancelled';
         }, ctx),
       refused: (key, ctx) =>
         self.tx(async (tx) => {
@@ -230,6 +271,12 @@ export function serveTraces(host: PluginHost) {
           if (!row?.active) throw forbidden('Inactive delegation');
           for (const session of new Set(links.map((l) => l.session)))
             if (await tx.get(channels, { session })) throw forbidden('Private channel');
+          const claims = links.filter((link) => link.kind === 'job');
+          for (const { id } of claims) {
+            const prior = await tx.get(jobs, { id });
+            if (prior && prior.request !== request) throw forbidden('Job already assigned');
+          }
+          for (const { id } of claims) tx.put(jobs, { id, request });
           const all = [...row.graph.links];
           for (const link of links) {
             if (

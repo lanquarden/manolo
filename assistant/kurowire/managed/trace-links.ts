@@ -1,7 +1,9 @@
 import { forbidden, type SessionId, type ThingId } from '@earendil-works/pi-roam/v1';
 import { requestsOf } from './deliver.ts';
+import { kurowirePlugin } from './plugin.ts';
 import { Queue } from './queue-contract.ts';
 import type { Root } from './root.ts';
+import type { Run } from './runs/shape.ts';
 import type { Task } from './shapes.ts';
 import { wakes } from './coordination-store.ts';
 import { leadPrefix, MAX_ACTIVE, Traces, type Trace } from './trace-store.ts';
@@ -23,9 +25,14 @@ export async function current(session: SessionId, root: Root) {
   const candidates = await activeFor(session, root);
   if (!candidates.length) return;
   const { inputs, main } = await (await root.get(Queue, { session })).context({}, root);
-  const trace = candidates.find((t) => inputs.some((input) => owns(t, session, input)));
+  const matches = candidates.filter((t) => inputs.some((input) => owns(t, session, input)));
+  const [trace] = matches;
   if (!trace) return;
-  if (inputs.length !== 1 || (session === trace.operator && main !== trace.destination))
+  if (
+    matches.length !== 1 ||
+    inputs.length !== 1 ||
+    (session === trace.operator && main !== trace.destination)
+  )
     throw forbidden('Ambiguous delegation');
   return { trace, parent: inputs[0]! };
 }
@@ -65,4 +72,51 @@ export async function signal(
   if (kind === 'question' && waits && session === trace.operator && wakes(trace.generation))
     links.push({ ...link, kind: leadPrefix + 'decision' });
   await (await root.get(Traces, {})).append({ request: trace.request, links }, root);
+}
+
+// Match the native author-scoped key even after the graph settles or is revoked.
+export const jobInput = (id: string) => `inputs:plugin:${kurowirePlugin.name}:kurowire:run:${id}`;
+
+// Only the Lead's own explicit wake registration can create a job return.
+// A name is a native lookup hint, never a request selector or launch proof.
+export async function registerJob(
+  grid: ThingId,
+  run: Run,
+  wake: boolean | undefined,
+  ending: boolean,
+  root: Root,
+) {
+  const { id, session } = run;
+  const traces = await root.get(Traces, {});
+  const linked = await traces.job({ id }, root);
+  if (!linked && (!wake || ending)) return false;
+  const at = await current(session, root);
+  if (linked) {
+    // Only the launch input may retry a registration or update metadata.
+    // Native process observation, never a caller's state, triggers the return.
+    if (
+      !ending &&
+      wake !== false &&
+      at &&
+      linked === at.trace.request &&
+      at.trace.target === grid &&
+      at.trace.graph.links.some((link) => link.kind === 'job' && link.id === id && link.parent === at.parent)
+    )
+      return true;
+    throw forbidden('Job already assigned');
+  }
+  if (!at || at.trace.operator !== session || at.trace.target !== grid) return false;
+  if (run.state !== 'running') throw forbidden('Job no longer running');
+  const queue = await root.get(Queue, { session });
+  const live = await queue.context({ mark: id.split('.').slice(0, 2).join('.') }, root);
+  if (!live.marked || live.inputs[0] !== at.parent || live.main !== at.trace.destination)
+    throw forbidden('Unverified job launch');
+  await traces.append(
+    {
+      request: at.trace.request,
+      links: [{ session, input: jobInput(id), parent: at.parent, kind: 'job', id }],
+    },
+    root,
+  );
+  return true;
 }
