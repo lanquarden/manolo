@@ -8,6 +8,7 @@ import { createServer as tcp } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
+import { tables } from './external/retained.mjs';
 import { keyPin } from './external/https.mjs';
 
 function certificate(dir, name, issuer) {
@@ -70,6 +71,26 @@ function credential() {
   return { id: randomBytes(32).toString('base64url'), publicKey: cose.toString('base64url'), privateKey };
 }
 const digest = (value) => createHash('sha256').update(value).digest();
+// Only this test-only file initializes a disposable ledger. Invalid policy
+// trials may replace a rejected fixture before any boot was recorded.
+export function provision(dir, file) {
+  const names = [
+    'policy.json',
+    'inventory.json',
+    'connect-ca.pem',
+    'target-ca.pem',
+    ...['owner', 'workload'].flatMap((role) => [`${role}.pem`, `${role}.key`, `${role}-ca.pem`]),
+  ];
+  const config = Object.fromEntries(names.map((name) => [name, readFileSync(join(dir, name), 'utf8')]));
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(tables.join(';'));
+    db.prepare('INSERT INTO site VALUES(1,?,0,?)').run(digest(JSON.stringify(config)).toString('hex'), 'fixture');
+    db.prepare("INSERT INTO audit VALUES(1,?,'broker','provisioned',NULL)").run(Date.now());
+  } finally {
+    db.close();
+  }
+}
 export const identity = {
   home: 'red',
   owner: 'tester',
@@ -197,7 +218,8 @@ export async function fixture(ids = identity) {
   }
   async function start() {
     await stop();
-    child = fork(new URL('./external/server.mjs', import.meta.url), [secure, ledger], {
+    if (!db) rmSync(ledger, { force: true });
+    child = fork(new URL('./fixture-child.mjs', import.meta.url), ['legacy', secure, ledger], {
       cwd: dir,
       env: {},
       execArgv: [],
@@ -230,9 +252,7 @@ export async function fixture(ids = identity) {
       ca: client[role].ca,
       headers: {
         'content-type': 'application/json',
-        ...(owner
-          ? { origin: scope.approval, 'sec-fetch-site': 'same-origin', 'x-status-approval': '1' }
-          : {}),
+        ...(owner ? { origin: scope.approval, 'sec-fetch-site': 'same-origin', 'x-status-approval': '1' } : {}),
         ...headers,
       },
     });
@@ -265,6 +285,9 @@ export async function fixture(ids = identity) {
     };
   }
   return {
+    dir,
+    secure,
+    ledger,
     home,
     client,
     scope,

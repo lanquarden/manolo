@@ -51,11 +51,13 @@ jobs:
       - run: node --import @earendil-works/pi-roam/v1/testing/register assistant/personal-dm.test.mjs
       - run: node --import @earendil-works/pi-roam/v1/testing/register assistant/personal-dm.test.mjs --worker-loss
       - run: npm run check -- --ci
-      - name: Check both independent runtime images
+      - name: Check independent runtime images
         run: |
           docker build --target home -t manolo-home:check .
           docker build --target gateway -t manolo-gateway:check .
           docker build --target whatsapp -t manolo-whatsapp:check .
+          docker build --platform linux/amd64 -t localhost/manolo-status-v1:check assistant/broker/external
+          bash scripts/check-status-image.sh
           docker build -f Dockerfile.discord -t manolo-discord:check .
           docker run --rm --network none --read-only manolo-discord:check
           docker run --rm --network none --read-only manolo-whatsapp:check node --input-type=module -e "import './bridge/service.mjs'; if (process.getuid() !== 10001) process.exit(1)"

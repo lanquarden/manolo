@@ -1,4 +1,6 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createPublicKey, randomBytes, randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { verify } from './retained.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { verifyAuthenticationResponse } from '@simplewebauthn/server';
 import { decodeCredentialPublicKey } from '@simplewebauthn/server/helpers';
@@ -10,25 +12,37 @@ export function ledger({ file, scope, credential, ttl, digest, current, operate 
   const cose = decodeCredentialPublicKey(publicKey);
   check(
     exact(credential, 'id', 'publicKey') &&
+      typeof credential.id === 'string' &&
       /^[a-zA-Z0-9_-]{16,1024}$/.test(credential.id) &&
+      Buffer.from(credential.id, 'base64url').toString('base64url') === credential.id &&
+      publicKey.toString('base64url') === credential.publicKey &&
       cose.get(1) === 2 &&
       cose.get(3) === -7 &&
       cose.get(-1) === 1 &&
       !cose.has(-4),
   );
+  const coordinate = (k) => {
+    const value = cose.get(k);
+    check(value instanceof Uint8Array && value.length === 32);
+    return Buffer.from(value).toString('base64url');
+  };
+  createPublicKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-256', x: coordinate(-2), y: coordinate(-3) } });
   check(Number.isSafeInteger(ttl) && ttl >= 1 && ttl <= 30000);
   const rpId = new URL(scope.approval).hostname;
-  const db = new DatabaseSync(file);
-  db.exec(`PRAGMA synchronous=FULL;
-   CREATE TABLE IF NOT EXISTS site (id INTEGER PRIMARY KEY CHECK(id=1), digest TEXT NOT NULL, counter INTEGER, boot TEXT);
-   CREATE TABLE IF NOT EXISTS requests (key TEXT PRIMARY KEY, expires INTEGER NOT NULL, state TEXT NOT NULL, trace TEXT NOT NULL);
-   CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY, at INTEGER, actor TEXT, event TEXT, trace TEXT);`);
+  // URI mode=rw is essential: a preflight stat alone races removal.
+  const db = new DatabaseSync(pathToFileURL(file).href + '?mode=rw');
+  db.exec('PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY');
+  check(db.prepare('PRAGMA journal_mode').get().journal_mode === 'delete');
+  const initial = verify(db, digest);
   const boot = randomUUID();
+  let highWater = initial;
   let last = Date.now(),
     active,
     closed = false;
   function record(actor, event, trace = null) {
-    db.prepare('INSERT INTO audit VALUES(NULL,?,?,?,?)').run(Date.now(), actor, event, trace);
+    const added = db.prepare('INSERT INTO audit VALUES(NULL,?,?,?,?)').run(Date.now(), actor, event, trace);
+    check(added.lastInsertRowid > highWater);
+    highWater = added.lastInsertRowid;
   }
   function tx(work) {
     db.exec('BEGIN IMMEDIATE');
@@ -42,7 +56,7 @@ export function ledger({ file, scope, credential, ttl, digest, current, operate 
     }
   }
   tx(() => {
-    db.prepare('INSERT OR IGNORE INTO site VALUES(1,?,0,?)').run(digest, boot);
+    check(current() && verify(db, digest) === initial);
     check(db.prepare('UPDATE site SET boot=? WHERE digest=?').run(boot, digest).changes === 1);
     db.exec(`INSERT INTO audit(at,actor,event,trace)
       SELECT unixepoch('subsec')*1000,'broker','unknown',trace FROM requests WHERE state IN ('consumed','dispatched');
@@ -50,11 +64,13 @@ export function ledger({ file, scope, credential, ttl, digest, current, operate 
       UPDATE requests SET state='retired' WHERE state IN ('approved','reviewed','intent','pending')`);
     record('broker', 'started');
   });
+  highWater = db.prepare('SELECT max(seq) n FROM audit').get().n;
   const site = () => db.prepare('SELECT * FROM site WHERE id=1').get();
   function ready() {
     const now = Date.now();
     if (now < last || !current()) closed = true;
-    check(!closed && site()?.boot === boot);
+    const row = site();
+    check(!closed && row?.boot === boot && row.digest === digest);
     last = now;
   }
   function live(row) {
@@ -66,15 +82,13 @@ export function ledger({ file, scope, credential, ttl, digest, current, operate 
       row &&
         active === row &&
         live(row) &&
-        db.prepare('SELECT state FROM requests WHERE key=? AND expires=?').get(row.key, row.expires)
-          ?.state === state,
+        db.prepare('SELECT state FROM requests WHERE key=? AND expires=?').get(row.key, row.expires)?.state ===
+          state,
     );
   }
   function transition(row, from, to, actor) {
     guard(row, from);
-    check(
-      db.prepare('UPDATE requests SET state=? WHERE key=? AND state=?').run(to, row.key, from).changes === 1,
-    );
+    check(db.prepare('UPDATE requests SET state=? WHERE key=? AND state=?').run(to, row.key, from).changes === 1);
     record(actor, to, row.trace);
   }
   // Denial needs no passkey and cannot advance an approval. Both authenticated
@@ -101,9 +115,7 @@ export function ledger({ file, scope, credential, ttl, digest, current, operate 
     if (exact(msg, 'type') && msg.type === 'request') {
       check(!live(active) && !active?.running);
       check(
-        !db
-          .prepare("SELECT 1 FROM requests WHERE state IN ('consumed','dispatched','unknown') LIMIT 1")
-          .get(),
+        !db.prepare("SELECT 1 FROM requests WHERE state IN ('consumed','dispatched','unknown') LIMIT 1").get(),
       );
       const id = randomUUID(),
         key = hash(id),
@@ -213,9 +225,7 @@ export function ledger({ file, scope, credential, ttl, digest, current, operate 
       check(response.id === credential.id);
       const client = JSON.parse(Buffer.from(response.response.clientDataJSON, 'base64url'));
       check(
-        client.crossOrigin === false &&
-          !Object.hasOwn(client, 'topOrigin') &&
-          client.origin === scope.approval,
+        client.crossOrigin === false && !Object.hasOwn(client, 'topOrigin') && client.origin === scope.approval,
       );
       const { verified, authenticationInfo } = await verifyAuthenticationResponse({
         response,
@@ -235,5 +245,21 @@ export function ledger({ file, scope, credential, ttl, digest, current, operate 
       row.verifying = false;
     }
   }
-  return { workload, owner, reject: (actor) => record(actor, 'denied'), close: () => db.close() };
+  function health() {
+    ready();
+    tx(() => {
+      check(verify(db, digest) === highWater);
+      check(!db.prepare("SELECT 1 FROM requests WHERE state='unknown' LIMIT 1").get());
+    });
+  }
+  return {
+    workload,
+    owner,
+    health,
+    reject: (actor) => {
+      ready();
+      record(actor, 'denied');
+    },
+    close: () => db.close(),
+  };
 }
