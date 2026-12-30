@@ -1,5 +1,7 @@
 # External status broker — `status-v1`
 
+**Deployment blocked. Do not provision a shared home workload key or deploy the #288 workload listener as an alternate route.** The [protected workload boundary](workload/README.md) is a refusal and a synthetic contract only. Broker readiness and retained storage do not establish trusted caller identity or live scope. The configuration below describes the existing protocol, not permission to enable it.
+
 **Disabled by default, not provisioned.** Managed Kurowire 0.10.0 supports one operation, `check-status`. A separate Node service can obtain a bearer from 1Password Connect and make a single authenticated GET to one preconfigured HTTPS `/v1/health`. Only HTTP 204 means success. This is a custom target contract, **not** Connect liveness. No secrets, target response, redirects, provider error or endpoint selection are returned to workers. The server and browser see a non-secret destination as part of the approval. No cluster resources, accounts, registrations, release or live permissions are supplied here.
 
 ## Exercise offline
