@@ -20,7 +20,7 @@ The single Orbit groups activity, not individuals. Questions take precedence ove
 
 ## Managed canary build
 
-The [publisher](../../updates/scripts/kurowire.mjs) also produces a single opt-in plugin `manolo.kurowire` (0.6.0) from the locked Kurowire 0.16.1 and this Today view. The managed edition uses its own namespace for settings, tools, grids and the app (`?app=manolo.kurowire.overview`), retains the MIT notice and disables the old upstream grid migration. Do not mix it with the standalone pair. No runtime npm install, chart change or Pi Roam upgrade is required for a working 1.11.0 updater. The existing assistant stays in the catalog for homes that have not opted in.
+The [publisher](../../updates/scripts/kurowire.mjs) also produces a single opt-in plugin `manolo.kurowire` (0.8.0, including the Today decision inbox and [opt-in sealed Discord channels](../../bridge/discord-agent.md)) from the locked Kurowire 0.16.1 and this Today view. The managed edition uses its own namespace for settings, tools, grids and the app (`?app=manolo.kurowire.overview`), retains the MIT notice and disables the old upstream grid migration. Do not mix it with the standalone pair. No runtime npm install, chart change or Pi Roam upgrade is required for a working 1.11.0 updater. The existing assistant stays in the catalog for homes that have not opted in.
 
 Run `mise exec -- npm run test:kurowire -- --managed` for the packaged browser journey and `mise exec -- node --test updates/controller.test.mjs` for disposable signed registry, grant swap, health and restoration tests. Verify release digest and version with the home CLI, not just the image or commit. See [signed capability updates](../../docs/capabilities.md).
 
@@ -35,6 +35,14 @@ Do not grant both. The policy projection and next updater poll switch the plugin
 
 
 For the offline [synthetic 1Password status trial](../broker/README.md), only the disposable test harness supplies a broker. The managed release is inert.
+
+## Today → Decisions (managed edition only)
+
+The signed-in owner sees open native Kurowire questions, oldest first, across their private administered Coding projects. Each card links to its project, grid and agent. It follows the original request, not the current chat selection, an operator grant or a broker. **Send** records choices or your own words for the asking session; you can answer just some parts. **Skip** tells that agent you declined all remaining parts, not that you approved anything. Neither is permission for external actions. Both can wake a stopped agent. Today prevents replies and draft writes while frozen. Native grid and Pi Inbox session permissions and wake policy still apply outside Today.
+
+The same native draft appears in other windows. A partial response changes the revision, clearing old drafts so an earlier answer to all cannot apply to the rest. Drafts from before 0.7 lack that revision and will not be restored; save them separately and reload old tabs after an upgrade. If the source or request is unavailable, inspect the grid; a partial view or a native history limit (500 rows) is not an all-clear. A resolved, withdrawn or skipped card disappears; this means no open parts, **not** proof the agent received or acted on a reply. Check its conversation before retrying an uncertain submission. Kurowire keeps its normal delivery queue and request IDs across restarts. There is no second decision ledger or automatic answer.
+
+Replay the disposable Chromium journey with `mise exec -- node scripts/orchestration.mjs decisions` (see the [coverage matrix](../../docs/orchestration.md)).
 
 ## Cross-grid coordination (managed edition only)
 
