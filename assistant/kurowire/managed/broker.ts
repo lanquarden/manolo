@@ -10,17 +10,16 @@ import {
 } from '@earendil-works/pi-roam/v1';
 import { kurowirePlugin } from './plugin.ts';
 
-export const action = { operation: 'check-status', destination: 'https://status.invalid/v1/health' };
 export const Ticket = obj({ id: str({ min: 36, max: 36 }) });
-export const Result = obj({ status: oneOf('ok', 'failed', 'denied') });
-export const StatusAgent = kurowirePlugin.remote('synthetic-agent', {
+export const Result = obj({ status: oneOf('ok', 'failed', 'denied', 'unknown') });
+export const StatusAgent = kurowirePlugin.remote('status-agent', {
   version: 1,
   params: {},
   hostAddress: () => Server(),
   admission: obj({ session: SessionId }),
   methods: { request: method(obj({}), Ticket), execute: method(Ticket, Result) },
 });
-export const StatusOwner = kurowirePlugin.remote('synthetic-owner', {
+export const StatusOwner = kurowirePlugin.remote('status-owner', {
   version: 1,
   params: {},
   hostAddress: () => Server(),
@@ -28,9 +27,12 @@ export const StatusOwner = kurowirePlugin.remote('synthetic-owner', {
   methods: {
     review: method(
       obj({ revokeOnly: bool() }),
-      obj({ review: str(), status: oneOf('reviewed', 'approved', 'inspect') }),
+      obj({ review: str(), status: oneOf('reviewed', 'approved', 'inspect', 'intent') }),
     ),
-    decide: method(obj({ review: str({ min: 1, max: 2048 }), decision: oneOf('approve', 'revoke') })),
+    decide: method(
+      obj({ review: str({ min: 1, max: 2048 }), decision: oneOf('intent', 'revoke') }),
+      obj({ status: oneOf('intent', 'revoked', 'too-late', 'unknown') }),
+    ),
   },
 });
 

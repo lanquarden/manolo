@@ -1,5 +1,4 @@
 import { DiscordView } from "./discord-view.tsx";
-import { enabled } from './broker-site.ts';
 import { StatusView } from './broker-view.tsx';
 import { DMView } from './dm-view.tsx';
 import type { SessionId, ThingId } from '@earendil-works/pi-roam/v1';
@@ -88,7 +87,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
 
   return (
     <section style={{ textAlign: 'start' }}>
-      {enabled && <StatusView />}
+      <StatusView />
       <DMView />
       <DiscordView />
       <details>

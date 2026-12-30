@@ -1,4 +1,3 @@
-import { enabled } from './broker-site.ts';
 import { Result, StatusAgent, Ticket as StatusTicket } from './broker.ts';
 import { obj } from '@earendil-works/pi-roam/v1';
 import { gridTool, type Held, scripted } from './tools/on-grid.ts';
@@ -15,20 +14,20 @@ import {
 
 export function coordinationTools(held: Held) {
   return [
-    ...(enabled
+    ...(process.env.MANOLO_STATUS_V1 === 'enabled'
       ? [
           gridTool(held, {
             ...scripted('request_status'),
             parameters: obj({}),
             answers: StatusTicket,
-            description: 'Request the fixed synthetic health check. Only the owner can approve it in Today.',
+            description: 'Request the fixed health check. The owner must start in Today and confirm separately.',
             run: async (_, { ctx }) => (await ctx.get(StatusAgent, {})).request({}, ctx),
           }),
           gridTool(held, {
             ...scripted('execute_status'),
             parameters: StatusTicket,
             answers: Result,
-            description: 'Use one Today-approved synthetic status request. Never retry an uncertain call.',
+            description: 'Use one owner-approved status request. Unknown means the result is uncertain. Never retry.',
             run: async (args, { ctx }) => (await ctx.get(StatusAgent, {})).execute(args, ctx),
           }),
         ]

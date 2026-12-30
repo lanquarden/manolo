@@ -5,7 +5,8 @@ Use a trusted, disposable Linux x86-64 checkout with full history on Beast. The 
 ```sh
 # Once per checkout, after selecting the revision
 mise install
-mise exec -- npm ci --ignore-scripts
+mise exec -- npm ci --include=dev --ignore-scripts
+mise exec -- npm ci --prefix assistant/broker/external --ignore-scripts
 
 # One command for the whole deterministic suite
 mise exec -- node scripts/orchestration.mjs
@@ -19,7 +20,7 @@ Each row is independently replayable. Rows use separate owners and homes, not on
 
 | Group | What to expect | Evidence boundary |
 | --- | --- | --- |
-| `broker`, `brokerToday` | [Synthetic operation](../assistant/broker/README.md): isolated broker, Today approval and refusal, revocation while frozen, replay and crash tests. | Test-only site shim, no vault or external operation. |
+| `broker`, `brokerToday` | [External broker](../assistant/broker/README.md): isolated broker, Today approval and refusal, revocation while frozen, rejection after a private channel reservation, replay and crash tests. | Unmodified package, owner mTLS and virtual WebAuthn; synthetic loopback Connect and target only. |
 | `gridChannel` | [Channel pilot](../assistant/whatsapp-grid.test.mjs): synthetic inbound routing, scope, deduplication and private agent replies. | No real messages, credentials or channel rollout. |
 | `kurowire` | [Standalone browser journey](../assistant/kurowire/check.mjs): private grids, inline question, delegation, completion and reload. | Disposable project, scripted models, no managed grants. |
 | `decisions` | [Managed decision inbox](../assistant/kurowire/check-decisions.mjs): two Chromium tabs, equal headings on different private projects, shared exclusion and privacy loss, draft sync, partial answers, stale and swapped writes, withdrawal, restart, skip and exact native delivery. | Scripted models; recorded-before-delivery restart state seeded in the native store with an archived session. |
