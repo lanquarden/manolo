@@ -1,3 +1,4 @@
+import { atGate, finish, gate, workerModel } from './check-fences.mjs';
 import { PI_WORKSPACE, callerKeyOf, withTicks } from '@earendil-works/pi-roam/v1';
 import { RolePersons, SessionAccess } from '@earendil-works/pi-roam/v1/server';
 import { AgentConversation, AgentKind, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
@@ -25,10 +26,7 @@ export async function installAuditBarrier(dir, temp) {
   const src = await readFile(path, 'utf8');
   const marker = 'canRelease();';
   assert.equal(src.split(marker).length, 2);
-  const wait = `writeFileSync(${JSON.stringify(join(temp, 'verified-'))}+grant,'');
- for(let n=0;!existsSync(${JSON.stringify(join(temp, 'release-'))}+grant);n++){
- if(n>600)throw denied();await pause(25);
- }`;
+  const wait = gate(temp, 600);
   await writeFile(
     path,
     `import {existsSync,writeFileSync} from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';` +
@@ -61,12 +59,22 @@ export async function checkAudit({
   const coord = await client.get(Coordination, {}, ctx);
   const worker = await server.client({ kind: 'worker', session: auditor }, ctx);
   const guest = await server.client(await person(server, { name: 'Guest' }, ctx), ctx);
+  let primaryFailed = false;
+  const undo = new Set();
+  async function temporary(apply, restore) {
+    undo.add(restore);
+    await apply();
+    return async () => {
+      await restore();
+      undo.delete(restore);
+    };
+  }
   try {
     await assert.rejects(worker.get(AuditOwner, {}, ctx));
     await assert.rejects(guest.get(AuditOwner, {}, ctx));
     await assert.rejects(client.get(Auditor, {}, ctx));
     await grid.updateAgent({ id: lead.id, operator: true }, ctx);
-    async function script(session, name, script) {
+    async function script(session, name, script, waitForWorker = false) {
       const provider = await testModelProvider(server, { workspace, by, name, script }, ctx);
       const agentThing = await server.host.root(
         async (c) =>
@@ -91,6 +99,7 @@ export async function checkAudit({
         { conversation: ROOT_MAIN, model: { provider, model: 'faux-1', thinking: 'off' } },
         ctx,
       );
+      if (waitForWorker) await workerModel(controller.conversations, provider, ctx);
     }
     const route = { source, agent: auditor, target: thing, operator: lead.id };
     await assert.rejects(
@@ -195,6 +204,34 @@ export async function checkAudit({
         }
         assert.fail(label);
       };
+      // A submitted input or assistant entry is not a completed owner turn.
+      // Match the native request first, then wait for its worker to settle
+      // before replacing the scripted provider. No prompt or replay on timeout.
+      const { Queue } = await import(join(dir, 'queue-contract.ts'));
+      const finishedTurn = (requestId) =>
+        server.host.root(async (c) => {
+          const queue = await c.get(Queue, { session: auditor });
+          const id = await pauseUntil(
+            () =>
+              queue.auditSubmission(
+                { conversation: ROOT_MAIN, requests: [`sessions:${by.person}:${requestId}`] },
+                c,
+              ),
+            'missing native owner input',
+          );
+          await pauseUntil(async () => !(await queue.context({}, c)).busy, 'owner turn still running');
+          const rows = await submissions();
+          const input = rows.find((e) => e.id === id);
+          assert.equal(input?.kind, 'pi.harness.input');
+          assert.equal(inputAuthor(input).person, by.person);
+          const turn = rows.filter((e) => e.id > id);
+          assert.ok(!turn.some((e) => e.kind === 'pi.harness.input'), 'unexpected later input');
+          assert.ok(
+            turn.some((e) => e.kind === 'pi.assistant'),
+            'no response to owner turn',
+          );
+          return turn;
+        }, ctx);
       await script(auditor, 'Investigation', ['Waiting']);
       await app.getByText('Session investigations', { exact: true }).click();
       await app.getByLabel('Auditor session', { exact: true }).selectOption(`${source}:${auditor}`);
@@ -238,6 +275,7 @@ export async function checkAudit({
         async () => (await ctl.progress({}, ctx))[0].reason === 'cancelled',
         'no cancellation',
       );
+      await finishedTurn(run.grant);
       console.log('PASS signed Grant & Run submitted once from Today without a route, owner cancelled');
       const base = {
         ...route,
@@ -275,14 +313,24 @@ export async function checkAudit({
       const inherited = { workspace, party: agentParty };
       const elevated = { workspace: lead.id, party: agentParty };
       if (!process.argv.includes('--investigation-fault')) {
-        await coord.setGrant({ ...route, delegate: true, remove: false }, ctx);
+        const ungrant = await temporary(
+          () => coord.setGrant({ ...route, delegate: true, remove: false }, ctx),
+          () => coord.setGrant({ ...route, delegate: true, remove: true }, ctx),
+        );
         assert.equal((await eligible()).length, 2);
-        await coord.setGrant({ ...route, delegate: true, remove: true }, ctx);
-        await role({ workspace: analyst.id, party });
+        await ungrant();
+        const clear = await temporary(
+          () => role({ workspace: analyst.id, party }),
+          () => store.unsetRole({ workspace: analyst.id, party }, ctx),
+        );
         assert.equal(await listed(), true);
         assert.equal((await eligible()).length, 2);
-        await store.unsetRole({ workspace: analyst.id, party }, ctx);
-        await store.addToGroup({ group, person: visitor.person, source: sourceOf }, ctx);
+        await clear();
+        const membership = { group, person: visitor.person, source: sourceOf };
+        const leave = await temporary(
+          () => store.addToGroup(membership, ctx),
+          () => store.removeFromGroup(membership, ctx),
+        );
         for (const [label, row, rung] of [
           ['direct reader', direct, 'viewer'],
           ['target group', { workspace: lead.id, party: groupParty }, 'viewer'],
@@ -290,28 +338,43 @@ export async function checkAudit({
           ['inherited agent', inherited, 'admin'],
           ['direct agent', { workspace: auditor, party: agentParty }, 'viewer'],
         ]) {
-          await role(row, rung);
+          const remove = await temporary(
+            () => role(row, rung),
+            () => store.unsetRole(row, ctx),
+          );
           assert.equal(await listed(), row.party.kind !== 'agent', label);
           await refuse(label);
-          await store.unsetRole(row, ctx);
+          await remove();
           assert.equal((await eligible()).length, 2, label);
         }
-        await store.setOwner({ person: visitor.person, owner: true }, ctx);
+        const demote = await temporary(
+          () => store.setOwner({ person: visitor.person, owner: true }, ctx),
+          () => store.setOwner({ person: visitor.person, owner: false }, ctx),
+        );
         assert.equal(await listed(), true);
         await refuse('co-owner');
-        await store.setOwner({ person: visitor.person, owner: false }, ctx);
+        await demote();
         for (const row of [direct, elevated, { workspace: auditor, party: groupParty }]) {
-          await elevate(row);
+          const revoke = await temporary(
+            () => elevate(row),
+            () => store.takeBack(row, ctx),
+          );
           assert.equal(await listed(), false);
           await refuse('elevation only');
-          await store.takeBack(row, ctx);
+          await revoke();
           assert.equal((await eligible()).length, 2);
         }
+        await leave();
         console.log(
           'PASS ordinary coordination preserves eligibility, direct/group/inherited/other owner/agent and elevation-only audience denied',
         );
       }
       const globalReader = { workspace: store.pi, party: agentParty };
+      const inherit = () =>
+        temporary(
+          () => role(globalReader, 'admin'),
+          () => store.unsetRole(globalReader, ctx),
+        );
       const reviewed = async (scope) => {
         const { name, ...readerApproval } = await ctl.reviewReader(scope, ctx);
         assert.equal(readerApproval.reader, analyst.id);
@@ -321,22 +384,28 @@ export async function checkAudit({
       const runTool = async (job, code, requestId = job.grant) => {
         const before = await submissions(),
           n = before.filter((e) => e.kind === 'pi.assistant').length;
-        await script(auditor, 'Read ' + n, [
-          ...Array(n).fill('unused'),
-          callAnswer('codemode', { code }),
-          'Done',
-        ]);
+        await script(
+          auditor,
+          'Read ' + n,
+          [...Array(n).fill('unused'), callAnswer('codemode', { code }), 'Done'],
+          true,
+        );
         await feed.submit({ parts: ['Investigate'], whenBusy: 'followUp', requestId }, ctx);
-        const after = await pauseUntil(async () => {
-          const rows = await submissions();
-          return rows.filter((e) => e.kind === 'pi.assistant').length >= n + 2 && rows;
-        }, 'missing audit response');
-        const result = after.filter((e) => e.kind === 'pi.tool-result').at(-1).model[0];
+        const turn = await finishedTurn(requestId);
+        const results = turn.filter((e) => e.kind === 'pi.tool-result');
+        assert.equal(results.length, 1);
+        const result = results[0].model[0];
+        assert.equal(result.toolName, 'codemode');
+        assert.ok(
+          turn.some((e) => e.id > results[0].id && e.kind === 'pi.assistant'),
+          'missing final answer',
+        );
         assert.equal(result.isError, false);
         return JSON.parse(result.content.at(-1).text);
       };
       const tool = 'tools.manolo__kurowire__grid__investigate_session';
       if (process.argv.includes('--investigation-fault')) {
+        console.log('audit phase: completion');
         const status = async (job) => (await ctl.progress({}, ctx)).find((row) => row.grant === job.grant);
         const read = (job, page = 1) =>
           `try{const p=await ${tool}({grant:'${job.grant}',page:${page}});return {scanned:p.scanned,more:p.more,upper:p.upper}}catch{return {denied:true}}`;
@@ -355,7 +424,8 @@ export async function checkAudit({
         console.log(
           'PASS absent worker acknowledgment and failed receipt commit cannot establish a since baseline',
         );
-        for (const [label, add, remove] of [
+        console.log('audit phase: audience');
+        for (const [, add, remove] of [
           ['new person', () => role(direct), () => store.unsetRole(direct, ctx)],
           ['inherited agent', () => role(inherited, 'admin'), () => store.unsetRole(inherited, ctx)],
           [
@@ -372,22 +442,18 @@ export async function checkAudit({
         ]) {
           const scope = { ...base, kinds: ['anchor'] };
           const job = await ctl.start(scope, ctx);
-          const attempt = runTool(job, read(job));
-          await pauseUntil(() => existsSync(join(dir, 'wait-' + job.grant)), label);
-          await add();
-          await writeFile(join(dir, 'go-' + job.grant), '');
-          assert.equal((await attempt).denied, true, label);
-          await remove();
+          await atGate(dir, job.grant, () => runTool(job, read(job)), add, remove);
           assert.equal((await status(job)).reason, 'failed');
           await assert.rejects(ctl.start({ ...scope, range: 'since' }, ctx));
         }
         console.log('PASS final release blocks new roster, reader, inherited agent and temporary elevation');
-        await role(globalReader, 'admin');
+        const removeInherited = await inherit();
         const timeoutPlan = await reviewed({ ...base, kinds: ['delegation'] });
         const beforeTimeout = (await ctl.progress({}, ctx)).length;
         await assert.rejects(ctl.start(timeoutPlan, ctx));
         assert.equal((await ctl.progress({}, ctx)).length, beforeTimeout);
         console.log('PASS ticket denied at exactly 120000 ms without issuing a grant');
+        console.log('audit phase: reader');
         for (const [kind, add, remove] of [
           [
             'anchor',
@@ -399,16 +465,12 @@ export async function checkAudit({
         ]) {
           const scope = { ...base, kinds: [kind] };
           const job = await ctl.start(await reviewed(scope), ctx);
-          const attempt = runTool(job, read(job));
-          await pauseUntil(() => existsSync(join(dir, 'wait-' + job.grant)), kind);
-          await add();
-          await writeFile(join(dir, 'go-' + job.grant), '');
-          assert.equal((await attempt).denied, true);
-          await remove();
+          await atGate(dir, job.grant, () => runTool(job, read(job)), add, remove);
           await assert.rejects(ctl.reviewReader({ ...scope, range: 'since' }, ctx));
         }
-        await store.unsetRole(globalReader, ctx);
+        await removeInherited();
         console.log('PASS approved-reader drift denied at release and acknowledgment');
+        console.log('audit phase: expiry');
         const lateScope = { ...base, kinds: ['return'] };
         const late = await ctl.start(lateScope, ctx);
         assert.equal((await runTool(late, read(late))).denied, true);
@@ -421,17 +483,18 @@ export async function checkAudit({
         const since = await ctl.start({ ...ackScope, range: 'since' }, ctx);
         assert.equal((await status(since)).lower, completed.upper);
         console.log('PASS expiry after staging completion returns success and establishes matching since');
+        console.log('audit phase: renewal');
         for (let i = 0; i < 105; i++)
           await targetFeed.submit(
             { parts: ['CHAT_SECRET'], whenBusy: 'followUp', to: 'people', requestId: 'expiry-' + i },
             ctx,
           );
-        await role(globalReader, 'admin');
+        const revokeExpired = await inherit();
         const stopped = await ctl.start(await reviewed({ ...base, kinds: ['failure'] }), ctx);
         assert.equal((await runTool(stopped, read(stopped))).more, true);
         assert.equal((await status(stopped)).renewable, false);
         await assert.rejects(ctl.renew({ grant: stopped.grant }, ctx));
-        await store.unsetRole(globalReader, ctx);
+        await revokeExpired();
         const expired = await ctl.start({ ...base, kinds: ['failure'] }, ctx);
         const first = await runTool(expired, read(expired));
         assert.equal(first.scanned, 100);
@@ -467,7 +530,7 @@ export async function checkAudit({
         );
         return;
       }
-      await role(globalReader, 'admin');
+      const endReview = await inherit();
       assert.equal((await eligible()).length, 0);
       assert.equal((await ctl.eligible({ candidates, includeInherited: true }, ctx)).length, 2);
       await assert.rejects(ctl.start(base, ctx));
@@ -501,6 +564,7 @@ export async function checkAudit({
         'no approved owner turn',
       );
       await ctl.cancel({ grant: fromUI.grant }, ctx);
+      await finishedTurn(fromUI.grant);
       for (const mutate of [
         (p) => (p.readerApproval.ticket = 'x'.repeat(36)),
         (p) => (p.readerApproval.reader = lead.id),
@@ -522,12 +586,18 @@ export async function checkAudit({
         ctx,
       );
       await assert.rejects(ctl.start(stale, ctx));
-      await role(direct);
+      const unshare = await temporary(
+        () => role(direct),
+        () => store.unsetRole(direct, ctx),
+      );
       await assert.rejects(ctl.reviewReader(base, ctx));
-      await store.unsetRole(direct, ctx);
-      await elevate(elevated);
+      await unshare();
+      const takeBack = await temporary(
+        () => elevate(elevated),
+        () => store.takeBack(elevated, ctx),
+      );
       await assert.rejects(ctl.reviewReader(base, ctx));
-      await store.takeBack(elevated, ctx);
+      await takeBack();
       const one = await reviewed(base);
       const granted = await ctl.start(one, ctx);
       await assert.rejects(ctl.start(one, ctx));
@@ -535,7 +605,7 @@ export async function checkAudit({
       const batch = await runTool(granted, `return await ${tool}({grant:'${granted.grant}',page:1})`);
       assert.equal(batch.upper, one.readerApproval.upper);
       assert.equal((await ctl.progress({}, ctx)).find((x) => x.grant === granted.grant).reason, 'exhausted');
-      await store.unsetRole(globalReader, ctx);
+      await endReview();
       console.log('PASS explicit one-use native Global Admin reader review');
       const full = await ctl.start(base, ctx);
       const status = await runTool(
@@ -613,11 +683,14 @@ export async function checkAudit({
       );
       for (const [i, { grant }] of refs.entries()) {
         await feed.submit({ parts: ['Read markers'], whenBusy: 'followUp', requestId: 'race-' + i }, ctx);
-        const flag = join(barrier, 'verified-' + grant);
+        const flag = join(barrier, 'gate-' + grant) + '.wait';
         for (let n = 0; n < 200 && !existsSync(flag); n++) await delay(50);
         assert.ok(existsSync(flag), 'verified owner turn reached final release ' + i);
-        await changes[i](true);
-        await writeFile(join(barrier, 'release-' + grant), '');
+        const restore = await temporary(
+          () => changes[i](true),
+          () => changes[i](false),
+        );
+        await writeFile(join(barrier, 'gate-' + grant) + '.go', '');
         const answer = async () =>
           JSON.stringify(
             (await feed.entries({ order: 'descending', limit: 50 }, ctx)).items
@@ -628,7 +701,9 @@ export async function checkAudit({
         const expected = (i === 3 ? 'allowed-' : 'blocked-') + i;
         for (let n = 0; n < 150 && !(await answer()).includes(expected); n++) await delay(50);
         assert.ok((await answer()).includes(expected), expected);
-        await changes[i](false);
+        assert.ok(!existsSync(join(barrier, 'gate-' + grant) + '.timeout'));
+        assert.ok(existsSync(join(barrier, 'gate-' + grant) + '.released'));
+        await restore();
       }
       assert.ok((await owner.history({}, ctx)).every(({ record: r }) => r.authorized.length === 1));
       console.log('PASS after final proof: frozen, demoted, capped all blocked; unchanged control released');
@@ -900,15 +975,24 @@ export async function checkAudit({
       console.log(
         'PASS durable redacted authorization receipts and stale Auditor page denied after server restart',
       );
+    } catch (error) {
+      primaryFailed = true;
+      throw error;
     } finally {
-      await next.close(ctx);
+      await finish(primaryFailed, { server: () => next.close(ctx) });
     }
     console.log(
       'PASS packaged Auditor → Lead metadata only, signed owner, route, time, self, scope, revocation, replay and direct RPC denial',
     );
+  } catch (error) {
+    primaryFailed = true;
+    throw error;
   } finally {
-    await guest.close(ctx);
-    await worker.close(ctx);
+    await finish(primaryFailed, [
+      ...[...undo].reverse().map((restore) => ['restore', restore]),
+      ['guest', () => guest.close(ctx)],
+      ['worker', () => worker.close(ctx)],
+    ]);
   }
 }
 
@@ -933,10 +1017,7 @@ export async function investigationFaults(dir) {
     'audit-server.ts',
     'release();',
     `if(plan.kinds.length===1&&plan.kinds[0]==='anchor'){
-    writeFileSync(${JSON.stringify(join(dir, 'wait-'))}+grant,'');
-    for(let i=0;!existsSync(${JSON.stringify(join(dir, 'go-'))}+grant);i++){
-      if(i>400)throw denied();await pause(25);
-    }
+    ${gate(dir)}
   }release();`,
   );
   await patch(
@@ -968,10 +1049,7 @@ export async function investigationFaults(dir) {
     ackMarker,
     `
     if(r.binding&&r.plan.kinds[0]==='tool'){
-      writeFileSync(${JSON.stringify(join(dir, 'wait-'))}+grant,'');
-      for(let i=0;!existsSync(${JSON.stringify(join(dir, 'go-'))}+grant);i++){
-        if(i>400)throw denied();await pause(25);
-      }
+      ${gate(dir)}
     }${ackMarker}`,
   );
   // Expire only the first investigation after its first real native page.

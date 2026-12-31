@@ -73,10 +73,23 @@ for (const name of selected) {
     const status = interrupted ? 'cancelled' : timeout ? 'timeout' : exit === 0 ? 'pass' : 'fail';
     const counts = Object.fromEntries([...tail.matchAll(/^(?:ℹ|#) (tests|pass|fail|skipped|cancelled) (\d+)$/gm)]
       .map(([, key, n]) => [key, Number(n)]));
-    const sites = [...new Set([...tail.matchAll(/\b(?:(?:assistant|test|runtime|gateway|scripts|assets\/brand\/orbit)\/[\w.-]+|assistant\/kurowire\/check(?:-coordination)?)\.mjs:\d+:\d+/g)].map(m => m[0]))].slice(-6);
+    const sites = [...new Set([...tail.matchAll(/\b(?:(?:assistant|test|runtime|gateway|scripts|assets\/brand\/orbit)\/[\w.-]+|assistant\/kurowire\/check(?:-coordination|-audit|-fences)?)\.mjs:\d+:\d+/g)].map(m => m[0]))].slice(-6);
     // Remote Chord errors can have no local stack. Only accept fixed
     // checkpoints and exception categories, never error text or arguments.
     const result = { name, status, exit, ms: Date.now() - start, counts, sites };
+    if (status !== 'pass' && ['auditor','auditFault','auditBarrier','investigation','investigationFault'].includes(name)) {
+      result.category = /\bERR_ASSERTION\b/.test(tail) ? 'assertion'
+        : /^  code: 'forbidden',?$/m.test(tail) ? 'forbidden'
+        : /^  code: 'released',?$/m.test(tail) ? 'released'
+        : /\bTimeoutError\b/.test(tail) ? 'timeout' : 'other';
+      const stages = [...tail.matchAll(/^audit phase: (completion|audience|reader|expiry|renewal)$/gm)];
+      const last = stages.at(-1);
+      if (last) {
+        result.phase = last[1];
+        result.gate = [...tail.slice(last.index).matchAll(/^audit gate: (reach|mutate|verify|provider-timeout)$/gm)].at(-1)?.[1];
+      }
+      result.cleanup = [...tail.matchAll(/^fixture cleanup: (unblock|drain|restore|guest|worker|broker|browser|client|server|sockets|temp)$/gm)].map(m => m[1]);
+    }
     if (name === 'managedGrid' && status !== 'pass') {
       result.stage = [...tail.matchAll(/^managedGrid stage: (grants|manual|daemon|notice|worker|outcomes|lineage|fifo|restart|decision|revocation)$/gm)].at(-1)?.[1] ?? 'setup';
       result.category = /\bERR_ASSERTION\b/.test(tail) ? 'assertion'

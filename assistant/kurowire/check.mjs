@@ -1,3 +1,4 @@
+import { finish } from './check-fences.mjs';
 import { checkQuestionAccess, installQuestionBarrier } from './check-question-access.mjs';
 import { tmpdir } from 'node:os';
 import { assertArtifact, cleanup, checkBroker } from '../broker/check.mjs';
@@ -53,7 +54,7 @@ const temp = await mkdtemp(join(import.meta.dirname, '../../.check/pair-'));
 // Keep Roam's Unix socket under the platform path limit on long worktrees.
 const sockets = await mkdtemp(join(tmpdir(),'kw-'));
 process.env.TMPDIR = sockets;
-let server, browser, client;
+let server, browser, client, primaryFailed = false;
 try {
   const output = join(temp, 'plugins');
   const managed = process.argv.includes('--managed');
@@ -209,6 +210,14 @@ try {
     await facts('stopped', 'aborted');
     await notice.waitFor({state:'detached'});
     await facts('failed', 'model_error');
+    // Inspect opens the worker, whose native idle report replaces injected
+    // row facts. Verify revocation and restoration before opening it.
+    await notice.getByText(/Failure probe: Model request failed/).waitFor();
+    const store = await thingsStore(server.host, ctx);
+    await store.setPrivate({ workspace, private: false }, ctx);
+    await notice.waitFor({state:'detached'});
+    await store.setPrivate({ workspace, private: true }, ctx);
+    await notice.getByText(/Failure probe: Model request failed/).waitFor();
     const today = page.url();
     await notice.getByRole('button', {name: /Inspect session/}).click();
     await page.waitForURL(url => url.href !== today);
@@ -220,12 +229,6 @@ try {
     const prompts = async () => (await feed.entries({ order: 'descending', limit: 30 }, ctx)).items
       .filter(e => e.model?.some(message => message.role === 'user')).length;
     assert.equal(await prompts(), 0);
-    await facts('failed', 'model_error');
-    await notice.waitFor();
-    const store = await thingsStore(server.host, ctx);
-    await store.setPrivate({ workspace, private: false }, ctx);
-    await notice.waitFor({state:'detached'});
-    await store.setPrivate({ workspace, private: true }, ctx);
     await grid.remove({ ids: [probe.id], archive: false }, ctx);
     await page.reload();
     await app.getByText(/3 agents/).waitFor();
@@ -246,11 +249,16 @@ try {
     dir: plugins[0], server, client, by, page, ctx, grid, thing, workspace, root, temp, shared,
   });
   else if (managed && !trial) await checkCoordination({dir:plugins[0],server,client,by,app,page,ctx,lead,analyst,thing,grid,root,temp,shared});
+} catch (error) {
+  primaryFailed = true;
+  throw error;
 } finally {
-  await cleanup();
-  await browser?.close();
-  await client?.close(ctx);
-  await server?.close(ctx);
-  await rm(sockets, {recursive:true,force:true});
-  await rm(temp, { recursive: true, force: true });
+  await finish(primaryFailed, {
+    broker: cleanup,
+    browser: () => browser?.close(),
+    client: () => client?.close(ctx),
+    server: () => server?.close(ctx),
+    sockets: () => rm(sockets, {recursive:true,force:true}),
+    temp: () => rm(temp, {recursive:true,force:true}),
+  });
 }
