@@ -8,17 +8,14 @@ import { BACKGROUND_CONTEXT as ctx, defineFacet, forbidden, SIGN_IN_STORAGE } fr
 import { SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
 import { admitOwner, callerKey, OwnerAccess } from '@earendil-works/pi-roam/v1/server';
 import { testServer, person, thingsStore } from '@earendil-works/pi-roam/v1/testing';
-import { inventoryTrial } from '../inventory/synthetic.mjs';
+import { mock } from '../inventory/mock.mjs';
 import { editor } from './editor.mjs';
 import { Secrets } from './contract.ts';
 
-const vault = 'v'.repeat(26);
-const access = { home: 'demo', epoch: 1, revision: 1, owner: true, shared: [vault] };
-const inventory = inventoryTrial('demo', () => access, () => ({ revision: access.revision,
-  items: ['Office', 'Kitchen'].map((publicLabel, i) => ({
-    publicLabel, vault: { id: vault }, id: String(i).repeat(26), version: 1,
-  })),
-}));
+const cleanup = [];
+const inventory = await mock({ after: fn => cleanup.unshift(fn) });
+const { access } = inventory;
+access.labels[`${access.shared[0]}/${'j'.repeat(26)}`] = 'Kitchen';
 const base = join(import.meta.dirname, '../../../.check');
 await mkdir(base, { recursive: true });
 const temp = await mkdtemp(join(base, 'settings-'));
@@ -33,14 +30,15 @@ try {
   await mkdir(dir);
   for (const file of ['web.tsx', 'contract.ts']) await copyFile(join(import.meta.dirname, file), join(dir, file));
   await writeFile(join(dir, 'plugin.json'), JSON.stringify({ name: 'manolo.secrets-trial', version: '0.0.1', title: 'Secrets trial', description: 'Offline settings test' }));
-  const policy = editor(inventory.owner, actor => actor.person === by?.person && access.owner);
+  const policy = editor(inventory.owner, actor => actor.person === by?.person && access.owner && access.ownership);
   const facet = defineFacet(host => host.serve(Secrets, (_, principal, _admitted, self) => {
     const live = self.get(OwnerAccess, { callerKey: callerKey(principal) });
     const call = method => async (args, context) => {
       try {
         if (!live.owner.value || context.abortSignal?.aborted || !by ||
             !signedOwner(by.person, principal, context.principal)) throw Error();
-        return policy[method](context.principal, args);
+        access.expires = Date.now() + 4900;
+        return await policy[method](context.principal, args, () => live.owner.value && !context.abortSignal?.aborted);
       } catch { throw forbidden('Secrets unavailable'); }
     };
     return { list: call('list'), preview: call('preview'), commit: call('commit') };
@@ -99,7 +97,8 @@ try {
   await change(1, 'Allow', 'Vault 1 / Office: Ask (vault) → Allow (item)', 'Allow (item)');
   await change(1, 'Inherit', 'Vault 1 / Office: Allow (item) → Ask (vault)', 'Ask (vault)');
   await change(1, 'Deny', 'Vault 1 / Office: Ask (vault) → Deny (item)', 'Deny (item)');
-  assert.deepEqual(inventory.agent.list_secrets().items.map(i => i.policy), ['Deny', 'Ask']);
+  access.expires = Date.now() + 4900;
+  assert.deepEqual((await inventory.agent.list_secrets()).items.map(i => i.policy), ['Deny', 'Ask']);
   await click('Preview change');
   await expect('Save policy');
   await store.setOwner({ person: by.person, owner: false }, ctx);
@@ -107,6 +106,7 @@ try {
   assert.deepEqual(server.pageErrors, []);
   console.log('PASS stock Settings owner policy edits, inheritance, non-owner refusal and live demotion');
 } finally {
+  for (const fn of cleanup) fn();
   await browser?.close();
   await server?.close(ctx);
   await rm(temp, { recursive: true, force: true });

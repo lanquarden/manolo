@@ -40,8 +40,9 @@ export function loopbackInventory({ enabled = false, home, port, ca, serverPin, 
   check(new Set(shared).size === shared.length);
   let pages;
   const policy = inventoryTrial(home, read, vault => pages.get(vault));
-  const available = new WeakSet();
+  const available = new WeakMap();
   let busy = false;
+  let ownership = 0;
   let highestRevision = 0;
 
   async function run(owner, operation, commit = false) {
@@ -52,6 +53,8 @@ export function loopbackInventory({ enabled = false, home, port, ca, serverPin, 
       const access = read();
       check(access.home === home && access.epoch === epoch && isDeepStrictEqual(shared, access.shared));
       check(positive(access.revision) && (!owner || access.owner === true));
+      check(positive(access.ownership) && access.ownership >= ownership);
+      ownership = access.ownership;
       check(access.revision >= highestRevision);
       highestRevision = access.revision;
       check(Number.isSafeInteger(access.expires) && access.expires <= Date.now() + 5000);
@@ -87,14 +90,20 @@ export function loopbackInventory({ enabled = false, home, port, ca, serverPin, 
   return {
     agent: { list_secrets: (limit, cursor) => run(false, () => policy.agent.list_secrets(limit, cursor)) },
     owner: {
+      targets: () => run(true, () => policy.owner.targets()),
       preview: async (...args) => {
         const review = await run(true, () => policy.owner.preview(...args));
-        available.add(review);
+        available.set(review, ownership);
         return review;
       },
-      apply: async review => {
+      apply: async (review, fence = () => {}) => {
+        const issued = available.get(review);
         if (!available.delete(review)) throw Error('unavailable');
-        return run(true, guard => policy.owner.apply(review, guard), true);
+        return run(true, guard => policy.owner.apply(review, () => {
+          check(ownership === issued);
+          fence();
+          guard();
+        }), true);
       },
     },
     recheck: (ref, revision) => run(false, () => policy.recheck(ref, revision)),

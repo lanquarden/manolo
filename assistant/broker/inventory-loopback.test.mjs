@@ -1,14 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
-import { createServer } from 'node:https';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { certificate } from './fixture.mjs';
+import { mock } from './inventory/mock.mjs';
 import { hash } from './external/https.mjs';
-import { loopbackInventory } from './inventory/loopback.mjs';
-
 const a = 'a'.repeat(26), b = 'b'.repeat(26), i = 'i'.repeat(26), j = 'j'.repeat(26);
 const item = (vault, id) => ({
   vault: { id: vault }, id, category: 'LOGIN', version: 1, title: 'PRIVATE',
@@ -17,36 +10,6 @@ const item = (vault, id) => ({
 });
 const digest = (vault, entries) => hash(JSON.stringify([vault, entries]));
 const denied = { message: 'unavailable' };
-
-async function mock(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'inventory-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const ca = certificate(dir, 'ca');
-  const tls = certificate(dir, 'peer', 'ca');
-  const access = {
-    home: 'first', epoch: 1, shared: [a, b], revision: 1, owner: true, expires: Date.now() + 4900,
-    labels: { [`${a}/${i}`]: 'Office' },
-    digests: { [a]: digest(a, [[i, 1, null], [j, 1, null]]), [b]: digest(b, []) },
-  };
-  const state = { access, calls: [], rows: { [a]: [item(a, j), item(a, i)], [b]: [] } };
-  const server = createServer(tls, (req, res) => {
-    state.calls.push([req.method, req.url]);
-    if (req.headers.authorization !== 'Bearer fixture-only') return res.writeHead(401).end();
-    const vault = req.url.split('/')[3];
-    res.setHeader('content-type', 'application/json');
-    if (state.respond) return state.respond(res);
-    res.end(JSON.stringify(state.rows[vault]));
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => server.close());
-  const config = {
-    home: 'first', port: server.address().port, ca: ca.cert, serverPin: tls.pin, authority: () => access,
-  };
-  assert.throws(() => loopbackInventory(config));
-  const open = extra => loopbackInventory({ ...config, enabled: true, ...extra });
-  return Object.assign(state, open(), { open });
-}
 
 test('pinned loopback list only, owner labels, broker pagination and exact policy binding', async t => {
   const { agent, owner, recheck, calls } = await mock(t);
@@ -159,4 +122,28 @@ test('failed admission burns preview; authoritative save is distinct from later 
   f.access.expires = Date.now() + 4900;
   assert.equal((await f.agent.list_secrets()).items[0].policy, 'Allow');
   await assert.rejects(f.owner.apply(fresh), denied);
+});
+
+test('async edit fence rejects expiry during TLS read and observed ownership restoration', async t => {
+  const { editor } = await import('./settings/editor.mjs');
+  const f = await mock(t);
+  let time = 0;
+  const api = editor(f.owner, () => f.access.ownership, () => time);
+  const actor = { person: 'owner', signIn: 'session' };
+  const { choices, revision } = await api.list(actor);
+  const prepare = () => api.preview(actor, { ref: choices[0].ref, revision, policy: 'Allow' });
+  const first = await prepare();
+  f.access.owner = false;
+  f.access.ownership++;
+  f.access.owner = true;
+  f.access.ownership++;
+  await assert.rejects(api.commit(actor, first), denied);
+  const next = await prepare();
+  f.respond = res => {
+    time = 30000;
+    res.end(JSON.stringify(f.rows[res.req.url.split('/')[3]]));
+  };
+  await assert.rejects(api.commit(actor, next), denied);
+  f.respond = null;
+  assert.equal((await api.list(actor)).choices[0].policy, 'Deny');
 });
