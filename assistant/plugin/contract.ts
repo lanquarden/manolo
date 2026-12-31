@@ -108,6 +108,7 @@ const UsageSnapshot = obj({
 			requested: opt(str()),
 			served: opt(str()),
 			effort: opt(str()),
+			requestedEffort: opt(str()),
 			initiative: opt(str()),
 			grid: opt(str()),
 			sector: opt(str()),

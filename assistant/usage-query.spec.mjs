@@ -47,7 +47,7 @@ test('independent ledger: every grouping partitions recorded counts and retains 
 });
 
 test('all dimensions use their own keys; missing evidence never falls back to a model or project name', () => {
-  const keys = 'workspace session provider requested served effort initiative grid sector agent task trigger activity deliverable outcome'.split(' ');
+  const keys = 'workspace session provider requested served effort requestedEffort initiative grid sector agent task trigger activity deliverable outcome'.split(' ');
   assert.deepEqual(dimensions, keys);
   const values = Object.fromEntries(keys.map(key => [key, `id:${key}`]));
   const marked = row(current.end, '', values);

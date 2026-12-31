@@ -2,7 +2,7 @@ import type { UsageSnapshot } from "./contract.ts";
 import { add, empty, rank, type Row } from "./usage.ts";
 
 export const dimensions = [
-	"workspace", "session", "provider", "requested", "served", "effort", "initiative", "grid",
+	"workspace", "session", "provider", "requested", "served", "effort", "requestedEffort", "initiative", "grid",
 	"sector", "agent", "task", "trigger", "activity", "deliverable", "outcome",
 ] as const;
 export type Dimension = (typeof dimensions)[number];
