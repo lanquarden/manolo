@@ -713,6 +713,76 @@ test('task/evidence invariants, invalid shapes, conflicts and tenant isolation',
   h.close();
 });
 
+test('owner discovery is a bounded home-local index with projectWork rechecked per row', async t => {
+  const f = fixture(t);
+  const h = f.open();
+  const ids = [];
+  for (const event of ['e1', 'e2', 'e3']) {
+    const { initiative } = await h.claimOrigin(origin({ event }));
+    ids.push(initiative);
+  }
+  assert.deepEqual((await h.listWork('owner')).map(row => row.initiative), [...ids].reverse());
+  assert.deepEqual(await h.listWork('owner', { limit: 2 }), [
+    { initiative: ids[2], operation: 'vpn.read', status: 'received' },
+    { initiative: ids[1], operation: 'vpn.read', status: 'received' },
+  ]);
+  assert.deepEqual((await h.listWork('owner', { limit: 1 })).map(row => row.initiative), [ids[2]]);
+
+  // Inaccessible rows are dropped independently; no candidate ID or count leaks.
+  f.state.onAuthorizeOwner = (_viewer, initiative) => (initiative === ids[1] ? false : undefined);
+  assert.deepEqual((await h.listWork('owner')).map(row => row.initiative), [ids[2], ids[0]]);
+  f.state.onAuthorizeOwner = null;
+
+  // Non-owners and malformed bounds discover nothing.
+  assert.deepEqual(await h.listWork('other'), []);
+  for (const bad of [
+    { limit: 0 },
+    { limit: 65 },
+    { limit: 1.5 },
+    { limit: '2' },
+    { limit: null },
+    null,
+    [],
+    { limit: 1, extra: true },
+  ]) {
+    assert.deepEqual(await h.listWork('owner', bad), []);
+  }
+  assert.deepEqual(await h.listWork('owner', undefined).then(rows => rows.length), 3);
+
+  // Other homes sharing storage cannot see these candidate IDs.
+  const g = fixture(t, { home: 'h2' });
+  const other = g.open();
+  assert.deepEqual(await other.listWork('owner'), []);
+  other.close();
+  h.close();
+});
+
+test('owner discovery rechecks a final viewer fence after assembling rows', async t => {
+  const f = fixture(t);
+  const h = f.open();
+  const ids = [];
+  for (const event of ['e1', 'e2']) {
+    const { initiative } = await h.claimOrigin(origin({ event }));
+    ids.push(initiative);
+  }
+  const seen = new Set();
+  f.state.onAuthorizeOwner = (_viewer, initiative) => {
+    if (seen.has(initiative)) return undefined;
+    seen.add(initiative);
+    if (seen.size === 2) f.state.owner = false;
+    return undefined;
+  };
+  // The newest row completes while access is live; a later row's proof
+  // revokes owner access. The final viewer-wide fence must drop the assembled
+  // row rather than release it.
+  assert.deepEqual(await h.listWork('owner'), []);
+  assert.equal(seen.size, 2);
+  f.state.onAuthorizeOwner = null;
+  f.state.owner = true;
+  assert.deepEqual((await h.listWork('owner')).map(row => row.initiative), [...ids].reverse());
+  h.close();
+});
+
 test('shared index keeps home-scoped owner projection, settlement and colliding IDs separate', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'initiative-shared-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -768,6 +838,12 @@ test('shared index keeps home-scoped owner projection, settlement and colliding 
   assert.equal(await a.api.permitted(bRefs), false);
   assert.equal(await a.api.readWork(bRefs), null);
   assert.equal(await a.api.settleDelivery(bRefs, 'result', 'sent', 'vpn.down'), false);
+
+  // Bounded discovery also stays home-scoped in a shared database.
+  assert.deepEqual((await a.api.listWork('owner-ha')).map(row => row.initiative), [ca.initiative]);
+  assert.deepEqual((await b.api.listWork('owner-hb')).map(row => row.initiative), [cb.initiative]);
+  assert.deepEqual(await a.api.listWork('owner-hb'), []);
+  assert.deepEqual(await b.api.listWork('owner-ha'), []);
 });
 
 test('concurrent claims re-authorize raced duplicates and quarantine conflicting reuse', async t => {

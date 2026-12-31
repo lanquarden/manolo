@@ -1,0 +1,34 @@
+# Combined initiative continuity trial
+
+This fixture tests one smallest vertical slice of [#299](https://github.com/lanquarden/manolo/issues/299): a verified private DM asks for a read-only VPN check, one scoped two-agent Kurowire diagnostic produces a fixed observation code, the sealed channel delivers the ack and delayed result, and the signed-in owner sees the same one initiative in a read-only web Work projection. It is a disposable test, not an enabled assistant channel, a live diagnostic, an owner UI release or a production plugin change.
+
+## Run
+
+Use Node 26.15.1, OpenSSL, `mise`, installed root and bridge dependencies, and Chromium (with its system libraries; use a host such as Beast if the checkout host lacks them). The fixture does not relax browser requirements.
+
+```sh
+mise exec -- npm ci --include=dev --ignore-scripts
+mise exec -- npm ci --prefix bridge --ignore-scripts
+mise exec -- node --import @earendil-works/pi-roam/v1/testing/register --test test/initiative-e2e/continuity.test.mjs
+```
+
+The focused negative seams remain independently replayable:
+
+```sh
+mise exec -- node --test test/initiative-routing/gateway.test.mjs
+mise exec -- node --import @earendil-works/pi-roam/v1/testing/register --test test/initiative-home/*.test.mjs
+```
+
+The test driver runs two disposable homes through the [verified routing fixture](../assistant/initiative-dm.test.mjs), closes/reopens the scope ledger, and starts real Roam test servers, scripted models and loopback TLS only. It is one process simulating both ends and is not an isolation boundary. No account, external channel, live model, VPN credential or production change is used.
+
+## What this fixture verifies
+
+- **One verified origin to one outcome.** The exact synthetic DM passes the sealed channel admission and native Durable receipt check; one signed acknowledgment reserves `vpn.read`; one scoped pair per home runs a single `vpn_delegate` and a single no-argument `vpn_observe` synthetic observation. The linked task request is the exact canonical `manolo:grid:<grantGeneration>:<sha256(canonical refs)>`; the outcome code comes from the successful `vpn_observe` tool result, not the contradictory model prose.
+- **Settlement witness.** `configureHome` passes the live #301 `verifySettlement` closure directly into the #300 home ledger. Only confirmed signed `sent` receipts settle a phase synchronously; duplicate, mismatched, deferred and `uncertain` paths cannot release work. Focused negative tests in [gateway.test.mjs](../test/initiative-routing/gateway.test.mjs) connect the real SQLite #300 ledger and signed witness: cancellation after the durable claim and before send records `uncertain` with zero provider contact; interruption after confirmed signed acceptance before durable settlement leaves the claim unresolved across SQLite reopen, rejects retry and only allows an explicit non-advancing `uncertain` disposition. The separate lost-receipt/witness tests in that file retain callback stubs and establish transport/gateway behavior only, not durable home settlement.
+- **Owner web projection.** A fixture-only `Work` remote contract and view are patched into the unpacked disposable managed component before its server starts; production plugin files are untouched. The server admits only a signed-in live owner, rechecks the request principal, derives a frozen server-side viewer bound to that home, and calls the home ledger. Owner discovery is bounded: the server reads at most 64 candidate initiative IDs from the home-local SQLite index and calls `projectWork` for each row, then rechecks a final viewer-wide authorization fence after all awaits before releasing the assembled list. Resource-specific revocation is checked per row, not snapshot-isolated across rows. There is no global or browser registry of initiative IDs, no new inbox, no session/queue submit, and no stored projection.
+- **Identity and privacy in Chromium.** The owner page loads through stock sign-in and renders one fixed result template; the opaque initiative ID is verified on the authenticated transport response but must not appear in rendered text, HTML or browser storage. A separate signed-in guest cannot call the Work contract or see the projection; negative browser assertions wait for the explicit `data-work-state="ready"` empty state or the guest shell's denied state rather than a loading container or fixed delay. DOM, HTML and browser storage are checked for task refs, the initiative ID, channel/DM canaries and unrelated web text. Reload and a second owner tab keep one row; the fixture asserts the initial counters are exactly `{delegations:1, observations:1}` and unchanged afterward while an unrelated primary web request and the sealed DM remain separate.
+- **Durable reopen, live authorization and revocation.** Closing and reopening the home ledger (same path, new instance) preserves the projection and re-runs live native/task/outcome proofs. A phase-specific final authorization check revalidates the exact stored task, observation and current scope immediately before send after a result claim; a deterministic diagnostic-grant removal between claim and provider submission produces zero result sends, durable `uncertain`, no retry after reopen and a withheld Work row. Freezing the source route withholds the row and restoring it returns the row. After completion, removing the first home's cross-grid grant hides Work. In the second home, the diagnostic grant is already removed and the claim is `uncertain` when the DM binding is revoked. This combined case does not isolate DM revocation as the cause of withholding. The [standalone routing trial](../assistant/initiative-dm.test.mjs) tests that control separately. The fixture view clears previous rows on each new load/failure, but it is a fresh-read snapshot: an already-open tab is not subscribed to live grant/task invalidation and must reload or re-query to observe revocation. Gateway restart between confirmed ack and outcome is covered by the routing fixture. Full Roam-server restart remains the separate [#302 standalone trial](initiative-collaboration.md), not a claim of this combined fixture.
+
+## Boundary and open work
+
+This fixture does not prove a full home-server restart with the Work page, live push invalidation of an already-open Work tab, snapshot isolation across concurrent resource-specific revocations in `listWork`, production plugin packaging, distributed revocation, real platform delivery acks, real VPN diagnostics, web follow-up writes, evidence drill-down or a shipped Work UI. Those need separate review and assignment. The fixture keeps the worker capability limited to the synthetic read-only tool, the projection read-only, and the owner browser authenticated through the real local sign-in path; it does not establish production isolation from a browser render or local trial.
