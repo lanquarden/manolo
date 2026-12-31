@@ -5,7 +5,6 @@ import {
   LATENCY_GAPS,
   LATENCY_LIMITS,
   PROVIDER_MESSAGE_BASIS,
-  PROVIDER_SPAN_BASIS,
   SLOW_THRESHOLD_MS,
   TOOL_ELAPSED_BASIS,
   createLatencyTelemetry,
@@ -72,28 +71,6 @@ function assistantEntry({ durationMs, timestamp }) {
   });
 }
 
-function span(name, startedMs, endedMs) {
-  return addForbiddenGetters({ name, startedMs, endedMs }, {
-    id: 'secret-span-id',
-    traceId: 'secret-trace-id',
-    parentId: 'secret-parent-id',
-    attributes: 'secret-attributes',
-    events: 'secret-events',
-    links: 'secret-links',
-    status: 'secret-status',
-  });
-}
-
-function telemetryStore(traces, queries = []) {
-  const store = {
-    async findTraces(query) {
-      queries.push(query);
-      return { traces };
-    },
-  };
-  return { store, queries };
-}
-
 test('disabled by default; sanitized report labels durable tool elapsed and unavailable gaps precisely', () => {
   assert.throws(() => createLatencyTelemetry(), /unavailable/);
   for (const bad of [
@@ -102,8 +79,6 @@ test('disabled by default; sanitized report labels durable tool elapsed and unav
     { enabled: true, maxEvents: 0 },
     { enabled: true, maxEvents: LATENCY_LIMITS.maxEventsCap + 1 },
     { enabled: true, maxEntriesPerScan: LATENCY_LIMITS.maxEntriesPerScanCap + 1 },
-    { enabled: true, maxTraces: LATENCY_LIMITS.maxTracesCap + 1 },
-    { enabled: true, maxSpansPerTrace: LATENCY_LIMITS.maxSpansPerTraceCap + 1 },
     { enabled: true, windowMs: LATENCY_LIMITS.maxWindowMs + 1 },
   ]) assert.throws(() => createLatencyTelemetry({ now: () => 1000, ...bad }), /unavailable/);
 
@@ -128,8 +103,8 @@ test('transcript entries emit only >180s numeric samples and never read names, p
     toolEntry({ durationMs: 180_000, timestamp: now }), // boundary is not >180s
     toolEntry({ durationMs: 180_001, timestamp: now }),
     toolEntry({ durationMs: 900_000, timestamp: now }),
-    assistantEntry({ durationMs: 180_002, timestamp: now }),
-    assistantEntry({ durationMs: 180_000, timestamp: now }),
+    assistantEntry({ durationMs: 180_002, timestamp: now - 180_002 }),
+    assistantEntry({ durationMs: 180_000, timestamp: now - 180_000 }),
     assistantEntry({ timestamp: now }), // legacy/deferred missing duration -> gap count, not guess
     toolEntry({ durationMs: 400_000, timestamp: now - 16 * 60 * 1000 }),
   ];
@@ -186,7 +161,7 @@ test('controlled clock expires samples but keeps bounded counters; maxEvents dro
   assert.equal(expired.categories.toolElapsed.overThreshold, 3);
 
   now += 1;
-  const report2 = telemetry.observeTranscript([assistantEntry({ durationMs: 190_000, timestamp: now })]);
+  const report2 = telemetry.observeTranscript([assistantEntry({ durationMs: 190_000, timestamp: now - 190_000 })]);
   assert.deepEqual(report2.samples.map(sample => sample.category), ['providerRequest']);
   const reset = telemetry.reset();
   assert.deepEqual(reset.samples, []);
@@ -208,80 +183,40 @@ test('transcript scans are bounded by maxEntriesPerScan and count skipped input'
   assert.equal(report.truncatedInputs.entries, 2);
 });
 
-test('supported telemetry store spans yield provider requests without reading attributes, errors or IDs', async () => {
-  let now = 100_000_000;
-  const queries = [];
-  const telemetry = createLatencyTelemetry({ enabled: true, now: () => now, maxTraces: 5, maxSpansPerTrace: 5 });
-  const traces = [
-    {
-      get traceId() { throw Error('must not read trace id'); },
-      get id() { throw Error('must not read trace id'); },
-      spans: [
-        span('pi.ai.request', now - 180_001, now),
-        span('pi.ai.request', now - 180_000, now),
-        span('pi.ai.poll', now - 500_000, now),
-        span('other.span', now - 900_000, now),
-      ],
-    },
-  ];
-  const { store } = telemetryStore(traces, queries);
-  const report = await telemetry.observeTelemetry(store);
-  assert.deepEqual(queries, [{
-    name: 'pi.ai.request', startMin: now - 15 * 60 * 1000, startMax: now, limit: 5,
-  }]);
-  assert.deepEqual(report.samples, [{
-    category: 'providerRequest', durationMs: 180_001, basis: PROVIDER_SPAN_BASIS,
-  }]);
-  assert.equal(report.categories.providerRequest.observed, 2);
+test('provider store query path is removed with explicit gap; fractional >180s and completed-window semantics', () => {
+  const now = 100_000_000;
+  const telemetry = createLatencyTelemetry({ enabled: true, now: () => now, windowMs: 60_000 });
+  assert.equal('observeTelemetry' in telemetry, false);
+  assert.match(LATENCY_GAPS.providerTelemetryStore, /earliest trace span/);
+  assert.match(LATENCY_GAPS.providerTelemetryStore, /nested pi\.ai\.request/);
+  assert.match(LATENCY_GAPS.providerTelemetryStore, /cursor/);
+
+  const report = telemetry.observeTranscript([
+    // Fractional real duration above 180000ms must not round down to non-slow.
+    toolEntry({ durationMs: 180_000.25, timestamp: now }),
+    // AssistantMessage.timestamp is request start; completion at now is in window.
+    assistantEntry({ durationMs: 1_000_000, timestamp: now - 1_000_000 }),
+    // A long response whose completion fell before the window is stale.
+    assistantEntry({ durationMs: 500_000, timestamp: now - 1_000_000 }),
+  ]);
+  assert.equal(report.categories.toolElapsed.observed, 1);
+  assert.equal(report.categories.toolElapsed.overThreshold, 1);
+  assert.equal(report.categories.toolElapsed.maxMs, 180_000.25);
+  assert.equal(report.categories.providerRequest.observed, 1);
   assert.equal(report.categories.providerRequest.overThreshold, 1);
-  assert.equal(report.ignoredDeferredPolls, 1);
-  const serialized = JSON.stringify(report);
-  for (const secret of SECRETS) assert.equal(serialized.includes(secret), false, secret);
+  assert.equal(report.categories.providerRequest.maxMs, 1_000_000);
+  assert.equal(report.categories.providerRequest.stale, 1);
+  assert.deepEqual(report.samples, [
+    { category: 'toolElapsed', durationMs: 180_000.25, basis: TOOL_ELAPSED_BASIS },
+    { category: 'providerRequest', durationMs: 1_000_000, basis: PROVIDER_MESSAGE_BASIS },
+  ]);
 
-  // Re-scanning the same controlled time does not double count old spans.
-  const repeated = await telemetry.observeTelemetry(store);
-  assert.equal(repeated.categories.providerRequest.observed, 2);
-  assert.equal(repeated.ignoredDeferredPolls, 1);
-
-  now += 1000;
-  traces[0].spans.push(span('pi.ai.request', now - 200_000, now));
-  const next = await telemetry.observeTelemetry(store);
-  assert.equal(next.categories.providerRequest.observed, 3);
-  assert.deepEqual(next.samples.at(-1).durationMs, 200_000);
-
-  // Histogram-only/error stores fail soft into a bounded counter, never raw error text.
-  const failing = createLatencyTelemetry({ enabled: true, now: () => now });
-  const failed = await failing.observeTelemetry({
-    async findTraces() { throw Error('secret-error-message'); },
-  });
-  assert.equal(failed.queryFailures, 1);
-  assert.equal(JSON.stringify(failed).includes('secret-error-message'), false);
-  assert.equal(JSON.stringify(failed).includes('runtime-secret'), false);
-});
-
-test('telemetry store span bounds and invalid durations are enforced without false samples', async () => {
-  const now = 200_000_000;
-  const telemetry = createLatencyTelemetry({ enabled: true, now: () => now, maxTraces: 2, maxSpansPerTrace: 2 });
-  const many = [
-    { spans: [span('pi.ai.request', now - 300_000, now), span('pi.ai.request', now - 200_000, now), span('pi.ai.request', now - 100_000, now)] },
-    { spans: [span('pi.ai.request', now - 250_000, now)] },
-    { spans: [span('pi.ai.request', now - 500_000, now)] },
-  ];
-  const { store } = telemetryStore(many);
-  const bounded = await telemetry.observeTelemetry(store);
-  assert.equal(bounded.categories.providerRequest.observed, 3);
-  assert.equal(bounded.truncatedInputs.traces, 1);
-  assert.equal(bounded.truncatedInputs.spans, 1);
-
-  const invalid = createLatencyTelemetry({ enabled: true, now: () => now });
-  const badTraces = [{
-    spans: [
-      span('pi.ai.request', now, now - 1),
-      span('pi.ai.request', Number.NaN, now),
-      span('pi.ai.request', now - 1_000, Number.POSITIVE_INFINITY),
-    ],
-  }];
-  const bad = await invalid.observeTelemetry(telemetryStore(badTraces).store);
-  assert.equal(bad.categories.providerRequest.invalidDuration, 3);
-  assert.equal(bad.samples.length, 0);
+  // Just-finished long response within the short window is kept; expired one is stale.
+  const later = createLatencyTelemetry({ enabled: true, now: () => now + 120_000, windowMs: 60_000 });
+  const after = later.observeTranscript([
+    assistantEntry({ durationMs: 1_000_000, timestamp: now + 120_000 - 1_000_000 }),
+    assistantEntry({ durationMs: 1_000_000, timestamp: now - 1_000_000 }),
+  ]);
+  assert.equal(after.categories.providerRequest.observed, 1);
+  assert.equal(after.categories.providerRequest.stale, 1);
 });

@@ -1,16 +1,16 @@
 // Isolated, sanitized slow-operation telemetry fixture for Manolo homes.
 //
-// Sources are limited to supported public APIs:
-//  - Pi Roam v1 EntryRecord guards (ToolResultEntry / AssistantEntry) for
-//    durable tool elapsed and measured provider request elapsed.
-//  - @earendil-works/pi-telemetry's TelemetryStore.findTraces() for
-//    pi.ai.request spans.
+// Supported source: Pi Roam v1 public EntryRecord guards (ToolResultEntry and
+// AssistantEntry) from AgentConversation.entries()/ConversationView. No
+// payloads, names, credentials, provider/model/tool names, URLs, IDs or error
+// text enter the report.
 //
-// No payloads, names, credentials, provider/model names, tool names, IDs,
-// URLs, message content or error text are read into output. Queue-wait and
-// channel-delivery latency have no supported timing API today; they are
-// reported as explicit unavailable gaps, never inferred from proxy latency,
-// supervisor stdio, send acceptance or wall-clock guesses.
+// Queue wait and channel delivery have no supported timing API and are
+// reported as unavailable gaps. Provider latency is taken only from the
+// public AssistantMessage monotonic durationMs; the TelemetryStore query path
+// was intentionally removed because TraceQuery.name/startMin match the
+// earliest span of a trace, page.cursor is not fully represented here, and an
+// arbitrary trace limit can silently miss nested pi.ai.request spans.
 import { AssistantEntry, ToolResultEntry } from '@earendil-works/pi-roam/v1';
 
 export const SLOW_THRESHOLD_MS = 180_000;
@@ -22,28 +22,26 @@ export const LATENCY_CATEGORIES = Object.freeze([
 ]);
 export const TOOL_ELAPSED_BASIS = 'durable_elapsed_includes_parks_reruns_downtime';
 export const PROVIDER_MESSAGE_BASIS = 'provider_request_elapsed_monotonic_message';
-export const PROVIDER_SPAN_BASIS = 'provider_request_elapsed_telemetry_span';
 export const LATENCY_GAPS = Object.freeze({
   queueWait:
     'No supported API exposes durable submission admission and placement timestamps; queue wait is not inferred from entries, storage internals, proxy latency or supervisor stdio.',
   delivery:
     'No supported API exposes authenticated send and receipt timestamps for channel delivery; delivery latency is not inferred from proxy latency, supervisor stdio or local send acceptance.',
+  providerTelemetryStore:
+    'TelemetryStore.findTraces queries filter by earliest trace span and cursor/limit semantics can omit nested pi.ai.request spans; provider latency is sourced only from public AssistantEntry durationMs.',
 });
 export const LATENCY_LIMITS = Object.freeze({
   maxEvents: 64,
   maxEventsCap: 512,
   maxWindowMs: 24 * 60 * 60 * 1000,
   maxEntriesPerScanCap: 4096,
-  maxTracesCap: 500,
-  maxSpansPerTraceCap: 256,
   counterCap: 1_000_000_000,
 });
 
 const DEFAULT_WINDOW_MS = 15 * 60 * 1000;
 const DEFAULT_ENTRIES_PER_SCAN = 512;
-const DEFAULT_TRACES_PER_SCAN = 100;
-const DEFAULT_SPANS_PER_TRACE = 64;
-const MAX_REASONABLE_TIMESTAMP = 8_640_000_000_000_000; // Number.MAX_SAFE_INTEGER ms is plenty; far future invalid.
+const MAX_REASONABLE_TIMESTAMP = Number.MAX_SAFE_INTEGER;
+const CLOCK_SKEW_MS = 5000;
 
 function invalid() {
   return Error('Latency telemetry unavailable');
@@ -59,11 +57,12 @@ function timestampNow(now) {
   return value;
 }
 
+// Keep fractional monotonic durations exact: 180000.25ms is slower than
+// 180000ms and must not be rounded down to a non-slow integer.
 function boundedDuration(value) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
-  const rounded = Math.round(value);
-  if (!Number.isSafeInteger(rounded) || rounded > MAX_REASONABLE_TIMESTAMP) return null;
-  return rounded;
+  if (value > MAX_REASONABLE_TIMESTAMP) return null;
+  return value === 0 ? 0 : value;
 }
 
 function emptyCategory(basis) {
@@ -91,8 +90,6 @@ export function createLatencyTelemetry(options = {}) {
     windowMs = DEFAULT_WINDOW_MS,
     maxEvents = LATENCY_LIMITS.maxEvents,
     maxEntriesPerScan = DEFAULT_ENTRIES_PER_SCAN,
-    maxTraces = DEFAULT_TRACES_PER_SCAN,
-    maxSpansPerTrace = DEFAULT_SPANS_PER_TRACE,
   } = options ?? {};
   if (
     enabled !== true ||
@@ -100,9 +97,7 @@ export function createLatencyTelemetry(options = {}) {
     !isPositiveInteger(thresholdMs, MAX_REASONABLE_TIMESTAMP) ||
     !isPositiveInteger(windowMs, LATENCY_LIMITS.maxWindowMs) ||
     !isPositiveInteger(maxEvents, LATENCY_LIMITS.maxEventsCap) ||
-    !isPositiveInteger(maxEntriesPerScan, LATENCY_LIMITS.maxEntriesPerScanCap) ||
-    !isPositiveInteger(maxTraces, LATENCY_LIMITS.maxTracesCap) ||
-    !isPositiveInteger(maxSpansPerTrace, LATENCY_LIMITS.maxSpansPerTraceCap)
+    !isPositiveInteger(maxEntriesPerScan, LATENCY_LIMITS.maxEntriesPerScanCap)
   ) {
     throw invalid();
   }
@@ -116,11 +111,6 @@ export function createLatencyTelemetry(options = {}) {
   let events = [];
   let droppedEvents = 0;
   let truncatedEntries = 0;
-  let truncatedTraces = 0;
-  let truncatedSpans = 0;
-  let queryFailures = 0;
-  let ignoredDeferredPolls = 0;
-  let lastProviderScanEnd = null;
 
   function prune(at) {
     if (events.length === 0) return;
@@ -131,7 +121,7 @@ export function createLatencyTelemetry(options = {}) {
     const bucket = categories[category];
     bucket.observed = bump(bucket.observed);
     if (durationMs > bucket.maxMs) bucket.maxMs = durationMs;
-    if (durationMs <= thresholdMs) return;
+    if (!(durationMs > thresholdMs)) return;
     bucket.overThreshold = bump(bucket.overThreshold);
     if (events.length >= maxEvents) {
       events.shift();
@@ -167,19 +157,8 @@ export function createLatencyTelemetry(options = {}) {
       samples: Object.freeze(events.map(({ category, durationMs, basis }) =>
         Object.freeze({ category, durationMs, basis }))),
       droppedEvents,
-      truncatedInputs: Object.freeze({
-        entries: truncatedEntries,
-        traces: truncatedTraces,
-        spans: truncatedSpans,
-      }),
-      ignoredDeferredPolls,
-      queryFailures,
-      limits: Object.freeze({
-        maxEvents,
-        maxEntriesPerScan,
-        maxTraces,
-        maxSpansPerTrace,
-      }),
+      truncatedInputs: Object.freeze({ entries: truncatedEntries }),
+      limits: Object.freeze({ maxEvents, maxEntriesPerScan }),
     });
   }
 
@@ -190,13 +169,15 @@ export function createLatencyTelemetry(options = {}) {
     const skipped = Math.max(0, entries.length - maxEntriesPerScan);
     if (skipped) truncatedEntries = Math.min(LATENCY_LIMITS.counterCap, truncatedEntries + skipped);
     const selected = skipped ? entries.slice(skipped) : entries;
+    const windowStart = at - windowMs;
     for (const entry of selected) {
       if (!entry || typeof entry !== 'object') continue;
       if (ToolResultEntry.is(entry)) {
         const message = Array.isArray(entry.model) && entry.model.length === 1 ? entry.model[0] : undefined;
         if (!message || message.role !== 'toolResult') continue;
-        const timestamp = message.timestamp;
-        if (!Number.isFinite(timestamp) || timestamp < at - windowMs || timestamp > at + 5000) {
+        // ToolResultMessage.timestamp is result creation (completion) time.
+        const completedAt = message.timestamp;
+        if (!Number.isFinite(completedAt) || completedAt < windowStart || completedAt > at + CLOCK_SKEW_MS) {
           categories.toolElapsed.stale = bump(categories.toolElapsed.stale);
           continue;
         }
@@ -216,11 +197,7 @@ export function createLatencyTelemetry(options = {}) {
       } else if (AssistantEntry.is(entry)) {
         const message = Array.isArray(entry.model) && entry.model.length === 1 ? entry.model[0] : undefined;
         if (!message || message.role !== 'assistant') continue;
-        const timestamp = message.timestamp;
-        if (!Number.isFinite(timestamp) || timestamp < at - windowMs || timestamp > at + 5000) {
-          categories.providerRequest.stale = bump(categories.providerRequest.stale);
-          continue;
-        }
+        const startedAt = message.timestamp;
         const duration = message.durationMs;
         if (duration === undefined) {
           // Legacy or deferred-fetched responses have no measured duration;
@@ -233,78 +210,18 @@ export function createLatencyTelemetry(options = {}) {
           categories.providerRequest.invalidDuration = bump(categories.providerRequest.invalidDuration);
           continue;
         }
+        // AssistantMessage.timestamp is request start; completion is start +
+        // monotonic duration. A long response that started before the window
+        // but completed inside it is still a recent completed observation.
+        const completedAt = startedAt + bounded;
+        if (!Number.isFinite(startedAt) || !Number.isFinite(completedAt) ||
+            completedAt < windowStart || completedAt > at + CLOCK_SKEW_MS) {
+          categories.providerRequest.stale = bump(categories.providerRequest.stale);
+          continue;
+        }
         recordSample('providerRequest', bounded, PROVIDER_MESSAGE_BASIS, at);
       }
     }
-    return report();
-  }
-
-  async function observeTelemetry(store) {
-    if (!store || typeof store.findTraces !== 'function') throw invalid();
-    const at = timestampNow(now);
-    prune(at);
-    const startMin = at - windowMs;
-    let page;
-    try {
-      page = await store.findTraces({
-        name: 'pi.ai.request',
-        startMin,
-        startMax: at,
-        limit: maxTraces,
-      });
-    } catch {
-      queryFailures = bump(queryFailures);
-      return report();
-    }
-    if (!page || !Array.isArray(page.traces)) {
-      queryFailures = bump(queryFailures);
-      return report();
-    }
-    if (page.traces.length > maxTraces) {
-      truncatedTraces = Math.min(LATENCY_LIMITS.counterCap, truncatedTraces + page.traces.length - maxTraces);
-    }
-    const traces = page.traces.slice(0, maxTraces);
-    const previousEnd = lastProviderScanEnd;
-    let seenSpans = 0;
-    for (const trace of traces) {
-      if (!trace || !Array.isArray(trace.spans)) continue;
-      if (trace.spans.length > maxSpansPerTrace) {
-        truncatedSpans = Math.min(
-          LATENCY_LIMITS.counterCap,
-          truncatedSpans + trace.spans.length - maxSpansPerTrace,
-        );
-      }
-      for (const span of trace.spans.slice(0, maxSpansPerTrace)) {
-        if (++seenSpans > maxTraces * maxSpansPerTrace) {
-          truncatedSpans = bump(truncatedSpans);
-          break;
-        }
-        if (!span || typeof span !== 'object' || typeof span.name !== 'string') continue;
-        const started = span.startedMs;
-        const ended = span.endedMs;
-        if (previousEnd !== null && Number.isFinite(ended) && ended <= previousEnd) continue;
-        if (span.name === 'pi.ai.poll') {
-          // A deferred poll is not the logical request lifetime.
-          ignoredDeferredPolls = bump(ignoredDeferredPolls);
-          continue;
-        }
-        if (span.name !== 'pi.ai.request') continue;
-        if (!Number.isFinite(started) || !Number.isFinite(ended) ||
-            started < 0 || ended < started || ended > MAX_REASONABLE_TIMESTAMP) {
-          categories.providerRequest.invalidDuration = bump(categories.providerRequest.invalidDuration);
-          continue;
-        }
-        const duration = boundedDuration(ended - started);
-        if (duration === null) {
-          categories.providerRequest.invalidDuration = bump(categories.providerRequest.invalidDuration);
-          continue;
-        }
-        // Only span name and start/end are read. Provider/model/response IDs,
-        // attributes, events, links and error text never enter telemetry.
-        recordSample('providerRequest', duration, PROVIDER_SPAN_BASIS, at);
-      }
-    }
-    lastProviderScanEnd = at;
     return report();
   }
 
@@ -314,18 +231,8 @@ export function createLatencyTelemetry(options = {}) {
     events = [];
     droppedEvents = 0;
     truncatedEntries = 0;
-    truncatedTraces = 0;
-    truncatedSpans = 0;
-    queryFailures = 0;
-    ignoredDeferredPolls = 0;
-    lastProviderScanEnd = null;
     return report();
   }
 
-  return Object.freeze({
-    observeTranscript,
-    observeTelemetry,
-    report,
-    reset,
-  });
+  return Object.freeze({ observeTranscript, report, reset });
 }
