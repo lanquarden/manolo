@@ -199,11 +199,23 @@ export async function checkAudit({
       await app.getByText('Session investigations', { exact: true }).click();
       await app.getByLabel('Auditor session', { exact: true }).selectOption(`${source}:${auditor}`);
       await app.getByLabel('Target session', { exact: true }).selectOption(`${thing}:${lead.id}`);
-      await app.getByLabel('Investigation delegation').check();
-      await app.getByLabel('Investigation return').check();
+      await app.getByText(/A private project is not enough/).waitFor();
+      assert.equal(await app.getByLabel('Investigation delegation').isChecked(), false);
+      assert.equal(await app.getByLabel('Investigation return').isChecked(), false);
+      assert.equal(
+        await app
+          .getByLabel('Target session', { exact: true })
+          .locator(`option[value="${thing}:${analyst.id}"]`)
+          .count(),
+        0,
+      );
+      await app.getByRole('button', { name: /Whole Lead metadata/ }).click();
+      assert.equal(await app.getByLabel('Investigation delegation').isChecked(), true);
+      assert.equal(await app.getByLabel('Investigation return').isChecked(), true);
       await app.getByRole('button', { name: 'Grant & Run' }).click();
       const run = await pauseUntil(async () => (await ctl.progress({}, ctx))[0], 'no UI grant');
       assert.equal(run.range, 'whole');
+      assert.ok(run.kinds.includes('delegation') && run.kinds.includes('return'));
       assert.equal(run.extended, false);
       assert.equal(run.operator, lead.id);
       assert.equal(run.contentEntry, undefined);

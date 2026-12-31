@@ -375,6 +375,11 @@ export function InvestigationView({ agents }: { agents: Choice[] }) {
         Only eligible private grid sessions. No coordination, delegation or wake rights. Runs a model turn as
         your own signed request. Evidence can remain in the Auditor’s history.
       </p>
+      <p>
+        Missing a visible session? A private project is not enough. Both sessions must be Private, not shared.
+        Frozen or capped grids, restricted sessions and insufficient access can also prevent selection. Review
+        sharing separately; this form never changes it.
+      </p>
       <fieldset disabled={action.pending} onChange={reset}>
         <label>
           Auditor session{' '}
@@ -439,6 +444,19 @@ export function InvestigationView({ agents }: { agents: Choice[] }) {
         <p>
           Metadata only by default. Delegation and return cover direct native assignments, not nested calls.
         </p>
+        {range === 'whole' && (
+          <button
+            type="button"
+            onClick={() => {
+              reset();
+              setEvents(offered);
+              setInclude(false);
+              setExtended(false);
+            }}
+          >
+            Whole Lead metadata · include delegation and return
+          </button>
+        )}
         {offered.map((k) => (
           <label key={k}>
             <input
