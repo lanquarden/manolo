@@ -29,6 +29,8 @@ The grid rehearsal reopens synthetic owner/project/grid settings with the next s
 
 ## What ships together
 
+Each OCI read has one 30-second budget, including authentication and redirects. If a validated manifest’s layer returns HTTP 404, the publisher and Home retry that immutable blob GET at the registry after 0.5 and 1.5 seconds, not the tag lookup or any write. Persistent missing layers fail verification; they never authorize tag reuse. A migration can require several reads, so this is not a startup deadline.
+
 The [catalog and publisher](../updates/scripts/publish.mjs) build one OCI artifact per component. Change a plugin's `plugin.json` version, or a skill's catalog version, whenever its bytes or metadata change. Existing version tags may only be reused for identical content. The publisher reads back the artifacts and signs an ordered list of their immutable digests, versions, permissions, compatibility and source commit. A home follows **one signed combination**, not independent floating plugin tags.
 
 | Component | Required grants | Purpose |
