@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { CodingToolsKind } from '@earendil-works/pi-roam/v1/tools';
 
 const caps = { maxBytes: 8192, maxLines: 250 };
 const initial = 'EARLY_DECISIVE_ERROR', tail = 'LATE_EXIT_MARKER';
@@ -18,6 +17,7 @@ export function makeInputs(dir) {
 }
 
 export async function installLimits(client, Workspace, withTicks, ctx, id) {
+  const { CodingToolsKind } = await import('@earendil-works/pi-roam/v1/tools');
   const place = withTicks(await client.get(Workspace, { workspace: id }, ctx), 'make');
   const coding = await place.makeThing({ kind: 'pi.tools.coding', name: 'Offline output budget', input: { disabled: [], ...caps } }, ctx);
   assert.ok(coding.thing);
@@ -51,6 +51,14 @@ export function describeWire(messages, tools, summary, model) {
   };
 }
 
+function assertIsolated({ wire }) {
+  assert.ok(wire.length > 0);
+  for (const w of wire) {
+    assert.equal(w.worker, false);
+    assert.equal(w.sibling, false);
+  }
+}
+
 const native = (wire, tuned) => {
   assert.match(wire.read, tuned ? /250 lines or 8KB/ : /2,?000 lines or 50KB/);
   assert.match(wire.bash, tuned ? /250 lines or 8KB/ : /2,?000 lines or 50KB/);
@@ -78,10 +86,8 @@ export async function experiment({ choose, step, restart, search, events, mode }
     async function run(n, options) {
       const res = await step(n, options);
       all.push(res);
-      for (const w of res.ordinary) {
-        native(w, tuned);
-        assert.ok(!w.worker && !w.sibling);
-      }
+      assertIsolated(res);
+      for (const w of res.ordinary) native(w, tuned);
       return res;
     }
     let first;
@@ -150,6 +156,14 @@ export async function experiment({ choose, step, restart, search, events, mode }
     assert.ok(res.polls >= 2);
     console.log(JSON.stringify({ observer: name, boundedEntryPolls: res.polls, modelPolls: 0 }));
   }
+  // Both markers have now reached the provider. Resume the actual combined
+  // conversation outside the matched totals, including any summary traffic.
+  choose('combined'); prefix = new Map();
+  const resumed = await step(1, { patch: true });
+  assertIsolated(resumed);
+  assert.equal(resumed.attempts[0].enabled, true);
+  native(resumed.ordinary[0], true);
+  console.log(JSON.stringify({ probe: 'resumed-combined', isolated: true, requests: resumed.wire.length }));
   assert.ok(!events().some(e => e.kind === 'error'));
   choose('ambiguous'); prefix = new Map();
   await step(5000);

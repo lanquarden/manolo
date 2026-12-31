@@ -32,13 +32,14 @@ or depend on a live model. With the already installed locked dependencies and
 local Git objects for `de7f18a`, use Linux with a short, sticky `/dev/shm` and run:
 
 ```sh
-mise exec -- node --test test/lead-native-budgets/transform.test.mjs
+mise exec -- node --test test/lead-native-budgets/*.mjs
 mise exec -- node test/lead-native-budgets/run.mjs verify
 mise exec -- node test/lead-native-budgets/run.mjs matched
 mise exec -- node test/lead-native-budgets/run.mjs stress
 ```
 
-The [launcher](../test/lead-native-budgets/run.mjs) verifies the full commit and
+The [launcher](../test/lead-native-budgets/run.mjs) does nothing without an explicit
+mode during test discovery. With a valid mode it verifies the full commit and
 both exact blob IDs for #298 and aborts if the objects are missing (including in a
 shallow checkout). It does not fetch. The [adapter](../test/lead-native-budgets/transform.mjs)
 checks the exact source anchors and works on disposable copies only. The original
@@ -46,7 +47,7 @@ checks the exact source anchors and works on disposable copies only. The origina
 0.16.1 sessions, a synthetic Git repository, direct stock coding tools and the
 loopback provider adapter. Only tuned Lead sessions receive a native coding
 tools override: 8 KiB / 250 lines versus stock 50 KiB / 2,000 lines. The owner
-reads back the override; the trial checks effective tool declarations and actual
+reads back the override (locked device policy may prevent nearer overrides); the trial checks effective tool declarations and actual
 read/bash results, not just configuration. The same-grid nonoperator sibling
 and a separate nonoperator named Lead keep stock limits and do not enter the
 replacement hook. This is not a general permission, fork or egress test.
@@ -61,14 +62,16 @@ these estimated input totals (rounded to thousands; lower is less input):
 | 50/10 only | 749k | 976k | 0 | 0 |
 | Combined | 749k | 1,342k | 4 | 0 |
 
-The 21-turn core has the same inputs and a restart after turn 10. The full
-workload also reads a long file to its decisive end, runs two local Git diffs
-with repeated nonzero exits, recovers missing evidence and sends a scripted
-retryable error through the real request path. Native `read` kept the head and
-required two continuation reads; native `bash` kept the tail and exit code but
-lost the early decisive error on both tuned runs. The driver scripted two
-bounded reads to recover that marker. These four extra tool rounds generated
-eight additional model requests per tuned arm and were included in the table.
+The 21-turn core repeats the same inputs with a restart after turn 10. It makes
+no coding tool calls, so it is a negative control for output caps. The full
+workload adds a long file read, two local Git diffs with nonzero exits and a
+scripted retryable error. Under tighter caps the driver followed two continuation
+hints to reach the file ending. Both diffs retained the tail and exit code but
+omitted the **same** early marker already seen in the initial file read. The
+scripted policy forced a line-one lookup after each omission, not recovery of
+two new errors. These repeated lookups were not necessary to learn the marker.
+All four extra rounds (eight generation requests per tuned arm) count in the
+table. The difference measures this policy, not unavoidable recovery cost.
 These are native direct-tool limits, not a hard Code Mode cap, and not a result
 about tools other than `read` and `bash`.
 
@@ -82,8 +85,10 @@ explicit bound and an exact entry read find an old marker; owner search and read
 prove owner access separately. Observer entry polls on workers are bounded and
 reported separately from model requests; this does not exercise model-driven
 delegation or polling. Arm totals exclude the standalone isolation and fallback
-probes. Repeated identical assistant text yielded no mapping fault in the short
+probes. After both observers send distinct markers, the driver resumes the
+combined Lead and checks all request messages, including any summaries, for
+either marker. That extra request is outside the matched totals. Repeated identical assistant text yielded no mapping fault in the short
 probe; no deduplication changed the worker's behavior. A scripted overflow did
 cause blocking native fallback and bring two trimmed run markers back. The
-separate 540,000-byte tool stress lost the current-user marker while keeping the
+separate tool stress (540,000 bytes of filler plus boundary markers) lost the current-user marker while keeping the
 tool pair. Neither experiment gives the hook dispatch authority. **Keep it off.**

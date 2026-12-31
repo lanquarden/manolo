@@ -23,6 +23,10 @@ export function adapt({ 'trial.mjs': trial, 'worker.ts': worker }) {
     ["      { name: 'Lead', model: { provider, model: 'faux-1', thinking: 'off' } },", "      { name: name === 'sibling' ? 'Sibling' : 'Lead', model: { provider, model: 'faux-1', thinking: 'off' } },"],
     ["    await grid.updateAgent({ id, operator: name !== 'worker' }, ctx);", "    await grid.updateAgent({ id, operator: !['worker', 'sibling'].includes(name) }, ctx);"],
     ["    agents.push({ name, id });", "    if (['tuned', 'combined'].includes(name)) await installLimits(client, Workspace, withTicks, ctx, id);\n    agents.push({ name, id, thing });"],
+    ['  function choose(name) {', `  const cursors = new Map();
+  function choose(name) {
+    if (label) cursors.set(label, { seq, heads, start });`],
+    ['    seq = 0;\n    heads = 0;\n    start = 0;', '    ({ seq, heads, start } = cursors.get(name) ?? { seq: 0, heads: 0, start: 0 });'],
     ["    if (name !== 'worker') lead = name === 'control' ? undefined : session;", "    if (!['worker', 'sibling'].includes(name)) lead = ['hook', 'combined', 'oversize', 'ambiguous'].includes(name) ? session : undefined;"],
     ["  if (tool && scenario.steer) await scenario.steer();", "  if (tool && scenario.steer) await scenario.steer();\n  if (tool && scenario.pauseMs) await delay(scenario.pauseMs);"],
     ["    let rows, log;", "    let rows, log, polls = 0;"],
