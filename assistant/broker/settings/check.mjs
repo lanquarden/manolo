@@ -1,6 +1,6 @@
 // A disposable web-only plugin and an in-process testServer facet. Never packaged.
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, copyFile, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, copyFile, readFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright-core';
@@ -9,6 +9,8 @@ import { SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
 import { admitOwner, callerKey, OwnerAccess } from '@earendil-works/pi-roam/v1/server';
 import { testServer, person, thingsStore } from '@earendil-works/pi-roam/v1/testing';
 import { mock } from '../inventory/mock.mjs';
+import { assemble } from '../../kurowire/build.mjs';
+import { askTrial, provisionAsk } from './ask.mjs';
 import { editor } from './editor.mjs';
 import { Secrets } from './contract.ts';
 
@@ -19,7 +21,7 @@ access.labels[`${access.shared[0]}/${'j'.repeat(26)}`] = 'Kitchen';
 const base = join(import.meta.dirname, '../../../.check');
 await mkdir(base, { recursive: true });
 const temp = await mkdtemp(join(base, 'settings-'));
-let server, browser, by;
+let server, browser, by, ask;
 try {
   // Use the managed signed-owner check unchanged; its plugin import normally
   // comes from the managed build overlay, not this source directory.
@@ -30,9 +32,18 @@ try {
   await mkdir(dir);
   for (const file of ['web.tsx', 'contract.ts']) await copyFile(join(import.meta.dirname, file), join(dir, file));
   await writeFile(join(dir, 'plugin.json'), JSON.stringify({ name: 'manolo.secrets-trial', version: '0.0.1', title: 'Secrets trial', description: 'Offline settings test' }));
+  const pair = await assemble(join(temp, 'plugins'));
+  for (const file of ['contract.ts', 'ask-view.tsx']) {
+    await copyFile(join(import.meta.dirname, file), join(pair.app, file));
+  }
+  const web = join(pair.app, 'web.tsx');
+  const source = await readFile(web, 'utf8');
+  assert.equal(source.split('</header>').length, 2);
+  await writeFile(web, `import { AskCard } from './ask-view.tsx';\n${source.replace('</header>', '</header><AskCard />')}`);
   const facet = defineFacet(host => host.serve(Secrets, (_, principal, _admitted, self) => {
     // A Chord admission loss retires this served instance, even when the
     // rejected RPC never reaches our method. Never share its previews.
+    const admission = Symbol();
     const policy = editor(inventory.owner, actor => actor.person === by?.person && access.owner && access.ownership);
     const live = self.get(OwnerAccess, { callerKey: callerKey(principal) });
     const call = method => async (args, context) => {
@@ -40,12 +51,13 @@ try {
         if (!live.owner.value || context.abortSignal?.aborted || !by ||
             !signedOwner(by.person, principal, context.principal)) throw Error();
         access.expires = Date.now() + 4900;
-        return await policy[method](context.principal, args, () => live.owner.value && !context.abortSignal?.aborted);
+        const api = method === 'review' || method === 'decide' ? ask : policy;
+        return await api[method](context.principal, args, () => live.owner.value && !context.abortSignal?.aborted, admission);
       } catch { throw forbidden('Secrets unavailable'); }
     };
-    return { list: call('list'), preview: call('preview'), commit: call('commit') };
+    return { review: call('review'), decide: call('decide'), list: call('list'), preview: call('preview'), commit: call('commit') };
   }, { admit: admitOwner }));
-  server = await testServer({ plugins: [dir], facets: [{ name: 'manolo.secrets-trial', facet }] }, ctx);
+  server = await testServer({ plugins: [dir, pair.grid, pair.app], facets: [{ name: 'manolo.secrets-trial', facet }] }, ctx);
   by = await person(server, { name: 'Trial owner' }, ctx);
   const store = await thingsStore(server.host, ctx);
   await store.setOwner({ person: by.person, owner: true }, ctx);
@@ -84,7 +96,7 @@ try {
   await a.close(ctx);
   await b.close(ctx);
   browser = await chromium.launch({ executablePath: execFileSync('which', ['chrome-headless-shell'], {encoding:'utf8'}).trim() });
-  const page = await browser.newPage();
+  const page = await (await browser.newContext()).newPage();
   page.setDefaultTimeout(45000);
   const origin = `http://127.0.0.1:${server.port}`;
   await page.goto(`${origin}/_pi-roam/signed-in`);
@@ -112,6 +124,54 @@ try {
   await change(1, 'Deny', 'Vault 1 / Office: Ask (vault) → Deny (item)', 'Deny (item)');
   access.expires = Date.now() + 4900;
   assert.deepEqual((await inventory.agent.list_secrets()).items.map(i => i.policy), ['Deny', 'Ask']);
+  const file = join(temp, 'ask.sqlite');
+  provisionAsk(file);
+  const ref = (await inventory.agent.list_secrets()).items[1].ref;
+  ask = askTrial({ file, inventory, ref, authority: () => ({
+    owner: by.person, live: access.owner, home: access.home, generation: access.ownership,
+    requester: 'Private project / Lead / task 7',
+  }) });
+  const today = await page.context().newPage();
+  today.setDefaultTimeout(45000);
+  await today.goto(`${origin}/?app=manolo.assistant.overview`);
+  const card = today.locator('[data-manolo]').getByRole('region', { name: 'One-time secret use' });
+  await card.getByText('Review one use').click();
+  await card.getByText('Private project / Lead / task 7 requests Kitchen · version 1').waitFor();
+  await card.getByText('GET https://status.invalid/v1/health · Parameters: None').waitFor();
+  await card.getByText(/Result: Owner only/).waitFor();
+  await card.getByText('Exact binding').click();
+  await card.getByText(`Item ${ref}`).waitFor();
+  assert.equal(ask.reads(), 0);
+  await card.getByText('Approve once').click();
+  await card.getByText('Simulated check completed once.').waitFor();
+  assert.equal(ask.reads(), 1);
+  assert.equal(ask.state(), 'done');
+  await today.close();
+  ask.close();
+  // Distinct disposable action, never a retry. A restored owner must not
+  // spend the review from their previous native admission.
+  const secondFile = join(temp, 'revocation.sqlite');
+  provisionAsk(secondFile);
+  ask = askTrial({ file: secondFile, inventory, ref, authority: () => ({
+    owner: by.person, live: access.owner, home: access.home, generation: access.ownership,
+    requester: 'Private project / Lead / task 7',
+  }) });
+  const signed = await server.client(by, ctx);
+  const rpc = await signed.get(Secrets, {}, ctx);
+  const review = await rpc.review({}, ctx);
+  const spend = () => rpc.decide({ review, decision: 'approve' }, ctx);
+  await store.setOwner({ person: by.person, owner: false }, ctx);
+  await assert.rejects(spend());
+  await store.setOwner({ person: by.person, owner: true }, ctx);
+  await until(rpc.state, s => s.kind === 'live', withAbortSignal(AbortSignal.timeout(5000), ctx));
+  await assert.rejects(spend(), /unavailable|forbidden/i);
+  assert.equal(ask.reads(), 0);
+  await signed.close(ctx);
+  console.log('PASS restored native admission cannot spend earlier Ask review');
+  console.log('PASS disposable Today: Settings Ask → exact signed review → one simulated check');
+  await page.reload();
+  await click('Secrets');
+  await click('Load policies');
   await click('Preview change');
   await expect('Save policy');
   await store.setOwner({ person: by.person, owner: false }, ctx);
@@ -119,6 +179,7 @@ try {
   assert.deepEqual(server.pageErrors, []);
   console.log('PASS stock Settings owner policy edits, inheritance, non-owner refusal and live demotion');
 } finally {
+  ask?.close();
   for (const fn of cleanup) fn();
   await browser?.close();
   await server?.close(ctx);

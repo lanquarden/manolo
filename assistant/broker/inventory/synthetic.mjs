@@ -149,7 +149,7 @@ export function inventoryTrial(home, authority, listItems) {
     check(row);
     const binding = token('use', revision, ref, row.version);
     check(expected === undefined || expected === binding);
-    return { ...resolve(row), revision: binding };
+    return { ...resolve(row), revision: binding, version: row.version, name: row.name };
   }
 
   return { agent: { list_secrets }, owner: { targets, preview, apply }, recheck };

@@ -31,7 +31,15 @@ The [test harness](../settings/check.mjs) contributes a temporary [Secrets row](
 
 Each admitted Chord instance owns its editor. Native demotion retires that instance, so even a commit refused before entering the editor cannot revive its ticket on restoration. A matching commit consumes its preview before checking current authority. A successful write returns only `saved`; a separate refresh can fail without undoing that receipt. After a lost response reload and verify the current policy; never retry the ticket.
 
-This is not independent broker authentication. The test process models the trusted authority and shares memory with the server. It supplies a synthetic monotonic ownership generation. A real independent authority must advance this on every change including loss and restoration; the Roam flag alone cannot detect such changes between observations. There is no durable policy store, provider configuration UI, trusted approval display or Today decision flow here. The trial's short list is not a large-inventory UI.
+This is not independent broker authentication. The test process models the trusted authority and shares memory with the server. It supplies a synthetic monotonic ownership generation. A real independent authority must advance this on every change including loss and restoration; the Roam flag alone cannot detect such changes between observations. There is no durable policy store, provider configuration UI, trusted approval display or live Today decision flow here. The trial's short list is not a large-inventory UI.
+
+## Today Ask rehearsal (#314–315)
+
+The same browser command inserts a [review card](../settings/ask-view.tsx) only in a disposable copy of Today. Set a vault to Ask in Settings, then review the fixture's single Kitchen status request in Today. The signed owner sees the requester, item label and version, method, destination, parameters, audience and expiry. Expand **Exact binding** for home, generation, opaque reference, request and revision. Approve once or deny; neither changes the policy.
+
+The [rehearsal](../settings/ask.mjs) compares the entire review under the original signed person, sign-in and native admission. It rechecks metadata and policy before spending, dispatch and settlement. A SQLite conditional update consumes one proposal before the simulated effect (incrementing a counter). Restart retires an open review and treats interrupted spend or dispatch as unknown. Do not retry an uncertain result. The [tests](../ask.test.mjs) include concurrent calls, altered fields, expiry, policy changes, interrupted responses and ledger reopen. Run `mise exec -- node --test assistant/broker/ask.test.mjs`.
+
+**Proof stops at the rehearsal.** The fixture supplies the requester, task and destination; no real workload or action is attested. A fresh decision on a signed-in Roam connection is not a new sign-in, cryptographic owner assertion, trusted display or independent broker proof. A disposable single-row ledger is not rollback detection or distributed writer fencing. No credential fetch, external request or agent result path exists. The managed Today package and workload refusal are unchanged.
 
 ## Integration gates, not shipped behavior
 
