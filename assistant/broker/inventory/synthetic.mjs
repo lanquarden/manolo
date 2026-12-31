@@ -13,6 +13,8 @@ export function inventoryTrial(home, authority, listItems) {
   const rules = new Map();
   const previews = new WeakMap();
   let generation = 0;
+  let incarnation = 0;
+  let observed = new Set();
   function access() {
     try { return structuredClone(authority()); }
     catch { throw Error('unavailable'); }
@@ -22,7 +24,7 @@ export function inventoryTrial(home, authority, listItems) {
 
   function resolve({ vault, id }, policy = rules) {
     const item = policy.get(`${vault}/${id}`);
-    if (item) return { policy: item, source: 'item' };
+    if (item) return { policy: item.policy, source: 'item' };
     if (policy.has(vault)) return { policy: policy.get(vault), source: 'vault' };
     return { policy: 'Deny', source: 'fallback' };
   }
@@ -42,13 +44,13 @@ export function inventoryTrial(home, authority, listItems) {
         check(page.revision === revision && Array.isArray(page.items));
         const seen = new Set();
         for (const item of page.items) {
-          const { id, version, title: name } = item;
+          const { id, version, publicLabel: name } = item;
           check(uuid(id) && item.vault.id === vault && positive(version) && !seen.has(id));
           seen.add(id);
           if (Object.hasOwn(item, 'state')) continue;
           check(typeof name === 'string' && name.trim() && name.length <= 256 && !/\p{C}/u.test(name));
           check(!/(?:[a-z][a-z0-9+.-]*:|www\.|@)/i.test(name));
-          rows.push({ vault, id, version, name, ref: token('item', epoch, vault, id) });
+          rows.push({ vault, id, version, name });
         }
       }
       const end = access();
@@ -56,6 +58,23 @@ export function inventoryTrial(home, authority, listItems) {
       check(!requireOwner || end.owner === true);
       check(Array.isArray(end.shared) && end.shared.every(uuid));
       check(JSON.stringify(end.shared.sort()) === JSON.stringify(vaults));
+      // Retire exceptions and outstanding handles on observed disappearance,
+      // move or version drift. Track blinded identities only, not a catalog.
+      const currentItems = new Set(rows.map(row => `${row.vault}/${row.id}`));
+      const live = new Set(rows.map(row => token('seen', row.vault, row.id, row.version)));
+      if ([...observed].some(identity => !live.has(identity))) {
+        incarnation++;
+        generation++;
+        for (const key of rules.keys()) {
+          if (key.includes('/') && !currentItems.has(key)) rules.set(key, { policy: 'Deny' });
+        }
+      }
+      observed = live;
+      for (const row of rows) {
+        const key = `${row.vault}/${row.id}`;
+        if (rules.has(key) && rules.get(key).version !== row.version) rules.set(key, { policy: 'Deny' });
+        row.ref = token('item', epoch, incarnation, row.vault, row.id, row.version);
+      }
       rows.sort((a, b) => a.vault.localeCompare(b.vault, 'en') || a.id.localeCompare(b.id, 'en'));
       return { rows, vaults, revision: token('snapshot', epoch, revision, generation, vaults, rows) };
     } catch {
@@ -83,7 +102,8 @@ export function inventoryTrial(home, authority, listItems) {
     const key = id === null ? vault : `${vault}/${id}`;
     const proposed = new Map(rules);
     if (policy === 'Inherit') proposed.delete(key);
-    else proposed.set(key, policy);
+    else if (id === null) proposed.set(key, policy);
+    else proposed.set(key, { policy, version: rows.find(row => row.vault === vault && row.id === id).version });
     const affected = [];
     for (const row of rows) {
       const before = resolve(row), after = resolve(row, proposed);
@@ -109,8 +129,10 @@ export function inventoryTrial(home, authority, listItems) {
   function recheck(ref, expected = undefined) {
     const { rows, revision } = snapshot();
     const row = rows.find(row => row.ref === ref);
-    check(row && (expected === undefined || expected === revision));
-    return { ...resolve(row), revision };
+    check(row);
+    const binding = token('use', revision, ref, row.version);
+    check(expected === undefined || expected === binding);
+    return { ...resolve(row), revision: binding };
   }
 
   return { agent: { list_secrets }, owner: { preview, apply }, recheck };

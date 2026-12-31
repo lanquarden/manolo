@@ -3,8 +3,8 @@ import { test } from 'node:test';
 import { inventoryTrial } from './inventory/synthetic.mjs';
 
 const a = 'a'.repeat(26), b = 'b'.repeat(26), hidden = 'h'.repeat(26);
-const item = (vault, id = 'i', title = 'Example') => ({
-  vault: { id: vault }, id: id.repeat(26), title, version: 1,
+const item = (vault, id = 'i', publicLabel = 'Example') => ({
+  vault: { id: vault }, id: id.repeat(26), publicLabel, version: 1,
   fields: [{ value: 'PRIVATE' }], notesPlain: 'PRIVATE', urls: [{ href: 'PRIVATE' }],
 });
 function fixture(home = 'first') {
@@ -29,7 +29,7 @@ test('discover only shared metadata, including fallback Deny; no provider diagno
   assert.deepEqual(calls, [a, b]);
   assert.throws(() => owner.preview(hidden, null, 'Allow'), /unavailable/);
   assert.ok(!calls.includes(hidden));
-  Object.defineProperty(rows.get(a)[0], 'title', { get() { throw Error('PRIVATE'); } });
+  Object.defineProperty(rows.get(a)[0], 'publicLabel', { get() { throw Error('PRIVATE'); } });
   assert.throws(() => agent.list_secrets(), { message: 'unavailable' });
 });
 
@@ -43,7 +43,7 @@ test('new items inherit; duplicate titles, rename and move never select policy b
   const [one, two] = list();
   assert.notEqual(one.ref, two.ref);
   assert.deepEqual(list().map(x => [x.policy, x.source]), [['Allow', 'item'], ['Ask', 'vault']]);
-  original.title = 'Renamed';
+  original.publicLabel = 'Renamed';
   assert.deepEqual(list()[0], { ...one, name: 'Renamed' });
   edit(owner, a, original.id, 'Inherit');
   edit(owner, a, null, 'Deny');
@@ -122,7 +122,7 @@ test('stale Connect, revoked shares, wrong home or generation and ambiguous meta
   }
 });
 
-test('no disclosure after share withdrawal during enumeration or from a URL title', () => {
+test('no disclosure after share withdrawal during enumeration or from a URL label', () => {
   const access = { home: 'first', epoch: 1, revision: 1, shared: [a] };
   const trial = inventoryTrial('first', () => access, () => {
     access.shared = [];
