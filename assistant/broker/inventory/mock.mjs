@@ -4,6 +4,7 @@ import { createServer } from 'node:https';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { provisionPolicy } from './policy-store.mjs';
 import { certificate } from '../fixture.mjs';
 import { hash } from '../external/https.mjs';
 import { loopbackInventory } from './loopback.mjs';
@@ -40,6 +41,7 @@ export async function mock(t) {
   await once(server, 'listening');
   t.after(() => server.close());
   const config = {
+    binding: provisionPolicy(join(dir, 'policy.sqlite'), access.home, access.epoch, access.shared),
     home: 'first', port: server.address().port, ca: ca.cert, serverPin: tls.pin, authority: () => access,
   };
   assert.throws(() => loopbackInventory(config));

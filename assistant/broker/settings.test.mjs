@@ -8,7 +8,7 @@ async function fixture() {
   const vault = 'v'.repeat(26);
   const state = { home: 'demo', shared: [vault], revision: 1, epoch: 1, owner: true, generation: 1, now: 0 };
   const item = { vault: { id: vault }, id: 'i'.repeat(26), version: 1, publicLabel: 'Office' };
-  const trial = inventoryTrial(state.home, () => state, () => ({ revision: state.revision, items: [item] }));
+  const trial = inventoryTrial(state.home, () => state, () => ({ revision: state.revision, items: [item] }), 'isolated-test');
   const policy = editor(trial.owner, a => a.person === actor.person && state.owner && state.generation, () => state.now);
   const list = await policy.list(actor);
   const args = { revision: list.revision, ref: list.choices[1].ref, policy: 'Allow' };

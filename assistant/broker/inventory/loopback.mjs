@@ -32,14 +32,15 @@ function metadata(vault, body, access) {
   });
 }
 
-export function loopbackInventory({ enabled = false, home, port, ca, serverPin, authority } = {}) {
+export function loopbackInventory({ enabled = false, home, port, ca, serverPin, authority, binding } = {}) {
   check(enabled === true && opaque(home) && positive(port) && port <= 65535 && ca && pin(serverPin));
   const read = () => structuredClone(authority());
   const { epoch, shared } = read();
   check(positive(epoch) && Array.isArray(shared) && shared.length <= 8 && shared.every(uuid));
   check(new Set(shared).size === shared.length);
   let pages;
-  const policy = inventoryTrial(home, read, vault => pages.get(vault));
+  check(binding?.file && binding.site && binding.inode);
+  const policy = inventoryTrial(home, read, vault => pages.get(vault), binding);
   const available = new WeakMap();
   let busy = false;
   let ownership = 0;
@@ -106,6 +107,10 @@ export function loopbackInventory({ enabled = false, home, port, ca, serverPin, 
         }), true);
       },
     },
+    fence: (ref, revision, transition) => run(false, guard => policy.fence(ref, revision, item => {
+      guard();
+      return transition(item);
+    }), true),
     recheck: (ref, revision) => run(false, () => policy.recheck(ref, revision)),
   };
 }

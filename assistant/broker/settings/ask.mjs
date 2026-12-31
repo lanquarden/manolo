@@ -56,26 +56,32 @@ export function askTrial({ file, inventory, authority, ref, now = Date.now, paus
       isDeepStrictEqual(input, { decision: input.decision, review: current.snapshot }));
     pending = undefined;
     const { issued, expires, request } = current.snapshot;
-    async function guard() {
+    async function advance(from, to) {
       const details = await scope(actor, live);
-      const at = now();
-      check(Number.isSafeInteger(at) && at >= issued && at < expires && performance.now() - current.start < 30000);
-      check(live() === true && isDeepStrictEqual({ ...details, issued, expires, request }, current.snapshot));
+      check(isDeepStrictEqual({ ...details, issued, expires, request }, current.snapshot));
+      // Do not await between the last policy check and this simulated effect.
+      // Another local writer can revoke before this fence, not inside it.
+      await inventory.fence(ref, current.snapshot.revision, item => {
+        const a = authority();
+        check(item.policy === 'Ask' && a.live === true && a.owner === current.person &&
+          a.home === details.home && a.generation === details.generation && a.requester === details.requester);
+        const at = now();
+        check(Number.isSafeInteger(at) && at >= issued && at < expires && performance.now() - current.start < 30000);
+        check(live() === true);
+        step(from, to);
+        if (to === 'dispatch') reads++; // Entire simulated effect.
+      });
     }
     if (input.decision === 'deny') {
       step('review', 'denied');
       return { status: 'denied' };
     }
     try {
-      await guard();
-      step('review', 'spent');
+      await advance('review', 'spent');
       await pause('spent');
-      await guard();
-      step('spent', 'dispatch');
-      reads++; // Entire simulated effect. No network, provider data or user callback.
+      await advance('spent', 'dispatch');
       await pause('dispatch');
-      await guard();
-      step('dispatch', 'done');
+      await advance('dispatch', 'done');
       return { status: 'done' };
     } catch {
       db.exec(`UPDATE rehearsal SET state='retired' WHERE state='review';

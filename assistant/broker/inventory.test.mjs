@@ -15,7 +15,7 @@ function fixture(home = 'first') {
     calls.push(vault);
     return { revision: 1, items: rows.get(vault) };
   };
-  const trial = inventoryTrial(home, () => access, connect);
+  const trial = inventoryTrial(home, () => access, connect, 'isolated-test');
   return { ...trial, access, rows, calls };
 }
 const edit = (owner, vault, id, policy) => owner.apply(owner.preview(vault, id, policy));
@@ -127,7 +127,7 @@ test('no disclosure after share withdrawal during enumeration or from a URL labe
   const trial = inventoryTrial('first', () => access, () => {
     access.shared = [];
     return { items: [item(a)], revision: 1 };
-  });
+  }, 'isolated-test');
   assert.throws(() => trial.agent.list_secrets(), { message: 'unavailable' });
   const { agent, rows } = fixture();
   rows.set(a, [item(a, 'i', 'https://example.invalid/PRIVATE')]);

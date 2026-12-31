@@ -1,4 +1,5 @@
 // Offline specification only. One instance per authenticated home and share epoch.
+import { policyStore } from './policy-store.mjs';
 import { createHmac, randomBytes } from 'node:crypto';
 
 function check(ok) {
@@ -7,10 +8,10 @@ function check(ok) {
 const uuid = value => typeof value === 'string' && /^[a-z0-9]{26}$/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
 
-export function inventoryTrial(home, authority, listItems) {
-  const key = randomBytes(32);
+export function inventoryTrial(home, authority, listItems, binding) {
+  let key = randomBytes(32);
   const token = (...parts) => createHmac('sha256', key).update(JSON.stringify([home, ...parts])).digest('base64url');
-  const rules = new Map();
+  let rules = new Map();
   const previews = new WeakMap();
   let generation = 0;
   let incarnation = 0;
@@ -21,6 +22,31 @@ export function inventoryTrial(home, authority, listItems) {
   }
   const epoch = access()?.epoch;
   check(typeof home === 'string' && home.length && positive(epoch));
+
+  const transact = binding === 'isolated-test' ? null : policyStore(binding, home, epoch);
+  let durable;
+  function run(operation) {
+    if (!transact) return operation();
+    let failed = false;
+    const result = transact((state, revision) => {
+      durable = state;
+      key = Buffer.from(state.key, 'hex');
+      rules = new Map(state.rules);
+      observed = new Set(state.observed);
+      incarnation = state.incarnation;
+      generation = revision;
+      let answer;
+      // A refused stale reference can still be the first observation of a
+      // removal. Commit any validated invalidations even on refusal.
+      try { answer = operation(); } catch { failed = true; }
+      state.rules = [...rules];
+      state.observed = [...observed];
+      state.incarnation = incarnation;
+      return { result: answer, revision: generation };
+    });
+    check(!failed);
+    return result;
+  }
 
   function resolve({ vault, id }, policy = rules) {
     const item = policy.get(`${vault}/${id}`);
@@ -58,6 +84,19 @@ export function inventoryTrial(home, authority, listItems) {
       check(!requireOwner || end.owner === true);
       check(Array.isArray(end.shared) && end.shared.every(uuid));
       check(JSON.stringify(end.shared.sort()) === JSON.stringify(vaults));
+      rows.sort((a, b) => a.vault.localeCompare(b.vault, 'en') || a.id.localeCompare(b.id, 'en'));
+      if (durable) {
+        const fingerprint = token('membership', vaults, rows);
+        check(JSON.stringify(vaults) === JSON.stringify(durable.shared));
+        check(positive(end.ownership) && end.ownership >= durable.ownership && revision >= durable.inventory);
+        check(revision !== durable.inventory || fingerprint === durable.fingerprint);
+        if (revision !== durable.inventory || end.ownership !== durable.ownership) {
+          generation++;
+          durable.inventory = revision;
+          durable.ownership = end.ownership;
+          durable.fingerprint = fingerprint;
+        }
+      }
       // Retire exceptions and outstanding handles on observed disappearance,
       // move or version drift. Track blinded identities only, not a catalog.
       const currentItems = new Set(rows.map(row => `${row.vault}/${row.id}`));
@@ -75,7 +114,6 @@ export function inventoryTrial(home, authority, listItems) {
         if (rules.has(key) && rules.get(key).version !== row.version) rules.set(key, { policy: 'Deny' });
         row.ref = token('item', epoch, incarnation, row.vault, row.id, row.version);
       }
-      rows.sort((a, b) => a.vault.localeCompare(b.vault, 'en') || a.id.localeCompare(b.id, 'en'));
       return { rows, vaults, revision: token('snapshot', epoch, revision, generation, vaults, rows) };
     } catch {
       throw Error('unavailable');
@@ -152,5 +190,12 @@ export function inventoryTrial(home, authority, listItems) {
     return { ...resolve(row), revision: binding, version: row.version, name: row.name };
   }
 
-  return { agent: { list_secrets }, owner: { targets, preview, apply }, recheck };
+  const guarded = fn => (...args) => run(() => fn(...args));
+  return {
+    agent: { list_secrets: guarded(list_secrets) },
+    owner: { targets: guarded(targets), preview: guarded(preview), apply: guarded(apply) },
+    recheck: guarded(recheck),
+    // Broker-only synchronous transition under the same policy write lock.
+    fence: guarded((ref, expected, transition) => transition(recheck(ref, expected))),
+  };
 }

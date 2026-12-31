@@ -38,15 +38,18 @@ test('no stale Allow or handle after move out and back or observed version reuse
   const restore = { ...access.digests };
   rows[a].pop();
   rows[b].push(item(b, i));
+  access.revision++;
   access.digests = { [a]: digest(a, [[j, 1, null]]), [b]: digest(b, [[i, 1, null]]) };
   await assert.rejects(recheck(old.ref), denied);
   rows[b].pop();
   rows[a].push(item(a, i));
+  access.revision++;
   access.digests = restore;
   const current = (await agent.list_secrets()).items[0];
   assert.notEqual(current.ref, old.ref);
   assert.equal(current.policy, 'Deny');
   await owner.apply(await owner.preview(a, i, 'Allow'));
+  access.revision++;
   rows[a][1].version++;
   access.digests[a] = digest(a, [[i, 2, null], [j, 1, null]]);
   assert.equal((await agent.list_secrets()).items[0].policy, 'Deny');
@@ -131,7 +134,7 @@ test('async edit fence rejects expiry during TLS read and observed ownership res
   const api = editor(f.owner, () => f.access.ownership, () => time);
   const actor = { person: 'owner', signIn: 'session' };
   const { choices, revision } = await api.list(actor);
-  const prepare = () => api.preview(actor, { ref: choices[0].ref, revision, policy: 'Allow' });
+  const prepare = async () => api.preview(actor, { ref: choices[0].ref, revision: (await api.list(actor)).revision, policy: 'Allow' });
   const first = await prepare();
   f.access.owner = false;
   f.access.ownership++;

@@ -15,7 +15,7 @@ async function fixture(t, pause) {
   const auth = { home: 'first', requester: 'Private project / Lead / task 7', owner: 'owner', live: true, generation: 1 };
   const access = { home: 'first', owner: true, shared: [vault], revision: 1, epoch: 1, time: 100 };
   const item = { id: 'i'.repeat(26), version: 1, publicLabel: 'Office', vault: { id: vault } };
-  const inventory = inventoryTrial('first', () => access, () => ({ revision: 1, items: [item] }));
+  const inventory = inventoryTrial('first', () => access, () => ({ revision: 1, items: [item] }), 'isolated-test');
   const set = policy => inventory.owner.apply(inventory.owner.preview(vault, null, policy));
   set('Ask');
   const ref = inventory.agent.list_secrets().items[0].ref;
