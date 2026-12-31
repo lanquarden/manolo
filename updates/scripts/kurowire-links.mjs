@@ -32,7 +32,8 @@ export function connectDelegations(path, source) {
     replace(
       'methods: {',
       `methods: {
-      proveQuestion: method(obj({ nonce:str(), main:str(), owner:str(), call:str() }),bool()),
+      proveQuestion: method(obj({ nonce:str(), main:str(), owner:str(), call:str(), launch:opt(str()), direct:opt(bool()) }),bool()),
+      auditSubmission:method(obj({conversation:str(),requests:arr(str(),{max:2})}),int()),
       context: method(obj({mark: opt(str()), report: opt(obj({ nonce:str(), call:str() }))}), obj({ verified:bool(), marked:bool(), main: str(), submission:str(), inputs: arr(str()), cursor:int(), busy:bool(), stopped:bool() })),`,
     );
     replace('alone: bool(),', 'alone: bool(), main: opt(str()), cursor: opt(int()), expires: opt(num()),');
@@ -124,7 +125,19 @@ export function connectDelegations(path, source) {
     replace('conversationId, type InputAuthor', 'conversationKey, conversationId, type InputAuthor');
     replace(
       'withdraw: async',
-      `proveQuestion:async (proof,ctx)=>{
+      `auditSubmission:async({conversation,requests},ctx)=>{
+        const at=sure(await main(ctx));
+        if(reserved(runtime.value.dir)||at.open.closing)return 0;
+        return at.durable.commit(async tx=>{
+          const id=conversationId(conversation as never);
+          for(const request of requests){
+            const sub=await tx.submissionByRequest(id,request);
+            if(sub?.type==='input'&&sub.entry!==undefined&&sub.conversationId===id&&sub.requestId===request)return Number(sub.entry);
+          }
+          return 0;
+        },ctx);
+      },
+      proveQuestion:async (proof,ctx)=>{
           const at=sure(await main(ctx));
           if (reserved(runtime.value.dir) || conversationKey(at.id)!==proof.main) return false;
           return at.durable.commit(async tx=>{
@@ -133,6 +146,8 @@ export function connectDelegations(path, source) {
             const author=inputAuthor(await tx.entry(run.first));
             const sub=await tx.submission(run.inputs[0]!);
             const s=settings.value;
+            if(proof.direct && (!sub?.requestId?.startsWith('sessions:'+proof.owner+':') ||
+                (proof.launch!==undefined && sub.requestId!=='sessions:'+proof.owner+':'+proof.launch)))return false;
             return !!sub && sub.type==='input' && sub.entry===run.first && author?.kind==='person' && author.person===proof.owner &&
               !at.open.closing && harness.value===at.open && s?.known===true && !s.ended && conversationId(s.main)===at.id &&
               proves(proof,String(run.inputs[0]),run.first);

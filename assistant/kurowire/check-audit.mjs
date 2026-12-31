@@ -1,5 +1,5 @@
-import { callerKeyOf, withTicks } from '@earendil-works/pi-roam/v1';
-import { SessionAccess } from '@earendil-works/pi-roam/v1/server';
+import { PI_WORKSPACE, callerKeyOf, withTicks } from '@earendil-works/pi-roam/v1';
+import { RolePersons, SessionAccess } from '@earendil-works/pi-roam/v1/server';
 import { AgentConversation, AgentKind, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
 import { callAnswer, person, testModelProvider } from '@earendil-works/pi-roam/v1/testing';
 import assert from 'node:assert/strict';
@@ -139,7 +139,7 @@ export async function checkAudit({
       'SECRET',
     ]);
     await targetFeed.submit(
-      { parts: ['Please hand off this disposable session.'], whenBusy: 'followUp', requestId: 'handoff' },
+      { parts: ['Please review the early steps.'], whenBusy: 'followUp', requestId: 'handoff' },
       ctx,
     );
     for (let i = 0; i < 100 && !(await recent()).some((e) => e.kind === 'pi.reset'); i++) await delay(100);
@@ -173,6 +173,406 @@ export async function checkAudit({
     assert.ok(compact?.id > reset.id);
     const input = (await recent()).find((e) => e.kind === 'pi.harness.input');
     assert.ok(input);
+    if (process.argv.includes('--investigation')) {
+      const { InvestigationOwner } = await import(join(dir, 'auditor.ts'));
+      const { thingsStore } = await import('@earendil-works/pi-roam/v1/testing');
+      const { inputAuthor } = await import('@earendil-works/pi-roam/v1/harness');
+      const store = await thingsStore(server.host, ctx);
+      await coord.setGrant({ ...route, delegate: true, remove: true }, ctx);
+      for (const session of [lead.id, auditor])
+        await store.setPrivate({ workspace: session, private: true }, ctx);
+      const ctl = await client.get(InvestigationOwner, {}, ctx);
+      const feed = withTicks(
+        await client.get(AgentConversation, { session: auditor, conversation: ROOT_MAIN }, ctx),
+        'send',
+      );
+      const submissions = async () => (await feed.entries({ order: 'descending', limit: 100 }, ctx)).items;
+      const pauseUntil = async (fn, label) => {
+        for (let i = 0; i < 200; i++) {
+          const value = await fn();
+          if (value) return value;
+          await delay(60);
+        }
+        assert.fail(label);
+      };
+      await script(auditor, 'Investigation', ['Waiting']);
+      await app.getByText('Session investigations', { exact: true }).click();
+      await app.getByLabel('Auditor session', { exact: true }).selectOption(`${source}:${auditor}`);
+      await app.getByLabel('Target session', { exact: true }).selectOption(`${thing}:${lead.id}`);
+      await app.getByText(/A private project is not enough/).waitFor();
+      assert.equal(await app.getByLabel('Investigation delegation').isChecked(), false);
+      assert.equal(await app.getByLabel('Investigation return').isChecked(), false);
+      assert.equal(
+        await app
+          .getByLabel('Target session', { exact: true })
+          .locator(`option[value="${thing}:${analyst.id}"]`)
+          .count(),
+        0,
+      );
+      await app.getByRole('button', { name: /Whole Lead metadata/ }).click();
+      assert.equal(await app.getByLabel('Investigation delegation').isChecked(), true);
+      assert.equal(await app.getByLabel('Investigation return').isChecked(), true);
+      await app.getByRole('button', { name: 'Grant & Run' }).click();
+      const run = await pauseUntil(async () => (await ctl.progress({}, ctx))[0], 'no UI grant');
+      assert.equal(run.range, 'whole');
+      assert.ok(run.kinds.includes('delegation') && run.kinds.includes('return'));
+      assert.equal(run.extended, false);
+      assert.equal(run.operator, lead.id);
+      assert.equal(run.contentEntry, undefined);
+      const launch = await pauseUntil(
+        async () =>
+          (await submissions()).find(
+            (e) => e.kind === 'pi.harness.input' && JSON.stringify(e.model).includes(run.grant),
+          ),
+        'no owner submit',
+      );
+      assert.equal(inputAuthor(launch).person, by.person);
+      assert.equal(
+        (await submissions()).filter(
+          (e) => e.kind === 'pi.harness.input' && JSON.stringify(e.model).includes(run.grant),
+        ).length,
+        1,
+      );
+      await app.getByRole('button', { name: 'Cancel investigation' }).click();
+      await pauseUntil(
+        async () => (await ctl.progress({}, ctx))[0].reason === 'cancelled',
+        'no cancellation',
+      );
+      console.log('PASS signed Grant & Run submitted once from Today without a route, owner cancelled');
+      const base = {
+        ...route,
+        conversation: ROOT_MAIN,
+        range: 'whole',
+        kinds: ['tool', 'delegation', 'return'],
+      };
+      await assert.rejects(guest.get(InvestigationOwner, {}, ctx));
+      await assert.rejects(worker.get(InvestigationOwner, {}, ctx));
+      const visitor = await person(server, { name: 'Visitor' }, ctx),
+        party = { kind: 'person', person: visitor.person },
+        agentParty = { kind: 'agent', session: analyst.id };
+      const group = await store.makeGroup({ name: 'Trial group', managedBy: { kind: 'people' } }, ctx);
+      const groupParty = { kind: 'group', group };
+      const sourceOf = { kind: 'manual' };
+      const role = (row, rung = 'viewer') =>
+        store.setRole({ ...row, role: rung, source: sourceOf, by: sourceOf }, ctx);
+      const elevate = (row) => store.elevate({ ...row, until: Date.now() + 60000, by: sourceOf }, ctx);
+      const candidates = [
+        { session: auditor, grid: source },
+        { session: lead.id, grid: thing },
+      ];
+      const eligible = () => ctl.eligible({ candidates }, ctx);
+      const listed = () =>
+        server.host.root(async (c) => {
+          const roster = await c.get(RolePersons, { workspace: PI_WORKSPACE });
+          await roster.persons.watch(c);
+          return roster.persons.value.includes(visitor.person);
+        }, ctx);
+      const refuse = async (label) => {
+        assert.ok((await eligible()).length < 2, label);
+        await assert.rejects(ctl.start(base, ctx), label);
+      };
+      const direct = { workspace: auditor, party };
+      const inherited = { workspace, party: agentParty };
+      const elevated = { workspace: lead.id, party: agentParty };
+      if (!process.argv.includes('--investigation-fault')) {
+        await coord.setGrant({ ...route, delegate: true, remove: false }, ctx);
+        assert.equal((await eligible()).length, 2);
+        await coord.setGrant({ ...route, delegate: true, remove: true }, ctx);
+        await role({ workspace: analyst.id, party });
+        assert.equal(await listed(), true);
+        assert.equal((await eligible()).length, 2);
+        await store.unsetRole({ workspace: analyst.id, party }, ctx);
+        await store.addToGroup({ group, person: visitor.person, source: sourceOf }, ctx);
+        for (const [label, row, rung] of [
+          ['direct reader', direct, 'viewer'],
+          ['target group', { workspace: lead.id, party: groupParty }, 'viewer'],
+          ['inherited admin', { workspace, party }, 'admin'],
+          ['inherited agent', inherited, 'admin'],
+          ['direct agent', { workspace: auditor, party: agentParty }, 'viewer'],
+        ]) {
+          await role(row, rung);
+          assert.equal(await listed(), row.party.kind !== 'agent', label);
+          await refuse(label);
+          await store.unsetRole(row, ctx);
+          assert.equal((await eligible()).length, 2, label);
+        }
+        await store.setOwner({ person: visitor.person, owner: true }, ctx);
+        assert.equal(await listed(), true);
+        await refuse('co-owner');
+        await store.setOwner({ person: visitor.person, owner: false }, ctx);
+        for (const row of [direct, elevated, { workspace: auditor, party: groupParty }]) {
+          await elevate(row);
+          assert.equal(await listed(), false);
+          await refuse('elevation only');
+          await store.takeBack(row, ctx);
+          assert.equal((await eligible()).length, 2);
+        }
+        console.log(
+          'PASS ordinary coordination preserves eligibility, direct/group/inherited/other owner/agent and elevation-only audience denied',
+        );
+      }
+      const globalReader = { workspace: store.pi, party: agentParty };
+      const reviewed = async (scope) => {
+        const { name, ...readerApproval } = await ctl.reviewReader(scope, ctx);
+        assert.equal(readerApproval.reader, analyst.id);
+        assert.ok(name);
+        return { ...scope, readerApproval };
+      };
+      const runTool = async (job, code, requestId = job.grant) => {
+        const before = await submissions(),
+          n = before.filter((e) => e.kind === 'pi.assistant').length;
+        await script(auditor, 'Read ' + n, [
+          ...Array(n).fill('unused'),
+          callAnswer('codemode', { code }),
+          'Done',
+        ]);
+        await feed.submit({ parts: ['Investigate'], whenBusy: 'followUp', requestId }, ctx);
+        const after = await pauseUntil(async () => {
+          const rows = await submissions();
+          return rows.filter((e) => e.kind === 'pi.assistant').length >= n + 2 && rows;
+        }, 'missing audit response');
+        const result = after.filter((e) => e.kind === 'pi.tool-result').at(-1).model[0];
+        assert.equal(result.isError, false);
+        return JSON.parse(result.content.at(-1).text);
+      };
+      const tool = 'tools.manolo__kurowire__grid__investigate_session';
+      if (process.argv.includes('--investigation-fault')) {
+        const status = async (job) => (await ctl.progress({}, ctx)).find((row) => row.grant === job.grant);
+        const read = (job, page = 1) =>
+          `try{const p=await ${tool}({grant:'${job.grant}',page:${page}});return {scanned:p.scanned,more:p.more,upper:p.upper}}catch{return {denied:true}}`;
+        for (const [kind, expected] of [
+          ['handoff', 'awaiting'],
+          ['usage', 'failed'],
+        ]) {
+          const scope = { ...base, kinds: [kind] };
+          const job = await ctl.start(scope, ctx);
+          const result = await runTool(job, read(job));
+          if (kind === 'usage') assert.equal(result.denied, true);
+          else assert.equal(result.more, false);
+          assert.equal((await status(job)).reason, expected);
+          await assert.rejects(ctl.start({ ...scope, range: 'since' }, ctx));
+        }
+        console.log(
+          'PASS absent worker acknowledgment and failed receipt commit cannot establish a since baseline',
+        );
+        for (const [label, add, remove] of [
+          ['new person', () => role(direct), () => store.unsetRole(direct, ctx)],
+          ['inherited agent', () => role(inherited, 'admin'), () => store.unsetRole(inherited, ctx)],
+          [
+            'group grant',
+            () => role({ workspace: lead.id, party: groupParty }),
+            () => store.unsetRole({ workspace: lead.id, party: groupParty }, ctx),
+          ],
+          ['temporary elevation', () => elevate(elevated), () => store.takeBack(elevated, ctx)],
+          [
+            'roster only',
+            () => role({ workspace: analyst.id, party }),
+            () => store.unsetRole({ workspace: analyst.id, party }, ctx),
+          ],
+        ]) {
+          const scope = { ...base, kinds: ['anchor'] };
+          const job = await ctl.start(scope, ctx);
+          const attempt = runTool(job, read(job));
+          await pauseUntil(() => existsSync(join(dir, 'wait-' + job.grant)), label);
+          await add();
+          await writeFile(join(dir, 'go-' + job.grant), '');
+          assert.equal((await attempt).denied, true, label);
+          await remove();
+          assert.equal((await status(job)).reason, 'failed');
+          await assert.rejects(ctl.start({ ...scope, range: 'since' }, ctx));
+        }
+        console.log('PASS final release blocks new roster, reader, inherited agent and temporary elevation');
+        await role(globalReader, 'admin');
+        const timeoutPlan = await reviewed({ ...base, kinds: ['delegation'] });
+        const beforeTimeout = (await ctl.progress({}, ctx)).length;
+        await assert.rejects(ctl.start(timeoutPlan, ctx));
+        assert.equal((await ctl.progress({}, ctx)).length, beforeTimeout);
+        console.log('PASS ticket denied at exactly 120000 ms without issuing a grant');
+        for (const [kind, add, remove] of [
+          [
+            'anchor',
+            () => role({ workspace: lead.id, party: agentParty }, 'admin'),
+            () => store.unsetRole({ workspace: lead.id, party: agentParty }, ctx),
+          ],
+          ['anchor', () => store.unsetRole(globalReader, ctx), () => role(globalReader, 'admin')],
+          ['tool', () => role(direct), () => store.unsetRole(direct, ctx)],
+        ]) {
+          const scope = { ...base, kinds: [kind] };
+          const job = await ctl.start(await reviewed(scope), ctx);
+          const attempt = runTool(job, read(job));
+          await pauseUntil(() => existsSync(join(dir, 'wait-' + job.grant)), kind);
+          await add();
+          await writeFile(join(dir, 'go-' + job.grant), '');
+          assert.equal((await attempt).denied, true);
+          await remove();
+          await assert.rejects(ctl.reviewReader({ ...scope, range: 'since' }, ctx));
+        }
+        await store.unsetRole(globalReader, ctx);
+        console.log('PASS approved-reader drift denied at release and acknowledgment');
+        const lateScope = { ...base, kinds: ['return'] };
+        const late = await ctl.start(lateScope, ctx);
+        assert.equal((await runTool(late, read(late))).denied, true);
+        await assert.rejects(ctl.start({ ...lateScope, range: 'since' }, ctx));
+        const ackScope = { ...base, kinds: ['compaction'] };
+        const ackJob = await ctl.start(ackScope, ctx);
+        const completed = await runTool(ackJob, read(ackJob));
+        assert.equal(completed.more, false);
+        assert.equal((await status(ackJob)).reason, 'exhausted');
+        const since = await ctl.start({ ...ackScope, range: 'since' }, ctx);
+        assert.equal((await status(since)).lower, completed.upper);
+        console.log('PASS expiry after staging completion returns success and establishes matching since');
+        for (let i = 0; i < 105; i++)
+          await targetFeed.submit(
+            { parts: ['CHAT_SECRET'], whenBusy: 'followUp', to: 'people', requestId: 'expiry-' + i },
+            ctx,
+          );
+        await role(globalReader, 'admin');
+        const stopped = await ctl.start(await reviewed({ ...base, kinds: ['failure'] }), ctx);
+        assert.equal((await runTool(stopped, read(stopped))).more, true);
+        assert.equal((await status(stopped)).renewable, false);
+        await assert.rejects(ctl.renew({ grant: stopped.grant }, ctx));
+        await store.unsetRole(globalReader, ctx);
+        const expired = await ctl.start({ ...base, kinds: ['failure'] }, ctx);
+        const first = await runTool(expired, read(expired));
+        assert.equal(first.scanned, 100);
+        assert.equal(first.more, true);
+        const p = await status(expired);
+        assert.equal(p.reason, 'expired');
+        assert.equal(p.renewable, true);
+        await assert.rejects(ctl.resume({ grant: expired.grant }, ctx));
+        await targetFeed.submit(
+          { parts: ['LATE_SECRET'], whenBusy: 'followUp', to: 'people', requestId: 'late' },
+          ctx,
+        );
+        const renewal = await ctl.renew({ grant: expired.grant }, ctx);
+        assert.equal(renewal.upper, first.upper);
+        assert.notEqual(renewal.grant, expired.grant);
+        await assert.rejects(ctl.renew({ grant: expired.grant }, ctx));
+        const result = await runTool(
+          renewal,
+          `let denied=false;try{await ${tool}({grant:'${expired.grant}',page:2})}catch{denied=true}const next=await ${tool}({grant:'${renewal.grant}',page:1});return {denied,scanned:next.scanned,upper:next.upper,more:next.more}`,
+        );
+        assert.equal(result.denied, true);
+        assert.equal(result.upper, first.upper);
+        assert.ok(result.scanned > 100);
+        assert.equal(result.more, false);
+        const feedRows = await targetFeed.entries(
+          { order: 'descending', limit: 100, maxEntry: JSON.parse(p.summary).before - 1 },
+          ctx,
+        );
+        assert.equal(result.scanned, 100 + feedRows.items.length);
+        assert.equal((await status(renewal)).reason, 'exhausted');
+        console.log(
+          'PASS expired mid-scan, fresh approval retained cursor and frozen ceiling; old authority unusable',
+        );
+        return;
+      }
+      await role(globalReader, 'admin');
+      assert.equal((await eligible()).length, 0);
+      assert.equal((await ctl.eligible({ candidates, includeInherited: true }, ctx)).length, 2);
+      await assert.rejects(ctl.start(base, ctx));
+      const grantButton = app.getByRole('button', { name: 'Grant & Run' });
+      await app.getByLabel('Include sessions with one inherited Global Admin agent').check();
+      await app.getByLabel('Auditor session', { exact: true }).selectOption(`${source}:${auditor}`);
+      await app.getByLabel('Target session', { exact: true }).selectOption(`${thing}:${lead.id}`);
+      assert.equal(await grantButton.isDisabled(), true);
+      assert.equal(await app.getByLabel(/Allow later direct/).isDisabled(), true);
+      assert.equal(await app.getByLabel(/Also share one/).isDisabled(), true);
+      await app.getByRole('button', { name: 'Review inherited reader' }).click();
+      await app.getByText(analyst.id, { exact: true }).first().waitFor();
+      const confirm = app.getByLabel('I acknowledge this existing reader for this investigation only');
+      assert.equal(await confirm.isChecked(), false);
+      await confirm.check();
+      assert.equal(await grantButton.isEnabled(), true);
+      await app.getByLabel('Investigation return').uncheck();
+      assert.equal(await grantButton.isDisabled(), true);
+      await app.getByRole('button', { name: 'Review inherited reader' }).click();
+      await confirm.check();
+      await grantButton.click();
+      const fromUI = await pauseUntil(
+        async () => (await ctl.progress({}, ctx)).find((x) => x.reader === analyst.id),
+        'no approved UI grant',
+      );
+      await pauseUntil(
+        async () =>
+          (await submissions()).some(
+            (e) => e.kind === 'pi.harness.input' && JSON.stringify(e.model).includes(fromUI.grant),
+          ),
+        'no approved owner turn',
+      );
+      await ctl.cancel({ grant: fromUI.grant }, ctx);
+      for (const mutate of [
+        (p) => (p.readerApproval.ticket = 'x'.repeat(36)),
+        (p) => (p.readerApproval.reader = lead.id),
+        (p) => p.readerApproval.upper++,
+        (p) => p.readerApproval.lower++,
+        (p) => (p.extended = true),
+        (p) => (p.content = { entry: 1, requestId: 'test', approvedText: 'test' }),
+        (p) => (p.kinds = ['tool']),
+        (p) => (p.operator = analyst.id),
+        (p) => (p.conversation = '2'),
+      ]) {
+        const changed = await reviewed(base);
+        mutate(changed);
+        await assert.rejects(ctl.start(changed, ctx));
+      }
+      const stale = await reviewed(base);
+      await targetFeed.submit(
+        { parts: ['Another entry'], to: 'people', whenBusy: 'followUp', requestId: 'shift' },
+        ctx,
+      );
+      await assert.rejects(ctl.start(stale, ctx));
+      await role(direct);
+      await assert.rejects(ctl.reviewReader(base, ctx));
+      await store.unsetRole(direct, ctx);
+      await elevate(elevated);
+      await assert.rejects(ctl.reviewReader(base, ctx));
+      await store.takeBack(elevated, ctx);
+      const one = await reviewed(base);
+      const granted = await ctl.start(one, ctx);
+      await assert.rejects(ctl.start(one, ctx));
+      await assert.rejects(ctl.resume({ grant: granted.grant }, ctx));
+      const batch = await runTool(granted, `return await ${tool}({grant:'${granted.grant}',page:1})`);
+      assert.equal(batch.upper, one.readerApproval.upper);
+      assert.equal((await ctl.progress({}, ctx)).find((x) => x.grant === granted.grant).reason, 'exhausted');
+      await store.unsetRole(globalReader, ctx);
+      console.log('PASS explicit one-use native Global Admin reader review');
+      const full = await ctl.start(base, ctx);
+      const status = await runTool(
+        full,
+        `const call=${tool};const grant='${full.grant}';const one=await call({grant,page:1,entry:${prior.id}});let page=2,out;do{out=await call({grant,page:page++})}while(out.more&&page<20);return {events:one.events,summary:JSON.parse(out.summary)}`,
+      );
+      assert.equal(status.summary.more, false);
+      assert.ok(status.events.some((e) => e.entry === prior.id && e.tool === 'assign_task'));
+      assert.equal(status.summary.totals.delegations, 2);
+      assert.equal(status.summary.totals.returns, 2);
+      const since = await ctl.start({ ...base, range: 'since' }, ctx);
+      const delta = await runTool(since, `return await ${tool}({grant:'${since.grant}',page:1})`);
+      assert.equal(delta.more, false);
+      assert.equal(delta.scanned, 0);
+      console.log('PASS scoped drill-down and exhausted matching since baseline, no double count');
+      const text = 'Please review the early steps.';
+      const input = (await recent()).find(
+        (e) => e.kind === 'pi.harness.input' && JSON.stringify(e.model).includes(text),
+      );
+      const choice = { entry: input.id, requestId: 'handoff' };
+      assert.equal(await ctl.preview({ ...route, conversation: ROOT_MAIN, ...choice }, ctx), text);
+      const content = { ...choice, approvedText: text };
+      await assert.rejects(ctl.start({ ...base, content, extended: true }, ctx));
+      await assert.rejects(ctl.start({ ...base, content: { ...content, approvedText: 'Wrong' } }, ctx));
+      const job = await ctl.start({ ...base, content }, ctx);
+      const approved = await runTool(
+        job,
+        `const grant='${job.grant}';const first=await ${tool}({grant,page:1,entry:${choice.entry}});const repeat=await ${tool}({grant,page:2,entry:${choice.entry}});return [first,repeat]`,
+      );
+      assert.equal(approved[0].excerpt, text);
+      assert.equal(approved[0].untrusted, true);
+      assert.equal(approved[1].excerpt, undefined);
+      assert.ok(!JSON.stringify(await ctl.progress({}, ctx)).includes(text));
+      assert.ok(!JSON.stringify(await owner.history({}, ctx)).includes(text));
+      console.log('PASS explicit exact recorded input released once only, never in receipts');
+      return;
+    }
     if (barrier) {
       const changes = [
         (enabled) => grid.setSettings({ frozen: enabled }, ctx),
@@ -510,4 +910,90 @@ export async function checkAudit({
     await guest.close(ctx);
     await worker.close(ctx);
   }
+}
+
+// Change only the disposable package, after verifying the pristine artifact.
+export async function investigationFaults(dir) {
+  const patch = async (file, marker, replacement) => {
+    const path = join(dir, file),
+      text = await readFile(path, 'utf8');
+    assert.equal(text.split(marker).length, 2, marker);
+    await writeFile(
+      path,
+      text.replace(marker, () => replacement),
+    );
+  };
+  const path = join(dir, 'audit-server.ts');
+  await writeFile(
+    path,
+    `import {existsSync,writeFileSync} from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';` +
+      (await readFile(path, 'utf8')),
+  );
+  await patch(
+    'audit-server.ts',
+    'release();',
+    `if(plan.kinds.length===1&&plan.kinds[0]==='anchor'){
+    writeFileSync(${JSON.stringify(join(dir, 'wait-'))}+grant,'');
+    for(let i=0;!existsSync(${JSON.stringify(join(dir, 'go-'))}+grant);i++){
+      if(i>400)throw denied();await pause(25);
+    }
+  }release();`,
+  );
+  await patch(
+    'audit-server.ts',
+    "await receipts.change({ owner: r.owner, grant, page, op: 'complete' }, root);",
+    `if(r.plan.kinds[0]==='compaction')globalThis.testExpiry=()=>{r.deadline=0;r.progress.expires=epochNow()-1;};
+  await receipts.change({ owner: r.owner, grant, page, op: 'complete' }, root);`,
+  );
+  await patch(
+    'audit-receipts.ts',
+    'const now = epochNow();',
+    `const now = (op==='complete'&&record.scope.kinds[0]==='return')?record.scope.expires:epochNow();`,
+  );
+  // Fix both reads of the review clock in this one disposable scope.
+  await patch(
+    'audit-server.ts',
+    'until: performance.now() + 120000,',
+    "until: (p.kinds[0]==='delegation'?100:performance.now()) + 120000,",
+  );
+  await patch(
+    'audit-server.ts',
+    'review.until > performance.now()',
+    'review.until > (p.kinds[0]==="delegation"?120100:performance.now())',
+  );
+  const ackMarker =
+    'live();\n              check(active(r) && !ctx.abortSignal?.aborted && r.acknowledgement === nonce);';
+  await patch(
+    'audit-server.ts',
+    ackMarker,
+    `
+    if(r.binding&&r.plan.kinds[0]==='tool'){
+      writeFileSync(${JSON.stringify(join(dir, 'wait-'))}+grant,'');
+      for(let i=0;!existsSync(${JSON.stringify(join(dir, 'go-'))}+grant);i++){
+        if(i>400)throw denied();await pause(25);
+      }
+    }${ackMarker}`,
+  );
+  // Expire only the first investigation after its first real native page.
+  await patch(
+    'audit-server.ts',
+    'r.state = state;',
+    `r.state=state;
+    if(plan.kinds.length===1 && plan.kinds[0]==='failure' && page===1 && !progress.scanned){
+      progress.expires=epochNow()-1; r.deadline=0;
+    }`,
+  );
+  await patch(
+    'coordination-tools.ts',
+    'if (!result.more)',
+    `if(!result.more && result.summary.includes('"handoffs":1'))return result;
+    if (!result.more)`,
+  );
+  await patch(
+    'audit-receipts.ts',
+    'tx.put(table, { ...row, record });',
+    `tx.put(table, { ...row, record });
+    if(op==='complete'&&record.scope.kinds.includes('usage'))throw denied();
+    if(op==='complete'&&record.scope.kinds[0]==='compaction')globalThis.testExpiry();`,
+  );
 }

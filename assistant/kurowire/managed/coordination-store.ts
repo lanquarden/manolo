@@ -93,6 +93,7 @@ export const GrantStore = kurowirePlugin.local('grant-store', {
   version: 1,
   params: {},
   members: {
+    seals: queries(obj({session:SessionId}),{one:obj({session:SessionId})}),
     grants: queries(Binding, { byOwner: obj({ owner: PersonId }), byAgent: obj({ agent: SessionId }) }),
     excludeChannel: method(
       obj({ session: SessionId, primary: SessionId, reserve: bool(), discord: opt(str()) }),
@@ -110,6 +111,7 @@ export function serveGrants(host: PluginHost) {
     const sources = self.table(DiscordSources);
     const home = self.table(ChannelHome);
     return {
+      seals:self.queries(channels,{map:({session})=>({session}),reads:['session']},{one:({session})=>query(Channels).where(row=>eq(row.session,session))}),
       grants: self.queries(
         table,
         { map: (row) => ({ ...row }), reads: Object.keys(columns) as (keyof Binding)[] },
