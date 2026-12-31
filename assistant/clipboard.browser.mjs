@@ -414,7 +414,11 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
   await pickUsage(/^Remove Project: general/);
   assert.match(await selected.innerText(), /4 answered · 640 tokens/);
   await by.selectOption('effort');
-  await explorer.getByRole('button', {name:/^Filter Effort:/}).first().click();
+  // The scripted provider reports no native effort. Pi's request must not fill it in.
+  await pickUsage('Filter Provider effort: Unknown');
+  await by.selectOption('requestedEffort');
+  await explorer.getByRole('button', {name:/^Filter Requested effort:/}).first().click();
+  assert.match(await explorer.innerText(), /Provider effort: 0/);
   await by.selectOption('outcome');
   await pickUsage('Filter Verified outcome: Unknown');
   await pickUsage('Compare previous period');

@@ -277,7 +277,8 @@ const labels: Record<Dimension, string> = {
 	provider: "Provider",
 	requested: "Requested model",
 	served: "Served model",
-	effort: "Effort",
+	effort: "Provider effort",
+	requestedEffort: "Requested effort",
 	initiative: "Initiative",
 	grid: "Grid",
 	sector: "Sector",
@@ -353,13 +354,14 @@ function Explorer({
 		(sum, row) => {
 			sum.reasoning += row.reasoning ?? 0;
 			if (row.effort && row.effort !== "Unknown") sum.effort += row.requests;
+			if (row.requestedEffort && row.requestedEffort !== "Unknown") sum.requestedEffort += row.requests;
 			if (row.outcome && row.outcome !== "Unknown") sum.outcomes += row.requests;
 			sum.reports += row.reasoningReports ?? 0;
 			sum.ms += row.elapsedMs ?? 0;
 			sum.timed += row.elapsedReports ?? 0;
 			return sum;
 		},
-		{ reasoning: 0, reports: 0, ms: 0, timed: 0, effort: 0, outcomes: 0 },
+		{ reasoning: 0, reports: 0, ms: 0, timed: 0, effort: 0, requestedEffort: 0, outcomes: 0 },
 	);
 	return (
 		<section className={`${s.panel} ${s.explorer}`} aria-label="Usage and outcomes" data-usage-explorer="">
@@ -378,7 +380,7 @@ function Explorer({
 			<small>
 				Choose a row to filter, then group by another field. Filters apply here only. Unknown means the records
 				don’t establish a value. Outcome counts are model calls, not distinct results. Filter by provider to
-				distinguish shared model IDs.
+				distinguish shared model IDs. Requested effort is not proof of provider effort.
 			</small>
 			<div className={s.filters}>
 				<label>
@@ -423,8 +425,9 @@ function Explorer({
 			</div>
 			{!!totals.requests && (
 				<small>
-					Served model reported: {fmt(totals.reported)} of {fmt(totals.requests)} calls · Recorded effort (may be
-					requested): {fmt(evidence.effort)} · Linked to verified outcomes: {fmt(evidence.outcomes)}
+					Calls reporting a served model: {fmt(totals.reported)} of {fmt(totals.requests)} calls · Provider effort:{" "}
+					{fmt(evidence.effort)} calls · Requested effort: {fmt(evidence.requestedEffort)} calls · Linked to
+					verified outcomes: {fmt(evidence.outcomes)}
 					<br />
 					<Components c={totals} /> · Reasoning subset:{" "}
 					{evidence.reports ? `${fmt(evidence.reasoning)} tokens (${fmt(evidence.reports)} calls)` : "Unknown"} ·
