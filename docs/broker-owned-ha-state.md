@@ -40,7 +40,7 @@ Require a trusted continuity checkpoint outside the ledger's rollback domain, ex
 
 ## Offline evidence required
 
-The companion trial belongs under `test/broker-owner/`, outside all runtime paths. This is its acceptance contract, not a report of passing tests. Independent test controls invent home and owner identities. Disposable SQLite, a modeled external witness and counters stand in for consumption, provider boundaries and interrupted settlement. No network, HA SDK, live workload identity, Connect adapter, external credential, registration or deployable listener.
+The companion trial belongs under `test/broker-owner/`, outside all runtime paths; see its [synthetic specification and reproduction](../test/broker-owner/README.md). This is its acceptance contract, not a report of passing tests. Independent test controls invent home and owner identities. Disposable SQLite, a modeled external witness and counters stand in for consumption, provider boundaries and interrupted settlement. No network, HA SDK, live workload identity, Connect adapter, external credential, registration or deployable listener.
 
 | Exercise | Required observation |
 | --- | --- |
