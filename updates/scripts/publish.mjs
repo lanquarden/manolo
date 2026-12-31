@@ -40,7 +40,6 @@ export async function build(root = fileURLToPath(new URL('../../', import.meta.u
 }
 
 async function store(registry, artifact) {
-  verifyArtifact(artifact);
   const tag = `${artifact.name}-${artifact.version}`;
   let existing;
   try { existing = await registry.get(tag, 'artifact'); }
@@ -51,10 +50,20 @@ async function store(registry, artifact) {
   const digest = existing?.digest ?? await registry.put(tag, 'artifact', artifact);
   const roundTrip = await registry.get(digest, 'artifact');
   if (JSON.stringify(roundTrip.value) !== JSON.stringify(artifact)) throw Error('Registry read-back mismatch');
-  return { ...describe(artifact), digest };
+  return digest;
 }
 
-async function publish(registry, manifest, pem, transitionFrom) {
+// Only the OCI adapter's missing-manifest response establishes an empty channel.
+// Compare the complete envelope digest, including when rechecking after staging.
+async function head(registry, channel) {
+  let row;
+  try { row = await registry.get(channel, 'release'); }
+  catch (error) { if (error.status === 404) return; throw error; }
+  if (!row?.value || manifestDigest('release', row.value) !== row.digest) throw Error('Invalid channel head');
+  return row;
+}
+
+async function publish(registry, manifest, pem, transitionFrom, artifacts = []) {
   if (transitionFrom !== undefined) {
     if (typeof transitionFrom !== 'string' || !digestPattern.test(transitionFrom)) throw Error('Invalid transition digest');
     manifest.transitionFrom = transitionFrom;
@@ -64,29 +73,39 @@ async function publish(registry, manifest, pem, transitionFrom) {
   const signature = sign(null, signedBytes(manifest), key).toString('base64');
   const envelope = { manifest, signature };
   verifyRelease(envelope, { [manifest.channel]: key }, manifest.channel);
-  let prior;
-  try { prior = await registry.get(manifest.channel, 'release'); }
-  catch (error) { if (error.status !== 404) throw error; }
-  if (transitionFrom && (prior?.digest !== transitionFrom || manifestDigest('release', prior.value) !== transitionFrom)) {
+  const prior = await head(registry, manifest.channel);
+  if (transitionFrom && prior?.digest !== transitionFrom) {
     throw Error('Transition head mismatch');
   }
+  let retry = false;
   if (prior) {
     const verifyHead = transitionFrom ? verifyPredecessor : verifyRelease;
     const last = verifyHead(prior.value, { [manifest.channel]: key }, manifest.channel);
-    if (JSON.stringify(last) === JSON.stringify(manifest)) return prior.digest;
-    if (last.sequence >= manifest.sequence) throw Error('Refusing to rewind a channel');
+    retry = JSON.stringify(last) === JSON.stringify(manifest);
+    if (!retry && last.sequence >= manifest.sequence) throw Error('Refusing to rewind a channel');
   }
+  // Stage only after both releases and the forward sequence have passed.
+  for (const [i, artifact] of artifacts.entries()) {
+    const stored = await store(registry, artifact);
+    if (stored !== manifest.artifacts[i].digest) throw Error('Unexpected artifact digest');
+  }
+  // Detect drift, not a CAS: keep one writer per channel.
+  async function unchanged() {
+    if ((await head(registry, manifest.channel))?.digest !== prior?.digest) throw Error('Channel head changed');
+  }
+  await unchanged();
+  if (retry) return prior.digest;
   // Retain a unique tag so past pinned manifests survive registry garbage collection.
   const digest = await registry.put(`${manifest.channel}-${manifest.sequence}`, 'release', envelope);
+  await unchanged();
   const current = await registry.put(manifest.channel, 'release', envelope);
   if (digest !== current) throw Error('Unexpected non-deterministic release digest');
   return digest;
 }
 
 export async function canary({ registry, artifacts, sequence, commit, key, transitionFrom }) {
-  const members = [];
-  for (const artifact of artifacts) members.push(await store(registry, artifact));
-  return publish(registry, { schema: 1, commit, sequence, channel: 'canary', artifacts: members }, key, transitionFrom);
+  const members = artifacts.map(item => ({ ...describe(verifyArtifact(item)), digest: manifestDigest('artifact', item) }));
+  return publish(registry, { schema: 1, commit, sequence, channel: 'canary', artifacts: members }, key, transitionFrom, artifacts);
 }
 
 export async function promote({ registry, digest, canaryKey, key, sequence, transitionFrom }) {
@@ -101,6 +120,9 @@ export async function promote({ registry, digest, canaryKey, key, sequence, tran
 
 if (import.meta.main) {
   const env = process.env;
+  if (env.TRANSITION_FROM && env.GITHUB_EVENT_NAME !== 'workflow_dispatch') {
+    throw Error('Host transition requires workflow_dispatch');
+  }
   const registry = createRegistry({ repository: env.MANOLO_UPDATE_REPOSITORY, username: env.GITHUB_ACTOR, password: env.GITHUB_TOKEN });
   const config = { registry, transitionFrom: env.TRANSITION_FROM || undefined, key: env.MANOLO_SIGNING_KEY, sequence: Number(env.GITHUB_RUN_NUMBER) };
   const action = process.argv[2];
