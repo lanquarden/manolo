@@ -1,3 +1,4 @@
+import {AuditView} from './audit-view.tsx';
 import { DiscordView } from './discord-view.tsx';
 import { StatusView } from './broker-view.tsx';
 import { DMView } from './dm-view.tsx';
@@ -231,6 +232,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
             </p>
           ))}
         </div>
+        <AuditView grants={grants} name={name}/>
       </details>
     </section>
   );

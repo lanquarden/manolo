@@ -1,7 +1,7 @@
 import { operationalMetrics } from './controller.mjs';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -14,8 +14,9 @@ import { chromium } from 'playwright-core';
 import { startHousehold } from '../household/service.mjs';
 import { build, canary, promote } from './scripts/publish.mjs';
 import { createRegistry } from './oci.mjs';
-import { sha256, verifyRelease, verifyArtifact, select } from './release.mjs';
+import { sha256, signedBytes, verifyRelease, verifyArtifact, select } from './release.mjs';
 import { request } from './request.mjs';
+import { kurowireArtifact } from './scripts/kurowire.mjs';
 import { testRegistry } from './test-registry.mjs';
 
 const pair = () => generateKeyPairSync('ed25519', {
@@ -56,6 +57,69 @@ function change(items, version, unhealthy = false) {
   }
   return next;
 }
+
+test('raw Kurowire 0.18 exceeds the managed file budget; only the distinct packaged candidate fits', async () => {
+  const root = join(import.meta.dirname, '..');
+  await assert.rejects(kurowireArtifact(root, { foldDialogs: false }), /Artifact mismatch/);
+  const packaged = await kurowireArtifact(root);
+  assert.equal(packaged.files.length, 503);
+  assert.equal(packaged.version, '0.15.2');
+  assert.equal(packaged.requiresRoam, '1.12.0');
+  assert.equal(packaged.apiVersion, 1);
+  assert.equal(packaged.storageVersion, 1);
+});
+
+test('valid signatures do not override exact host, API or storage requirements', async t => {
+  const { registry, publish } = await releases(t);
+  const { manifest } = (await registry.get(await publish(1), 'release')).value;
+  const { privateKey, publicKey: canary } = pair();
+  function verify(value) {
+    const signature = sign(null, signedBytes(value), privateKey).toString('base64');
+    return verifyRelease({ manifest: value, signature }, { canary }, 'canary');
+  }
+  assert.equal(verify(manifest), manifest);
+  for (const change of [{ requiresRoam: '1.11.0' }, { apiVersion: 2 }, { storageVersion: 2 }]) {
+    const other = structuredClone(manifest);
+    Object.assign(other.artifacts.at(-1), change);
+    assert.throws(() => verify(other), /Incompatible Roam, API or storage version/);
+  }
+});
+
+test('only an exact signed 1.11.0 channel head can authorize a forward publication', async t => {
+  const registry = createRegistry({ repository: await testRegistry(t) });
+  const dev = pair(), ops = pair();
+  const artifact = (await build()).find(item => item.kind === 'skill');
+  const release = { registry, key: dev.privateKey, sequence: 7, commit: 'a'.repeat(40), artifacts: [artifact] };
+  async function seed(channel, key, overrides = {}) {
+    const prior = { ...artifact, requiresRoam: '1.11.0', version: '1.1.1', ...overrides };
+    const digest = await registry.put('prior-skill', 'artifact', prior);
+    const { files, ...metadata } = prior;
+    const manifest = { channel, commit: 'b'.repeat(40), schema: 1, sequence: 6, artifacts: [{ ...metadata, digest }] };
+    const signature = sign(null, signedBytes(manifest), key).toString('base64');
+    return registry.put(channel, 'release', { manifest, signature });
+  }
+  await assert.rejects(canary({ ...release, transitionFrom: 'sha256:' + '0'.repeat(64) }), /Transition head mismatch/);
+  for (const change of [{ requiresRoam: '1.10.0' }, { requiresRoam: '1.12.0' }, { apiVersion: 2 }, { storageVersion: 2 }]) {
+    const transitionFrom = await seed('canary', dev.privateKey, change);
+    await assert.rejects(canary({ ...release, transitionFrom }), /Incompatible Roam/);
+    assert.equal((await registry.get('canary', 'release')).digest, transitionFrom);
+  }
+  const foreign = await seed('canary', ops.privateKey);
+  await assert.rejects(canary({ ...release, transitionFrom: foreign }), /Untrusted release/);
+  const transitionFrom = await seed('canary', dev.privateKey);
+  await assert.rejects(canary({ ...release, transitionFrom, sequence: 6 }), /rewind/);
+  const digest = await canary({ ...release, transitionFrom });
+  const approved = verifyRelease((await registry.get(digest, 'release')).value, { canary: dev.publicKey }, 'canary');
+  assert.equal(approved.transitionFrom, transitionFrom);
+  const stable = await seed('stable', ops.privateKey);
+  const promotion = { registry, digest, canaryKey: dev.publicKey, key: ops.privateKey, sequence: 8 };
+  await assert.rejects(promote({ ...promotion, transitionFrom }), /Transition head mismatch/);
+  const promoted = await promote({ ...promotion, transitionFrom: stable });
+  const result = verifyRelease((await registry.get(promoted, 'release')).value, { stable: ops.publicKey }, 'stable');
+  assert.equal(result.transitionFrom, stable);
+  assert.equal(result.promotedFrom, digest);
+  assert.deepEqual(result.artifacts, approved.artifacts);
+});
 
 test('promotion signs the exact tested combination, never the moving canary tag', async t => {
   const { registry, keys, artifacts, publish, stable } = await releases(t);
@@ -146,7 +210,7 @@ test('real home pulls signed OCI, reloads without restart, gates grants, pins an
   const { 'manolo.assistant': _legacy, ...other } = grants;
   await configure('stable', undefined, { ...other, 'manolo.kurowire': ['assistant', 'orchestration'] });
   const swapped = await cli('apply');
-  assert.equal(swapped.active?.versions['manolo.kurowire'], '0.14.0');
+  assert.equal(swapped.active?.versions['manolo.kurowire'], '0.15.2');
   assert.equal(swapped.active.versions['manolo.assistant'], undefined);
   await configure('stable');
   const restored = await cli('apply');
@@ -225,7 +289,7 @@ test('real home pulls signed OCI, reloads without restart, gates grants, pins an
 test('operations exposes only known component versions and the last outcome', () => {
   const artifact = { name: 'manolo.assistant', version: '2.1.0', files: ['private'] };
   const state = { active: { artifacts: [artifact] }, last: { ok: false, reason: 'private' } };
-  assert.deepEqual(operationalMetrics(state), { roam: '1.11.0', versions: { 'manolo.assistant': '2.1.0' }, lastOK: false });
+  assert.deepEqual(operationalMetrics(state), { roam: '1.12.0', versions: { 'manolo.assistant': '2.1.0' }, lastOK: false });
   artifact.name = 'private';
-  assert.deepEqual(operationalMetrics(state), { roam: '1.11.0', lastOK: false });
+  assert.deepEqual(operationalMetrics(state), { roam: '1.12.0', lastOK: false });
 });

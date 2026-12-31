@@ -57,6 +57,7 @@ let server, browser, client;
 try {
   const output = join(temp, 'plugins');
   const managed = process.argv.includes('--managed');
+  process.env.MANOLO_AUDITOR_V1=managed && process.argv.includes('--audit')?'enabled':'disabled';
   const trial = managed && process.argv.includes('--broker');
   const barrier = managed && process.argv.includes('--question-barrier');
   // Never read installation policy or credentials from the environment in a test.
@@ -76,6 +77,8 @@ try {
       await writeFile(join(dir,path), Buffer.from(content,'base64'), {flag:'wx'});
     }
     await assertArtifact(component,dir);
+    if (process.argv.includes('--audit-fault')) await (await import('./check-audit.mjs')).failReceipt(dir);
+    if(process.argv.includes('--audit-barrier'))await (await import('./check-audit.mjs')).installAuditBarrier(dir,temp);
     if (barrier) await installQuestionBarrier(dir, temp);
     plugins.splice(0, 2, dir);
   }
@@ -175,7 +178,7 @@ try {
     withAbortSignal(AbortSignal.timeout(20000), ctx),
   );
   assert.equal(grid.tasks.value[0].state, 'done');
-  assert.match(grid.tasks.value[0].result, /Three letters/);
+  assert.match((await grid.readTask({ id: grid.tasks.value[0].id }, ctx)).result, /Three letters/);
   await page.reload();
   await app.getByRole('button', { name: 'Open grid · Home team ↗' }).waitFor();
   await app.getByText(/3 agents/).waitFor();
@@ -228,8 +231,13 @@ try {
     assert.equal(await notice.count(), 0);
     console.log('PASS sanitized terminal notice, inspection without prompts, recovery, stopped and lost visibility');
   }
+  if (managed && !process.argv.includes('--audit')) assert.equal(await app.getByText('Lead metadata audits',{exact:true}).count(),0);
   if (managed) await checkBroker({page,dir:plugins[0],server,client,by,app,ctx,lead,agent:assistant,thing:second.thing,workspace,grid:personal,temp,trial});
-  if (managed && (barrier || process.argv.includes('--question-access'))) await checkQuestionAccess({
+  if (managed && process.argv.includes('--audit')) await (await import('./check-audit.mjs')).checkAudit({
+    fault: process.argv.includes('--audit-fault'), barrier:process.argv.includes('--audit-barrier')?temp:null,
+    dir:plugins[0], server, client, by, ctx, app, page, lead, analyst, thing, grid, auditor:assistant.id, source:second.thing, workspace,
+  });
+  else if (managed && (barrier || process.argv.includes('--question-access'))) await checkQuestionAccess({
     dir: plugins[0], workspace, server, client, by, app, page, ctx, analyst, thing, grid, root, temp, barrier,
   });
   else if (managed && process.argv.includes('--decisions')) await checkDecisions({

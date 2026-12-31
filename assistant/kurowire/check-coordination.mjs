@@ -1,3 +1,4 @@
+import { checkReceipts } from './check-receipts.mjs';
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -24,6 +25,7 @@ export async function checkCoordination({
   temp,
   shared,
 }) {
+  await checkReceipts(dir);
   // A queued write would otherwise become run.first, hiding the status
   // author from the beforeTool lock despite an ostensibly sole input.
   const { sayIn } = await import(join(dir, 'queue.ts'));

@@ -1,4 +1,4 @@
-// Focused stock Roam 1.11.0 identity/authorization proof. Run from identity through run.sh.
+// Focused stock Roam 1.12.0 identity/authorization proof. Run from identity through run.sh.
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";

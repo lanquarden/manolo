@@ -2,6 +2,31 @@
 
 The first home in `ai` follows the signed canary channel. Once a home runs the updater-enabled image and has its mounts, changing a plugin or skill does not require a new container, Helm change or pod replacement. The gateway, Roam, updater and external services still need ordinary runtime releases. The [offline updater trial](../updates/interface.md) is a different fixture, not the production control plane.
 
+## Experimental 1.12 runtime rehearsal
+
+The publisher requires an explicit **`transitionFrom`** workflow input to move a channel from 1.11.0 to 1.12.0. Use the reviewed immutable release digest of that channel's current head, not an image or component digest. Use `workflow_dispatch` on `main`. An automatic push against a 1.11.0 head fails before writing any component or release tag. Only a missing channel manifest permits bootstrap without a predecessor; a timeout or denied read fails closed. The publisher checks the previous signature under the same channel key, exact digest, every member's 1.11.0 host, API 1 and storage 1, and increasing sequence. It signs that predecessor digest into the new 1.12.0 release. Stable needs its **own** predecessor plus the tested new `canaryDigest`. Keep one writer per channel: a registry tag update is not a compare-and-swap. The publisher rechecks the head before both release writes. A concurrent change or failure after staging begins may still leave unreferenced tags; never reuse a version for different bytes. The separate image job is not gated by capability publication.
+
+This path only verifies publisher history. A home still refuses a signed 1.11.0 release on the new host even if only an unselected member is incompatible. Do not delete the channel or assume a previous-host rollback works. An operator-reviewed transition and recovery plan is required before publication or rollout.
+
+The standalone pair uses stock Kurowire 0.18.0. Collecting its sources plus the managed extensions as before yields 535 files, over the 512-file limit. The **experimental** `manolo.kurowire` 0.15.2 candidate bundles private dialog and sheet code before signing (503 files); it is not the previous signed selection. Shared contexts and CSS stay separate. Each catalog version changes because `requiresRoam` is signed. The [scoped Lead audit](../assistant/kurowire/auditor.md) trial adds five files over the 0.15.1 candidate and remains disabled by default. No change to capability grants, release verification or schema versions.
+
+**Before replacing an image**, inventory each home's installed selection and updater mode. Keep any disabled home with retained 1.11 components on the compatible 1.11 runtime. Do not start this candidate there: it would exit before discovery and leave that home unavailable. If an image change affects multiple homes together, hold it for the group until each has a reviewed path. A separate approved operation on the compatible host can remove managed capabilities or enable the updater; this candidate does neither automatically. Disabled startup checks matching local hashes, descriptors and host compatibility only, not signer authentication. It does not read keys, contact the registry or launch the updater. No managed selection means no transition.
+
+Enabled startup checks retained managed files against the receipt and verifies the cached signed release with mounted keys and current grants. For the host transition, keep the same channel and exact component selection, and ensure the new signed combination is available first. A stale pin, unavailable registry, changed grants, incompatible release or mismatched files can prevent startup; address these separately before rollout. Before stock discovery the installer journals the previous selection and stages only verified compatible artifacts. Loaded versions, files and plugin probes must pass before committing the new receipt and serving the proxy. The journal protects managed code, **not application data** written during discovery. Operator backups and quiescence remain necessary. This does not isolate a home owner from their own files or unmanaged plugins.
+
+Reproduce in a clean checkout with `.check/base` absent, after the [trial setup](roam-results.md):
+
+```sh
+mkdir -p .check/base
+git archive 6c6471b1a7f68e41ad39796e0c68a8d909a05379 | tar -x -C .check/base
+mise exec -- npm ci --prefix .check/base --ignore-scripts
+mise exec -- node --test updates/controller.test.mjs
+mise exec -- node scripts/check-grid-retention.mjs
+mise exec -- node scripts/check-runtime-upgrade.mjs
+```
+
+The grid rehearsal reopens synthetic owner/project/grid settings with the next stock or managed pair. The runtime rehearsal installs real baseline selections with temporary signing keys and loopback OCI, restarts each home with updates disabled and enabled, checks old-channel refusal, then checks the same-channel forward transition, loaded versions, file hashes, plugin health and another restart. This is not a migration of a live repository or proof of arbitrary retained data compatibility.
+
 ## What ships together
 
 The [catalog and publisher](../updates/scripts/publish.mjs) build one OCI artifact per component. Change a plugin's `plugin.json` version, or a skill's catalog version, whenever its bytes or metadata change. Existing version tags may only be reused for identical content. The publisher reads back the artifacts and signs an ordered list of their immutable digests, versions, permissions, compatibility and source commit. A home follows **one signed combination**, not independent floating plugin tags.
@@ -36,7 +61,7 @@ These grants constrain **managed installations**, not execution inside a fully o
 
 ## Jev classifier
 
-`opencode-go/jev-1.16` is a classifier, **not a chat model**. Keep it out of `modelProxy.models`, including the default slot. In pinned Roam 1.11.0 the compatible provider has no typed catalog or classifier transport; `models.json` only describes chat models. [Decisions](../decisions/plugin/worker.ts) contributes a separate code-mode tool without replacing a provider or expanding its catalog. It does not appear in the stock model picker or `pi.model-tools` list. Its calls do not use Roam's chat usage accounting.
+`opencode-go/jev-1.16` is a classifier, **not a chat model**. Keep it out of `modelProxy.models`, including the default slot. In pinned Roam 1.12.0 the compatible provider has no typed catalog or classifier transport; `models.json` only describes chat models. [Decisions](../decisions/plugin/worker.ts) contributes a separate code-mode tool without replacing a provider or expanding its catalog. It does not appear in the stock model picker or `pi.model-tools` list. Its calls do not use Roam's chat usage accounting.
 
 1. Configure the [per-home model proxy](../helm/manolo/README.md) with at least one chat model. Independently allow **only the intended home's key** to call Jev through `POST /v1/decisions` at the proxy. The proxy enforces authorization and billing limits; plugin selection alone is not a security boundary.
 2. Wait until the home's selected signed release includes `manolo.decisions`. Earlier releases cannot satisfy its grant and would block the update. Add it to the home's `updates.grants`, keeping all other desired components. For the default selection plus Decisions:
@@ -78,7 +103,7 @@ manolo-update apply      # request an immediate update on this home only
 manolo-update rollback   # restore the previous permitted local set, even offline
 ```
 
-The CLI accepts no registry, channel, path or home argument. The [controller](../updates/controller.mjs) serializes requests on `~/manolo/updates/control.sock` and runs at startup and on a timer. It verifies signatures, channel sequence, OCI and file digests, and grants. Unselected artifacts are not downloaded. If the registry is down the installed files remain available. A pin allows an intentional older release without resetting the normal channel's watermark.
+The CLI accepts no registry, channel, path or home argument. The [controller](../updates/controller.mjs) serializes requests on `~/manolo/updates/control.sock` and runs at startup and on a timer. It verifies signatures, channel sequence, OCI and file digests, and grants. Unselected artifacts are not downloaded. If the registry is down compatible installed files remain available on the same host when the local checks above pass. A pin allows an intentional older release without resetting the normal channel's watermark.
 
 The [installer](../updates/install.mjs) stages under `~/manolo/install`, rejects unmanaged destination collisions, swaps managed trees, runs stock `apply` and checks installed bytes, loaded plugin versions and loopback functional probes. Home exercises the empty-project response; Household requires a successful authorized read. Skill files use stock home discovery; existing conversations need not refresh their prompt immediately. Probes do not certify every UI path or external side effect.
 

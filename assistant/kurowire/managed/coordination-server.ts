@@ -1,3 +1,4 @@
+import { serveAudit } from './audit-server.ts';
 import { serveQuestionAccess } from './question-access-server.ts';
 import { admit, progress, serveNotifications } from './notifications.ts';
 import { current, noticePrefix } from './trace-links.ts';
@@ -289,6 +290,7 @@ async function transact(
 
 export function serveCoordination(host: PluginHost) {
   serveGrants(host);
+  if (process.env.MANOLO_AUDITOR_V1 === 'enabled') serveAudit(host, permitted);
   const useQuestion = serveQuestionAccess(host, permitted);
   serveNotifications(host, permitted, (request) => inflight.has(request));
   host.serve(

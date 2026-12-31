@@ -1,6 +1,6 @@
 # Household
 
-Manolo household app for stock Pi Roam 1.11.0. Mount this folder as a Roam plugin; it renders
+Manolo household app for stock Pi Roam 1.12.0. Mount this folder as a Roam plugin; it renders
 `/?app=manolo.household.shopping` (shared shopping list plus private weekend scheduling).
 The server facet reads the per-home member fixture from `PI_HOUSEHOLD_MEMBER_FILE` or
 `/pilot-member.json`: `{url, token, calendarFile?|calendar?, disclosure?}`.

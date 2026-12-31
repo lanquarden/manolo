@@ -1,0 +1,513 @@
+import { callerKeyOf, withTicks } from '@earendil-works/pi-roam/v1';
+import { SessionAccess } from '@earendil-works/pi-roam/v1/server';
+import { AgentConversation, AgentKind, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
+import { callAnswer, person, testModelProvider } from '@earendil-works/pi-roam/v1/testing';
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+// Only --audit-fault modifies the disposable copy. Fail the second-page
+// transaction after staging its write, not validation or projection.
+export async function failReceipt(dir) {
+  const path = join(dir, 'audit-receipts.ts');
+  const src = await readFile(path, 'utf8');
+  const marker = 'tx.put(table, { ...row, record });';
+  assert.equal(src.split(marker).length, 2);
+  await writeFile(path, src.replace(marker, marker + `if(op==='authorize'&&page===2)throw denied();`));
+}
+
+// Only in the disposable build: pause after the last worker proof, before
+// synchronously checking live subscriptions and releasing a page.
+export async function installAuditBarrier(dir, temp) {
+  const path = join(dir, 'audit-server.ts');
+  const src = await readFile(path, 'utf8');
+  const marker = 'canRelease();';
+  assert.equal(src.split(marker).length, 2);
+  const wait = `writeFileSync(${JSON.stringify(join(temp, 'verified-'))}+grant,'');
+ for(let n=0;!existsSync(${JSON.stringify(join(temp, 'release-'))}+grant);n++){
+ if(n>600)throw denied();await pause(25);
+ }`;
+  await writeFile(
+    path,
+    `import {existsSync,writeFileSync} from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';` +
+      src.replace(marker, wait + marker),
+  );
+}
+
+export async function checkAudit({
+  dir,
+  app,
+  page,
+  fault,
+  barrier,
+  server,
+  client,
+  by,
+  ctx,
+  lead,
+  analyst,
+  thing,
+  grid,
+  auditor,
+  source,
+  workspace,
+}) {
+  const { AuditOwner, Auditor } = await import(join(dir, 'auditor.ts'));
+  const { Coordination, GridBridge } = await import(join(dir, 'coordination.ts'));
+  const { project, scan } = await import(join(dir, 'audit-events.ts'));
+  const owner = await client.get(AuditOwner, {}, ctx);
+  const coord = await client.get(Coordination, {}, ctx);
+  const worker = await server.client({ kind: 'worker', session: auditor }, ctx);
+  const guest = await server.client(await person(server, { name: 'Guest' }, ctx), ctx);
+  try {
+    await assert.rejects(worker.get(AuditOwner, {}, ctx));
+    await assert.rejects(guest.get(AuditOwner, {}, ctx));
+    await assert.rejects(client.get(Auditor, {}, ctx));
+    await grid.updateAgent({ id: lead.id, operator: true }, ctx);
+    async function script(session, name, script) {
+      const provider = await testModelProvider(server, { workspace, by, name, script }, ctx);
+      const agentThing = await server.host.root(
+        async (c) =>
+          (
+            await c.get(SessionAccess, {
+              session,
+              callerKey: callerKeyOf({ kind: 'person', person: by.person }),
+            })
+          ).answer.value.agentThing,
+        ctx,
+      );
+      const controller = withTicks(
+        await client.get(AgentKind.contract, { thing: agentThing, workspace: session }, ctx),
+        'setModel',
+      );
+      if (name === 'Disposable handoff')
+        await withTicks(
+          await client.get(AgentKind.contract, { thing: agentThing, workspace: session }, ctx),
+          'configure',
+        ).setCompaction({ conversation: ROOT_MAIN, compaction: { keepRecentTokens: 1 } }, ctx);
+      await controller.setModel(
+        { conversation: ROOT_MAIN, model: { provider, model: 'faux-1', thinking: 'off' } },
+        ctx,
+      );
+    }
+    const route = { source, agent: auditor, target: thing, operator: lead.id };
+    await assert.rejects(
+      owner.authorize(
+        {
+          ...route,
+          conversation: ROOT_MAIN,
+          start: Date.now() - 60000,
+          end: Date.now(),
+          expires: Date.now() + 10000,
+          kinds: ['anchor'],
+        },
+        ctx,
+      ),
+    );
+    await coord.setGrant({ ...route, delegate: true, remove: false }, ctx);
+    await script(lead.id, 'Audit target', [
+      'unused',
+      'unused',
+      'unused',
+      callAnswer('assign_task', { tasks: [{ to: 'Analyst', title: 'SECRET', details: 'SECRET' }] }),
+      'SECRET',
+      'SECRET',
+    ]);
+    await script(analyst.id, 'Synthetic taker', ['SECRET']);
+    const bridge = await worker.get(GridBridge, {}, ctx);
+    await bridge.delegate({ grid: thing, request: 'example', task: 'SECRET' }, ctx);
+    for (let i = 0; i < 180 && !grid.tasks.value.some((t) => t.title === 'SECRET' && t.state === 'done'); i++)
+      await delay(100);
+    assert.ok(grid.tasks.value.some((t) => t.title === 'SECRET' && t.state === 'done'));
+    const targetFeed = withTicks(
+      await client.get(AgentConversation, { session: lead.id, conversation: ROOT_MAIN }, ctx),
+      'send',
+    );
+    const recent = async () => (await targetFeed.entries({ order: 'descending', limit: 100 }, ctx)).items;
+    for (let i = 0; i < 180 && (await recent()).filter((e) => e.kind === 'pi.assistant').length < 6; i++)
+      await delay(100);
+    const prior = (await recent()).find(
+      (e) => e.kind === 'pi.tool-result' && e.model[0].toolName === 'assign_task',
+    );
+    const n = (await recent()).filter((e) => e.kind === 'pi.assistant').length;
+    await script(lead.id, 'Disposable handoff', [
+      'AFTER_SECRET',
+      ...Array(n - 1).fill('unused'),
+      callAnswer('handoff', { text: 'HANDOFF_SECRET' }),
+      'SECRET',
+    ]);
+    await targetFeed.submit(
+      { parts: ['Please hand off this disposable session.'], whenBusy: 'followUp', requestId: 'handoff' },
+      ctx,
+    );
+    for (let i = 0; i < 100 && !(await recent()).some((e) => e.kind === 'pi.reset'); i++) await delay(100);
+    const reset = (await recent()).find((e) => e.kind === 'pi.reset');
+    assert.ok(reset?.id > prior.id, 'native handoff after task');
+    const config = withTicks(
+      await client.get(AgentConversation, { session: lead.id, conversation: ROOT_MAIN }, ctx),
+      'configure',
+    );
+    for (let i = 0; i < 3; i++) {
+      await targetFeed.submit(
+        {
+          parts: ['Synthetic turn ' + i + ' ' + 'padding '.repeat(400)],
+          whenBusy: 'followUp',
+          requestId: 'pad-user-' + i,
+        },
+        ctx,
+      );
+      for (
+        let j = 0;
+        j < 100 &&
+        (await recent()).filter((e) => e.id > reset.id && e.kind === 'pi.assistant').length < i + 2;
+        j++
+      )
+        await delay(60);
+    }
+    await config.compact({}, ctx);
+    for (let i = 0; i < 50 && !(await recent()).some((e) => e.kind === 'pi.compaction'); i++)
+      await delay(100);
+    const compact = (await recent()).find((e) => e.kind === 'pi.compaction');
+    assert.ok(compact?.id > reset.id);
+    const input = (await recent()).find((e) => e.kind === 'pi.harness.input');
+    assert.ok(input);
+    if (barrier) {
+      const changes = [
+        (enabled) => grid.setSettings({ frozen: enabled }, ctx),
+        (enabled) => grid.updateAgent({ id: lead.id, operator: !enabled }, ctx),
+        (enabled) => grid.setSettings({ hourly: enabled ? 1 : 0 }, ctx),
+        async () => {},
+      ];
+      const refs = [];
+      for (const change of changes) {
+        const now = Date.now();
+        refs.push(
+          await owner.authorize(
+            {
+              ...route,
+              conversation: ROOT_MAIN,
+              start: now - 600000,
+              end: now,
+              expires: now + 240000,
+              kinds: ['handoff'],
+            },
+            ctx,
+          ),
+        );
+      }
+      await script(
+        auditor,
+        'Board race',
+        refs.flatMap(({ grant }, i) => [
+          callAnswer('codemode', {
+            code: `try{const p=await tools.manolo__kurowire__grid__audit_lead(${JSON.stringify({ grant, grid: thing, page: 1 })});return p.events.length?'allowed-${i}':'empty-${i}'}catch{return 'blocked-${i}'}`,
+          }),
+          `Finished ${i}`,
+        ]),
+      );
+      const feed = withTicks(
+        await client.get(AgentConversation, { session: auditor, conversation: ROOT_MAIN }, ctx),
+        'send',
+      );
+      for (const [i, { grant }] of refs.entries()) {
+        await feed.submit({ parts: ['Read markers'], whenBusy: 'followUp', requestId: 'race-' + i }, ctx);
+        const flag = join(barrier, 'verified-' + grant);
+        for (let n = 0; n < 200 && !existsSync(flag); n++) await delay(50);
+        assert.ok(existsSync(flag), 'verified owner turn reached final release ' + i);
+        await changes[i](true);
+        await writeFile(join(barrier, 'release-' + grant), '');
+        const answer = async () =>
+          JSON.stringify(
+            (await feed.entries({ order: 'descending', limit: 50 }, ctx)).items
+              .flatMap((e) => e.model ?? [])
+              .filter((m) => m.role === 'toolResult')
+              .map((m) => m.content),
+          );
+        const expected = (i === 3 ? 'allowed-' : 'blocked-') + i;
+        for (let n = 0; n < 150 && !(await answer()).includes(expected); n++) await delay(50);
+        assert.ok((await answer()).includes(expected), expected);
+        await changes[i](false);
+      }
+      assert.ok((await owner.history({}, ctx)).every(({ record: r }) => r.authorized.length === 1));
+      console.log('PASS after final proof: frozen, demoted, capped all blocked; unchanged control released');
+      return;
+    }
+    for (let i = 0; i < 600; i++)
+      await targetFeed.submit(
+        { parts: ['CHAT_SECRET'], whenBusy: 'followUp', to: 'people', requestId: 'pad-' + i },
+        ctx,
+      );
+    const end = Date.now();
+    const scope = {
+      ...route,
+      conversation: ROOT_MAIN,
+      start: end - 600000,
+      end,
+      expires: end + 120000,
+      kinds: ['anchor', 'usage', 'tool', 'failure', 'handoff', 'compaction'],
+    };
+    const fixture = (kind, role, timestamp, extra = {}) => ({
+      id: 7,
+      conversationId: 1,
+      kind,
+      model: [{ role, timestamp, content: 'SECRET', ...extra }],
+    });
+    const rows = [
+      fixture('pi.reset', 'user', end - 1),
+      fixture('pi.compaction', 'user', scope.start),
+      fixture('pi.compaction', 'user', undefined),
+      fixture('pi.compaction', 'user', end),
+      fixture('pi.tool-result', 'toolResult', end - 1, { toolName: 'SECRET', isError: true }),
+      fixture('pi.assistant', 'assistant', end - 1, {
+        stopReason: 'error',
+        usage: { totalTokens: 24 },
+        errorMessage: 'SECRET',
+      }),
+    ];
+    const old = end - 2 * 86400000;
+    const historic = { ...scope, historical: true, start: old - 60000, end: old };
+    const entries = Array.from({ length: 701 }, (_, n) => ({
+      ...fixture('pi.harness.input', 'user', n === 0 ? old - 1 : end - 1),
+      id: n + 1,
+    }));
+    const read = async (before) => {
+      const rows = entries.filter((e) => before === undefined || e.id < before);
+      return { items: rows.slice(-100), more: rows.length > 100 };
+    };
+    const skipped = await scan(historic, 1, undefined, read);
+    assert.deepEqual(skipped.events, []);
+    assert.ok(skipped.more);
+    const found = await scan(historic, 2, skipped.before, read);
+    assert.deepEqual(found.events, [{ entry: 1, kind: 'anchor', anchor: 'input', at: old - 1 }]);
+    assert.equal(found.more || found.gaps || found.truncated, false);
+    const absent = await scan({ ...historic, kinds: ['handoff'] }, 1, 2, read);
+    assert.equal(absent.events.length, 0);
+    assert.equal(absent.gaps || absent.more || absent.truncated, false);
+    const untimed = await scan(historic, 1, undefined, async () => ({
+      items: [fixture('pi.reset', 'user', undefined)],
+      more: false,
+    }));
+    assert.equal(untimed.gaps, true);
+    assert.deepEqual(untimed.events, []);
+    const limited = await scan(historic, 6, undefined, read);
+    assert.equal(limited.truncated, true);
+    assert.equal(limited.more, false);
+    assert.deepEqual(
+      project(scope, [fixture('pi.user', 'user', end - 1), fixture('pi.harness.input', 'user', end - 2)]).map(
+        (e) => e.anchor,
+      ),
+      ['continuation', 'input'],
+    );
+    console.log(
+      'PASS two-day-old incident behind 700 later inputs, bounded truncation, untimed gap vs no match',
+    );
+    const events = project(scope, rows);
+    assert.deepEqual(
+      events.map((e) => e.kind),
+      ['handoff', 'compaction', 'failure', 'anchor', 'usage', 'failure'],
+    );
+    assert.equal(project({ ...scope, kinds: ['tool'] }, rows).length, 0);
+    assert.doesNotMatch(JSON.stringify(events), /SECRET/);
+
+    for (const patch of [
+      { operator: auditor },
+      { operator: analyst.id },
+      { agent: analyst.id },
+      { conversation: '2' },
+      { start: end },
+      { start: end - 900001 },
+      { start: end - 8 * 86400000, end: end - 8 * 86400000 + 1 },
+      { upper: input.id },
+      { historical: true, upper: 0 },
+      { historical: true, upper: reset.id, request: 'example', kinds: ['delegation'] },
+      { expires: end + 360000 },
+      { expires: end - 1 },
+      { expires: end + 999999 },
+      { kinds: [] },
+    ])
+      await assert.rejects(owner.authorize({ ...scope, ...patch }, ctx));
+    await app.getByText('Cross-grid grants', { exact: true }).click();
+    await app.getByText('Lead metadata audits', { exact: true }).click();
+    await app.getByLabel('Auditor → Lead').selectOption({ index: 1 });
+    await app.getByLabel('handoff', { exact: true }).check();
+    const historical = app.getByLabel('Choose a past window');
+    await historical.check();
+    await app.getByLabel('End (UTC, exclusive)').fill(new Date(old).toISOString().slice(0, 16));
+    await app.getByLabel('Minutes before end').fill('8');
+    await app.getByLabel('Upper entry ID (optional)').fill(String(reset.id));
+    await app.getByRole('button', { name: 'Grant five-minute audit' }).click();
+    await app.getByText(/Tell Auditor/).waitFor();
+    const ui = (await owner.history({}, ctx))[0].record;
+    assert.deepEqual(ui.scope.kinds, ['handoff']);
+    assert.equal(ui.scope.end, Math.floor(old / 60000) * 60000);
+    assert.equal(ui.scope.end - ui.scope.start, 480000);
+    assert.equal(ui.scope.upper, reset.id);
+    assert.ok(ui.scope.expires > ui.issued + 270000);
+    await historical.uncheck();
+    await app.getByRole('button', { name: 'Revoke audit' }).click();
+    await app
+      .locator('[data-audit="' + ui.grant + '"]')
+      .filter({ hasText: 'revoked' })
+      .waitFor();
+    assert.ok((await owner.history({}, ctx))[0].record.revoked);
+    console.log('PASS signed Today audit grant and revoke');
+    await app.getByRole('button', { name: 'Grant five-minute audit' }).click();
+    await app.getByText(/Tell Auditor/).waitFor();
+    const uiGrant = (await owner.history({}, ctx))[0].record.grant;
+    assert.notEqual(uiGrant, ui.grant);
+    const good = await owner.authorize(
+      { ...scope, historical: true, request: 'example', kinds: [...scope.kinds, 'delegation', 'return'] },
+      ctx,
+    );
+    const revoked = await owner.authorize(scope, ctx);
+    await owner.revoke(revoked, ctx);
+    const held = await worker.get(Auditor, {}, ctx);
+    await assert.rejects(held.page({ ...good, grid: thing, page: 1, nonce: good.grant }, ctx));
+    const first = { grant: uiGrant };
+    const stale = await owner.authorize(scope, ctx);
+    const pinned = await owner.authorize(
+      { ...scope, historical: true, upper: reset.id, kinds: ['handoff', 'compaction'] },
+      ctx,
+    );
+    const bounded = await owner.authorize(scope, ctx);
+    const args = [revoked, { grant: crypto.randomUUID() }, good, good, first, stale].map((x) => ({
+      ...x,
+      grid: thing,
+      page: 1,
+    }));
+    if (!fault) {
+      args.push({ ...pinned, grid: thing, page: 1 });
+      for (let page = 1; page <= 6; page++) args.push({ ...bounded, grid: thing, page });
+    }
+    args.push({ ...good, page: 2, grid: thing });
+    const code = `const out=[];for(const arg of ${JSON.stringify(args)}){try{out.push(await tools.manolo__kurowire__grid__audit_lead(arg))}catch{out.push('denied')}}return out;`;
+    await script(auditor, 'Auditor', [
+      callAnswer('codemode', { code }),
+      'Audit finished',
+      callAnswer('codemode', {
+        code: `try{return await tools.manolo__kurowire__grid__audit_lead(${JSON.stringify({ ...first, grid: thing, page: 2 })})}catch{return 'revocation confirmed'}`,
+      }),
+      'Done',
+      callAnswer('codemode', {
+        code: `try{return await tools.manolo__kurowire__grid__audit_lead(${JSON.stringify({ ...stale, grid: thing, page: 2 })})}catch{return 'restart refused'}`,
+      }),
+      'Restart done',
+    ]);
+    const feed = withTicks(
+      await client.get(AgentConversation, { session: auditor, conversation: ROOT_MAIN }, ctx),
+      'send',
+    );
+    await feed.submit({ parts: ['Read metadata'], whenBusy: 'followUp', requestId: 'audit-test' }, ctx);
+    const transcript = async () =>
+      JSON.stringify(
+        (await feed.entries({ order: 'descending', limit: 20 }, ctx)).items
+          .flatMap((e) => e.model ?? [])
+          .filter((m) => m.role === 'toolResult')
+          .map((m) => m.content),
+      );
+    for (let i = 0; i < 180 && (await transcript()) === '[]'; i++) await delay(100);
+    const result = await transcript();
+    const history = (await owner.history({}, ctx)).map((r) => r.record);
+    if (fault) {
+      assert.equal(history.find((r) => r.grant === good.grant).authorized.length, 1);
+      assert.equal(JSON.parse(JSON.parse(result)[0].at(-1).text).at(-1), 'denied');
+      assert.doesNotMatch(result, /assign_task|"anchor"|handoff|SECRET|nonce/);
+      console.log('PASS page 2 receipt write failure rolled back, no page released');
+      return;
+    }
+    assert.equal(history.find((r) => r.grant === good.grant).authorized.length, 2);
+    assert.equal(history.find((r) => r.grant === revoked.grant).authorized.length, 0);
+    assert.match(result, /assign_task/);
+    assert.match(result, /handoff/);
+    const pages = JSON.parse(JSON.parse(result)[0].at(-1).text);
+    const pin = pages[6];
+    assert.ok(pin.anchored);
+    assert.deepEqual(
+      pin.events.map((e) => e.entry),
+      [reset.id],
+    );
+    assert.ok(pages.at(-2).truncated && !pages.at(-2).more && pages.at(-2).gaps);
+    assert.deepEqual(
+      pages.slice(7, 13).flatMap((p) => p.events),
+      [],
+    );
+    const pageEvents = pages.at(-1).events;
+    assert.ok(pageEvents.some((e) => e.entry === input.id && e.anchor === 'input'));
+    console.log(
+      'PASS six later native pages hid older events; historical scan and pinned ceiling recovered them',
+    );
+
+    assert.ok(pageEvents.some((e) => e.entry === prior.id && e.tool === 'assign_task'));
+    assert.ok(
+      pageEvents.some(
+        (e) => e.entry === reset.id && e.kind === 'handoff' && e.at === reset.model[0].timestamp,
+      ),
+    );
+    assert.ok(
+      pageEvents.some(
+        (e) => e.entry === compact.id && e.kind === 'compaction' && e.at === compact.model[0].timestamp,
+      ),
+    );
+    console.log(
+      'PASS exact pre-handoff task anchor and native reset and compaction times survived both context changes',
+    );
+    assert.match(result, /anchor/);
+    assert.match(result, /delegation/);
+    assert.match(result, /return/);
+    assert.match(result, /done/);
+    assert.equal(result.match(/denied/g)?.length, 3);
+    assert.doesNotMatch(result, /\bcat\b|punctuation|Three letters|Delegated|Received|nonce|SECRET/);
+    await owner.revoke(first, ctx);
+    await feed.submit({ parts: ['Read next'], whenBusy: 'followUp', requestId: 'audit-second' }, ctx);
+    for (let i = 0; i < 180 && !(await transcript()).includes('revocation confirmed'); i++) await delay(100);
+    assert.match(await transcript(), /revocation confirmed/);
+    const receipt = (await owner.history({}, ctx)).map((r) => r.record).find((r) => r.grant === first.grant);
+    assert.equal(receipt.attempts, 2);
+    assert.equal(receipt.authorized.length, 1);
+    assert.equal(history.find((r) => r.grant === stale.grant).authorized.length, 1);
+    await page.close();
+    const next = await server.restart(ctx);
+    try {
+      const reader = await next.client(by, ctx);
+      const after = await reader.get(AuditOwner, {}, ctx);
+      const records = await after.history({}, ctx);
+      assert.ok(records.every((r) => r.retired));
+      assert.doesNotMatch(JSON.stringify(records), /SECRET|example|cat|nonce|Three letters/);
+      assert.ok(records.find((r) => r.record.grant === first.grant).record.revoked);
+      const resumed = withTicks(
+        await reader.get(AgentConversation, { session: auditor, conversation: ROOT_MAIN }, ctx),
+        'send',
+      );
+      await resumed.submit(
+        { parts: ['Read next page'], whenBusy: 'followUp', requestId: 'audit-restart' },
+        ctx,
+      );
+      const refused = async () =>
+        JSON.stringify(
+          (await resumed.entries({ order: 'descending', limit: 20 }, ctx)).items
+            .flatMap((e) => e.model ?? [])
+            .filter((m) => m.role === 'toolResult')
+            .map((m) => m.content),
+        ).includes('restart refused');
+      for (let i = 0; i < 180 && !(await refused()); i++) await delay(100);
+      assert.ok(await refused());
+      assert.equal(
+        (await after.history({}, ctx)).find((r) => r.record.grant === stale.grant).record.authorized.length,
+        1,
+      );
+      console.log(
+        'PASS durable redacted authorization receipts and stale Auditor page denied after server restart',
+      );
+    } finally {
+      await next.close(ctx);
+    }
+    console.log(
+      'PASS packaged Auditor → Lead metadata only, signed owner, route, time, self, scope, revocation, replay and direct RPC denial',
+    );
+  } finally {
+    await guest.close(ctx);
+    await worker.close(ctx);
+  }
+}

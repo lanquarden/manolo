@@ -10,6 +10,9 @@ const cases = {
   brokerToday: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--broker"],
   gridChannel: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/whatsapp-grid.test.mjs"],
   decisions: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--decisions"],
+  auditBarrier: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--audit", "--audit-barrier"],
+  auditFault: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--audit", "--audit-fault"],
+  auditor: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--audit"],
   questionAccess: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--question-access"],
   questionBarrier: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--question-barrier"],
   managedGrid: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed"],
@@ -44,7 +47,7 @@ for (const name of selected) {
   // errors nor assertions are safe to print verbatim (even for synthetic accounts).
   const child = spawn('prlimit', ['--cpu=120', '--core=0', '--', process.execPath, ...cases[name]], {
     detached: true, stdio: ['ignore', 'pipe', 'pipe'],
-    env: { HOME: dir, TMPDIR: dir, PATH: process.env.PATH, LANG: 'C.UTF-8', TZ: 'UTC',
+    env: { HOME: dir, TMPDIR: dir, XDG_RUNTIME_DIR: dir, PATH: process.env.PATH, LANG: 'C.UTF-8', TZ: 'UTC',
       CHROMIUM_BIN: process.env.CHROMIUM_BIN || 'chrome-headless-shell', NODE_OPTIONS: '--max-old-space-size=768' },
   });
   let tail = '';
