@@ -170,7 +170,8 @@ assert_count 1 "$OUT" "$GW_REPO@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 assert_count 2 "$OUT" "$HOME_REPO@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 assert_count 3 "$OUT" "workingDir: /opt/manolo"
 assert_count 1 "$OUT" "- gateway/server.mjs"
-assert_count 2 "$OUT" "- runtime/home.mjs"
+assert_count 1 "$OUT" "command:" # gateway only; homes must inherit ENTRYPOINT and CMD
+assert_not_contains "$OUT" "args:"
 assert_count 2 "$OUT" "path: /healthz"
 assert_count 2 "$OUT" "path: /__roam_proxy/healthz"
 assert_count 2 "$OUT" "path: /__roam_proxy/readyz"
@@ -267,6 +268,8 @@ render -f "$TMP/two-homes.yaml" --set images.home.digest="$HOME_DIGEST_CHANGED" 
 # Optional updates: enabled only on home pods with exact policy JSON.
 render_enabled >"$TMP/updates.out"
 UP="$TMP/updates.out"
+assert_count 1 "$UP" "command:"
+assert_not_contains "$UP" "args:"
 assert_count 2 "$UP" "kind: ConfigMap"
 assert_count 2 "$UP" "MANOLO_UPDATE_REPOSITORY"
 assert_count 2 "$UP" "MANOLO_UPDATE_INTERVAL"

@@ -65,9 +65,7 @@ spec:
           image: {{ include "manolo.image" $root.Values.images.home | quote }}
           imagePullPolicy: {{ $root.Values.images.home.pullPolicy | default "IfNotPresent" | quote }}
           workingDir: /opt/manolo
-          command:
-            - node
-            - runtime/home.mjs
+          # Inherit the home image ENTRYPOINT (PID 1 reaper) and CMD.
           ports:
             - name: http
               containerPort: 8080

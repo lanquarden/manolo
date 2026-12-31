@@ -43,6 +43,7 @@ RUN echo '09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e  /tmp
 
 # Home (default): one pinned stock Roam home, its proxy and local update CLI.
 FROM base AS home
+RUN apt-get update && apt-get install -y --no-install-recommends tini=0.19.0-1+b3 && rm -rf /var/lib/apt/lists/*
 COPY --from=tools /tools/ /usr/local/bin/
 # Login shells reset PATH on Debian. Keep the image's pinned tools first in both paths.
 ENV PATH="${PATH}:/home/roam/.local/share/mise/shims"
@@ -56,4 +57,5 @@ RUN printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/node /opt/manolo/updates/requ
       > /usr/local/bin/manolo-update \
     && chmod 0755 /usr/local/bin/manolo-update
 USER 10001:10001
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["node", "runtime/home.mjs"]
