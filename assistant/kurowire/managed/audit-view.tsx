@@ -6,6 +6,7 @@ import type { Grant } from './coordination.ts';
 import {
   InvestigationOwner,
   type Plan,
+  type ReaderReview,
   type Progress,
   WINDOW,
   LOOKBACK,
@@ -268,6 +269,9 @@ export function InvestigationView({ agents }: { agents: Choice[] }) {
     [approved, setApproved] = useState(false);
   const [rows, setRows] = useState<Progress[]>([]),
     [message, setMessage] = useState('');
+  const [inherited, setInherited] = useState(false),
+    [review, setReview] = useState<ReaderReview>(),
+    [ack, setAck] = useState(false);
   const [eligible, setEligible] = useState<string[]>([]);
   const a = agents.find((x) => choiceId(x) === from && eligible.includes(from));
   const b = agents.find((x) => choiceId(x) === to && eligible.includes(to));
@@ -284,7 +288,15 @@ export function InvestigationView({ agents }: { agents: Choice[] }) {
   const begin = Date.parse(start + 'Z'),
     finish = Date.parse(end + 'Z');
   const invalid = range === 'custom' && !(begin >= 0 && begin < finish && finish <= Date.now());
+  const selection = subject && {
+    ...subject,
+    kinds: events,
+    range,
+    ...(range === 'custom' ? { start: begin as EpochMs, end: finish as EpochMs } : {}),
+  };
   const reset = () => {
+    setReview(undefined);
+    setAck(false);
     setPreview('');
     setApproved(false);
     setMessage('');
@@ -299,7 +311,10 @@ export function InvestigationView({ agents }: { agents: Choice[] }) {
         const candidates = JSON.parse(roster) as Pick<Choice, 'grid' | 'session'>[];
         const keys: string[] = [];
         for (let i = 0; i < candidates.length; i += 32) {
-          const allowed = await api.eligible({ candidates: candidates.slice(i, i + 32) }, ctx);
+          const allowed = await api.eligible(
+            { includeInherited: inherited, candidates: candidates.slice(i, i + 32) },
+            ctx,
+          );
           keys.push(...allowed.map((x) => `${x.grid}:${x.session}`));
         }
         return { keys, rows: await api.progress({}, ctx) };
@@ -314,7 +329,7 @@ export function InvestigationView({ agents }: { agents: Choice[] }) {
       stale = true;
       clearInterval(timer);
     };
-  }, [open, api, roster, read.run]);
+  }, [open, api, roster, read.run, inherited]);
   if (!held || !api) return null;
   const options = agents.filter((x) => eligible.includes(choiceId(x)));
   const option = (x: Choice) => (
@@ -381,11 +396,33 @@ export function InvestigationView({ agents }: { agents: Choice[] }) {
         sharing separately; this form never changes it.
       </p>
       <p>
-        Only you and each session’s own agents may have access. Other owners, groups, inherited admins and
-        temporary access can block either session. Auditor inputs, tool results and reports can remain in its
-        history and reach its model. Later sharing can expose them. Cancellation cannot erase them.
+        By default only you and each session’s own agents may have access. Other owners, groups, inherited
+        admins and temporary access can block either session. Auditor inputs, tool results and reports can
+        remain in its history and reach its model. Later sharing can expose them. Cancellation cannot erase
+        them.
       </p>
       <fieldset disabled={action.pending} onChange={reset}>
+        <label>
+          <input
+            type="checkbox"
+            checked={inherited}
+            onChange={(e) => {
+              setInherited(e.target.checked);
+              setEligible([]);
+              setFrom('');
+              setTo('');
+              setExtended(false);
+              setInclude(false);
+            }}
+          />
+          Include sessions with one inherited Global Admin agent
+        </label>
+        {inherited && (
+          <p>
+            Only pairs with the same existing Pi-wide Admin agent qualify. Metadata only, one signed turn; no
+            resume or renewal. No permissions change.
+          </p>
+        )}
         <label>
           Auditor session{' '}
           <select
@@ -479,7 +516,7 @@ export function InvestigationView({ agents }: { agents: Choice[] }) {
         <label>
           <input
             type="checkbox"
-            disabled={include}
+            disabled={include || inherited}
             checked={extended}
             onChange={(e) => setExtended(e.target.checked)}
           />
@@ -489,7 +526,7 @@ export function InvestigationView({ agents }: { agents: Choice[] }) {
           <label>
             <input
               type="checkbox"
-              disabled={extended || conversation !== '1'}
+              disabled={inherited || extended || conversation !== '1'}
               checked={include}
               onChange={(e) => setInclude(e.target.checked)}
             />
@@ -540,17 +577,70 @@ export function InvestigationView({ agents }: { agents: Choice[] }) {
             )}
           </div>
         )}
+        {inherited && (
+          <div>
+            <button
+              type="button"
+              disabled={!selection || !events.length || invalid}
+              onClick={async () => {
+                reset();
+                if (!selection) return;
+                const result = await action.run((ctx) => api.reviewReader(selection, ctx));
+                if (result.kind === 'done') setReview(result.value);
+              }}
+            >
+              Review inherited reader
+            </button>
+            {review && (
+              <div>
+                <p>
+                  Existing reader on both sessions: <bdi>{review.name}</bdi> · agent session{' '}
+                  <code>{review.reader}</code>. Its inherited Pi-wide Admin role allows reading both
+                  histories, including Auditor tool results and reports. They can remain accessible after
+                  expiry or cancellation.
+                </p>
+                <p>
+                  After #{review.lower} through #{review.upper} · confirm within two minutes.
+                </p>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={ack}
+                    onChange={(e) => {
+                      e.stopPropagation();
+                      setAck(e.target.checked);
+                    }}
+                  />
+                  I acknowledge this existing reader for this investigation only
+                </label>
+              </div>
+            )}
+          </div>
+        )}
         <p>
           <button
-            disabled={!subject || !events.length || invalid || (include && (!approved || !preview))}
+            disabled={
+              !selection ||
+              !events.length ||
+              invalid ||
+              (include && (!approved || !preview)) ||
+              (inherited && (!review || !ack))
+            }
             onClick={() => {
-              if (subject)
+              if (selection)
                 void launch({
-                  ...subject,
-                  kinds: events,
-                  range,
+                  ...selection,
                   extended,
-                  ...(range === 'custom' ? { start: begin as EpochMs, end: finish as EpochMs } : {}),
+                  ...(inherited && ack && review
+                    ? {
+                        readerApproval: {
+                          reader: review.reader,
+                          ticket: review.ticket,
+                          upper: review.upper,
+                          lower: review.lower,
+                        },
+                      }
+                    : {}),
                   ...(include
                     ? { content: { entry: Number(entry), requestId: request, approvedText: preview } }
                     : {}),
@@ -580,6 +670,7 @@ export function InvestigationView({ agents }: { agents: Choice[] }) {
           <p>
             {r.agent} → {r.operator} · conversation #{r.conversation} · {r.range} · {r.kinds.join(', ')} ·{' '}
             {r.extended ? '24 hours' : 'one-time'} · expires {new Date(r.expires).toISOString()}{' '}
+            {r.reader && ` · acknowledged Global Admin agent ${r.reader}`}
             {r.contentEntry && `· recorded owner input #${r.contentEntry}`}
           </p>
           <p>
@@ -596,9 +687,11 @@ export function InvestigationView({ agents }: { agents: Choice[] }) {
           {r.reason === 'awaiting' && <p>Waiting for worker acknowledgment. Not a completed baseline.</p>}
           {['ready', 'scanning'].includes(r.reason) && (
             <>
-              <button disabled={action.pending} onClick={() => void launch(r)}>
-                Resume in a new owner turn
-              </button>
+              {!r.reader && (
+                <button disabled={action.pending} onClick={() => void launch(r)}>
+                  Resume in a new owner turn
+                </button>
+              )}
               <button
                 disabled={action.pending}
                 onClick={async () => {

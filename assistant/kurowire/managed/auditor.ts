@@ -44,6 +44,7 @@ export const AuditReceipt = obj({
     obj({
       range: oneOf('whole', 'since', 'custom'),
       lower: int(),
+      reader: opt(SessionId),
       extended: bool(),
       contentEntry: opt(int()),
       batches: int(),
@@ -116,7 +117,11 @@ const selection = {
   end: opt(EpochMs),
   kinds: arr(kind, { min: 1, max: 8 }),
 };
+const approval = { ticket: grant, reader: SessionId, upper: int(), lower: int() };
+const review = obj({ ...approval, name: str() });
+export type ReaderReview = Static<typeof review>;
 const plan = obj({
+  readerApproval: opt(obj(approval)),
   ...selection,
   extended: opt(bool()),
   content: opt(obj({ ...exact, approvedText: str({ min: 1, max: 500 }) })),
@@ -136,6 +141,7 @@ const checkpoint = obj({
   summary: str(),
   contentEntry: opt(int()),
   renewable: opt(bool()),
+  reader: opt(SessionId),
   reason: oneOf('ready', 'scanning', 'exhausted', 'cancelled', 'expired', 'retired', 'failed', 'awaiting'),
 });
 export type Progress = Static<typeof checkpoint>;
@@ -146,7 +152,11 @@ export const InvestigationOwner = kurowirePlugin.remote('investigation-owner', {
   hostAddress: () => Server(),
   admission: obj({}),
   methods: {
-    eligible: method(obj({ candidates: arr(candidate, { max: 32 }) }), arr(candidate)),
+    reviewReader: method(obj(selection), review),
+    eligible: method(
+      obj({ includeInherited: opt(bool()), candidates: arr(candidate, { max: 32 }) }),
+      arr(candidate),
+    ),
     preview: method(obj({ ...subjects, ...exact }), str({ max: 500 })),
     start: method(plan, obj({ grant, upper: int() })),
     cancel: method(obj({ grant })),

@@ -311,6 +311,13 @@ export async function checkAudit({
           'PASS ordinary coordination preserves eligibility, direct/group/inherited/other owner/agent and elevation-only audience denied',
         );
       }
+      const globalReader = { workspace: store.pi, party: agentParty };
+      const reviewed = async (scope) => {
+        const { name, ...readerApproval } = await ctl.reviewReader(scope, ctx);
+        assert.equal(readerApproval.reader, analyst.id);
+        assert.ok(name);
+        return { ...scope, readerApproval };
+      };
       const runTool = async (job, code, requestId = job.grant) => {
         const before = await submissions(),
           n = before.filter((e) => e.kind === 'pi.assistant').length;
@@ -427,6 +434,19 @@ export async function checkAudit({
         );
         return;
       }
+      await role(globalReader, 'admin');
+      assert.equal((await eligible()).length, 0);
+      assert.equal((await ctl.eligible({ candidates, includeInherited: true }, ctx)).length, 2);
+      await assert.rejects(ctl.start(base, ctx));
+      const one = await reviewed(base);
+      const granted = await ctl.start(one, ctx);
+      await assert.rejects(ctl.start(one, ctx));
+      await assert.rejects(ctl.resume({ grant: granted.grant }, ctx));
+      const batch = await runTool(granted, `return await ${tool}({grant:'${granted.grant}',page:1})`);
+      assert.equal(batch.upper, one.readerApproval.upper);
+      assert.equal((await ctl.progress({}, ctx)).find((x) => x.grant === granted.grant).reason, 'exhausted');
+      await store.unsetRole(globalReader, ctx);
+      console.log('PASS explicit one-use native Global Admin reader review');
       const full = await ctl.start(base, ctx);
       const status = await runTool(
         full,

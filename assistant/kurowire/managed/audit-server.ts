@@ -417,13 +417,70 @@ const SessionFence = kurowirePlugin.local('investigation-fence', {
 // A person can get ticks through combined group membership. Cover the whole
 // installation, not just direct rows in this session. Keep all answers alive
 // and compare the complete sorted roster again after the last await.
-async function audienceGuard(owner: PersonId, session: SessionId, thing: ThingId, root: Root) {
+// Never accept a client-supplied identity as evidence of readership. Derive
+// the existing agent from native effective shares and verify the deciding
+// Admin row is at Pi itself, not a local grant or temporary elevation.
+type AudienceBinding = { reader?: SessionId; name?: string; prints: Map<SessionId, string> };
+async function audienceGuard(
+  owner: PersonId,
+  session: SessionId,
+  thing: ThingId,
+  root: Root,
+  binding?: AudienceBinding,
+) {
   const audience = await root.get(ShareList, { workspace: session, thing });
   await audience.list.watch(root);
+  const pi = binding ? await root.get(Workspace, { workspace: PI_WORKSPACE }) : undefined;
+  const third = binding
+    ? audience.list.value.rows.find(({ party }) => party.kind === 'agent' && party.session !== session)?.party
+    : undefined;
+  const id = third?.kind === 'agent' ? third.session : undefined;
+  if (binding) check(id);
+  if (id) await ordinary(root, id);
+  const inherited = id
+    ? await root.get(SessionAccess, { session, callerKey: callerKeyOf({ kind: 'agent', session: id }) })
+    : undefined;
+  const visible = id
+    ? await root.get(SessionAccess, {
+        session: id,
+        callerKey: callerKeyOf({ kind: 'person', person: owner }),
+      })
+    : undefined;
   function exclusive() {
     const rows = audience.list.value.rows;
+    if (binding) {
+      const actor = rows.find(({ party }) => party.kind === 'agent' && party.session === id);
+      check(
+        id &&
+          pi &&
+          inherited &&
+          visible &&
+          [pi, inherited, visible].every((x) => x.state.value.kind === 'live') &&
+          pi.info.value.present &&
+          pi.info.value.parent === null &&
+          actor &&
+          actor.from === pi.info.value.workspace &&
+          actor.role === 'admin' &&
+          actor.set === 'admin' &&
+          !actor.rowHere &&
+          !actor.unnamed &&
+          actor.name.trim() &&
+          rows.every((r) => r.elevation === null) &&
+          visible.answer.value?.ticks.includes('read') &&
+          inherited.answer.value?.agentThing === thing &&
+          inherited.answer.value.ticks.includes('read'),
+      );
+      const print = JSON.stringify([thing, rows, inherited.answer.value, visible.answer.value]);
+      if (!binding.reader) {
+        binding.reader = id;
+        binding.name = actor.name;
+      }
+      check(binding.reader === id && binding.name === actor.name);
+      if (!binding.prints.has(session)) binding.prints.set(session, print);
+      check(binding.prints.get(session) === print);
+    }
     return (
-      rows.length === 2 &&
+      rows.length === (binding ? 3 : 2) &&
       rows.some(({ party }) => party.kind === 'person' && party.person === owner) &&
       rows.some(({ party }) => party.kind === 'agent' && party.session === session)
     );
@@ -457,6 +514,7 @@ type Pair = Pick<Plan, 'agent' | 'source' | 'operator' | 'target' | 'conversatio
 type Run = {
   owner: PersonId;
   plan: Plan;
+  binding?: AudienceBinding;
   progress: Progress;
   state: Inventory;
   launch: string;
@@ -472,7 +530,7 @@ const active = (r: Run) =>
   epochNow() >= r.issued &&
   epochNow() < r.progress.expires &&
   performance.now() < r.deadline;
-async function scopeGuard(owner: PersonId, p: Pair, root: Root) {
+async function scopeGuard(owner: PersonId, p: Pair, root: Root, binding?: AudienceBinding) {
   check(
     p.agent !== p.operator &&
       /^[1-9]\d*$/.test(p.conversation) &&
@@ -500,7 +558,7 @@ async function scopeGuard(owner: PersonId, p: Pair, root: Root) {
       const access = await root.get(SessionAccess, { session, callerKey: key });
       const thing = access.answer.value?.agentThing;
       check(thing);
-      const exclusive = await audienceGuard(owner, session, thing, root);
+      const exclusive = await audienceGuard(owner, session, thing, root, binding);
       exclusive();
       const agent = withTicks(await root.get(AgentKind.contract, { workspace: session, thing }), 'read');
       check(agent);
@@ -725,6 +783,7 @@ function serveInvestigations(host: PluginHost) {
   };
   const renewable = (r: Run) =>
     !r.busy &&
+    !r.binding &&
     !r.progress.contentEntry &&
     r.progress.more &&
     (r.progress.reason === 'expired' || (!active(r) && ['ready', 'scanning'].includes(r.progress.reason))) &&
@@ -743,8 +802,98 @@ function serveInvestigations(host: PluginHost) {
             ctx.principal.person === owner &&
             !ctx.abortSignal?.aborted,
         );
+      // One outstanding review per signed owner object, volatile and burned
+      // synchronously before any await. The ticket is never a worker grant.
+      let pending:
+        | {
+            signIn: string;
+            ticket: string;
+            scope: string;
+            binding: AudienceBinding;
+            until: number;
+            upper: number;
+            lower: number;
+          }
+        | undefined;
+      const keyOf = (p: Plan) =>
+        JSON.stringify([
+          p.agent,
+          p.operator,
+          p.source,
+          p.target,
+          p.conversation,
+          p.range,
+          p.start,
+          p.end,
+          p.kinds,
+        ]);
+      async function baseline(p: Plan, root: Root, binding?: AudienceBinding) {
+        const { agent, operator, source, target, conversation, kinds, range } = p;
+        const store = await root.get(AuditReceipts, {});
+        let lower = 0;
+        if (range === 'since') {
+          const prior = (await store.history({ owner }, root))
+            .filter((row) => {
+              const s = row.scope,
+                v = row.investigation;
+              return (
+                v?.completed !== undefined &&
+                v.reader === binding?.reader &&
+                v.range !== 'custom' &&
+                !row.revoked &&
+                s.agent === agent &&
+                s.operator === operator &&
+                s.source === source &&
+                s.target === target &&
+                s.conversation === conversation &&
+                s.kinds.length === kinds.length &&
+                kinds.every((k) => s.kinds.includes(k))
+              );
+            })
+            .sort((a, b) => b.investigation!.completed! - a.investigation!.completed!)[0];
+          check(prior);
+          lower = prior.scope.upper ?? 0;
+        }
+
+        return lower;
+      }
       return {
-        eligible: async ({ candidates }, ctx) => {
+        reviewReader: async (p, ctx) => {
+          signed(ctx);
+          pending = undefined;
+          check(ctx.principal?.kind === 'person' && ctx.principal.signIn);
+          const signIn = ctx.principal.signIn;
+          try {
+            return await runtime.value.host.root(async (root) => {
+              const binding: AudienceBinding = { prints: new Map() };
+              const guard = await scopeGuard(owner, p, root, binding);
+              guard();
+              const lower = await baseline(p, root, binding);
+              const feed = await reader(p, root);
+              guard();
+              const head = await feed.entries({ order: 'descending', limit: 1 }, root);
+              const upper = head.items.length ? (head.items[0] as { id: number }).id : 0;
+              check(Number.isSafeInteger(upper) && upper >= lower && upper < Number.MAX_SAFE_INTEGER);
+              guard();
+              signed(ctx);
+              check(binding.reader && binding.name && binding.prints.size === 2);
+              const ticket = randomUUID();
+              pending = {
+                signIn,
+                ticket,
+                scope: keyOf(p),
+                binding,
+                until: performance.now() + 120000,
+                upper,
+                lower,
+              };
+              return { ticket, reader: binding.reader, name: binding.name, upper, lower };
+            }, ctx);
+          } catch {
+            throw denied();
+          }
+        },
+        eligible: async ({ candidates, includeInherited }, ctx) => {
           signed(ctx);
           return runtime.value.host.root(async (root) => {
             const allowed = [];
@@ -761,7 +910,15 @@ function serveInvestigations(host: PluginHost) {
                   });
                   const thing = access.answer.value?.agentThing;
                   check(thing && access.answer.value?.ticks.includes('read'));
-                  (await audienceGuard(owner, session, thing, root))();
+                  (
+                    await audienceGuard(
+                      owner,
+                      session,
+                      thing,
+                      root,
+                      includeInherited ? { prints: new Map() } : undefined,
+                    )
+                  )();
                   allowed.push(candidate);
                 }
               } catch {
@@ -788,6 +945,25 @@ function serveInvestigations(host: PluginHost) {
         },
         start: async (p, ctx) => {
           signed(ctx);
+          const { readerApproval, ...approved } = p;
+          const review = readerApproval ? pending : undefined;
+          if (readerApproval) {
+            pending = undefined;
+            check(
+              review &&
+                ctx.principal?.kind === 'person' &&
+                ctx.principal.signIn === review.signIn &&
+                !p.extended &&
+                !p.content &&
+                review.until > performance.now() &&
+                review.scope === keyOf(p) &&
+                review.ticket === readerApproval.ticket &&
+                review.binding.reader === readerApproval.reader &&
+                review.upper === readerApproval.upper &&
+                review.lower === readerApproval.lower,
+            );
+          }
+          const binding = review?.binding;
           try {
             return await runtime.value.host.root(async (root) => {
               const { agent, operator, source, target, conversation, kinds, range } = p;
@@ -799,36 +975,15 @@ function serveInvestigations(host: PluginHost) {
               if (range === 'custom')
                 check(p.start !== undefined && p.end !== undefined && p.start < p.end && p.end <= issued);
               else check(p.start === undefined && p.end === undefined);
-              (await scopeGuard(owner, p, root))();
+              (await scopeGuard(owner, p, root, binding))();
               const store = await root.get(AuditReceipts, {});
-              let lower = 0;
-              if (range === 'since') {
-                const prior = (await store.history({ owner }, root))
-                  .filter((row) => {
-                    const s = row.scope,
-                      v = row.investigation;
-                    return (
-                      v?.completed !== undefined &&
-                      v.range !== 'custom' &&
-                      !row.revoked &&
-                      s.agent === agent &&
-                      s.operator === operator &&
-                      s.source === source &&
-                      s.target === target &&
-                      s.conversation === conversation &&
-                      s.kinds.length === kinds.length &&
-                      kinds.every((k) => s.kinds.includes(k))
-                    );
-                  })
-                  .sort((a, b) => b.investigation!.completed! - a.investigation!.completed!)[0];
-                check(prior);
-                lower = prior.scope.upper ?? 0;
-              }
+              const lower = await baseline(p, root, binding);
               const feed = await reader(p, root);
-              (await scopeGuard(owner, p, root))();
+              (await scopeGuard(owner, p, root, binding))();
               const head = await feed.entries({ order: 'descending', limit: 1 }, root);
               const upper = head.items.length ? (head.items[0] as { id: number }).id : 0;
               check(Number.isSafeInteger(upper) && upper >= lower && upper < Number.MAX_SAFE_INTEGER);
+              if (review) check(review.upper === upper && review.lower === lower);
               const grant = randomUUID(),
                 state = startInventory(upper, kinds);
               const contentEntry = p.content?.entry;
@@ -838,6 +993,7 @@ function serveInvestigations(host: PluginHost) {
                 check(at >= (p.start ?? 0) && at < (p.end ?? Number.MAX_SAFE_INTEGER));
               }
               const meta = {
+                ...(binding?.reader ? { reader: binding.reader } : {}),
                 range,
                 extended,
                 lower,
@@ -872,10 +1028,10 @@ function serveInvestigations(host: PluginHost) {
                 },
                 root,
               );
-              (await scopeGuard(owner, p, root))();
+              (await scopeGuard(owner, p, root, binding))();
               signed(ctx);
               check(epochNow() < expires);
-              const { content: _content, ...safe } = p;
+              const { content: _content, ...safe } = approved;
               const progress: Progress = {
                 ...safe,
                 ...meta,
@@ -888,9 +1044,13 @@ function serveInvestigations(host: PluginHost) {
                 reason: 'ready',
               };
               await prune(owner, root);
+              (await scopeGuard(owner, p, root, binding))();
+              signed(ctx);
+              check(!review || performance.now() < review.until);
               keep({
                 owner,
-                plan: p,
+                plan: approved,
+                ...(binding ? { binding } : {}),
                 issued,
                 deadline,
                 launch: grant,
@@ -973,7 +1133,7 @@ function serveInvestigations(host: PluginHost) {
         resume: async ({ grant }, ctx) => {
           signed(ctx);
           const r = runs.get(grant);
-          check(r?.owner === owner && active(r) && r.progress.reason !== 'awaiting' && !r.busy);
+          check(r?.owner === owner && !r.binding && active(r) && r.progress.reason !== 'awaiting' && !r.busy);
           return runtime.value.host.root(async (root) => {
             (await scopeGuard(owner, r.plan, root))();
             signed(ctx);
@@ -1021,6 +1181,7 @@ function serveInvestigations(host: PluginHost) {
               expires,
               upper: row.scope.upper ?? 0,
               lower: v.lower,
+              ...(v.reader ? { reader: v.reader } : {}),
               range: v.range,
               ...(v.range === 'custom' ? { start, end } : {}),
               ...(v.contentEntry ? { contentEntry: v.contentEntry } : {}),
@@ -1069,7 +1230,7 @@ function serveInvestigations(host: PluginHost) {
           r.busy = true;
           try {
             return await runtime.value.host.root(async (root) => {
-              const live = await scopeGuard(r.owner, r.plan, root);
+              const live = await scopeGuard(r.owner, r.plan, root, r.binding);
               const queue = await root.get(Queue, { session });
               const receipts = await root.get(AuditReceipts, {});
               check(
@@ -1131,7 +1292,7 @@ function serveInvestigations(host: PluginHost) {
                 call: JSON.stringify(['investigate', grant, '', String(page), entry ?? 0]),
               };
               const validate = async () => {
-                const live = await scopeGuard(owner, plan, root);
+                const live = await scopeGuard(owner, plan, root, r.binding);
                 check(await queue.proveQuestion(proof, root));
                 return () => {
                   live();
