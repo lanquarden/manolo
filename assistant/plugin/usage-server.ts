@@ -15,9 +15,13 @@ const MAX_TEXT = 160;
 const BAD_CHARS = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
 const ID = /^[A-Za-z0-9@][A-Za-z0-9._:@/+~-]{0,159}$/;
 const CREDENTIAL = /^(?:(?:sk|rk|pk|gsk|ghp|gho|ghu|ghs|ghr|github_pat|glpat|AKIA|ASIA|AIza|ya29|xox[baprs])[-_A-Za-z0-9]|(?:bearer|basic)\s|-----BEGIN)/i;
-const JWT = /^eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+const JWT = /eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/;
+const EMAIL = /[^\s@]+@[^\s@]+/;
+const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const URL_SCHEME = /^(?:https?|ftp|file|data|javascript|vbscript|ssh|git|mailto):/i;
-const INLINE_CREDENTIAL = /(?:^|[^A-Za-z0-9])(?:sk|rk|pk|gsk|ghp|gho|ghu|ghs|ghr|github_pat|glpat|AKIA|ASIA|AIza|ya29|xox[baprs])[-_][A-Za-z0-9_-]{6,}/i;
+const INLINE_KEY = /(?:^|[^A-Za-z0-9])(?:sk|rk|pk|gsk|gh[pousr]|github_pat|glpat|xox[baprs]|hf|npm)[-_][A-Za-z0-9_-]{6,}/i;
+const INLINE_TOKEN = /(?:AKIA|ASIA|AIza|ya29\.)[A-Za-z0-9_-]{6,}|-----BEGIN/i;
+const INLINE_AUTH = /(?:^|[^A-Za-z0-9])(?:bearer|basic|api[_-]?key|access[_-]?token|password|secret|token)[\s:=/+_-]+\S/i;
 
 type Scope = { grids: ReadonlyMap<string, string>; sessions: ReadonlySet<string> };
 type Attribution = ReturnType<typeof usageAttribution>;
@@ -28,24 +32,22 @@ function unsafeText(value: string) {
 	if (BAD_CHARS.test(value) || value.length > MAX_TEXT) return true;
 	const text = value.trim();
 	if (!text || text.includes("://") || URL_SCHEME.test(text) || CREDENTIAL.test(text) || JWT.test(text)) return true;
-	return INLINE_CREDENTIAL.test(text);
+	return EMAIL.test(text) || INLINE_KEY.test(text) || INLINE_TOKEN.test(text) || INLINE_AUTH.test(text);
 }
 
 /** A provider or model identifier, not prose or a URL. */
 function safeId(value: unknown): string | undefined {
-	if (typeof value !== "string") return undefined;
+	if (typeof value !== "string" || unsafeText(value)) return undefined;
 	const text = value.trim();
-	if (!text || unsafeText(text) || !ID.test(text) || text.includes("..") || text.includes("//") || text.endsWith("/"))
+	if (!ID.test(text) || text.includes("..") || text.includes("//") || text.endsWith("/"))
 		return undefined;
 	return text;
 }
 
 /** A bounded scalar label from a local attribution store; still never prose with controls, bidi, URLs or keys. */
 function safeLabel(value: unknown): string | undefined {
-	if (typeof value !== "string") return undefined;
-	const text = value.trim();
-	if (!text || unsafeText(text)) return undefined;
-	return text;
+	if (typeof value !== "string" || unsafeText(value)) return undefined;
+	return value.trim();
 }
 
 const sentence = (path: string, type: string, alias: string) =>
@@ -107,6 +109,8 @@ const attributionKeys = [
 	"grid",
 	"sector",
 	"agent",
+	"assignment",
+	"assignmentSource",
 	"task",
 	"trigger",
 	"activity",
@@ -166,15 +170,15 @@ function scan(
 			const requested = safeId(r.model);
 			const served = safeId(r.responseModel);
 			const effort = safeId(r.providerThinkingLevel);
-			const requestedEffort = safeId(r.thinkingLevel);
+			const requestedEffort = typeof r.thinkingLevel === "string" && THINKING_LEVELS.has(r.thinkingLevel)
+				? r.thinkingLevel : undefined;
 			const day = dayOf(r.timestamp);
 			// A router may serve a different model than the configured alias.
 			const model = `${label(provider)} / ${served ?? label(requested)}`;
 
-			const responseId = safeLabel(r.responseId);
-			// Durable IDs already make entries unique across forks. Prefer the latest final response on replay.
-			if (responseId) {
-				const id = JSON.stringify([provider ?? "", responseId]);
+			// Keep exact replay identity private: redaction must neither merge providers nor hide duplicates.
+			if (typeof r.responseId === "string" && r.responseId.trim()) {
+				const id = JSON.stringify([r.provider, r.responseId]);
 				if (seen.has(id)) {
 					duplicates++;
 					skipped++;
@@ -308,7 +312,7 @@ export async function usage(
 				path = join(folder, "store.sqlite");
 			if (!(await lstat(folder)).isDirectory() || !(await lstat(path)).isFile()) throw Error();
 			const workspace = projects.has(parent) ? parent : "";
-			const project = !workspace ? "Unattributed" : workspace === mailbox ? "Manolo" : projects.get(parent)!;
+			const project = !workspace ? "Unattributed" : workspace === mailbox ? "Manolo" : safeLabel(projects.get(parent)) ?? "Unknown";
 			beforeScan?.(session);
 			let taskFields: Partial<Row> = {};
 			if (tasks && scope?.sessions.has(session)) {

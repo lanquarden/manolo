@@ -326,13 +326,14 @@ test('reasoning is accepted only as a bounded subset of accepted output', async 
   assert.equal(noOutput.reasoningReports, undefined);
 });
 
-test('Today task metadata joins only scope-authorized sessions with exact trigger labels', async t => {
+test('Today assignments describe authorized sessions, never the trigger of an unrelated later turn', async t => {
   const dir = home(t), at = now - 1000;
   const sessions = [
     { id: 's-req', taskId: 'MAN-1', runId: '11111111-1111-4111-8111-111111111111', itemId: '', source: '' },
     { id: 's-sched', taskId: 'MAN-2', runId: '22222222-2222-4222-8222-222222222222', itemId: 'item-1' },
     { id: 's-plan', taskId: 'MAN-3', runId: '33333333-3333-4333-8333-333333333333', itemId: 'item-1', source: 'item:item-1' },
     { id: 's-prop', taskId: 'MAN-4', runId: '44444444-4444-4444-8444-444444444444', itemId: '', source: 'proposal:card-42' },
+    { id: 's-invalid', taskId: 'MAN-6', runId: '66666666-6666-1666-8666-666666666666', itemId: '', source: '' },
     { id: 's-bad', taskId: 'MAN-5', runId: '55555555-5555-4555-8555-555555555555', itemId: 'item-1', source: 'item:item-2' },
   ];
   for (const item of sessions) {
@@ -343,7 +344,10 @@ test('Today task metadata joins only scope-authorized sessions with exact trigge
         usage: { input: 2, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 3,
           cost: { total: 0.01 } },
       }],
-    }]);
+    }, ...(item.id === 's-req' ? [
+      { kind: 'pi.harness.input', model: [{ role: 'user', content: 'PRIVATE follow-up' }] },
+      response(now, { model: 'later', responseId: 'later-response' }),
+    ] : [])]);
   }
   const tasks = new DatabaseSync(join(dir, 'manolo-tasks.sqlite'));
   tasks.exec(`CREATE TABLE mailbox(owner TEXT PRIMARY KEY, workspace TEXT);
@@ -375,6 +379,8 @@ test('Today task metadata joins only scope-authorized sessions with exact trigge
   const directory = [project('p'), ...sessions.map((item) => session(item.id, 'p'))];
   const withheld = await usage(dir, 'owner', directory, now);
   for (const row of withheld.rows) {
+    assert.equal(row.assignment, undefined);
+    assert.equal(row.assignmentSource, undefined);
     assert.equal(row.task, undefined);
     assert.equal(row.trigger, undefined);
     assert.equal(row.outcome, undefined);
@@ -382,25 +388,76 @@ test('Today task metadata joins only scope-authorized sessions with exact trigge
   const partial = await usage(dir, 'owner', directory, now, undefined,
     { grids: new Map(), sessions: new Set(['s-req']) });
   const partialRows = Object.fromEntries(partial.rows.map((row) => [row.session, row]));
-  assert.equal(partialRows['s-req'].task, 'Today:task:MAN-1');
-  assert.equal(partialRows['s-req'].trigger, 'Today request');
-  assert.equal(partialRows['s-sched'].task, undefined);
-  assert.equal(partialRows['s-sched'].trigger, undefined);
+  assert.equal(partialRows['s-req'].assignment, 'Today:task:MAN-1');
+  assert.equal(partialRows['s-req'].assignmentSource, 'Today request');
+  assert.equal(partialRows['s-sched'].assignment, undefined);
+  assert.equal(partialRows['s-sched'].assignmentSource, undefined);
   const linked = await usage(dir, 'owner', directory, now, undefined,
     { grids: new Map(), sessions: new Set(sessions.map((item) => item.id)) });
   const rows = Object.fromEntries(linked.rows.map((row) => [row.session, row]));
-  assert.equal(linked.rows.length, 5);
-  assert.deepEqual(Object.fromEntries(Object.entries(rows).map(([key, row]) => [key, [row.task, row.trigger]])), {
+  assert.equal(linked.rows.length, 7);
+  const later = linked.rows.find(row => row.requested === 'later');
+  assert.equal(later.assignment, 'Today:task:MAN-1');
+  assert.equal(later.assignmentSource, 'Today request');
+  assert.equal(later.requests, 1);
+  assert.deepEqual(Object.fromEntries(Object.entries(rows).map(([key, row]) => [key, [row.assignment, row.assignmentSource]])), {
     's-req': ['Today:task:MAN-1', 'Today request'],
     's-sched': ['Today:task:MAN-2', 'Today schedule'],
     's-plan': ['Today:task:MAN-3', 'Today schedule'],
     's-prop': ['Today:task:MAN-4', 'Today proposal'],
+    's-invalid': [undefined, undefined],
     's-bad': ['Today:task:MAN-5', undefined],
   });
   for (const row of linked.rows) {
+    assert.equal(row.task, undefined);
+    assert.equal(row.trigger, undefined);
     assert.equal(row.outcome, undefined);
     assert.equal(row.deliverable, undefined);
     assert.equal(row.activity, undefined);
   }
   assert.ok(!JSON.stringify(linked).includes('PRIVATE'));
+});
+
+test('presentation drops email, embedded keys and non-native requested effort without dropping usage', async t => {
+  const dir = home(t);
+  const unsafe = [
+    'person@example.test', 'path/sk-live-PRIVATE', 'path/AKIAPRIVATE123456789',
+    'router:AIzaPRIVATE123456789', 'path/ya29.PRIVATE', 'path/eyJabc.PRIVATE.signature',
+    'path/ghp_PRIVATE', 'router:Bearer:PRIVATE', 'router:api_key:PRIVATE', 'high\n',
+  ];
+  store(dir, 's', unsafe.map(value => response(now, {
+    provider: value, model: value, responseModel: value, providerThinkingLevel: value, thinkingLevel: 'PRIVATE',
+  })));
+  const snapshot = await usage(dir, 'owner', [{ ...project('p'), name: 'Team person@example.test' }, session('s', 'p')], now);
+  assert.equal(snapshot.rows.length, 1);
+  const [row] = snapshot.rows;
+  assert.equal(row.requests, unsafe.length);
+  assert.equal(row.project, 'Unknown');
+  assert.equal(row.model, 'Unknown / Unknown');
+  for (const key of ['provider', 'requested', 'served', 'effort', 'requestedEffort']) assert.equal(row[key], undefined);
+  assert.doesNotMatch(JSON.stringify(snapshot), /PRIVATE|example\.test/);
+});
+
+test('requested effort admits only exact native ModelThinkingLevel values', async t => {
+  const dir = home(t);
+  const levels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+  store(dir, 's', [...levels, 'HIGH', ' low ', 'provider-medium'].map(thinkingLevel => response(now, { thinkingLevel })));
+  const { rows } = await usage(dir, 'owner', [session('s', 'p')], now);
+  assert.deepEqual(new Set(rows.map(row => row.requestedEffort)), new Set([...levels, undefined]));
+  assert.equal(rows.find(row => row.requestedEffort === undefined).requests, 3);
+});
+
+test('replay identity uses exact private provider and response strings, not presentation labels', async t => {
+  const dir = home(t);
+  const opaque = 'https://private.invalid/' + 'X'.repeat(200);
+  const entry = (provider, responseId, model = 'kept') => response(now, { provider, responseId, model });
+  store(dir, 's', [
+    entry('a@example.test', 'private-id'), entry('b@example.test', 'private-id'),
+    entry('local', opaque, 'discarded'), entry('local', opaque),
+    entry('local', 'private-id'), entry('local', 'private-id '), entry(' local', 'private-id'),
+  ]);
+  const snapshot = await usage(dir, 'owner', [session('s', 'p')], now);
+  assert.equal(snapshot.duplicates, 1);
+  assert.equal(snapshot.rows.reduce((sum, row) => sum + row.requests, 0), 6);
+  assert.doesNotMatch(JSON.stringify(snapshot), /private-id|private\.invalid|example\.test|discarded|responseId/);
 });
