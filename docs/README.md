@@ -7,6 +7,7 @@
 - [Update skill: branch tests and fleet rollout](../updates/skills/manolo-updates/SKILL.md) — choose CI, signed promotion or a GitOps image change.
 - [Capability releases](capabilities.md) — sign, promote, pin and roll back plugins and skills in running homes.
 - [Manolo assistant](../assistant/README.md) — personal conversations, scheduling, task supervision and agent feedback.
+- [Assistant continuity ADR draft](assistant-continuity.md) — proposed native history, scoped work and private result delivery.
 - [Kurowire and Today](../assistant/kurowire/README.md) — isolated replacement build and browser example.
 - [Trials and evidence](roam-results.md) — local setup, offline demo, test journeys and what they do **not** establish.
 - [Lead context contract](lead-context-contract.md) — offline watermark simulation and the missing host boundary.
