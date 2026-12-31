@@ -21,6 +21,7 @@ const OUTCOMES = new Set(['vpn.ok', 'vpn.down', 'vpn.unknown']);
 const PHASES = new Set(['ack', 'result']);
 const STATES = new Set(['sent', 'uncertain']);
 const WORK = 'vpn.read';
+const MAX_LIST = 64;
 
 // Canonical key order for frozen snapshots and returned internal copies.
 const REF_FIELDS = ['home', 'binding', 'generation', 'audience', 'thread', 'event', 'initiative'];
@@ -241,6 +242,8 @@ export function initiativeHome({
       );
       CREATE INDEX IF NOT EXISTS origins_thread
         ON origins(home, binding, generation, audience, thread);
+      CREATE INDEX IF NOT EXISTS origins_home
+        ON origins(home, id);
       CREATE TABLE IF NOT EXISTS native_links (
         origin_id INTEGER PRIMARY KEY REFERENCES origins(id),
         home TEXT NOT NULL,
@@ -738,6 +741,28 @@ export function initiativeHome({
     };
   }
 
+  async function listWork(viewer, options = {}) {
+    if (!plain(options)) return [];
+    const keys = Object.keys(options);
+    if (keys.some(key => key !== 'limit')) return [];
+    const limit = Object.hasOwn(options, 'limit') ? options.limit : MAX_LIST;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST) return [];
+    const candidates = db.prepare(
+      'SELECT initiative FROM origins WHERE home=? ORDER BY id DESC LIMIT ?',
+    ).all(home, limit);
+    const rows = [];
+    for (const { initiative } of candidates) {
+      const row = await projectWork(viewer, initiative);
+      if (row) rows.push(row);
+    }
+    if (!rows.length) return [];
+    // Final viewer-wide fence after all per-row awaits. A revocation that
+    // arrives while a later row's proof is in flight must not release rows
+    // already assembled. Resource-specific checks remain per row.
+    if (!(await ownerAllowed(viewer, rows[0].initiative))) return [];
+    return rows;
+  }
+
   function close() {
     if (closed) return;
     closed = true;
@@ -757,6 +782,7 @@ export function initiativeHome({
     recordOutcome,
     readWork,
     projectWork,
+    listWork,
     close,
   };
 }
