@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import {
   allow,
   bool,
+  type PersonId,
   SessionId,
   ThingId,
   callerKeyOf,
@@ -13,10 +14,38 @@ import {
   Workspace,
   withTicks,
 } from '@earendil-works/pi-roam/v1';
-import { admitOwner, OwnerAccess, ServerRuntime, SessionAccess } from '@earendil-works/pi-roam/v1/server';
+import {
+  Gives,
+  admitOwner,
+  OwnerAccess,
+  ServerRuntime,
+  SessionAccess,
+} from '@earendil-works/pi-roam/v1/server';
 import { AgentConversation, AgentKind, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
-import { AuditOwner, Auditor, WINDOW, LOOKBACK, TTL, type Scope, type Event } from './auditor.ts';
-import { inWindow, scan } from './audit-events.ts';
+import {
+  InvestigationOwner,
+  Investigation,
+  type Progress,
+  type Plan,
+  AuditOwner,
+  Auditor,
+  WINDOW,
+  LOOKBACK,
+  TTL,
+  type Scope,
+  type Event,
+} from './auditor.ts';
+import {
+  startInventory,
+  addInventoryPage,
+  inventorySummary,
+  inventory,
+  excerpt,
+  projectContent,
+  type Inventory,
+  inWindow,
+  scan,
+} from './audit-events.ts';
 import { GrantStore, MAX_GRANTS, ordinary, type Binding } from './coordination-store.ts';
 import { requestsOf } from './deliver.ts';
 import { kurowirePlugin } from './plugin.ts';
@@ -129,6 +158,7 @@ export function serveAudit(host: PluginHost, permit: Permit) {
     };
   });
   serveReceipts(host);
+  serveInvestigations(host);
   // Restart retires authority; receipts alone can never authorize a page.
   const grants = new Map<string, Consent>();
   async function live(e: Consent, root: Root) {
@@ -357,6 +387,618 @@ export function serveAudit(host: PluginHost, permit: Permit) {
             }, ctx);
           } catch {
             throw denied();
+          }
+        },
+      };
+    },
+    { admit: (_, p) => constant(p.kind === 'worker' ? allow({ session: p.session }) : deny('Workers only')) },
+  );
+}
+
+import { endpoint } from './coordination-server.ts';
+import { GridKind } from './contract.ts';
+import { inputAuthor } from '@earendil-works/pi-roam/v1/harness';
+
+// Unlike v1 there is no coordination row and no operator privilege. Check
+// tombstones as live subscriptions as well as ordinary() at every barrier.
+const SessionFence = kurowirePlugin.local('investigation-fence', {
+  version: 1,
+  params: { session: SessionId, grid: ThingId },
+  members: { eligible: bool() },
+});
+type Pair = Pick<Plan, 'agent' | 'source' | 'operator' | 'target' | 'conversation'>;
+type Run = {
+  owner: PersonId;
+  plan: Plan;
+  progress: Progress;
+  state: Inventory;
+  launch: string;
+  issued: number;
+  deadline: number;
+  busy: boolean;
+};
+const duration = (extended: boolean) => (extended ? 86400000 : 15 * 60000);
+const active = (r: Run) =>
+  ['ready', 'scanning'].includes(r.progress.reason) &&
+  epochNow() >= r.issued &&
+  epochNow() < r.progress.expires &&
+  performance.now() < r.deadline;
+async function scopeGuard(owner: PersonId, p: Pair, root: Root) {
+  check(
+    p.agent !== p.operator &&
+      /^[1-9]\d*$/.test(p.conversation) &&
+      Number.isSafeInteger(Number(p.conversation)),
+  );
+  const key = callerKeyOf({ kind: 'person', person: owner });
+  const authority = await root.get(OwnerAccess, { callerKey: key });
+  const checks = await Promise.all(
+    (
+      [
+        [p.agent, p.source],
+        [p.operator, p.target],
+      ] as const
+    ).map(async ([session, grid]) => {
+      const { place } = await endpoint(owner, grid, session, root);
+      const fence = await root.get(SessionFence, { session, grid });
+      const project = await root.get(Workspace, { workspace: place });
+      const workspace = await root.get(Workspace, { workspace: session });
+      const admin = await root.get(Gives, { workspace: place, callerKey: key });
+      const rights = await root.get(Gives, { workspace: session, callerKey: key });
+      const worker = await root.get(Gives, {
+        workspace: session,
+        callerKey: callerKeyOf({ kind: 'agent', session }),
+      });
+      const access = await root.get(SessionAccess, { session, callerKey: key });
+      const thing = access.answer.value?.agentThing;
+      check(thing);
+      const agent = withTicks(await root.get(AgentKind.contract, { workspace: session, thing }), 'read');
+      check(agent);
+      return () => {
+        const w = workspace.info.value,
+          pro = project.info.value,
+          ticks = access.answer.value?.ticks;
+        const board = admin.answers.value[grid],
+          use = worker.answers.value[grid];
+        check(
+          [workspace, project, admin, rights, worker, agent, access, fence].every(
+            (x) => x.state.value.kind === 'live',
+          ) &&
+            fence.eligible.value &&
+            w.present &&
+            w.private &&
+            w.parent === place &&
+            pro.present &&
+            pro.private &&
+            admin.answers.value[place]?.ticks.includes('share') &&
+            rights.answers.value[session]?.ticks.includes('rename') &&
+            board?.kind === GridKind.name &&
+            board.depth === 0 &&
+            board.ticks.includes('edit') &&
+            use?.kind === GridKind.name &&
+            use.depth === 1 &&
+            use.ticks.includes('use') &&
+            access.answer.value?.agentThing === thing &&
+            ticks?.includes('read') &&
+            (session !== p.agent || (ticks.includes('send') && agent.main.value === ROOT_MAIN)),
+        );
+      };
+    }),
+  );
+  return () => {
+    check(!root.abortSignal?.aborted && authority.state.value.kind === 'live' && authority.owner.value);
+    for (const guard of checks) guard();
+  };
+}
+async function reader(p: Pair, root: Root) {
+  const feed = withTicks(
+    await root.get(AgentConversation, { session: p.operator, conversation: p.conversation }),
+    'read',
+  );
+  check(feed);
+  return feed;
+}
+async function exactRow(p: Pair, id: number, root: Root) {
+  const feed = await reader(p, root);
+  const { items } = await feed.entries(
+    { minEntry: id as never, maxEntry: id as never, order: 'descending', limit: 1 },
+    root,
+  );
+  const row = items[0] as
+    { id: number; conversationId: number; kind: string; model?: { timestamp: number }[] } | undefined;
+  check(row?.id === id && String(row.conversationId) === p.conversation);
+  return row;
+}
+async function recorded(
+  owner: PersonId,
+  p: Pair,
+  choice: { entry: number; requestId: string; approvedText?: string },
+  root: Root,
+) {
+  const { entry, requestId, approvedText } = choice;
+  check(p.conversation === ROOT_MAIN && /^[a-zA-Z0-9_-]+$/.test(requestId));
+  const queue = await root.get(Queue, { session: p.operator });
+  check(
+    (await queue.auditSubmission(
+      { conversation: p.conversation, requests: [`sessions:${owner}:${requestId}`] },
+      root,
+    )) === entry,
+  );
+  const row = await exactRow(p, entry, root),
+    author = inputAuthor(row),
+    at = row.model?.[0]?.timestamp;
+  check(
+    author?.kind === 'person' &&
+      author.person === owner &&
+      at !== undefined &&
+      Number.isSafeInteger(at) &&
+      at >= 0 &&
+      at < Number.MAX_SAFE_INTEGER,
+  );
+  const scope = {
+    entry,
+    conversation: p.conversation,
+    owner,
+    session: p.operator,
+    start: at,
+    end: at + 1,
+    mode: 'content',
+    kind: 'instruction',
+  };
+  const text =
+    approvedText === undefined
+      ? excerpt(row, scope)
+      : projectContent(
+          { ...scope, approvedText },
+          { session: p.operator, conversation: p.conversation, owner, provenance: 'owner-only' },
+          row,
+        )?.text;
+  check(text);
+  return { text, at };
+}
+
+// Only the native assign_task result can name ledger rows. An exact native
+// submission link proves a return reached this conversation, not that it was read.
+async function taskEvents(items: unknown[], r: Run, root: Root) {
+  const { operator, target, kinds, conversation } = r.plan;
+  const events: Event[] = [];
+  let gaps = false;
+  if (!kinds.includes('delegation') && !kinds.includes('return')) return { events, gaps };
+  const store = await root.get(KurowireStore, {}),
+    queue = await root.get(Queue, { session: operator });
+  const inRange = (t: number) =>
+    Number.isSafeInteger(t) && t >= (r.plan.start ?? 0) && t < (r.plan.end ?? Number.MAX_SAFE_INTEGER);
+  let remaining = 100;
+  for (const row of items as {
+    kind: string;
+    id: number;
+    conversationId: number;
+    model?: {
+      toolName: string;
+      role: string;
+      isError: boolean;
+      content?: { type: string; text: string }[];
+      timestamp: number;
+    }[];
+  }[]) {
+    const m = row.model?.[0];
+    if (
+      row.kind !== 'pi.tool-result' ||
+      String(row.conversationId) !== conversation ||
+      m?.role !== 'toolResult' ||
+      m.toolName !== 'assign_task' ||
+      m.isError !== false
+    )
+      continue;
+    const body = m.content?.[0];
+    if (
+      !inRange(m.timestamp) ||
+      m.content?.length !== 1 ||
+      body?.type !== 'text' ||
+      typeof body.text !== 'string' ||
+      !/^\{"tasks":\["[a-z0-9]{3,8}"(?:,"[a-z0-9]{3,8}"){0,49}\]\}$/.test(body.text)
+    ) {
+      gaps = true;
+      continue;
+    }
+    for (const id of new Set<string>(JSON.parse(body.text).tasks)) {
+      if (remaining-- <= 0) {
+        gaps = true;
+        continue;
+      }
+      const found = await store.task({ id }, root);
+      if (!found || found.grid !== target || found.task.from !== operator || found.task.id !== id) {
+        gaps = true;
+        continue;
+      }
+      const task = found.task;
+      await ordinary(root, task.to);
+      if (kinds.includes('delegation') && inRange(task.at))
+        events.push({ entry: row.id, kind: 'delegation', at: task.at, task: id });
+      if (
+        kinds.includes('return') &&
+        task.state !== 'open' &&
+        task.endedAt !== null &&
+        inRange(task.endedAt)
+      ) {
+        const at = await queue.auditSubmission({ conversation, requests: [...requestsOf(task).back] }, root);
+        if (at <= row.id || at > r.progress.upper) {
+          gaps = true;
+          continue;
+        }
+        events.push({ entry: row.id, kind: 'return', at: task.endedAt, task: id, state: task.state });
+      }
+    }
+  }
+  return { events, gaps };
+}
+function serveInvestigations(host: PluginHost) {
+  host.serve(SessionFence, ({ session, grid }, self) => {
+    const boards = self.liveQuery(self.get(KurowireStore, {}).boards.one, { grid }, { first: 1 });
+    const sealed = self.liveQuery(self.get(GrantStore, {}).seals.one, { session }, { first: 1 });
+    return {
+      eligible: self.derive([boards, sealed], ([a, b]) => {
+        const board = a.rows[0]?.board;
+        return (
+          b.rows.length === 0 &&
+          !!board &&
+          !board.settings.frozen &&
+          !board.settings.hourly &&
+          board.agents.some((x) => x.id === session)
+        );
+      }),
+    };
+  });
+  const runs = new Map<string, Run>();
+  host.serve(
+    InvestigationOwner,
+    (_, principal, __, self) => {
+      check(principal.kind === 'person' && principal.signIn);
+      const owner = principal.person,
+        runtime = self.registry(ServerRuntime),
+        receipts = self.get(AuditReceipts, {});
+      const signed = (ctx: Root) =>
+        check(
+          ctx.principal?.kind === 'person' &&
+            ctx.principal.signIn &&
+            ctx.principal.person === owner &&
+            !ctx.abortSignal?.aborted,
+        );
+      return {
+        preview: async (p, ctx) => {
+          signed(ctx);
+          try {
+            return await runtime.value.host.root(async (root) => {
+              (await scopeGuard(owner, p, root))();
+              const { text } = await recorded(owner, p, p, root);
+              (await scopeGuard(owner, p, root))();
+              signed(ctx);
+              return text;
+            }, ctx);
+          } catch {
+            throw denied();
+          }
+        },
+        start: async (p, ctx) => {
+          signed(ctx);
+          try {
+            return await runtime.value.host.root(async (root) => {
+              const { agent, operator, source, target, conversation, kinds, range } = p;
+              const extended = p.extended === true,
+                issued = epochNow(),
+                expires = (issued + duration(extended)) as typeof issued;
+              const deadline = performance.now() + duration(extended);
+              check(new Set(kinds).size === kinds.length && (!p.content || !extended));
+              if (range === 'custom')
+                check(p.start !== undefined && p.end !== undefined && p.start < p.end && p.end <= issued);
+              else check(p.start === undefined && p.end === undefined);
+              (await scopeGuard(owner, p, root))();
+              const store = await root.get(AuditReceipts, {});
+              let lower = 0;
+              if (range === 'since') {
+                const prior = (await store.history({ owner }, root))
+                  .filter((row) => {
+                    const s = row.scope,
+                      v = row.investigation;
+                    return (
+                      v?.completed !== undefined &&
+                      v.range !== 'custom' &&
+                      !row.revoked &&
+                      s.agent === agent &&
+                      s.operator === operator &&
+                      s.source === source &&
+                      s.target === target &&
+                      s.conversation === conversation &&
+                      s.kinds.length === kinds.length &&
+                      kinds.every((k) => s.kinds.includes(k))
+                    );
+                  })
+                  .sort((a, b) => b.investigation!.completed! - a.investigation!.completed!)[0];
+                check(prior && prior.scope.upper !== undefined);
+                lower = prior.scope.upper;
+              }
+              const feed = await reader(p, root);
+              (await scopeGuard(owner, p, root))();
+              const head = await feed.entries({ order: 'descending', limit: 1 }, root);
+              const upper = head.items.length ? (head.items[0] as { id: number }).id : 0;
+              check(Number.isSafeInteger(upper) && upper >= lower && upper < Number.MAX_SAFE_INTEGER);
+              const grant = randomUUID(),
+                state = startInventory(upper, kinds);
+              const contentEntry = p.content?.entry;
+              if (p.content) {
+                check(p.content.entry > lower && p.content.entry <= upper);
+                const { at } = await recorded(owner, p, p.content, root);
+                check(at >= (p.start ?? 0) && at < (p.end ?? Number.MAX_SAFE_INTEGER));
+              }
+              const meta = {
+                range,
+                extended,
+                lower,
+                scanned: 0,
+                gaps: false,
+                ...(contentEntry === undefined ? {} : { contentEntry }),
+              };
+              const scope = {
+                agent,
+                operator,
+                source,
+                target,
+                conversation,
+                kinds,
+                start: p.start ?? (0 as typeof issued),
+                end: p.end ?? issued,
+                expires,
+                ...(upper ? { upper } : {}),
+              };
+              await store.issue(
+                {
+                  owner,
+                  record: {
+                    grant,
+                    scope,
+                    issued,
+                    revoked: false,
+                    attempts: 0,
+                    authorized: [],
+                    investigation: { ...meta, batches: 0 },
+                  },
+                },
+                root,
+              );
+              (await scopeGuard(owner, p, root))();
+              signed(ctx);
+              check(epochNow() < expires);
+              const { content: _content, ...safe } = p;
+              const progress: Progress = {
+                ...safe,
+                ...meta,
+                upper,
+                expires,
+                grant,
+                page: 1,
+                more: upper > lower,
+                summary: '',
+                reason: 'ready',
+              };
+              runs.set(grant, {
+                owner,
+                plan: p,
+                issued,
+                deadline,
+                launch: grant,
+                state,
+                progress,
+                busy: false,
+              });
+              setTimeout(() => runs.delete(grant), expires - epochNow()).unref();
+              return { grant, upper };
+            }, ctx);
+          } catch {
+            throw denied();
+          }
+        },
+        resume: async ({ grant }, ctx) => {
+          signed(ctx);
+          const r = runs.get(grant);
+          check(r?.owner === owner && active(r) && !r.busy);
+          return runtime.value.host.root(async (root) => {
+            (await scopeGuard(owner, r.plan, root))();
+            signed(ctx);
+            check(active(r) && !r.busy);
+            r.launch = randomUUID();
+            return { requestId: r.launch, page: r.progress.page };
+          }, ctx);
+        },
+        cancel: async ({ grant }, ctx) => {
+          signed(ctx);
+          const r = runs.get(grant);
+          check(r?.owner === owner && active(r));
+          r.progress.reason = 'cancelled';
+          delete r.plan.content;
+          return receipts.change({ owner, grant, op: 'revoke', page: 0 }, ctx);
+        },
+        progress: async (_, ctx) => {
+          signed(ctx);
+          const rows = await receipts.history({ owner }, ctx);
+          signed(ctx);
+          const out: Progress[] = [];
+          for (const row of rows) {
+            const v = row.investigation;
+            if (!v) continue;
+            const r = runs.get(row.grant);
+            if (r?.owner === owner) {
+              out.push({
+                ...r.progress,
+                ...(!active(r) && ['ready', 'scanning'].includes(r.progress.reason)
+                  ? { reason: 'expired' as const }
+                  : {}),
+              });
+              continue;
+            }
+            const { agent, source, operator, target, conversation, kinds, start, end, expires } = row.scope;
+            out.push({
+              grant: row.grant,
+              agent,
+              source,
+              operator,
+              target,
+              conversation,
+              kinds,
+              expires,
+              upper: row.scope.upper ?? 0,
+              lower: v.lower,
+              range: v.range,
+              ...(v.range === 'custom' ? { start, end } : {}),
+              ...(v.contentEntry ? { contentEntry: v.contentEntry } : {}),
+              scanned: v.scanned,
+              gaps: v.gaps,
+              extended: v.extended,
+              page: v.batches + 1,
+              more: !v.completed,
+              summary: '',
+              reason: row.revoked
+                ? 'cancelled'
+                : v.completed
+                  ? 'exhausted'
+                  : expires <= epochNow()
+                    ? 'expired'
+                    : 'retired',
+            });
+          }
+          return out;
+        },
+      };
+    },
+    {
+      admit: (args, p, self) =>
+        p.kind === 'person' && p.signIn ? admitOwner(args, p, self) : constant(deny('Sign in first')),
+    },
+  );
+  host.serve(
+    Investigation,
+    (_, __, { session }, self) => {
+      const runtime = self.registry(ServerRuntime);
+      return {
+        page: async ({ grant, page, nonce, entry }, ctx) => {
+          const r = runs.get(grant);
+          check(
+            r &&
+              ctx.principal?.kind === 'worker' &&
+              ctx.principal.session === session &&
+              session === r.plan.agent &&
+              active(r) &&
+              !r.busy &&
+              page === r.progress.page,
+          );
+          r.busy = true;
+          let committing = false;
+          try {
+            return await runtime.value.host.root(async (root) => {
+              const { owner, plan, progress } = r;
+              const receipts = await root.get(AuditReceipts, {}),
+                key = { owner, grant, page };
+              const queue = await root.get(Queue, { session });
+              const proof = {
+                nonce,
+                main: ROOT_MAIN,
+                owner,
+                direct: true,
+                ...(progress.extended ? {} : { launch: r.launch }),
+                call: JSON.stringify(['investigate', grant, '', String(page), entry ?? 0]),
+              };
+              const validate = async () => {
+                const live = await scopeGuard(owner, plan, root);
+                check(await queue.proveQuestion(proof, root));
+                return () => {
+                  live();
+                  check(
+                    active(r) &&
+                      r.progress.page === page &&
+                      !ctx.abortSignal?.aborted &&
+                      runs.get(grant) === r,
+                  );
+                };
+              };
+              (await validate())();
+              await receipts.change({ ...key, op: 'attempt' }, root);
+              const before = r.state.before;
+              const drill = entry !== undefined;
+              if (drill) check(entry > progress.lower && entry <= progress.upper);
+              const feed = await reader(plan, root);
+              (await validate())();
+              const batch = drill
+                ? { items: [await exactRow(plan, entry, root)], more: false }
+                : before <= progress.lower + 1
+                  ? { items: [], more: false }
+                  : await transcriptPage(feed, before, root);
+              const rows = batch.items as { id: number; conversationId: number }[];
+              check(
+                rows.length <= 100 &&
+                  (!batch.more || rows.length > 0) &&
+                  rows.every(
+                    (row, i) =>
+                      Number.isSafeInteger(row.id) &&
+                      row.id > 0 &&
+                      row.id < (drill ? progress.upper + 1 : before) &&
+                      (!i || row.id > rows[i - 1]!.id),
+                  ),
+              );
+              const items = rows.filter((row) => row.id > progress.lower);
+              const next = items[0]?.id ?? progress.lower + 1;
+              const more = batch.more && next > progress.lower + 1 && items.length === rows.length;
+              const projection = inventory(items, {
+                conversation: plan.conversation,
+                start: plan.start ?? 0,
+                end: plan.end ?? Number.MAX_SAFE_INTEGER,
+                kinds: plan.kinds,
+              });
+              const linked = await taskEvents(items, r, root);
+              const events = [...projection.events, ...linked.events].sort((a, b) => b.entry! - a.entry!);
+              const gaps = projection.gaps || linked.gaps;
+              const state = drill
+                ? r.state
+                : addInventoryPage(r.state, { before, next, more, gaps, scanned: items.length, events });
+              const summary = JSON.stringify(inventorySummary(state));
+              const pending = drill || state.more;
+              const content =
+                plan.content && items.some((row) => row.id === plan.content?.entry)
+                  ? await recorded(owner, plan, plan.content, root)
+                  : undefined;
+              (await validate())();
+              committing = true;
+              await receipts.change({ ...key, op: 'batch', scanned: state.scanned, gaps: state.gaps }, root);
+              (await validate())();
+              if (!pending) await receipts.change({ ...key, op: 'complete' }, root);
+              const release = await validate();
+              release();
+              if (content || !pending) delete plan.content;
+              r.state = state;
+              r.progress = {
+                ...progress,
+                summary,
+                scanned: state.scanned,
+                gaps: state.gaps,
+                page: page + 1,
+                more: pending,
+                reason: pending ? 'scanning' : 'exhausted',
+              };
+              return {
+                upper: progress.upper,
+                more: pending,
+                scanned: state.scanned,
+                gaps: state.gaps || gaps,
+                summary,
+                events,
+                ...(content ? { excerpt: content.text, untrusted: true } : {}),
+              };
+            }, ctx);
+          } catch {
+            if (committing && active(r)) {
+              r.progress.reason = 'failed';
+              delete r.plan.content;
+            }
+            throw denied();
+          } finally {
+            r.busy = false;
           }
         },
       };

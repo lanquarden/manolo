@@ -17,7 +17,7 @@ const cases = {
   questionBarrier: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--question-barrier"],
   managedGrid: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed"],
   kurowire: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs"],
-  controls: tests('test/lead-context-contract.test.mjs', 'assistant/*.spec.mjs', 'scripts/model-smoke.test.mjs'),
+  controls: tests('assistant/kurowire/audit-inventory.test.mjs', 'test/audit-excerpt.test.mjs', 'test/lead-context-contract.test.mjs', 'assistant/*.spec.mjs', 'scripts/model-smoke.test.mjs'),
   initiativeHome: ['--import', '@earendil-works/pi-roam/v1/testing/register', ...tests('test/initiative-home/*.test.mjs')],
   initiativeE2E: ['--import', '@earendil-works/pi-roam/v1/testing/register', ...tests('test/initiative-e2e/*.test.mjs')],
   isolation: tests('gateway/*.test.mjs', 'runtime/*.test.mjs', 'test/entrypoint.test.mjs'),

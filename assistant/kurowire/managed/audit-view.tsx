@@ -176,7 +176,7 @@ export function AuditView({
         Refresh audit receipts
       </button>
       <p>Last recorded authorizations, not proof of delivery. Route changes can invalidate grants.</p>
-      {rows.map(({ record: r, retired }) => (
+      {rows.filter(({record})=>!record.investigation).map(({ record: r, retired }) => (
         <p key={r.grant} data-audit={r.grant}>
           {r.grant} · {r.scope.agent} → {r.scope.operator} · {r.scope.kinds.join(', ')} ·{' '}
           {r.scope.upper && `through #${r.scope.upper} · `}

@@ -40,6 +40,18 @@ export const AuditReceipt = obj({
   grant,
   scope: obj(fields),
   issued: EpochMs,
+  investigation: opt(
+    obj({
+      range: oneOf('whole', 'since', 'custom'),
+      lower: int(),
+      extended: bool(),
+      contentEntry: opt(int()),
+      batches: int(),
+      scanned: int(),
+      gaps: bool(),
+      completed: opt(EpochMs),
+    }),
+  ),
   revoked: bool(),
   attempts: int(),
   authorized: arr(EpochMs),
@@ -83,4 +95,78 @@ export const Auditor = kurowirePlugin.remote('auditor', {
   hostAddress: () => Server(),
   admission: obj({ session: SessionId }),
   methods: { page: method(obj({ ...args, nonce: grant }), AuditPage) },
+});
+
+// A separate owner action; a coordination grant or v1 receipt is never enough.
+const subjects = {
+  agent: SessionId,
+  source: ThingId,
+  operator: SessionId,
+  target: ThingId,
+  conversation: ConversationKey,
+};
+const exact = {
+  entry: int({ min: 1, max: Number.MAX_SAFE_INTEGER - 1 }),
+  requestId: str({ min: 1, max: 200 }),
+};
+const selection = {
+  ...subjects,
+  range: oneOf('whole', 'since', 'custom'),
+  start: opt(EpochMs),
+  end: opt(EpochMs),
+  kinds: arr(kind, { min: 1, max: 8 }),
+};
+const plan = obj({
+  ...selection,
+  extended: opt(bool()),
+  content: opt(obj({ ...exact, approvedText: str({ min: 1, max: 500 }) })),
+});
+export type Plan = Static<typeof plan>;
+const checkpoint = obj({
+  ...selection,
+  grant,
+  upper: int(),
+  lower: int(),
+  scanned: int(),
+  page: int(),
+  gaps: bool(),
+  more: bool(),
+  extended: bool(),
+  expires: EpochMs,
+  summary: str(),
+  contentEntry: opt(int()),
+  reason: oneOf('ready', 'scanning', 'exhausted', 'cancelled', 'expired', 'retired', 'failed'),
+});
+export type Progress = Static<typeof checkpoint>;
+export const InvestigationOwner = kurowirePlugin.remote('investigation-owner', {
+  version: 1,
+  params: {},
+  hostAddress: () => Server(),
+  admission: obj({}),
+  methods: {
+    preview: method(obj({ ...subjects, ...exact }), str({ max: 500 })),
+    start: method(plan, obj({ grant, upper: int() })),
+    cancel: method(obj({ grant })),
+    resume: method(obj({ grant }), obj({ requestId: grant, page: int() })),
+    progress: method(obj({}), arr(checkpoint)),
+  },
+});
+const batch = { grant, page: int({ min: 1, max: Number.MAX_SAFE_INTEGER - 1 }), entry: opt(exact.entry) };
+export const InvestigationQuery = obj(batch);
+export const InvestigationPage = obj({
+  more: bool(),
+  gaps: bool(),
+  scanned: int(),
+  upper: int(),
+  summary: str(),
+  events: arr(event),
+  excerpt: opt(str({ max: 500 })),
+  untrusted: opt(bool()),
+});
+export const Investigation = kurowirePlugin.remote('investigation', {
+  version: 1,
+  params: {},
+  hostAddress: () => Server(),
+  admission: obj({ session: SessionId }),
+  methods: { page: method(obj({ ...batch, nonce: grant }), InvestigationPage) },
 });

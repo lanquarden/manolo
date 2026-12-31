@@ -1,5 +1,7 @@
 import {
   arr,
+  bool,
+  opt,
   epochNow,
   EpochMs,
   eq,
@@ -36,7 +38,14 @@ export const AuditReceipts = kurowirePlugin.local('audit-receipts-store', {
   members: {
     issue: method(obj({ owner: PersonId, record: AuditReceipt })),
     change: method(
-      obj({ owner: PersonId, grant: str(), op: oneOf('attempt', 'authorize', 'revoke'), page: int() }),
+      obj({
+        owner: PersonId,
+        grant: str(),
+        op: oneOf('attempt', 'authorize', 'revoke', 'batch', 'complete'),
+        page: int(),
+        scanned: opt(int()),
+        gaps: opt(bool()),
+      }),
     ),
     history: method(obj({ owner: PersonId }), arr(AuditReceipt)),
   },
@@ -70,7 +79,7 @@ export function serveReceipts(host: PluginHost) {
           for await (const row of tx.rows(table, history(owner))) out.push(row.record);
           return out;
         }, ctx),
-      change: ({ owner, grant, op, page }, ctx) =>
+      change: ({ owner, grant, op, page, scanned, gaps }, ctx) =>
         self.tx(async (tx) => {
           const row = await tx.get(table, { grant });
           if (!row || row.owner !== owner) throw denied();
@@ -78,8 +87,19 @@ export function serveReceipts(host: PluginHost) {
           const now = epochNow();
           if (op === 'attempt') record.attempts++;
           else if (op === 'revoke') record.revoked = true;
-          else {
+          else if (record.investigation) {
+            const v = record.investigation;
+            if (record.revoked || now < row.issued || now >= record.scope.expires || v.completed)
+              throw denied();
+            if (op === 'batch' && page === v.batches + 1 && scanned !== undefined && gaps !== undefined) {
+              record.investigation = { ...v, batches: page, scanned, gaps };
+              record.authorized = [now]; // bounded last-authorization clock, plus total batch count
+            } else if (op === 'complete' && page === v.batches)
+              record.investigation = { ...v, completed: now };
+            else throw denied();
+          } else {
             if (
+              op !== 'authorize' ||
               record.revoked ||
               now < row.issued ||
               now >= record.scope.expires ||

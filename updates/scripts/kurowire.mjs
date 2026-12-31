@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { hostVersion, sha256, verifyArtifact } from '../release.mjs';
 
 const name = 'manolo.kurowire';
-const version = '0.15.2';
+const version = '0.16.0';
 const upstream = 'pasevin.kurowire';
 
 export async function kurowireArtifact(root, { foldDialogs = true } = {}) {
@@ -82,11 +82,17 @@ export async function kurowireArtifact(root, { foldDialogs = true } = {}) {
   for (const path of ['web.tsx', 'server.ts', 'coordination.ts', 'coordination-store.ts',
     'question-invocation.ts', 'question-access.ts', 'question-access-server.ts', 'question-access-view.tsx', 'lifecycle.ts', 'lifecycle-evidence.ts', 'lifecycle-server.ts', 'lifecycle-view.tsx', 'decision.ts', 'decision-server.ts', 'decision-view.tsx', 'broker-site.ts', 'broker.ts', 'broker-server.ts', 'broker-view.tsx', 'notice-lock.ts', 'trace-store.ts', 'trace-links.ts', 'notifications.ts',
     'auditor.ts', 'audit-view.tsx', 'audit-receipts.ts', 'audit-events.ts', 'audit-server.ts',
-    'coordination-server.ts', 'coordination-tools.ts', 'coordination-view.tsx', 'dm.ts', 'dm-server.ts', 'dm-worker.ts', 'dm-view.tsx', 'discord.ts', 'discord-view.tsx', 'discord-server.ts']) add(path, await readFile(join(today, 'managed', path)));
+    'coordination-server.ts', 'coordination-tools.ts', 'coordination-view.tsx', 'dm.ts', 'dm-server.ts', 'dm-worker.ts', 'dm-view.tsx', 'discord.ts', 'discord-view.tsx', 'discord-server.ts']) {
+    let source=await readFile(join(today,'managed',path),'utf8');
+    if(path==='audit-events.ts') for(const helper of ['audit-inventory.ts','audit-aggregate.ts','audit-excerpt.ts']) {
+      source+='\n'+(await readFile(join(today,'managed',helper),'utf8')).replace("import type { Event } from './auditor.ts';",'');
+    }
+    add(path,source);
+  }
   for (const path of ['wire.mjs', 'transport.mjs', 'discord-agent.mjs']) add(path, await readFile(join(root, 'bridge', path), 'utf8'));
   for (const path of ['protocol.mjs','https.mjs']) add(path, await readFile(join(root,'assistant/broker/external',path),'utf8'));
   files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return verifyArtifact({ name, version, kind: 'plugin', files, requiresRoam: hostVersion,
     apiVersion: 1, storageVersion: 1, capabilities: ['assistant', 'orchestration'],
-    changes: 'Disabled-by-default scoped Lead audit trial. Experimental Kurowire 0.18.0 on Roam 1.12.0 with bundled private dialogs. Preserve isolated Lead receipts across native compaction and withhold blank finals. Owner-reviewed one-time Lead question disclosure and separate nonbinding advice. Native answers require a person. Independent opt-ins for milestone and nonblocking question notices. Inspect-only terminal failures and read-only sector preview retained. No implicit grant or prompt replay. Use instead of manolo.assistant.' });
+    changes: 'Default-off independent owner-run session investigations; no inherited grants. Experimental Kurowire 0.18.0 on Roam 1.12.0 with bundled private dialogs. Preserve isolated Lead receipts across native compaction and withhold blank finals. Owner-reviewed one-time Lead question disclosure and separate nonbinding advice. Native answers require a person. Independent opt-ins for milestone and nonblocking question notices. Inspect-only terminal failures and read-only sector preview retained. No implicit grant or prompt replay. Use instead of manolo.assistant.' });
 }
