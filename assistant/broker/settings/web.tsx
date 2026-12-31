@@ -24,9 +24,15 @@ function Editor({ held }) {
       say('Unavailable or changed. Reload to verify before editing.');
     } else if (method === 'preview') preview(result.value);
     else {
-      show(result.value);
-      if (method === 'commit') say('Policy saved.');
-      else { choose(result.value.choices[0]?.ref ?? ''); select('Deny'); }
+      if (method === 'commit') {
+        const fresh = await action.run(ctx => held.plain.list({}, ctx));
+        show(fresh.kind === 'done' ? fresh.value : undefined);
+        say(fresh.kind === 'done' ? 'Policy saved.' : 'Policy saved. Reload to verify current settings.');
+      } else {
+        show(result.value);
+        choose(result.value.choices[0]?.ref ?? '');
+        select('Deny');
+      }
     }
   }
   return <details>

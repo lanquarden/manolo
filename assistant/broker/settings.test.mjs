@@ -27,7 +27,8 @@ test('opaque owner choices and single-spend previews never authorize use', () =>
   assert.deepEqual(review.after, { policy: 'Allow', source: 'item' });
   assert.equal(trial.recheck(args.ref).policy, 'Deny');
   const saved = policy.commit(actor, { ticket: review.ticket });
-  assert.equal(saved.choices[1].policy, 'Allow');
+  assert.deepEqual(saved, { status: 'saved' });
+  assert.equal(policy.list(actor).choices[1].policy, 'Allow');
   assert.throws(() => policy.commit(actor, review));
   assert.throws(() => policy.preview(actor, args));
   assert.deepEqual(Object.keys(policy), ['list', 'preview', 'commit']);
@@ -61,4 +62,25 @@ test('expiry, access drift, stale policy edits and version changes cannot spend 
     change(f);
     assert.throws(() => f.policy.commit(actor, review));
   }
+});
+
+test('lost owner authority burns the matching ticket even after restoration', () => {
+  const { policy, args, state } = fixture();
+  const review = policy.preview(actor, args);
+  state.owner = false;
+  assert.throws(() => policy.commit(actor, review));
+  state.owner = true;
+  assert.throws(() => policy.commit(actor, review));
+  assert.equal(policy.list(actor).choices[1].policy, 'Deny');
+});
+
+test('lost receipt: reload for reconciliation; never reapply the same ticket', () => {
+  const { policy, args, state } = fixture();
+  const review = policy.preview(actor, args);
+  policy.commit(actor, review); // drop receipt
+  state.owner = false;
+  assert.throws(() => policy.list(actor));
+  state.owner = true;
+  assert.equal(policy.list(actor).choices[1].policy, 'Allow');
+  assert.throws(() => policy.commit(actor, review));
 });

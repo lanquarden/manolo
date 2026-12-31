@@ -29,6 +29,8 @@ The [test harness](../settings/check.mjs) contributes a temporary [Secrets row](
 
 `admitOwner` gates the hold, `OwnerAccess` checks current ownership, and managed `signedOwner` checks the bound person and signed caller. The [editor](../settings/editor.mjs) retains one pending immutable policy change per instance. A new preview replaces it. The same person and sign-in must present its random ticket within 30 seconds; commit consumes it and compares the underlying inventory and policy revision. The browser sees opaque choices, approved labels, effective policies and affected rows, not provider IDs. Inherit is only for items. Saving Ask does not approve any use.
 
+A matching commit consumes its preview before checking current authority. A successful write returns only `saved`; a separate refresh can fail without undoing that receipt. After a lost response reload and verify the current policy; never retry the ticket.
+
 This is not independent broker authentication. The test process models the trusted authority and shares memory with the server. It cannot detect owner loss followed by restoration between observations without an independent monotonic ownership epoch. There is no durable policy store, provider configuration UI, trusted approval display or Today decision flow here. The trial's short list is not a large-inventory UI.
 
 ## Integration gates, not shipped behavior

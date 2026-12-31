@@ -143,3 +143,20 @@ test('no disclosure on absent independent witness, observed rollback or expired 
   };
   await assert.rejects(list(), denied);
 });
+
+test('failed admission burns preview; authoritative save is distinct from later read failure', async t => {
+  const f = await mock(t);
+  const review = await f.owner.preview(a, null, 'Allow');
+  f.access.owner = false;
+  await assert.rejects(f.owner.apply(review), denied);
+  f.access.owner = true;
+  await assert.rejects(f.owner.apply(review), denied);
+  assert.equal((await f.agent.list_secrets()).items[0].policy, 'Deny');
+  const fresh = await f.owner.preview(a, null, 'Allow');
+  assert.deepEqual(await f.owner.apply(fresh), { status: 'saved' });
+  f.access.expires = 0;
+  await assert.rejects(f.agent.list_secrets(), denied);
+  f.access.expires = Date.now() + 4900;
+  assert.equal((await f.agent.list_secrets()).items[0].policy, 'Allow');
+  await assert.rejects(f.owner.apply(fresh), denied);
+});

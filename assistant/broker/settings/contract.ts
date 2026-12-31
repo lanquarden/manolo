@@ -11,6 +11,6 @@ export const Secrets = trial.remote('settings', {
     preview: method(obj({ ref, revision: ref, policy: oneOf('Allow', 'Ask', 'Deny', 'Inherit') }),
       obj({ ticket, before: obj(effective), after: obj(effective),
         affected: arr(obj({ name: str(), ref, before: str(), after: str(), from: str(), to: str() })) })),
-    commit: method(obj({ ticket }), list),
+    commit: method(obj({ ticket }), obj({ status: oneOf('saved') })),
   },
 });

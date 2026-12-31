@@ -131,13 +131,15 @@ export function inventoryTrial(home, authority, listItems) {
     return review;
   }
 
-  function apply(review) {
+  function apply(review, fence = () => {}) {
     const change = previews.get(review);
     previews.delete(review);
     check(change && snapshot(true).revision === change.revision);
+    fence();
     rules.clear();
     for (const [key, policy] of change.proposed) rules.set(key, policy);
     generation++;
+    return { status: 'saved' };
   }
 
   // Broker input to a separate action check, never an authorization or agent RPC.

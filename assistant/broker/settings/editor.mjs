@@ -29,13 +29,14 @@ export function editor(owner, authorize, now = () => performance.now()) {
     return { ticket, before: review.before, after: review.after, affected: review.affected };
   }
   function commit(actor, { ticket }) {
-    identify(actor);
     const edit = pending;
-    check(edit && edit.ticket === ticket && edit.person === actor.person && edit.signIn === actor.signIn);
+    check(edit && edit.ticket === ticket && edit.person === actor?.person && edit.signIn === actor.signIn);
     pending = undefined;
-    check(now() < edit.expires);
-    owner.apply(edit.review);
-    return list(actor);
+    identify(actor);
+    return owner.apply(edit.review, () => {
+      identify(actor);
+      check(now() < edit.expires);
+    });
   }
   return { list, preview, commit };
 }

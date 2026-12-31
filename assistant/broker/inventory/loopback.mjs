@@ -40,10 +40,11 @@ export function loopbackInventory({ enabled = false, home, port, ca, serverPin, 
   check(new Set(shared).size === shared.length);
   let pages;
   const policy = inventoryTrial(home, read, vault => pages.get(vault));
+  const available = new WeakSet();
   let busy = false;
   let highestRevision = 0;
 
-  async function run(owner, operation) {
+  async function run(owner, operation, commit = false) {
     if (busy) throw Error('unavailable');
     busy = true;
     try {
@@ -70,6 +71,9 @@ export function loopbackInventory({ enabled = false, home, port, ca, serverPin, 
       }
       guard();
       pages = result;
+      // A mutation fences synchronously inside apply, immediately before
+      // changing rules. No fallible access check after the commit point.
+      if (commit) return operation(guard);
       const output = operation();
       guard();
       return output;
@@ -83,8 +87,15 @@ export function loopbackInventory({ enabled = false, home, port, ca, serverPin, 
   return {
     agent: { list_secrets: (limit, cursor) => run(false, () => policy.agent.list_secrets(limit, cursor)) },
     owner: {
-      preview: (...args) => run(true, () => policy.owner.preview(...args)),
-      apply: review => run(true, () => policy.owner.apply(review)),
+      preview: async (...args) => {
+        const review = await run(true, () => policy.owner.preview(...args));
+        available.add(review);
+        return review;
+      },
+      apply: async review => {
+        if (!available.delete(review)) throw Error('unavailable');
+        return run(true, guard => policy.owner.apply(review, guard), true);
+      },
     },
     recheck: (ref, revision) => run(false, () => policy.recheck(ref, revision)),
   };

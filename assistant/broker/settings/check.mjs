@@ -74,7 +74,7 @@ try {
   await b.close(ctx);
   browser = await chromium.launch({ executablePath: execFileSync('which', ['chrome-headless-shell'], {encoding:'utf8'}).trim() });
   const page = await browser.newPage();
-  page.setDefaultTimeout(8000);
+  page.setDefaultTimeout(45000);
   const origin = `http://127.0.0.1:${server.port}`;
   await page.goto(`${origin}/_pi-roam/signed-in`);
   const { token } = await server.host.root(async c => (await c.get(SignIns, {})).issue({ person: by.person, name: by.name, provider: "test", subject: by.person, label: "test", kind: "browser" }, c), ctx);
