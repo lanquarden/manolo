@@ -7,6 +7,7 @@ import { Project } from "@earendil-works/pi-roam/v1/coding";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import type { UsageSnapshot } from "./contract.ts";
 import { usageAttribution } from "./usage-attribution.ts";
+import { attemptEvidence } from "./usage-attempts.ts";
 import { usageTasks } from "./usage-tasks.ts";
 import { add, DAY, dayOf, empty, type Row } from "./usage.ts";
 
@@ -137,6 +138,7 @@ function scan(
 	const db = new DatabaseSync(path, { readOnly: true });
 	const rows = new Map<string, Row>();
 	const seen = new Set<string>();
+	let attempts: ReturnType<typeof attemptEvidence>;
 	let skipped = 0,
 		unmetered = 0,
 		errors = 0,
@@ -145,6 +147,7 @@ function scan(
 		compactions = 0,
 		duplicates = 0;
 	try {
+		db.exec("PRAGMA trusted_schema=OFF; BEGIN");
 		for (const r of db.prepare(sql).iterate()) {
 			if (!count(r.timestamp) || !r.timestamp || r.timestamp > now) {
 				skipped++;
@@ -250,11 +253,12 @@ function scan(
 				row.elapsedReports = (row.elapsedReports ?? 0) + 1;
 			}
 		}
+		attempts = attemptEvidence(db, from, now);
 		compactions = Number(db.prepare(compactionSql).get(now, from)?.n ?? 0);
 	} finally {
 		db.close();
 	}
-	return { rows, skipped, unmetered, errors, aborted, deferred, compactions, duplicates };
+	return { rows, attempts, skipped, unmetered, errors, aborted, deferred, compactions, duplicates };
 }
 
 export async function usage(
@@ -314,6 +318,12 @@ export async function usage(
 			}
 			const data = scan(path, session, workspace, project, Date.parse(dayOf(now)) - 89 * DAY, now, attribution, taskFields);
 			for (const row of data.rows.values()) result.rows.push(row);
+			if (data.attempts) {
+				const coverage = result.attemptCoverage ??= { sessions: 0, attempts: 0, generations: 0, repeatedAttempts: 0, unlinkedAttempts: 0 };
+				coverage.sessions++;
+				for (const key of ["attempts", "generations", "repeatedAttempts", "unlinkedAttempts"] as const)
+					coverage[key] += data.attempts[key];
+			}
 			result.skipped += data.skipped;
 			result.unmetered += data.unmetered;
 			result.errors = (result.errors ?? 0) + data.errors;

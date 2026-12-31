@@ -103,12 +103,17 @@ function Breakdown({ snapshot }: { snapshot: UsageSnapshot }) {
 				Partial coverage · {snapshot.sessions - snapshot.missing}/{snapshot.sessions} visible sessions readable ·
 				last 90 days: {snapshot.unmetered} responses without counts, {snapshot.skipped} excluded entries
 				(unfinished, duplicate or invalid). Archived sessions are unavailable. Other inaccessible or remote history
-				may be missing. Local records only; not a provider invoice.
+				may be missing. Home-visible usage, not personal spend. Actual spend and provider quota are unavailable.
 			</small>
 			<small>
 				90-day coverage · Errors {snapshot.errors ?? "—"} · Aborted {snapshot.aborted ?? "—"} · Deferred{" "}
 				{snapshot.deferred ?? "—"} · Compactions {snapshot.compactions ?? "—"} · Duplicates{" "}
 				{snapshot.duplicates ?? "—"}. Missing counts are not zero.
+			</small>
+			<small data-usage-attempts="">
+				{snapshot.attemptCoverage ? <>
+					90-day attempt evidence · {snapshot.attemptCoverage.sessions}/{snapshot.sessions} sessions · {fmt(snapshot.attemptCoverage.attempts)} recorded attempts · {fmt(snapshot.attemptCoverage.generations)} linked generations · {fmt(snapshot.attemptCoverage.repeatedAttempts)} repeats · {fmt(snapshot.attemptCoverage.unlinkedAttempts)} unlinked.
+				</> : "Attempt evidence unavailable."} These are not network retry counts. Active time is unknown.
 			</small>
 			{!valid ? (
 				<p role="alert">Choose an ordered range within the last 90 days.</p>

@@ -75,6 +75,7 @@ const Action = union([
 ]);
 export type Action = Static<typeof Action>;
 const UsageSnapshot = obj({
+	attemptCoverage: opt(obj({ sessions: int(), attempts: int(), generations: int(), repeatedAttempts: int(), unlinkedAttempts: int() })),
 	errors: opt(int()),
 	aborted: opt(int()),
 	deferred: opt(int()),

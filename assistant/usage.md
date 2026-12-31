@@ -18,6 +18,12 @@ A task receipt can demonstrate that an answer exists. It does not show that a pe
 
 [Query tests](usage-query.spec.mjs) use invented records to reconcile filtered totals and show how component gaps affect comparisons. An external total is comparable only for the same UTC window, home, units, source coverage and treatment of cache, errors and retries. Show the difference separately; do not allocate it to a project, task or model by proportion. Provider quota, a settled invoice and catalog cost are distinct. A recorded duration is elapsed time, not human activity or CPU time; overlapping work cannot be summed into time saved.
 
+## Attribution sources and bounds
+
+The optional [attempt evidence](plugin/usage-attempts.ts) counts recorded assistant entries including errors separately from answered usage. For this measure the first physical entry for a provider response ID wins, even before the window. A verified generation is a distinct same-conversation Durable generation task with at least one linked attempt in the window. Repeats follow its first observed attempt, which may predate the window. Unlinked attempts stay separate. This cannot count hidden transport retries or prove why an attempt repeated. Histories over 50,000 entries or tasks per worker and unsupported schemas are excluded from this measure. Compaction markers are counted, but summary usage missing from assistant entries is not silently added from a cumulative snapshot.
+
+[Today attribution](plugin/usage-tasks.ts) describes an owner-bound private task session, not the cause of each later turn. [Kurowire attribution](plugin/usage-attribution.ts) requires an exact terminal submission, authorized private sessions under the same private project and a matching managed grid. A shared agent under a private project is not enough. Missing plugins, ambiguous evidence and oversized or incompatible stores leave gaps. These projections read version-specific internals, not a supported cross-plugin SQL contract. They do not read archived workers, infer historical sectors, or start a grid.
+
 ## Record audit and limits
 
 - The existing signed-in owner selection supplies session workspace IDs and their **current** project parent IDs. A move reassigns history; a rename does not split it. The owner's `mailbox.workspace` in `manolo-tasks.sqlite` marks General, not a string match. Missing project joins go to Unattributed. Task dispatch uses fresh sessions in the target project. We show session IDs instead of titles derived from prompts. No guessed task/turn mapping.
