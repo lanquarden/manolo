@@ -139,7 +139,7 @@ export async function checkAudit({
       'SECRET',
     ]);
     await targetFeed.submit(
-      { parts: ['Please hand off this disposable session.'], whenBusy: 'followUp', requestId: 'handoff' },
+      { parts: ['Please review the early steps.'], whenBusy: 'followUp', requestId: 'handoff' },
       ctx,
     );
     for (let i = 0; i < 100 && !(await recent()).some((e) => e.kind === 'pi.reset'); i++) await delay(100);
@@ -173,6 +173,179 @@ export async function checkAudit({
     assert.ok(compact?.id > reset.id);
     const input = (await recent()).find((e) => e.kind === 'pi.harness.input');
     assert.ok(input);
+    if (process.argv.includes('--investigation')) {
+      const { InvestigationOwner } = await import(join(dir, 'auditor.ts'));
+      const { thingsStore } = await import('@earendil-works/pi-roam/v1/testing');
+      const { inputAuthor } = await import('@earendil-works/pi-roam/v1/harness');
+      const store = await thingsStore(server.host, ctx);
+      await coord.setGrant({ ...route, delegate: true, remove: true }, ctx);
+      for (const session of [lead.id, auditor])
+        await store.setPrivate({ workspace: session, private: true }, ctx);
+      const ctl = await client.get(InvestigationOwner, {}, ctx);
+      const feed = withTicks(
+        await client.get(AgentConversation, { session: auditor, conversation: ROOT_MAIN }, ctx),
+        'send',
+      );
+      const submissions = async () => (await feed.entries({ order: 'descending', limit: 50 }, ctx)).items;
+      const pauseUntil = async (fn, label) => {
+        for (let i = 0; i < 200; i++) {
+          const value = await fn();
+          if (value) return value;
+          await delay(60);
+        }
+        assert.fail(label);
+      };
+      await script(auditor, 'Investigation', ['Waiting']);
+      await app.getByText('Session investigations', { exact: true }).click();
+      await app.getByLabel('Auditor session', { exact: true }).selectOption(`${source}:${auditor}`);
+      await app.getByLabel('Target session', { exact: true }).selectOption(`${thing}:${lead.id}`);
+      await app.getByLabel('Investigation delegation').check();
+      await app.getByLabel('Investigation return').check();
+      await app.getByRole('button', { name: 'Grant & Run' }).click();
+      const run = await pauseUntil(async () => (await ctl.progress({}, ctx))[0], 'no UI grant');
+      assert.equal(run.range, 'whole');
+      assert.equal(run.extended, false);
+      assert.equal(run.operator, lead.id);
+      assert.equal(run.contentEntry, undefined);
+      const launch = await pauseUntil(
+        async () =>
+          (await submissions()).find(
+            (e) => e.kind === 'pi.harness.input' && JSON.stringify(e.model).includes(run.grant),
+          ),
+        'no owner submit',
+      );
+      assert.equal(inputAuthor(launch).person, by.person);
+      assert.equal(
+        (await submissions()).filter(
+          (e) => e.kind === 'pi.harness.input' && JSON.stringify(e.model).includes(run.grant),
+        ).length,
+        1,
+      );
+      await app.getByRole('button', { name: 'Cancel investigation' }).click();
+      await pauseUntil(
+        async () => (await ctl.progress({}, ctx))[0].reason === 'cancelled',
+        'no cancellation',
+      );
+      console.log('PASS signed Grant & Run submitted once from Today without a route, owner cancelled');
+      const base = {
+        ...route,
+        conversation: ROOT_MAIN,
+        range: 'whole',
+        kinds: ['tool', 'delegation', 'return'],
+      };
+      const runTool = async (job, code, requestId = job.grant) => {
+        const before = await submissions(),
+          n = before.filter((e) => e.kind === 'pi.assistant').length;
+        await script(auditor, 'Read ' + n, [
+          ...Array(n).fill('unused'),
+          callAnswer('codemode', { code }),
+          'Done',
+        ]);
+        await feed.submit({ parts: ['Investigate'], whenBusy: 'followUp', requestId }, ctx);
+        const after = await pauseUntil(async () => {
+          const rows = await submissions();
+          return rows.filter((e) => e.kind === 'pi.assistant').length >= n + 2 && rows;
+        }, 'missing audit response');
+        const result = after.filter((e) => e.kind === 'pi.tool-result').at(-1).model[0];
+        assert.equal(result.isError, false);
+        return JSON.parse(result.content.at(-1).text);
+      };
+      const tool = 'tools.manolo__kurowire__grid__investigate_session';
+      if (process.argv.includes('--investigation-fault')) {
+        const status = async (job) => (await ctl.progress({}, ctx)).find((row) => row.grant === job.grant);
+        const read = (job, page = 1) =>
+          `try{const p=await ${tool}({grant:'${job.grant}',page:${page}});return {scanned:p.scanned,more:p.more,upper:p.upper}}catch{return {denied:true}}`;
+        for (const [kind, expected] of [
+          ['handoff', 'awaiting'],
+          ['usage', 'failed'],
+        ]) {
+          const scope = { ...base, kinds: [kind] };
+          const job = await ctl.start(scope, ctx);
+          const result = await runTool(job, read(job));
+          if (kind === 'usage') assert.equal(result.denied, true);
+          else assert.equal(result.more, false);
+          assert.equal((await status(job)).reason, expected);
+          await assert.rejects(ctl.start({ ...scope, range: 'since' }, ctx));
+        }
+        console.log(
+          'PASS absent worker acknowledgment and failed receipt commit cannot establish a since baseline',
+        );
+        for (let i = 0; i < 105; i++)
+          await targetFeed.submit(
+            { parts: ['CHAT_SECRET'], whenBusy: 'followUp', to: 'people', requestId: 'expiry-' + i },
+            ctx,
+          );
+        const expired = await ctl.start({ ...base, kinds: ['failure'] }, ctx);
+        const first = await runTool(expired, read(expired));
+        assert.equal(first.scanned, 100);
+        assert.equal(first.more, true);
+        const p = await status(expired);
+        assert.equal(p.reason, 'expired');
+        assert.equal(p.renewable, true);
+        await assert.rejects(ctl.resume({ grant: expired.grant }, ctx));
+        await targetFeed.submit(
+          { parts: ['LATE_SECRET'], whenBusy: 'followUp', to: 'people', requestId: 'late' },
+          ctx,
+        );
+        const renewal = await ctl.renew({ grant: expired.grant }, ctx);
+        assert.equal(renewal.upper, first.upper);
+        assert.notEqual(renewal.grant, expired.grant);
+        await assert.rejects(ctl.renew({ grant: expired.grant }, ctx));
+        const result = await runTool(
+          renewal,
+          `let denied=false;try{await ${tool}({grant:'${expired.grant}',page:2})}catch{denied=true}const next=await ${tool}({grant:'${renewal.grant}',page:1});return {denied,scanned:next.scanned,upper:next.upper,more:next.more}`,
+        );
+        assert.equal(result.denied, true);
+        assert.equal(result.upper, first.upper);
+        assert.ok(result.scanned > 100);
+        assert.equal(result.more, false);
+        const feedRows = await targetFeed.entries(
+          { order: 'descending', limit: 100, maxEntry: JSON.parse(p.summary).before - 1 },
+          ctx,
+        );
+        assert.equal(result.scanned, 100 + feedRows.items.length);
+        assert.equal((await status(renewal)).reason, 'exhausted');
+        console.log(
+          'PASS expired mid-scan, fresh approval retained cursor and frozen ceiling; old authority unusable',
+        );
+        return;
+      }
+      const full = await ctl.start(base, ctx);
+      const status = await runTool(
+        full,
+        `const call=${tool};const grant='${full.grant}';const one=await call({grant,page:1,entry:${prior.id}});let page=2,out;do{out=await call({grant,page:page++})}while(out.more&&page<20);return {events:one.events,summary:JSON.parse(out.summary)}`,
+      );
+      assert.equal(status.summary.more, false);
+      assert.ok(status.events.some((e) => e.entry === prior.id && e.tool === 'assign_task'));
+      assert.equal(status.summary.totals.delegations, 2);
+      assert.equal(status.summary.totals.returns, 2);
+      const since = await ctl.start({ ...base, range: 'since' }, ctx);
+      const delta = await runTool(since, `return await ${tool}({grant:'${since.grant}',page:1})`);
+      assert.equal(delta.more, false);
+      assert.equal(delta.scanned, 0);
+      console.log('PASS scoped drill-down and exhausted matching since baseline, no double count');
+      const text = 'Please review the early steps.';
+      const input = (await recent()).find(
+        (e) => e.kind === 'pi.harness.input' && JSON.stringify(e.model).includes(text),
+      );
+      const choice = { entry: input.id, requestId: 'handoff' };
+      assert.equal(await ctl.preview({ ...route, conversation: ROOT_MAIN, ...choice }, ctx), text);
+      const content = { ...choice, approvedText: text };
+      await assert.rejects(ctl.start({ ...base, content, extended: true }, ctx));
+      await assert.rejects(ctl.start({ ...base, content: { ...content, approvedText: 'Wrong' } }, ctx));
+      const job = await ctl.start({ ...base, content }, ctx);
+      const approved = await runTool(
+        job,
+        `const grant='${job.grant}';const first=await ${tool}({grant,page:1,entry:${choice.entry}});const repeat=await ${tool}({grant,page:2,entry:${choice.entry}});return [first,repeat]`,
+      );
+      assert.equal(approved[0].excerpt, text);
+      assert.equal(approved[0].untrusted, true);
+      assert.equal(approved[1].excerpt, undefined);
+      assert.ok(!JSON.stringify(await ctl.progress({}, ctx)).includes(text));
+      assert.ok(!JSON.stringify(await owner.history({}, ctx)).includes(text));
+      console.log('PASS explicit exact recorded input released once only, never in receipts');
+      return;
+    }
     if (barrier) {
       const changes = [
         (enabled) => grid.setSettings({ frozen: enabled }, ctx),
@@ -510,4 +683,38 @@ export async function checkAudit({
     await guest.close(ctx);
     await worker.close(ctx);
   }
+}
+
+// Change only the disposable package, after verifying the pristine artifact.
+export async function investigationFaults(dir) {
+  const patch = async (file, marker, replacement) => {
+    const path = join(dir, file),
+      text = await readFile(path, 'utf8');
+    assert.equal(text.split(marker).length, 2, marker);
+    await writeFile(
+      path,
+      text.replace(marker, () => replacement),
+    );
+  };
+  // Expire only the first investigation after its first real native page.
+  await patch(
+    'audit-server.ts',
+    'r.state = state;',
+    `r.state=state;
+    if(plan.kinds.length===1 && plan.kinds[0]==='failure' && page===1 && !progress.scanned){
+      progress.expires=epochNow()-1; r.deadline=0;
+    }`,
+  );
+  await patch(
+    'coordination-tools.ts',
+    'if (!result.more)',
+    `if(!result.more && result.summary.includes('"handoffs":1'))return result;
+    if (!result.more)`,
+  );
+  await patch(
+    'audit-receipts.ts',
+    'tx.put(table, { ...row, record });',
+    `tx.put(table, { ...row, record });
+    if(op==='complete'&&record.scope.kinds.includes('usage'))throw denied();`,
+  );
 }

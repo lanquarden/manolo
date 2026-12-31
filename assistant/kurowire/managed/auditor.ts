@@ -135,18 +135,22 @@ const checkpoint = obj({
   expires: EpochMs,
   summary: str(),
   contentEntry: opt(int()),
-  reason: oneOf('ready', 'scanning', 'exhausted', 'cancelled', 'expired', 'retired', 'failed'),
+  renewable: opt(bool()),
+  reason: oneOf('ready', 'scanning', 'exhausted', 'cancelled', 'expired', 'retired', 'failed', 'awaiting'),
 });
 export type Progress = Static<typeof checkpoint>;
+const candidate = obj({ grid: ThingId, session: SessionId });
 export const InvestigationOwner = kurowirePlugin.remote('investigation-owner', {
   version: 1,
   params: {},
   hostAddress: () => Server(),
   admission: obj({}),
   methods: {
+    eligible: method(obj({ candidates: arr(candidate, { max: 32 }) }), arr(candidate)),
     preview: method(obj({ ...subjects, ...exact }), str({ max: 500 })),
     start: method(plan, obj({ grant, upper: int() })),
     cancel: method(obj({ grant })),
+    renew: method(obj({ grant }), obj({ grant, upper: int() })),
     resume: method(obj({ grant }), obj({ requestId: grant, page: int() })),
     progress: method(obj({}), arr(checkpoint)),
   },
@@ -168,5 +172,8 @@ export const Investigation = kurowirePlugin.remote('investigation', {
   params: {},
   hostAddress: () => Server(),
   admission: obj({ session: SessionId }),
-  methods: { page: method(obj({ ...batch, nonce: grant }), InvestigationPage) },
+  methods: {
+    page: method(obj({ ...batch, nonce: grant }), InvestigationPage),
+    acknowledge: method(obj({ grant, page: int(), nonce: grant })),
+  },
 });

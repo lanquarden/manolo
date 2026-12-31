@@ -158,7 +158,7 @@ export function serveAudit(host: PluginHost, permit: Permit) {
     };
   });
   serveReceipts(host);
-  serveInvestigations(host);
+  const investigations = serveInvestigations(host);
   // Restart retires authority; receipts alone can never authorize a page.
   const grants = new Map<string, Consent>();
   async function live(e: Consent, root: Root) {
@@ -283,7 +283,9 @@ export function serveAudit(host: PluginHost, permit: Permit) {
           signed(ctx);
           return (await receipts.history({ owner }, ctx)).map((record) => ({
             record,
-            retired: !grants.has(record.grant) || !!grants.get(record.grant)?.finished,
+            retired: record.investigation
+              ? !investigations(record.grant)
+              : !grants.has(record.grant) || !!grants.get(record.grant)?.finished,
           }));
         },
       };
@@ -416,10 +418,11 @@ type Run = {
   issued: number;
   deadline: number;
   busy: boolean;
+  acknowledgement?: string;
 };
 const duration = (extended: boolean) => (extended ? 86400000 : 15 * 60000);
 const active = (r: Run) =>
-  ['ready', 'scanning'].includes(r.progress.reason) &&
+  ['ready', 'scanning', 'awaiting'].includes(r.progress.reason) &&
   epochNow() >= r.issued &&
   epochNow() < r.progress.expires &&
   performance.now() < r.deadline;
@@ -649,6 +652,34 @@ function serveInvestigations(host: PluginHost) {
     };
   });
   const runs = new Map<string, Run>();
+  // Retain a bounded, volatile metadata checkpoint, never the consented input,
+  // after timeout. A fresh signed approval must mint a different grant.
+  const keep = (r: Run) => {
+    const grant = r.progress.grant;
+    runs.set(grant, r);
+    setTimeout(
+      () => {
+        if (runs.get(grant) !== r) return;
+        delete r.plan.content;
+        if (['ready', 'scanning'].includes(r.progress.reason)) r.progress.reason = 'expired';
+        if (r.progress.reason === 'awaiting') r.progress.reason = 'failed';
+        delete r.acknowledgement;
+      },
+      Math.max(1, r.progress.expires - epochNow()),
+    ).unref();
+  };
+  const prune = async (owner: PersonId, root: Root) => {
+    const records = await (await root.get(AuditReceipts, {})).history({ owner }, root);
+    const retained = new Set(records.map((x) => x.grant));
+    for (const [grant, r] of runs)
+      if (r.owner === owner && !active(r) && !retained.has(grant)) runs.delete(grant);
+  };
+  const renewable = (r: Run) =>
+    !r.busy &&
+    !r.progress.contentEntry &&
+    r.progress.more &&
+    (r.progress.reason === 'expired' || (!active(r) && ['ready', 'scanning'].includes(r.progress.reason))) &&
+    epochNow() >= r.progress.expires;
   host.serve(
     InvestigationOwner,
     (_, principal, __, self) => {
@@ -664,6 +695,26 @@ function serveInvestigations(host: PluginHost) {
             !ctx.abortSignal?.aborted,
         );
       return {
+        eligible: async ({ candidates }, ctx) => {
+          signed(ctx);
+          return runtime.value.host.root(async (root) => {
+            const allowed = [];
+            for (const candidate of candidates) {
+              const { session, grid } = candidate;
+              try {
+                await endpoint(owner, grid, session, root);
+                const w = await root.get(Workspace, { workspace: session });
+                const fence = await root.get(SessionFence, { session, grid });
+                if (w.info.value.present && w.info.value.private && fence.eligible.value)
+                  allowed.push(candidate);
+              } catch {
+                /* Ineligible or uncertain: never offer it. */
+              }
+            }
+            signed(ctx);
+            return allowed;
+          }, ctx);
+        },
         preview: async (p, ctx) => {
           signed(ctx);
           try {
@@ -713,8 +764,8 @@ function serveInvestigations(host: PluginHost) {
                     );
                   })
                   .sort((a, b) => b.investigation!.completed! - a.investigation!.completed!)[0];
-                check(prior && prior.scope.upper !== undefined);
-                lower = prior.scope.upper;
+                check(prior);
+                lower = prior.scope.upper ?? 0;
               }
               const feed = await reader(p, root);
               (await scopeGuard(owner, p, root))();
@@ -779,7 +830,8 @@ function serveInvestigations(host: PluginHost) {
                 summary: '',
                 reason: 'ready',
               };
-              runs.set(grant, {
+              await prune(owner, root);
+              keep({
                 owner,
                 plan: p,
                 issued,
@@ -789,21 +841,86 @@ function serveInvestigations(host: PluginHost) {
                 progress,
                 busy: false,
               });
-              setTimeout(() => runs.delete(grant), expires - epochNow()).unref();
+
               return { grant, upper };
             }, ctx);
           } catch {
             throw denied();
           }
         },
+        renew: async ({ grant: old }, ctx) => {
+          signed(ctx);
+          const previous = runs.get(old);
+          check(previous?.owner === owner && renewable(previous));
+          previous.busy = true;
+          try {
+            return await runtime.value.host.root(async (root) => {
+              const guard = await scopeGuard(owner, previous.plan, root);
+              guard();
+              const store = await root.get(AuditReceipts, {});
+              const record = (await store.history({ owner }, root)).find((row) => row.grant === old);
+              check(
+                record?.investigation &&
+                  !record.revoked &&
+                  !record.investigation.completed &&
+                  record.investigation.scanned === previous.state.scanned,
+              );
+              const grant = randomUUID(),
+                issued = epochNow(),
+                expires = (issued + duration(false)) as typeof issued;
+              const plan = { ...previous.plan, extended: false };
+              const progress = {
+                ...previous.progress,
+                grant,
+                expires,
+                extended: false,
+                page: 1,
+                reason: 'ready' as const,
+              };
+              await store.issue(
+                {
+                  owner,
+                  record: {
+                    grant,
+                    issued,
+                    scope: { ...record.scope, expires },
+                    revoked: false,
+                    attempts: 0,
+                    authorized: [],
+                    investigation: { ...record.investigation, batches: 0, extended: false },
+                  },
+                },
+                root,
+              );
+              await prune(owner, root);
+              guard();
+              signed(ctx);
+              check(previous.progress.reason !== 'cancelled' && epochNow() < expires);
+              previous.progress.reason = 'retired';
+              keep({
+                owner,
+                plan,
+                progress,
+                state: previous.state,
+                launch: grant,
+                issued,
+                deadline: performance.now() + duration(false),
+                busy: false,
+              });
+              return { grant, upper: progress.upper };
+            }, ctx);
+          } finally {
+            previous.busy = false;
+          }
+        },
         resume: async ({ grant }, ctx) => {
           signed(ctx);
           const r = runs.get(grant);
-          check(r?.owner === owner && active(r) && !r.busy);
+          check(r?.owner === owner && active(r) && r.progress.reason !== 'awaiting' && !r.busy);
           return runtime.value.host.root(async (root) => {
             (await scopeGuard(owner, r.plan, root))();
             signed(ctx);
-            check(active(r) && !r.busy);
+            check(active(r) && r.progress.reason !== 'awaiting' && !r.busy);
             r.launch = randomUUID();
             return { requestId: r.launch, page: r.progress.page };
           }, ctx);
@@ -828,6 +945,7 @@ function serveInvestigations(host: PluginHost) {
             if (r?.owner === owner) {
               out.push({
                 ...r.progress,
+                renewable: renewable(r),
                 ...(!active(r) && ['ready', 'scanning'].includes(r.progress.reason)
                   ? { reason: 'expired' as const }
                   : {}),
@@ -878,6 +996,53 @@ function serveInvestigations(host: PluginHost) {
     (_, __, { session }, self) => {
       const runtime = self.registry(ServerRuntime);
       return {
+        acknowledge: async ({ grant, page, nonce }, ctx) => {
+          const r = runs.get(grant);
+          check(
+            r &&
+              ctx.principal?.kind === 'worker' &&
+              ctx.principal.session === session &&
+              session === r.plan.agent &&
+              active(r) &&
+              !r.busy &&
+              r.progress.reason === 'awaiting' &&
+              r.progress.page === page + 1 &&
+              r.acknowledgement === nonce,
+          );
+          r.busy = true;
+          try {
+            return await runtime.value.host.root(async (root) => {
+              const live = await scopeGuard(r.owner, r.plan, root);
+              const queue = await root.get(Queue, { session });
+              const receipts = await root.get(AuditReceipts, {});
+              check(
+                await queue.proveQuestion(
+                  {
+                    nonce,
+                    main: ROOT_MAIN,
+                    owner: r.owner,
+                    direct: true,
+                    ...(r.progress.extended ? {} : { launch: r.launch }),
+                    call: JSON.stringify(['investigate', grant, '', String(page), 0]),
+                  },
+                  root,
+                ),
+              );
+              live();
+              check(active(r) && !ctx.abortSignal?.aborted && r.acknowledgement === nonce);
+              await receipts.change({ owner: r.owner, grant, page, op: 'complete' }, root);
+              check(active(r));
+              r.progress.reason = 'exhausted';
+              return null;
+            }, ctx);
+          } catch {
+            if (active(r)) r.progress.reason = 'failed';
+            throw denied();
+          } finally {
+            delete r.acknowledgement;
+            r.busy = false;
+          }
+        },
         page: async ({ grant, page, nonce, entry }, ctx) => {
           const r = runs.get(grant);
           check(
@@ -886,6 +1051,7 @@ function serveInvestigations(host: PluginHost) {
               ctx.principal.session === session &&
               session === r.plan.agent &&
               active(r) &&
+              r.progress.reason !== 'awaiting' &&
               !r.busy &&
               page === r.progress.page,
           );
@@ -966,10 +1132,10 @@ function serveInvestigations(host: PluginHost) {
               (await validate())();
               committing = true;
               await receipts.change({ ...key, op: 'batch', scanned: state.scanned, gaps: state.gaps }, root);
-              (await validate())();
-              if (!pending) await receipts.change({ ...key, op: 'complete' }, root);
+
               const release = await validate();
               release();
+              if (!pending) r.acknowledgement = nonce;
               if (content || !pending) delete plan.content;
               r.state = state;
               r.progress = {
@@ -979,7 +1145,7 @@ function serveInvestigations(host: PluginHost) {
                 gaps: state.gaps,
                 page: page + 1,
                 more: pending,
-                reason: pending ? 'scanning' : 'exhausted',
+                reason: pending ? 'scanning' : 'awaiting',
               };
               return {
                 upper: progress.upper,
@@ -1005,4 +1171,8 @@ function serveInvestigations(host: PluginHost) {
     },
     { admit: (_, p) => constant(p.kind === 'worker' ? allow({ session: p.session }) : deny('Workers only')) },
   );
+  return (grant: string) => {
+    const r = runs.get(grant);
+    return !!r && active(r);
+  };
 }

@@ -47,6 +47,7 @@ function excerptArray(value: unknown, length: number): value is unknown[] {
 function excerptBlock(value: unknown) {
   if (excerptRecord(value, ['type', 'text']) && value.type === 'text' && typeof value.text === 'string')
     return value.text;
+  return undefined;
 }
 
 // Deliberately narrow English plain prose, not general secret detection.
@@ -129,6 +130,7 @@ function excerptCandidate(row: unknown, scope: ExcerptTarget) {
   if (excerptBlock(content[0]) !== sender) return;
   const text = excerptBlock(content[1]);
   if (text && excerptProse(text)) return { owner: author.person, at, text };
+  return undefined;
 }
 
 // Signed owner preview only, after independently verifying source and authorship.

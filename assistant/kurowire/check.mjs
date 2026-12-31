@@ -77,6 +77,7 @@ try {
       await writeFile(join(dir,path), Buffer.from(content,'base64'), {flag:'wx'});
     }
     await assertArtifact(component,dir);
+    if(process.argv.includes('--investigation-fault')) await (await import('./check-audit.mjs')).investigationFaults(dir);
     if (process.argv.includes('--audit-fault')) await (await import('./check-audit.mjs')).failReceipt(dir);
     if(process.argv.includes('--audit-barrier'))await (await import('./check-audit.mjs')).installAuditBarrier(dir,temp);
     if (barrier) await installQuestionBarrier(dir, temp);
@@ -159,7 +160,7 @@ try {
   assert.equal(await app.locator('canvas').count(), 1);
   await app.getByText(/Open grid · Personal team/).waitFor();
   assert.equal(await app.getByText(/Shared team/).count(), 0);
-  await app.locator('label select').selectOption({ label: 'Home team · Lead' });
+  await app.getByLabel(/^Send to/).selectOption({ label: 'Home team · Lead' });
   await grid.setSettings({ frozen: true }, ctx);
   await app.getByText('Frozen', {exact:true}).waitFor();
   assert.ok(await app.getByRole('button', { name: 'Send', exact: true }).isDisabled());
@@ -231,6 +232,7 @@ try {
     assert.equal(await notice.count(), 0);
     console.log('PASS sanitized terminal notice, inspection without prompts, recovery, stopped and lost visibility');
   }
+  if (managed && !process.argv.includes('--audit')) assert.equal(await app.getByText('Session investigations',{exact:true}).count(),0);
   if (managed && !process.argv.includes('--audit')) assert.equal(await app.getByText('Lead metadata audits',{exact:true}).count(),0);
   if (managed) await checkBroker({page,dir:plugins[0],server,client,by,app,ctx,lead,agent:assistant,thing:second.thing,workspace,grid:personal,temp,trial});
   if (managed && process.argv.includes('--audit')) await (await import('./check-audit.mjs')).checkAudit({

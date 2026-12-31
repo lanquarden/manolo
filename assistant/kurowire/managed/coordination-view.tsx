@@ -1,4 +1,4 @@
-import {AuditView} from './audit-view.tsx';
+import {AuditView, InvestigationView} from './audit-view.tsx';
 import { DiscordView } from './discord-view.tsx';
 import { StatusView } from './broker-view.tsx';
 import { DMView } from './dm-view.tsx';
@@ -95,6 +95,7 @@ export function CoordinationView({ grids }: { grids: readonly Grid[] }) {
       <StatusView />
       <DMView />
       <DiscordView />
+      <InvestigationView agents={agents.map(({grid,agent,label})=>({grid:grid.thing,session:agent.id,label}))}/>
       <details>
         <summary style={{ cursor: 'pointer' }}>Cross-grid grants</summary>
         <p>
