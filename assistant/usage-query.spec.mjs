@@ -141,3 +141,37 @@ test('evidence counts explicit reports, not rows, and keeps reasoning out of tok
   assert.deepEqual(result.groups.find(g => g.value === 'a').evidence, filtered.evidence);
   assert.equal(queryUsage(snapshot, all).evidence.residualTokens, 17);
 });
+
+test('every explicit Unknown filter preserves breakdowns but prevents a matched cohort', () => {
+  for (const key of dimensions) {
+    const groupBy = key === 'workspace' ? 'session' : 'workspace';
+    const data = { rows: [baseline.start, current.start].flatMap(day => [
+      row(day, 'a', { [key]: undefined, tokens: 3 }),
+      row(day, 'a', { [key]: 'known', tokens: 7 }),
+    ]) };
+    const compare = filters => compareUsage(data, { baseline, current, groupBy, filters });
+    for (const value of ['Unknown', '  ']) {
+      const result = compare({ [key]: value });
+      assert.deepEqual(result.matched, [], key);
+      assert.deepEqual(result.baselineOnly, result.baseline.groups);
+      assert.deepEqual(result.currentOnly, result.current.groups);
+      for (const period of [result.baseline, result.current]) {
+        assert.equal(period.groups.length, 1);
+        assert.equal(period.totals.tokens, 3);
+      }
+    }
+    assert.equal(compare({ [key]: 'known' }).matched.length, 1, key);
+    assert.equal(compare({}).matched[0].current.tokens, 10, key);
+  }
+});
+
+test('a known model and provider cannot make an unknown task filter match', () => {
+  const data = { rows: [baseline.start, current.start].map(day => row(day, 'a', { task: 'Unknown' })) };
+  const filters = { provider: 'p', requested: 'alias' };
+  const compare = filters => compareUsage(data, { baseline, current, groupBy: 'workspace', filters });
+  assert.equal(compare(filters).matched.length, 1);
+  const mixed = compare({ ...filters, task: 'Unknown' });
+  assert.deepEqual(mixed.matched, []);
+  assert.equal(mixed.baselineOnly[0].counts.requests, 1);
+  assert.equal(mixed.currentOnly[0].counts.requests, 1);
+});

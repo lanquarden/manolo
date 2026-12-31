@@ -86,9 +86,9 @@ export function compareUsage(snapshot: UsageSnapshot, options: Selection & { bas
 	const baseline = queryUsage(snapshot, { ...a, groupBy, filters });
 	const current = queryUsage(snapshot, { ...b, groupBy, filters });
 	// A model or effort filter also scopes the comparison, even when grouping by workspace.
-	const scopedFilters = criteria(filters).filter(([key]) => providerScoped.has(key));
-	const scoped = providerScoped.has(groupBy) || scopedFilters.length > 0;
-	const knownFilters = scopedFilters.every(([, value]) => value !== unknown);
+	const entries = criteria(filters);
+	const scoped = providerScoped.has(groupBy) || entries.some(([key]) => providerScoped.has(key));
+	const knownFilters = entries.every(([, value]) => value !== unknown);
 	// Unknown is a bucket, not evidence of shared identity across windows.
 	const remaining = new Map(current.groups.map((group) => [group.value, group]));
 	const matched = [];
