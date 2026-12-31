@@ -2,7 +2,7 @@
 
 Minimal production packaging for Manolo on Roam: one authenticated gateway and
 one private, single-writer stock Roam home per person. The chart is version
-`0.6.0` and is intended to be installed as release `manolo` in namespace `ai`.
+`0.6.1` and is intended to be installed as release `manolo` in namespace `ai`.
 
 The chart renders no live route, no Envoy `SecurityPolicy`, no `HTTPRoute`, no
 `Ingress` and no `Secret` objects. `home-ops` owns the internal gateway route
@@ -107,7 +107,11 @@ All pods run as non-root UID/GID `10001`, drop all capabilities, have a
 read-only root filesystem, `HOME=/home/roam`, an `emptyDir` at `/tmp`, and
 `automountServiceAccountToken: false`. The gateway image runs at
 `workingDir: /opt/manolo` with `node gateway/server.mjs`; each home image runs
-`node runtime/home.mjs`.
+its image defaults (`/usr/bin/tini -- node runtime/home.mjs`). Do not override
+`command` or `args`: Tini must be PID 1 to reap adopted descendants. It forwards
+signals only to the home supervisor, which retains responsibility for Roam
+shutdown and exit status. Older home images still start via their original CMD
+but do not reap orphans; older charts bypass the new entrypoint.
 
 Pod template labels omit `helm.sh/chart`. A chart-version bump, a gateway-only
 digest change or a home-only digest change therefore does not mutate the

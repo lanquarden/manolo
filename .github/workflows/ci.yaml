@@ -62,6 +62,7 @@ jobs:
           docker run --rm --network none --read-only manolo-discord:check
           docker run --rm --network none --read-only manolo-whatsapp:check node --input-type=module -e "import './bridge/service.mjs'; if (process.getuid() !== 10001) process.exit(1)"
           bash scripts/check-image.sh
+          bash scripts/check-reaper.sh
           bash scripts/check-release.sh
       - id: changes
         if: github.event_name == 'push'
