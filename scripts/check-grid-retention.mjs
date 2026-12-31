@@ -31,7 +31,7 @@ if (!mode) {
   if (kind === 'managed') {
     const { build } = await import(resolve('updates/scripts/publish.mjs'));
     const artifact = (await build()).find(a => a.name === 'manolo.kurowire');
-    assert.equal(artifact.version, old ? '0.14.0' : '0.15.1');
+    assert.equal(artifact.version, old ? '0.14.0' : '0.15.2');
     for (const { path, content } of artifact.files) {
       await mkdir(dirname(join(plugin, path)), { recursive: true });
       await writeFile(join(plugin, path), Buffer.from(content, 'base64'), { flag: 'wx' });
