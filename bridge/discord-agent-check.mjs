@@ -3,13 +3,16 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { get } from 'node:https';
+import { checkServerIdentity } from 'node:tls';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, writeFileSync, readFileSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { BACKGROUND_CONTEXT as ctx, Workspace, withTicks } from '@earendil-works/pi-roam/v1';
+import { BACKGROUND_CONTEXT as ctx, Workspace, withAbortSignal, withTicks } from '@earendil-works/pi-roam/v1';
 import { DocumentKind } from '@earendil-works/pi-roam/v1/markdown-documents';
 import { AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
 import {
@@ -419,6 +422,8 @@ try {
   console.log(
     'PASS synthetic incident → returned thread pin and dedicated agent; live membership and cross-thread isolation',
   );
+  const approved = await review(dm).catch(() => null);
+  assert.ok(approved?.active === true, 'Before restart: DM review unavailable or inactive');
   await client.close(ctx);
   server = await server.restart(ctx);
   client = await server.client(by, ctx);
@@ -431,9 +436,50 @@ try {
   if (race[0].status === 'fulfilled') await assert.rejects(review(competing));
   else await assert.rejects(afterWA.review({}, ctx));
   save('bindings.json', all);
+
+  // wire.mjs authenticates both peers before returning 404 for GET. No
+  // envelope, claim or worker turn; a rejected delivery cannot prove readiness.
+  async function receiverReady(signal) {
+    const req = get(`${correct.url}/exchange`, {
+      agent: false,
+      signal,
+      ca: readFileSync(join(temp, 'agent-ca.crt')),
+      cert: readFileSync(join(temp, 'agent-client.crt')),
+      key: readFileSync(join(temp, 'agent-client.key')),
+      checkServerIdentity(host, cert) {
+        return (
+          checkServerIdentity(host, cert) ||
+          (cert.subject?.CN === `discord-home-${home}` ? undefined : Error('Unexpected receiver'))
+        );
+      },
+    });
+    req.on('error', () => {}); // Abort can also arrive after headers.
+    const [res] = await once(req, 'response');
+    res.destroy();
+    return res.statusCode === 404;
+  }
+  async function verifyRestart() {
+    const signal = AbortSignal.timeout(5000);
+    const bounded = withAbortSignal(signal, ctx);
+    let failure = 'Restart: DM review unavailable';
+    for (let interval = 10; !signal.aborted; interval = Math.min(interval * 2, 200)) {
+      const current = await api.review({ route: dm.route }, bounded).catch(() => null);
+      if (current && (current.active !== true || current.digest !== approved.digest))
+        throw Error('Restart: DM approval mismatch');
+      failure = current ? 'Restart: mTLS receiver unavailable' : 'Restart: DM review unavailable';
+      if (current && (await receiverReady(signal).catch(() => false))) return;
+      await delay(interval, undefined, { signal }).catch(() => {});
+    }
+    throw Error(failure);
+  }
+  await verifyRestart();
+  console.log('PASS restart: active DM review and authenticated receiver');
+  const postsBeforeReplay = posts.length;
   await assert.rejects(agent.handle(envelope(dm, { messageId: first.id })));
   await assert.rejects(agent.handle(envelope(incident, { threadId: snow() })));
-  assert.equal((await gateway.message(message(dmId, 'Quiet'))).status, 'silent');
+  const quiet = await gateway.message(message(dmId, 'Quiet'));
+  assert.equal(quiet.status, 'silent', 'Restart: expected silent DM');
+  assert.equal(posts.length, postsBeforeReplay, 'Restart: unexpected post');
   await api.revoke({ route: thread.route }, ctx);
   await assert.rejects(agent.handle(envelope(thread)));
   save('bindings.json', [dm, { ...thread, userId: snow() }, incident]);
