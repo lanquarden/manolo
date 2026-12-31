@@ -27,6 +27,7 @@ import {
 } from '@earendil-works/pi-roam/v1/server';
 import { AgentConversation, AgentKind, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
 import {
+  atReceiptLimit,
   InvestigationOwner,
   Investigation,
   type Progress,
@@ -1091,7 +1092,8 @@ function serveInvestigations(host: PluginHost) {
 
               return { grant, upper };
             }, ctx);
-          } catch {
+          } catch (error) {
+            if (atReceiptLimit(error)) throw error;
             throw denied();
           }
         },
