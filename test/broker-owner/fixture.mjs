@@ -120,10 +120,19 @@ export function openBroker(path, witness, authority, mock) {
         const grant = owned(key, scope), claim = authority.take(proof);
         const row = grant && ledger.find(scope, grant.generation);
         const bound = row && challenges.get(row.trace);
-        if (!bound || !claim || bound.grant !== grant || key !== bound.key || key !== claim.key || bound.credential !== claim.credential ||
-            bound.challenge !== claim.challenge || bound.review !== claim.review || claim.decision !== 'confirm' ||
-            !live(key, bound.credential, grant, row, 'pending')) return unavailable;
+        const valid = bound && claim && bound.grant === grant && key === bound.key && key === claim.key &&
+          bound.credential === claim.credential &&
+          bound.challenge === claim.challenge && bound.review === claim.review &&
+          (claim.decision === 'confirm' || claim.decision === 'deny') &&
+          live(key, bound.credential, grant, row, 'pending');
+        if (!valid) return unavailable;
         challenges.delete(row.trace);
+        if (claim.decision === 'deny') {
+          // An exact authenticated owner denial is terminal and durable; a
+          // forged or mismatched denial returns above without revoking.
+          ledger.revoke(row.trace);
+          return unavailable;
+        }
         ledger.transition(row.trace, 'pending', 'consumed', 'owner');
         let stage = 'consumed';
         const check = () => live(key, bound.credential, grant, row, stage);

@@ -132,6 +132,53 @@ for (const [boundary, expected] of [
   }
 }
 
+test('exact owner denial is terminal; forged denials cannot revoke and confirm replay never reads', async (t) => {
+  const f = trial(t);
+  const review = f.issue();
+  const forged = [
+    [f.ownerB, 'a', f.authority.assert(f.ownerB, review.review, review.challenge, 'deny')],
+    [f.ownerA, 'a', f.authority.assert(f.ownerA, review.review.replace('home-a', 'home-b'), review.challenge, 'deny')],
+    [f.ownerA, 'a', f.authority.assert(f.ownerA, review.review, Symbol(), 'deny')],
+    [f.ownerA, 'a', f.authority.assert(f.ownerA, review.review, review.challenge, 'reject')],
+    [f.ownerA, 'b', f.authority.assert(f.ownerA, review.review, review.challenge, 'deny')],
+  ];
+  for (const [key, scope, proof] of forged) {
+    assert.equal(await f.broker.confirm(key, scope, proof), unavailable);
+    assert.deepEqual(f.stages(), ['pending']);
+    assert.deepEqual(f.counts, [0, 0, 0]);
+  }
+  assert.deepEqual(f.sql('SELECT actor, disposition FROM audit ORDER BY seq'), [
+    { actor: 'proposer', disposition: 'pending' },
+  ]);
+  const beforeRestart = f.authority.assert(f.ownerA, review.review, review.challenge, 'confirm');
+  const afterRestart = f.authority.assert(f.ownerA, review.review, review.challenge, 'confirm');
+  const denial = f.authority.assert(f.ownerA, review.review, review.challenge, 'deny');
+  assert.equal(await f.broker.confirm(f.ownerA, 'a', denial), unavailable);
+  assert.deepEqual(f.stages(), ['revoked']);
+  assert.deepEqual(f.sql('SELECT actor, disposition FROM audit ORDER BY seq'), [
+    { actor: 'proposer', disposition: 'pending' },
+    { actor: 'owner', disposition: 'revoked' },
+  ]);
+  assert.deepEqual(f.counts, [0, 0, 0]);
+  assert.equal(f.broker.review(f.ownerA, 'a'), unavailable);
+  // Replaying the already-minted confirmation proof before restart reads nothing.
+  assert.equal(await f.broker.confirm(f.ownerA, 'a', beforeRestart), unavailable);
+  assert.deepEqual(f.counts, [0, 0, 0]);
+  f.broker.stop();
+  const next = f.open();
+  t.after(() => next.stop());
+  assert.deepEqual(f.stages(), ['revoked']);
+  assert.deepEqual(f.counts, [0, 0, 0]);
+  assert.equal(next.propose(f.a, 'ha-state-v1', '{}'), receipt);
+  assert.equal(next.review(f.ownerA, 'a'), unavailable);
+  // Replaying a minted confirmation proof and a fresh proof for the old
+  // challenge after restart still reads and dispatches nothing under unchanged policy.
+  assert.equal(await next.confirm(f.ownerA, 'a', afterRestart), unavailable);
+  assert.equal(await next.confirm(f.ownerA, 'a', f.authority.assert(f.ownerA,
+    review.review, review.challenge, 'confirm')), unavailable);
+  assert.deepEqual(f.counts, [0, 0, 0]);
+});
+
 test('deny, pending revoke, same-generation revision change and expiry reject unspent approval', async (t) => {
   const { authority, broker, issue, ownerA, propose, counts, stages, attest } = trial(t);
   const first = issue();

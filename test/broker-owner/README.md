@@ -11,7 +11,9 @@ creates and removes disposable SQLite databases. Invented principals, a manual
 clock, opaque owner-confirmation fixtures, and mock provider counters stand in
 for external systems. The proposal interface always returns the same receipt
 and has no status or execute operation. Only the exact current confirming
-owner gets a minimized, non-retrievable result. Each mock provider boundary
+owner gets a minimized, non-retrievable result. An exact authenticated owner
+denial durably revokes the pending challenge; forged or mismatched denials do
+not revoke it. Each mock provider boundary
 checks durable progress and current policy; effects already dispatched cannot
 be recalled.
 
