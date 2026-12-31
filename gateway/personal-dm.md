@@ -2,6 +2,8 @@
 
 **Opt-in, synthetic evidence only.** No deployment, account pairing, credential generation for live use, or existing session changes are part of this release. The [bridge](whatsapp.md) private receiver normally answers via a one-message model proxy. The old gateway grid pilot and `submitWhatsAppMain` are not on this path. With the new configuration, the only destination for a non-probe private text is the approved `ROOT_MAIN` conversation **of the channel session**, never the primary Manolo session. No agent, session, project, link, privilege or note is created. No history is copied. The exact diagnostic `Buenas Manolo` still stays local. Group media and group memory retain their separate receiver and policy. Private media was not supported and is not enabled here.
 
+See also the [offline verified initiative routing fixture](initiative-routing.md). It does not change this receiver or enable delayed sends.
+
 ## Home Ops preflight (requires separate approval)
 
 1. Keep ingress off. Identify the one verified adult DM, its enrolled private home and local signed-in owner out of band. Check the linked device, exact phone JID, reciprocal LID checks, single approved home and policy revision. No alias, group, title or sender supplied in message text is authority. Record the current versions and route privately. Confirm a single responder, drain outstanding work, reconcile uncertain receipts and set a fresh cutoff. Preserve all ledgers, device storage, Roam state and the session worker directory across restarts. Never run two writers or restore stale snapshots to retry a message.
