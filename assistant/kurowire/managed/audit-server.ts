@@ -5,6 +5,7 @@ import {
   bool,
   type PersonId,
   PI_WORKSPACE,
+  NO_THING,
   ShareList,
   SessionId,
   ThingId,
@@ -420,6 +421,11 @@ const SessionFence = kurowirePlugin.local('investigation-fence', {
 // Never accept a client-supplied identity as evidence of readership. Derive
 // the existing agent from native effective shares and verify the deciding
 // Admin row is at Pi itself, not a local grant or temporary elevation.
+const ReaderFence = kurowirePlugin.local('investigation-reader-fence', {
+  version: 1,
+  params: { session: SessionId },
+  members: { ordinary: bool() },
+});
 type AudienceBinding = { reader?: SessionId; name?: string; prints: Map<SessionId, string> };
 async function audienceGuard(
   owner: PersonId,
@@ -436,7 +442,9 @@ async function audienceGuard(
     : undefined;
   const id = third?.kind === 'agent' ? third.session : undefined;
   if (binding) check(id);
-  if (id) await ordinary(root, id);
+  const seal = id ? await root.get(ReaderFence, { session: id }) : undefined;
+  const sessionRoles = id ? await root.get(ShareList, { workspace: session, thing: NO_THING }) : undefined;
+  if (sessionRoles) await sessionRoles.list.watch(root);
   const inherited = id
     ? await root.get(SessionAccess, { session, callerKey: callerKeyOf({ kind: 'agent', session: id }) })
     : undefined;
@@ -455,11 +463,23 @@ async function audienceGuard(
           pi &&
           inherited &&
           visible &&
-          [pi, inherited, visible].every((x) => x.state.value.kind === 'live') &&
+          seal &&
+          seal.ordinary.value &&
+          sessionRoles &&
+          [pi, inherited, visible, seal, sessionRoles].every((x) => x.state.value.kind === 'live') &&
           pi.info.value.present &&
           pi.info.value.parent === null &&
           actor &&
           actor.from === pi.info.value.workspace &&
+          sessionRoles.list.value.rows.some(
+            (row) =>
+              row.party.kind === 'agent' &&
+              row.party.session === id &&
+              !row.rowHere &&
+              row.elevation === null &&
+              row.role === 'admin' &&
+              row.from === pi.info.value.workspace,
+          ) &&
           actor.role === 'admin' &&
           actor.set === 'admin' &&
           !actor.rowHere &&
@@ -470,7 +490,13 @@ async function audienceGuard(
           inherited.answer.value?.agentThing === thing &&
           inherited.answer.value.ticks.includes('read'),
       );
-      const print = JSON.stringify([thing, rows, inherited.answer.value, visible.answer.value]);
+      const print = JSON.stringify([
+        thing,
+        rows,
+        sessionRoles.list.value.rows.filter((r) => r.party.kind === 'agent' && r.party.session === id),
+        inherited.answer.value,
+        visible.answer.value,
+      ]);
       if (!binding.reader) {
         binding.reader = id;
         binding.name = actor.name;
@@ -742,6 +768,10 @@ async function taskEvents(items: unknown[], r: Run, root: Root) {
   return { events, gaps };
 }
 function serveInvestigations(host: PluginHost) {
+  host.serve(ReaderFence, ({ session }, self) => {
+    const sealed = self.liveQuery(self.get(GrantStore, {}).seals.one, { session }, { first: 1 });
+    return { ordinary: self.derive([sealed], ([rows]) => rows.rows.length === 0) };
+  });
   host.serve(SessionFence, ({ session, grid }, self) => {
     const boards = self.liveQuery(self.get(KurowireStore, {}).boards.one, { grid }, { first: 1 });
     const sealed = self.liveQuery(self.get(GrantStore, {}).seals.one, { session }, { first: 1 });
