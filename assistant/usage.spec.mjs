@@ -154,6 +154,7 @@ test('extended Durable scan keeps strict scalar types, identifiers and composite
   assert.equal(medium.provider, 'local');
   assert.equal(medium.requested, 'alias');
   assert.equal(medium.served, 'served');
+  assert.equal(medium.requestedEffort, 'medium');
   assert.equal(medium.model, 'local / served');
   assert.equal(medium.requests, 2);
   assert.equal(medium.tokens, 36);
@@ -164,11 +165,13 @@ test('extended Durable scan keeps strict scalar types, identifiers and composite
   assert.equal(medium.billed, 0.1);
   assert.equal(medium.bills, 2);
   const high = rows.find((row) => row.effort === 'high');
+  assert.equal(high.requestedEffort, 'medium');
   assert.equal(high.reasoning, 0);
   assert.equal(high.reasoningReports, 1);
   assert.equal(high.estimated, 0);
   assert.equal(high.billed, 0.01);
-  const invalid = rows.find((row) => row.effort === 'low');
+  const invalid = rows.find((row) => row.requestedEffort === 'low');
+  assert.equal(invalid.effort, undefined);
   assert.equal(invalid.provider, undefined);
   assert.equal(invalid.requested, undefined);
   assert.equal(invalid.served, undefined);
@@ -245,4 +248,159 @@ test('exact Kurowire receipt attribution enriches only its answer and stays in i
   const exposed = JSON.stringify(snapshot);
   assert.ok(!exposed.includes('PRIVATE'));
   assert.ok(!exposed.includes('SECRET'));
+});
+
+test('observed effort and recorded requestedEffort are separate dimensions; absent is not Off', async t => {
+  const dir = home(t);
+  const at = now - 1000;
+  const entry = (responseId, overrides = {}, usage = {}) => ({
+    kind: 'pi.assistant',
+    model: [{
+      timestamp: at, provider: 'local', model: 'model', responseId, stopReason: 'stop',
+      usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3,
+        cost: { total: 0 }, ...usage },
+      ...overrides,
+    }],
+  });
+  store(dir, 's', [
+    entry('r1', { providerThinkingLevel: 'high', thinkingLevel: 'medium' }, { reasoning: 2 }),
+    entry('r2', { providerThinkingLevel: 'low', thinkingLevel: 'medium' }),
+    entry('r3', { providerThinkingLevel: 'low', thinkingLevel: 'high' }),
+    entry('r4', { thinkingLevel: 'medium' }),
+    entry('r5', { providerThinkingLevel: 'high' }),
+    entry('r6', { providerThinkingLevel: 7, thinkingLevel: {} }),
+  ]);
+  const snapshot = await usage(dir, 'owner', [project('a'), session('s', 'a')], now);
+  assert.equal(snapshot.rows.length, 6);
+  const find = (effort, requestedEffort) =>
+    snapshot.rows.find((row) => row.effort === effort && row.requestedEffort === requestedEffort);
+  const highMedium = find('high', 'medium');
+  assert.ok(highMedium);
+  assert.equal(highMedium.reasoning, 2);
+  assert.ok(highMedium.reasoning <= highMedium.output);
+  assert.ok(find('low', 'medium'));
+  assert.ok(find('low', 'high'));
+  const unknownObserved = find(undefined, 'medium');
+  assert.ok(unknownObserved);
+  assert.equal(unknownObserved.effort, undefined);
+  assert.equal(unknownObserved.requestedEffort, 'medium');
+  const unknownRequested = find('high', undefined);
+  assert.ok(unknownRequested);
+  assert.equal(unknownRequested.requestedEffort, undefined);
+  const bothUnknown = find(undefined, undefined);
+  assert.ok(bothUnknown);
+  assert.equal(bothUnknown.effort, undefined);
+  assert.equal(bothUnknown.requestedEffort, undefined);
+  assert.equal(snapshot.rows.some((row) => row.effort === 'off' || row.requestedEffort === 'off'), false);
+});
+
+test('reasoning is accepted only as a bounded subset of accepted output', async t => {
+  const dir = home(t);
+  const at = now - 1000;
+  const entry = (model, responseId, usage) => ({
+    kind: 'pi.assistant',
+    model: [{
+      timestamp: at, provider: 'local', model, responseId, stopReason: 'stop',
+      usage: { input: 1, cacheRead: 0, cacheWrite: 0, cost: { total: 0 }, ...usage },
+    }],
+  });
+  store(dir, 's', [
+    entry('bad', 'r1', { output: 2, totalTokens: 3, reasoning: 5 }),
+    entry('good', 'r2', { output: 2, totalTokens: 3, reasoning: 2 }),
+    entry('no-output', 'r3', { totalTokens: 1, reasoning: 1 }),
+  ]);
+  const snapshot = await usage(dir, 'owner', [project('a'), session('s', 'a')], now);
+  const bad = snapshot.rows.find((row) => row.model === 'local / bad');
+  assert.equal(bad.output, 2);
+  assert.equal(bad.reasoning, undefined);
+  assert.equal(bad.reasoningReports, undefined);
+  const good = snapshot.rows.find((row) => row.model === 'local / good');
+  assert.equal(good.output, 2);
+  assert.equal(good.reasoning, 2);
+  assert.equal(good.reasoningReports, 1);
+  assert.ok(good.reasoning <= good.output);
+  const noOutput = snapshot.rows.find((row) => row.model === 'local / no-output');
+  assert.equal(noOutput.output, 0);
+  assert.equal(noOutput.tokens, 1);
+  assert.equal(noOutput.reasoning, undefined);
+  assert.equal(noOutput.reasoningReports, undefined);
+});
+
+test('Today task metadata joins only scope-authorized sessions with exact trigger labels', async t => {
+  const dir = home(t), at = now - 1000;
+  const sessions = [
+    { id: 's-req', taskId: 'MAN-1', runId: '11111111-1111-4111-8111-111111111111', itemId: '', source: '' },
+    { id: 's-sched', taskId: 'MAN-2', runId: '22222222-2222-4222-8222-222222222222', itemId: 'item-1' },
+    { id: 's-plan', taskId: 'MAN-3', runId: '33333333-3333-4333-8333-333333333333', itemId: 'item-1', source: 'item:item-1' },
+    { id: 's-prop', taskId: 'MAN-4', runId: '44444444-4444-4444-8444-444444444444', itemId: '', source: 'proposal:card-42' },
+    { id: 's-bad', taskId: 'MAN-5', runId: '55555555-5555-4555-8555-555555555555', itemId: 'item-1', source: 'item:item-2' },
+  ];
+  for (const item of sessions) {
+    store(dir, item.id, [{
+      kind: 'pi.assistant',
+      model: [{
+        timestamp: at, provider: 'local', model: 'small', responseId: `${item.id}-response`, stopReason: 'stop',
+        usage: { input: 2, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 3,
+          cost: { total: 0.01 } },
+      }],
+    }]);
+  }
+  const tasks = new DatabaseSync(join(dir, 'manolo-tasks.sqlite'));
+  tasks.exec(`CREATE TABLE mailbox(owner TEXT PRIMARY KEY, workspace TEXT);
+    CREATE TABLE queue_receipts (
+      seq INTEGER PRIMARY KEY, owner TEXT NOT NULL, requestId TEXT NOT NULL, fingerprint TEXT NOT NULL,
+      runId TEXT, session TEXT, body TEXT,
+      UNIQUE(owner,requestId), UNIQUE(owner,runId), UNIQUE(owner,session));
+    CREATE TABLE task_moves (
+      owner TEXT, session TEXT, runId TEXT, source TEXT, destination TEXT,
+      done INTEGER DEFAULT 0, PRIMARY KEY(owner, session));
+    CREATE TABLE build_plans (
+      owner TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL,
+      state TEXT NOT NULL, source TEXT, request TEXT NOT NULL, fingerprint TEXT NOT NULL,
+      PRIMARY KEY(owner,id,revision), UNIQUE(owner,request));`);
+  sessions.forEach((item, index) => {
+    tasks.prepare(
+      'INSERT INTO queue_receipts(seq,owner,requestId,fingerprint,runId,session,body) VALUES(?,?,?,?,?,?,?)',
+    ).run(index + 1, 'owner', `request-${index + 1}`, '0'.repeat(64), item.runId, item.id, JSON.stringify({
+      taskId: item.taskId, id: item.runId, itemId: item.itemId, title: 'PRIVATE', workspace: 'p',
+      session: item.id, at, status: 'sent',
+    }));
+    if (item.source !== undefined && item.source !== null && Object.hasOwn(item, 'source')) {
+      tasks.prepare(
+        'INSERT INTO build_plans(owner,id,revision,body,state,source,request,fingerprint) VALUES(?,?,?,?,?,?,?,?)',
+      ).run('owner', item.runId, 1, '{}', 'approved', item.source, `plan-${index + 1}`, '1'.repeat(64));
+    }
+  });
+  tasks.close();
+  const directory = [project('p'), ...sessions.map((item) => session(item.id, 'p'))];
+  const withheld = await usage(dir, 'owner', directory, now);
+  for (const row of withheld.rows) {
+    assert.equal(row.task, undefined);
+    assert.equal(row.trigger, undefined);
+    assert.equal(row.outcome, undefined);
+  }
+  const partial = await usage(dir, 'owner', directory, now, undefined,
+    { grids: new Map(), sessions: new Set(['s-req']) });
+  const partialRows = Object.fromEntries(partial.rows.map((row) => [row.session, row]));
+  assert.equal(partialRows['s-req'].task, 'Today:task:MAN-1');
+  assert.equal(partialRows['s-req'].trigger, 'Today request');
+  assert.equal(partialRows['s-sched'].task, undefined);
+  assert.equal(partialRows['s-sched'].trigger, undefined);
+  const linked = await usage(dir, 'owner', directory, now, undefined,
+    { grids: new Map(), sessions: new Set(sessions.map((item) => item.id)) });
+  const rows = Object.fromEntries(linked.rows.map((row) => [row.session, row]));
+  assert.equal(linked.rows.length, 5);
+  assert.deepEqual(Object.fromEntries(Object.entries(rows).map(([key, row]) => [key, [row.task, row.trigger]])), {
+    's-req': ['Today:task:MAN-1', 'Today request'],
+    's-sched': ['Today:task:MAN-2', 'Today schedule'],
+    's-plan': ['Today:task:MAN-3', 'Today schedule'],
+    's-prop': ['Today:task:MAN-4', 'Today proposal'],
+    's-bad': ['Today:task:MAN-5', undefined],
+  });
+  for (const row of linked.rows) {
+    assert.equal(row.outcome, undefined);
+    assert.equal(row.deliverable, undefined);
+    assert.equal(row.activity, undefined);
+  }
+  assert.ok(!JSON.stringify(linked).includes('PRIVATE'));
 });

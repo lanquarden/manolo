@@ -7,6 +7,7 @@ import { Project } from "@earendil-works/pi-roam/v1/coding";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import type { UsageSnapshot } from "./contract.ts";
 import { usageAttribution } from "./usage-attribution.ts";
+import { usageTasks } from "./usage-tasks.ts";
 import { add, DAY, dayOf, empty, type Row } from "./usage.ts";
 
 const MAX_TEXT = 160;
@@ -19,7 +20,7 @@ const INLINE_CREDENTIAL = /(?:^|[^A-Za-z0-9])(?:sk|rk|pk|gsk|ghp|gho|ghu|ghs|ghr
 
 type Scope = { grids: ReadonlyMap<string, string>; sessions: ReadonlySet<string> };
 type Attribution = ReturnType<typeof usageAttribution>;
-type SessionTasks = (session: string, workspace: string) => Partial<Row>;
+type SessionTasks = ReturnType<typeof usageTasks>;
 
 /** Reject URLs, controls, bidi overrides and credential-like text before a value can leave SQLite. */
 function unsafeText(value: string) {
@@ -111,7 +112,7 @@ const attributionKeys = [
 	"deliverable",
 	"outcome",
 ] as const;
-const rowKeys = ["provider", "requested", "served", "effort"] as const;
+const rowKeys = ["provider", "requested", "served", "effort", "requestedEffort"] as const;
 
 function mergeAttribution(target: Record<string, string | undefined>, source: Partial<Row> | undefined) {
 	if (!source || typeof source !== "object") return;
@@ -161,7 +162,8 @@ function scan(
 			const provider = safeId(r.provider);
 			const requested = safeId(r.model);
 			const served = safeId(r.responseModel);
-			const effort = safeId(r.providerThinkingLevel) ?? safeId(r.thinkingLevel);
+			const effort = safeId(r.providerThinkingLevel);
+			const requestedEffort = safeId(r.thinkingLevel);
 			const day = dayOf(r.timestamp);
 			// A router may serve a different model than the configured alias.
 			const model = `${label(provider)} / ${served ?? label(requested)}`;
@@ -183,6 +185,7 @@ function scan(
 				requested,
 				served,
 				effort,
+				requestedEffort,
 			};
 			if (typeof r.entry === "number" && Number.isSafeInteger(r.entry)) {
 				try {
@@ -237,7 +240,8 @@ function scan(
 			c.reported = Number(!!served);
 			if (!c.tokens) unmetered++;
 			add(row, c);
-			if (count(r.reasoning)) {
+			// Reasoning is a subset of output; reports that exceed accepted output are not trusted.
+			if (count(r.reasoning) && r.reasoning <= c.output) {
 				row.reasoning = (row.reasoning ?? 0) + r.reasoning;
 				row.reasoningReports = (row.reasoningReports ?? 0) + 1;
 			}
@@ -283,6 +287,9 @@ export async function usage(
 		attribution = usageAttribution(dir, scope);
 	} catch {}
 	let tasks: SessionTasks | undefined;
+	try {
+		tasks = usageTasks(dir, owner);
+	} catch {}
 	const mailbox = general(dir, owner);
 	const workers = join(dir, "workers");
 	const local = await lstat(workers).then(
@@ -298,13 +305,13 @@ export async function usage(
 			if (!(await lstat(folder)).isDirectory() || !(await lstat(path)).isFile()) throw Error();
 			const workspace = projects.has(parent) ? parent : "";
 			const project = !workspace ? "Unattributed" : workspace === mailbox ? "Manolo" : projects.get(parent)!;
+			beforeScan?.(session);
 			let taskFields: Partial<Row> = {};
-			if (tasks) {
+			if (tasks && scope?.sessions.has(session)) {
 				try {
 					taskFields = tasks(session, workspace) ?? {};
 				} catch {}
 			}
-			beforeScan?.(session);
 			const data = scan(path, session, workspace, project, Date.parse(dayOf(now)) - 89 * DAY, now, attribution, taskFields);
 			for (const row of data.rows.values()) result.rows.push(row);
 			result.skipped += data.skipped;
