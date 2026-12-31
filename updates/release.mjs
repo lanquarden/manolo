@@ -48,7 +48,7 @@ export function verifyRelease(envelope, keys, channel) {
   return verifyForHost(envelope, keys, channel, hostVersion);
 }
 
-// Publisher history only. Not a candidate for installation or promotion.
+// Authenticated history only. Not a candidate for installation or promotion.
 export function verifyPredecessor(envelope, keys, channel) {
   if (hostVersion !== '1.12.0' || !['canary', 'stable'].includes(channel)) throw Error('Unsupported host transition');
   return verifyForHost(envelope, keys, channel, '1.11.0');
