@@ -391,12 +391,54 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
   await usage.getByRole('button', {name:'90 days'}).click();
   assert.equal(await usage.getByRole('button', {name:/Filter to/}).count(),90);
   await usage.getByRole('button', {name:'30 days'}).click();
+  // The explorer narrows one snapshot, not the date-only summaries or the live model.
+  const explorer = usage.getByRole('region', {name:'Usage and outcomes'});
+  const by = explorer.getByRole('combobox', {name:'Group by'});
+  const pickUsage = name => explorer.getByRole('button', {name}).click();
+  const selected = explorer.locator('[data-usage-selection]');
+  assert.match(await selected.innerText(), /4 answered · 640 tokens/);
+  await by.selectOption('requested');
+  await pickUsage(/^Filter Requested model: .*clipboard-vision/);
+  await by.selectOption('workspace');
+  await pickUsage(/^Filter Project: general ·/);
+  const forward = await selected.innerText();
+  assert.match(forward, /2 answered · 320 tokens/);
+  await by.selectOption('session');
+  await explorer.getByRole('button', {name:`Filter Session: ${task.session}`, exact:true}).waitFor();
+  await pickUsage('Clear filters');
+  await by.selectOption('workspace');
+  await pickUsage(/^Filter Project: general ·/);
+  await by.selectOption('requested');
+  await pickUsage(/^Filter Requested model: .*clipboard-vision/);
+  assert.equal(await selected.innerText(), forward);
+  await pickUsage(/^Remove Project: general/);
+  assert.match(await selected.innerText(), /4 answered · 640 tokens/);
+  await by.selectOption('effort');
+  await explorer.getByRole('button', {name:/^Filter Effort:/}).first().click();
+  await by.selectOption('outcome');
+  await pickUsage('Filter Verified outcome: Unknown');
+  await pickUsage('Compare previous period');
+  const comparison = explorer.locator('[data-usage-comparison]');
+  assert.match(await comparison.innerText(), /0 matched groups/);
+  assert.match(await comparison.innerText(), /Unknown is never matched/);
+  assert.match(await models.innerText(), /clipboard-vision — 640 tokens/);
+  assert.doesNotMatch(await usage.innerText(), /clipboard-text|Research this screenshot|Compare scripted trains/);
+  assert.equal(requests.length, 4);
   for (const width of [390, 1180]) {
     await page.setViewportSize({width, height: 1600});
     await page.waitForTimeout(300);
     assert.ok(await usage.evaluate(el => el.scrollWidth <= el.clientWidth));
     if (process.env.USAGE_PREVIEW) await app.locator(':scope > div').first().screenshot({path: `assistant/usage-${width}.png`});
   }
+
+  await usage.getByRole('button', {name:'90 days'}).click();
+  assert.ok(await explorer.getByRole('button', {name:'Compare previous period'}).isDisabled());
+  assert.equal(await comparison.count(), 0);
+  await usage.getByRole('button', {name:'Refresh', exact:true}).click();
+  await explorer.getByRole('button', {name:/^Filter Requested model:/}).first().waitFor();
+  assert.ok(await explorer.getByRole('button', {name:'Clear filters'}).isDisabled());
+  assert.match(await selected.innerText(), /4 answered · 640 tokens/);
+  assert.equal(requests.length, 4);
 
   // The provider can fail after acceptance. Never mistake a dispatch receipt for a result.
   const sender = withTicks(await client.get(AgentConversation, task, context), 'send');
@@ -409,4 +451,13 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
   assert.equal(requests.length, 5);
   assert.equal((await messages(worker)).length, 3);
   assert.deepEqual((await (await client.get(Orchestration, {}, context)).read(context)).runs, runs);
+  // End this disposable browser sign-in while the loaded snapshot is visible.
+  // The already rendered report must disappear without another manual read.
+  await explorer.waitFor();
+  assert.equal(await server.host.root(async ctx => (await ctx.get(SignIns, {})).revoke({
+    person: principal.person, signIn: signIn.signIn,
+  }, ctx), context), true);
+  await explorer.waitFor({state:'detached'});
+  assert.equal(await models.count(), 0);
+  assert.equal(requests.length, 5);
 });
