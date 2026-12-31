@@ -138,9 +138,10 @@ export async function progress(trace: Trace, root: Root) {
       answer = stand.words;
     }
   }
+  const visible = answer.slice(0, 4000);
   const state = !stands.some((s) => s.request === request)
     ? 'unknown'
-    : ended || (pending ? 'waits' : closed ? 'ended' : 'answered');
+    : ended || (pending ? 'waits' : closed || !visible.trim() ? 'ended' : 'answered');
   // Check the actual submission, not just an alias staged before a native write.
   // Passive reads still require independent grant, ticket and main checks.
   const questionEvents = new Map<string, SessionId>();
@@ -196,7 +197,7 @@ export async function progress(trace: Trace, root: Root) {
   for (const [key, reporter] of questionEvents) events.set(key, reporter);
   const receipt = {
     ...(state === 'answered'
-      ? { state, answer: answer.slice(0, 4000), truncated: answer.length > 4000 }
+      ? { state, answer: visible, truncated: answer.length > visible.length }
       : { ...empty, state }),
     signals: [...signals].map(([key, reporter]) => ({
       event: key.split(':')[0]!.replace(leadPrefix, ''),
