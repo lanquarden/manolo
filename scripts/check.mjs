@@ -5,6 +5,7 @@ const ci = process.argv.includes('--ci');
 const node = process.execPath;
 const steps = [
   ['docs', node, 'scripts/check-docs.mjs'],
+  ['latency', node, '--test', 'test/initiative-latency/latency-telemetry.test.mjs'],
   ['orchestration', node, 'scripts/orchestration.mjs'],
   ['capabilities', node, '--test', 'updates/*.test.mjs', 'decisions/*.test.mjs'],
   ['helm', 'bash', 'helm/test.sh'],
