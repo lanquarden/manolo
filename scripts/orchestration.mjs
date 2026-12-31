@@ -10,6 +10,7 @@ const cases = {
   brokerToday: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--broker"],
   gridChannel: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/whatsapp-grid.test.mjs"],
   decisions: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--decisions"],
+  receiptCompatibility: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check-receipt-compatibility.mjs"],
   investigationFault: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--audit", "--investigation", "--investigation-fault"],
   investigation: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--audit", "--investigation"],
   auditBarrier: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--audit", "--audit-barrier"],
@@ -73,7 +74,7 @@ for (const name of selected) {
     const status = interrupted ? 'cancelled' : timeout ? 'timeout' : exit === 0 ? 'pass' : 'fail';
     const counts = Object.fromEntries([...tail.matchAll(/^(?:ℹ|#) (tests|pass|fail|skipped|cancelled) (\d+)$/gm)]
       .map(([, key, n]) => [key, Number(n)]));
-    const sites = [...new Set([...tail.matchAll(/\b(?:(?:assistant|test|runtime|gateway|scripts|assets\/brand\/orbit)\/[\w.-]+|assistant\/kurowire\/check(?:-coordination|-audit|-fences)?)\.mjs:\d+:\d+/g)].map(m => m[0]))].slice(-6);
+    const sites = [...new Set([...tail.matchAll(/\b(?:(?:assistant|test|runtime|gateway|scripts|assets\/brand\/orbit)\/[\w.-]+|assistant\/kurowire\/check(?:-coordination|-audit|-fences|-receipt-compatibility)?)\.mjs:\d+:\d+/g)].map(m => m[0]))].slice(-6);
     // Remote Chord errors can have no local stack. Only accept fixed
     // checkpoints and exception categories, never error text or arguments.
     const result = { name, status, exit, ms: Date.now() - start, counts, sites };

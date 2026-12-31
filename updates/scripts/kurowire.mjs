@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { hostVersion, sha256, verifyArtifact } from '../release.mjs';
 
 const name = 'manolo.kurowire';
-const version = '0.16.0';
+const version = '0.16.1';
 const upstream = 'pasevin.kurowire';
 
 export async function kurowireArtifact(root, { foldDialogs = true } = {}) {
@@ -94,5 +94,5 @@ export async function kurowireArtifact(root, { foldDialogs = true } = {}) {
   files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return verifyArtifact({ name, version, kind: 'plugin', files, requiresRoam: hostVersion,
     apiVersion: 1, storageVersion: 1, capabilities: ['assistant', 'orchestration'],
-    changes: 'Default-off independent owner-run session investigations; no inherited grants. Experimental Kurowire 0.18.0 on Roam 1.12.0 with bundled private dialogs. Preserve isolated Lead receipts across native compaction and withhold blank finals. Owner-reviewed one-time Lead question disclosure and separate nonbinding advice. Native answers require a person. Independent opt-ins for milestone and nonblocking question notices. Inspect-only terminal failures and read-only sector preview retained. No implicit grant or prompt replay. Use instead of manolo.assistant.' });
+    changes: 'Preserve both historical receipt formats without altering existing table definitions. Default-off independent owner-run session investigations; no inherited grants. Experimental Kurowire 0.18.0 on Roam 1.12.0 with bundled private dialogs. Preserve isolated Lead receipts across native compaction and withhold blank finals. Owner-reviewed one-time Lead question disclosure and separate nonbinding advice. Native answers require a person. Independent opt-ins for milestone and nonblocking question notices. Inspect-only terminal failures and read-only sector preview retained. No implicit grant or prompt replay. Use instead of manolo.assistant.' });
 }

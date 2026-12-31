@@ -3,6 +3,7 @@ import {
   bool,
   EpochMs,
   int,
+  isChordError,
   method,
   obj,
   oneOf,
@@ -17,6 +18,9 @@ import { ConversationKey } from '@earendil-works/pi-roam/v1/harness';
 import { kurowirePlugin } from './plugin.ts';
 
 const kind = oneOf('anchor', 'compaction', 'handoff', 'tool', 'usage', 'failure', 'delegation', 'return');
+export const RECEIPT_LIMIT = 'audit-receipt-capacity';
+export const atReceiptLimit = (error: unknown) =>
+  isChordError(error) && error.code === 'forbidden' && error.details === RECEIPT_LIMIT;
 export const WINDOW = 15 * 60_000;
 export const LOOKBACK = 7 * 86400_000;
 export const TTL = 5 * 60_000;
@@ -36,10 +40,18 @@ const fields = {
 const scope = obj({ ...fields, request: opt(str({ min: 1, max: 64 })) });
 export type Scope = Static<typeof scope>;
 const grant = str({ min: 36, max: 36 });
-export const AuditReceipt = obj({
+const receiptFields = {
   grant,
   scope: obj(fields),
   issued: EpochMs,
+  revoked: bool(),
+  attempts: int(),
+  authorized: arr(EpochMs),
+};
+// The two already published version-one shapes. Keep both immutable.
+export const Receipt658 = obj(receiptFields);
+export const AuditReceipt = obj({
+  ...receiptFields,
   investigation: opt(
     obj({
       range: oneOf('whole', 'since', 'custom'),
@@ -53,9 +65,6 @@ export const AuditReceipt = obj({
       completed: opt(EpochMs),
     }),
   ),
-  revoked: bool(),
-  attempts: int(),
-  authorized: arr(EpochMs),
 });
 const receipt = obj({ record: AuditReceipt, retired: bool() });
 export type Receipt = Static<typeof receipt>;
