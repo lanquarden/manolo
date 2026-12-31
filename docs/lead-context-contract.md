@@ -24,3 +24,66 @@ Relevant source locations in both packages (Durable paths relative to `dist/harn
 4. Roam `plugins/harness/runtime.ts:479-482` owns `Harness.open` and model selection. The supported session harness is useful for inspection, not a pre-dispatch veto. Changing `setCompaction` alone risks inherited choices in forks and children (pinned `plugins/harness/contract.worker.ts:176-193`). Preserve unrelated conversations, manual operations and workers; handle an explicit handoff/reset or ownership transition separately.
 
 **Prefer a supported upstream preparation decision** with unchanged, retained-start and terminal-refusal outcomes. A maintained host adapter would have to own the same ordering, isolation and recovery guarantees, track every pinned release, and pass differential tests; wrapping a provider alone is insufficient. Neither approach is installed here. Before adoption use disposable real-harness scripted models to inspect actual received messages, test threshold-crossing jumps and concurrent compactions, interrupt/reopen at each commit boundary, check history access, demotion and forks, and compare token estimates with measured usage without logging prompts.
+
+## Offline comparison: native output caps vs. 50/10 replacement
+
+This experiment is opt-in. It does not activate trimming, change live settings,
+or depend on a live model. With the already installed locked dependencies and
+local Git objects for `de7f18a`, use Linux with a short, sticky `/dev/shm` and run:
+
+```sh
+mise exec -- node --test test/lead-native-budgets/transform.test.mjs
+mise exec -- node test/lead-native-budgets/run.mjs verify
+mise exec -- node test/lead-native-budgets/run.mjs matched
+mise exec -- node test/lead-native-budgets/run.mjs stress
+```
+
+The [launcher](../test/lead-native-budgets/run.mjs) verifies the full commit and
+both exact blob IDs for #298 and aborts if the objects are missing (including in a
+shallow checkout). It does not fetch. The [adapter](../test/lead-native-budgets/transform.mjs)
+checks the exact source anchors and works on disposable copies only. The original
+50/10 worker logic is unchanged. The trial uses disposable Roam 1.11.0 / Kurowire
+0.16.1 sessions, a synthetic Git repository, direct stock coding tools and the
+loopback provider adapter. Only tuned Lead sessions receive a native coding
+tools override: 8 KiB / 250 lines versus stock 50 KiB / 2,000 lines. The owner
+reads back the override; the trial checks effective tool declarations and actual
+read/bash results, not just configuration. The same-grid nonoperator sibling
+and a separate nonoperator named Lead keep stock limits and do not enter the
+replacement hook. This is not a general permission, fork or egress test.
+
+One run of the [matched workload](../test/lead-native-budgets/workload.mjs) gave
+these estimated input totals (rounded to thousands; lower is less input):
+
+| Arm | Matched 21-turn core, incl. summaries | All-in, incl. summaries, retry and recovery | Recovery tool rounds | Placed heads |
+| --- | ---: | ---: | ---: | ---: |
+| Stock | 1,211k | 1,536k | 0 | 2 |
+| Native output caps only | 1,211k | 1,794k | 4 | 2 |
+| 50/10 only | 749k | 976k | 0 | 0 |
+| Combined | 749k | 1,342k | 4 | 0 |
+
+The 21-turn core has the same inputs and a restart after turn 10. The full
+workload also reads a long file to its decisive end, runs two local Git diffs
+with repeated nonzero exits, recovers missing evidence and sends a scripted
+retryable error through the real request path. Native `read` kept the head and
+required two continuation reads; native `bash` kept the tail and exit code but
+lost the early decisive error on both tuned runs. The driver scripted two
+bounded reads to recover that marker. These four extra tool rounds generated
+eight additional model requests per tuned arm and were included in the table.
+These are native direct-tool limits, not a hard Code Mode cap, and not a result
+about tools other than `read` and `bash`.
+
+The loopback counts every generation and summary attempt, full request bytes,
+and `ceil(bytes(JSON({messages, tools}))/4)` as the input proxy. It also reports
+shared serialized prefix bytes against the previous same-model request of each
+kind in the same arm. That is a cache-eligibility proxy, not a provider hit,
+pricing or tokenizer claim. Current instructions, ordinary current-turn markers
+and paired tool IDs are checked. Separately, worker-side history search with an
+explicit bound and an exact entry read find an old marker; owner search and read
+prove owner access separately. Observer entry polls on workers are bounded and
+reported separately from model requests; this does not exercise model-driven
+delegation or polling. Arm totals exclude the standalone isolation and fallback
+probes. Repeated identical assistant text yielded no mapping fault in the short
+probe; no deduplication changed the worker's behavior. A scripted overflow did
+cause blocking native fallback and bring two trimmed run markers back. The
+separate 540,000-byte tool stress lost the current-user marker while keeping the
+tool pair. Neither experiment gives the hook dispatch authority. **Keep it off.**
