@@ -84,12 +84,10 @@ test("exact owner-visible assignment metadata only; no prose, outcome or deliver
 	f.insert({ plans: [[1, "approved", null]] });
 	f.supervision();
 	const metadata = f.read();
-	assert.deepEqual(metadata, { task: "Today:task:MAN-7", trigger: "Today request" });
-	assert.deepEqual(Object.keys(metadata).sort(), ["task", "trigger"]);
-	end: {
-		for (const key of ["outcome", "deliverable", "activity", "agent", "grid", "sector", "initiative", "provider"])
-			assert.equal(Object.hasOwn(metadata, key), false, key);
-	}
+	assert.deepEqual(metadata, { assignment: "Today:task:MAN-7", assignmentSource: "Today request" });
+	assert.deepEqual(Object.keys(metadata).sort(), ["assignment", "assignmentSource"]);
+	for (const key of ["task", "trigger", "outcome", "deliverable", "activity", "agent", "grid", "sector", "initiative", "provider"])
+		assert.equal(Object.hasOwn(metadata, key), false, key);
 	assert.equal(JSON.stringify(metadata).includes(CANARY), false);
 
 	// Owner, session and current project are all required; another owner or
@@ -105,23 +103,23 @@ test("exact owner-visible assignment metadata only; no prose, outcome or deliver
 	// metadata is still read by owner.
 	f.insert({ owner: "owner-b", session: "session-a", workspace: "project-a", runId: RUN, taskId: "MAN-9",
 		plans: [[1, "approved", null]] });
-	assert.deepEqual(f.read("session-a", "project-a", "owner-a"), { task: "Today:task:MAN-7", trigger: "Today request" });
-	assert.deepEqual(f.read("session-a", "project-a", "owner-b"), { task: "Today:task:MAN-9", trigger: "Today request" });
+	assert.deepEqual(f.read("session-a", "project-a", "owner-a"), { assignment: "Today:task:MAN-7", assignmentSource: "Today request" });
+	assert.deepEqual(f.read("session-a", "project-a", "owner-b"), { assignment: "Today:task:MAN-9", assignmentSource: "Today request" });
 
 	// Legacy receipts without taskId remain exactly grouped by their stable run ID.
 	f.insert({ owner: "owner-c", session: "session-c", workspace: "project-a", runId: RUN2, taskId: null });
-	assert.deepEqual(f.read("session-c", "project-a", "owner-c"), { task: `Today:task:${RUN2}` });
+	assert.deepEqual(f.read("session-c", "project-a", "owner-c"), { assignment: `Today:task:${RUN2}` });
 });
 
 test("completed task moves and pending move intents are distinct", (t) => {
 	const f = fixture(t);
 	f.insert({ session: "moved", workspace: "project-a", moved: "project-b", done: 1,
 		plans: [[1, "approved", null]] });
-	assert.deepEqual(f.read("moved", "project-b"), { task: "Today:task:MAN-7", trigger: "Today request" });
+	assert.deepEqual(f.read("moved", "project-b"), { assignment: "Today:task:MAN-7", assignmentSource: "Today request" });
 	assert.deepEqual(f.read("moved", "project-a"), {});
 	f.insert({ session: "pending", runId: RUN2, workspace: "project-a", moved: "project-b", done: 0,
 		plans: [[1, "approved", null]] });
-	assert.deepEqual(f.read("pending", "project-a"), { task: "Today:task:MAN-7", trigger: "Today request" });
+	assert.deepEqual(f.read("pending", "project-a"), { assignment: "Today:task:MAN-7", assignmentSource: "Today request" });
 	assert.deepEqual(f.read("pending", "project-b"), {});
 	// A failed move still belongs to the original project, not the destination.
 	f.insert({ session: "bad-move", runId: RUN3, workspace: "project-a", moved: "../elsewhere", done: 1 });
@@ -129,39 +127,39 @@ test("completed task moves and pending move intents are distinct", (t) => {
 	assert.deepEqual(f.read("bad-move", "../elsewhere"), {});
 });
 
-test("trigger labels come only from the exact approved plan source or a scheduled occurrence", (t) => {
+test("assignment source labels come only from the exact approved plan source or a scheduled occurrence", (t) => {
 	const f = fixture(t);
 	f.insert({ session: "sched", runId: RUN, workspace: "p", itemId: "item-1",
 		plans: [[1, "approved", "item:item-1"]] });
-	assert.deepEqual(f.read("sched", "p"), { task: "Today:task:MAN-7", trigger: "Today schedule" });
+	assert.deepEqual(f.read("sched", "p"), { assignment: "Today:task:MAN-7", assignmentSource: "Today schedule" });
 	// The run receipt's itemId is enough for a legacy schedule with no plan row.
 	f.insert({ session: "legacy-sched", runId: RUN2, workspace: "p", itemId: "item-2" });
-	assert.deepEqual(f.read("legacy-sched", "p"), { task: "Today:task:MAN-7", trigger: "Today schedule" });
+	assert.deepEqual(f.read("legacy-sched", "p"), { assignment: "Today:task:MAN-7", assignmentSource: "Today schedule" });
 	f.insert({ session: "proposal", runId: RUN3, workspace: "p",
 		plans: [[1, "approved", "proposal:card-42"]] });
-	assert.deepEqual(f.read("proposal", "p"), { task: "Today:task:MAN-7", trigger: "Today proposal" });
+	assert.deepEqual(f.read("proposal", "p"), { assignment: "Today:task:MAN-7", assignmentSource: "Today proposal" });
 	f.insert({ session: "direct", runId: RUN4, workspace: "p", plans: [[1, "approved", null]] });
-	assert.deepEqual(f.read("direct", "p"), { task: "Today:task:MAN-7", trigger: "Today request" });
+	assert.deepEqual(f.read("direct", "p"), { assignment: "Today:task:MAN-7", assignmentSource: "Today request" });
 	f.insert({ session: "empty-source", runId: RUN5, workspace: "p", plans: [[1, "approved", ""]] });
-	assert.deepEqual(f.read("empty-source", "p"), { task: "Today:task:MAN-7", trigger: "Today request" });
+	assert.deepEqual(f.read("empty-source", "p"), { assignment: "Today:task:MAN-7", assignmentSource: "Today request" });
 });
 
-test("ambiguous, mismatched, superseded or malformed plan history omits trigger without dropping task", (t) => {
+test("ambiguous, mismatched, superseded or malformed plan history omits source without dropping assignment", (t) => {
 	const f = fixture(t);
 	f.insert({ session: "ambiguous", runId: RUN, workspace: "p", itemId: "item-1",
 		plans: [[1, "approved", "item:item-1"], [2, "approved", "item:item-1"]] });
-	assert.deepEqual(f.read("ambiguous", "p"), { task: "Today:task:MAN-7" });
+	assert.deepEqual(f.read("ambiguous", "p"), { assignment: "Today:task:MAN-7" });
 	f.insert({ session: "wrong-source", runId: RUN2, workspace: "p", itemId: "item-1",
 		plans: [[1, "approved", "item:item-2"]] });
-	assert.deepEqual(f.read("wrong-source", "p"), { task: "Today:task:MAN-7" });
+	assert.deepEqual(f.read("wrong-source", "p"), { assignment: "Today:task:MAN-7" });
 	f.insert({ session: "review-only", runId: RUN3, workspace: "p",
 		plans: [[1, "review", "proposal:card-1"]] });
-	assert.deepEqual(f.read("review-only", "p"), { task: "Today:task:MAN-7" });
+	assert.deepEqual(f.read("review-only", "p"), { assignment: "Today:task:MAN-7" });
 	f.insert({ session: "prose-source", runId: RUN4, workspace: "p",
 		plans: [[1, "approved", `proposal:${CANARY}`]] });
-	assert.deepEqual(f.read("prose-source", "p"), { task: "Today:task:MAN-7" });
+	assert.deepEqual(f.read("prose-source", "p"), { assignment: "Today:task:MAN-7" });
 	f.insert({ session: "no-plan", runId: RUN5, workspace: "p" });
-	assert.deepEqual(f.read("no-plan", "p"), { task: "Today:task:MAN-7" });
+	assert.deepEqual(f.read("no-plan", "p"), { assignment: "Today:task:MAN-7" });
 });
 
 test("malformed or mismatched receipt, run and unsafe labels fail closed", (t) => {
@@ -191,13 +189,30 @@ test("malformed or mismatched receipt, run and unsafe labels fail closed", (t) =
 		body: JSON.stringify({ id: RUN3, session: "bad-task-label", workspace: "p", itemId: "",
 			taskId: CANARY, status: "sent" }) });
 	const safe = f.read("bad-task-label", "p");
-	assert.deepEqual(safe, { task: `Today:task:${RUN3}`, trigger: "Today request" });
+	assert.deepEqual(safe, { assignment: `Today:task:${RUN3}`, assignmentSource: "Today request" });
 	assert.equal(JSON.stringify(safe).includes(CANARY), false);
+});
 
-	for (const status of ["bound", "sent", "failed"]) {
-		f.insert({ session: `status-${status}`, runId: status === "bound" ? RUN4 : status === "sent" ? RUN5 : RUN6,
-			workspace: "p", status });
-		assert.equal(f.read(`status-${status}`, "p").task, "Today:task:MAN-7");
+test("binding, approved plans and supervision alone cannot establish submission", (t) => {
+	const f = fixture(t);
+	for (const [status, runId] of [["bound", RUN4], ["failed", RUN5], ["sent", RUN6]]) {
+		f.insert({ session: status, runId, status, plans: [[1, "approved", null]] });
+		f.supervision(runId);
+		assert.deepEqual(f.read(status), status === "sent"
+			? { assignment: "Today:task:MAN-7", assignmentSource: "Today request" } : {}, status);
+	}
+});
+
+test("only canonical generated UUIDv4 run IDs qualify, including for legacy fallback", (t) => {
+	const f = fixture(t);
+	const invalid = ["private-title", "MAN-1", RUN.replace("-4111", "-7111"), RUN.replace("-8111", "-c111"),
+		RUN.replace("1", "A"), RUN.slice(1), `${RUN}x`, `${RUN}\n`];
+	for (const [i, runId] of invalid.entries()) {
+		for (const taskId of ["MAN-7", null, CANARY]) {
+			const owner = `owner-${i}-${String(taskId)}`;
+			f.insert({ owner, runId, taskId, plans: [[1, "approved", null]] });
+			assert.deepEqual(f.read("session-a", "project-a", owner), {}, runId);
+		}
 	}
 });
 
@@ -205,8 +220,9 @@ test("missing, incompatible or symlinked stores refuse without writes or disclos
 	const f = fixture(t);
 	f.insert({ plans: [[1, "approved", null]] });
 	const before = readFileSync(join(f.dir, "manolo-tasks.sqlite"));
-	assert.equal(f.read()["Today:task"], undefined);
-	assert.deepEqual(f.read(), { task: "Today:task:MAN-7", trigger: "Today request" });
+	assert.equal(f.read().task, undefined);
+	assert.equal(f.read().trigger, undefined);
+	assert.deepEqual(f.read(), { assignment: "Today:task:MAN-7", assignmentSource: "Today request" });
 	assert.deepEqual(readFileSync(join(f.dir, "manolo-tasks.sqlite")), before);
 
 	const empty = mkdtempSync(join(tmpdir(), "usage-tasks-empty-"));
@@ -227,19 +243,19 @@ test("missing, incompatible or symlinked stores refuse without writes or disclos
 	assert.deepEqual(usageTasks(join(linked, "other"), "owner-a")("session-a", "project-a"), {});
 
 	// A known queue receipt still yields task metadata when plan history is
-	// absent, but trigger stays unknown instead of being guessed.
+	// absent, but source stays unknown instead of being guessed.
 	f.db.exec("DROP TABLE build_plans");
-	assert.deepEqual(f.read(), { task: "Today:task:MAN-7" });
+	assert.deepEqual(f.read(), { assignment: "Today:task:MAN-7" });
 	f.db.exec("DROP TABLE queue_receipts");
 	assert.deepEqual(f.read(), {});
 });
 
-test("scheduled trigger survives missing plan history while a mismatched plan fails closed", (t) => {
+test("schedule source survives missing plan history while a mismatched plan fails closed", (t) => {
 	const f = fixture(t);
 	f.insert({ session: "sched", runId: RUN, workspace: "p", itemId: "item-1" });
-	assert.deepEqual(f.read("sched", "p"), { task: "Today:task:MAN-7", trigger: "Today schedule" });
+	assert.deepEqual(f.read("sched", "p"), { assignment: "Today:task:MAN-7", assignmentSource: "Today schedule" });
 	f.db.exec("DROP TABLE build_plans");
-	assert.deepEqual(f.read("sched", "p"), { task: "Today:task:MAN-7", trigger: "Today schedule" });
+	assert.deepEqual(f.read("sched", "p"), { assignment: "Today:task:MAN-7", assignmentSource: "Today schedule" });
 });
 
 test("invalid constructor owner or directory refuses before opening", (t) => {

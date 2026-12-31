@@ -6,10 +6,13 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Row } from "./usage.ts";
 
+type Assignment = Partial<Pick<Row, "assignment" | "assignmentSource">>;
+
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const TASK_ID = /^MAN-[0-9]{1,18}$/;
 const PROPOSAL = /^proposal:[a-zA-Z0-9][a-zA-Z0-9._:-]{0,99}$/;
-const REVIEW_STATES = new Set(["bound", "sent", "failed"]);
+// Queue claims and plan IDs both use node:crypto randomUUID().
+const RUN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function plain(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value) &&
@@ -34,7 +37,7 @@ function runOf(body: unknown): Record<string, unknown> | undefined {
 export function usageTasks(
 	dir: string,
 	owner: string,
-): (session: string, workspace: string) => Partial<Row> {
+): (session: string, workspace: string) => Assignment {
 	if (typeof dir !== "string" || !dir || typeof owner !== "string" || !owner.trim() ||
 		owner.length > 256 || /[\u0000-\u001f\u007f-\u009f]/u.test(owner))
 		return () => ({});
@@ -64,10 +67,11 @@ export function usageTasks(
 			const row = rows[0]!;
 			const run = runOf(row.body);
 			if (!run) return {};
-			// Only the exact durable Run and its bound session/project are evidence.
-			const runId = id(row.runId);
-			if (!runId || run.id !== row.runId || run.session !== wantedSession ||
-				typeof run.status !== "string" || !REVIEW_STATES.has(run.status))
+			// Only sent confirms submission. A bound session may never receive a prompt,
+			// and supervision can record dispatch even after a failed submission.
+			const runId = row.runId;
+			if (typeof runId !== "string" || !RUN_ID.test(runId) || run.id !== runId ||
+				run.session !== wantedSession || run.status !== "sent")
 				return {};
 			const original = id(run.workspace);
 			if (!original) return {};
@@ -83,30 +87,30 @@ export function usageTasks(
 				if (!parsedItem) return {};
 				itemId = parsedItem;
 			}
-			let trigger: string | undefined;
+			let assignmentSource: string | undefined;
 			try {
 				const plans = db.prepare(
 					"SELECT source FROM build_plans WHERE owner=? AND id=? AND state='approved' LIMIT 2",
 				).all(owner, runId);
 				if (itemId) {
-					trigger = plans.length === 0
+					assignmentSource = plans.length === 0
 						? "Today schedule"
 						: plans.length === 1 && plans[0].source === `item:${itemId}`
 							? "Today schedule"
 							: undefined;
 				} else if (plans.length === 1) {
 					const source = plans[0].source;
-					if (source === null || source === "") trigger = "Today request";
-					else if (typeof source === "string" && PROPOSAL.test(source)) trigger = "Today proposal";
+					if (source === null || source === "") assignmentSource = "Today request";
+					else if (typeof source === "string" && PROPOSAL.test(source)) assignmentSource = "Today proposal";
 				}
 			} catch {
 				// Missing/incompatible plan history cannot distinguish a direct
 				// request or proposal; only the receipt's own schedule item remains exact.
-				trigger = itemId ? "Today schedule" : undefined;
+				assignmentSource = itemId ? "Today schedule" : undefined;
 			}
-			const metadata: Partial<Row> = {
-				task: `Today:task:${taskId ?? runId}`,
-				...(trigger ? { trigger } : {}),
+			const metadata: Assignment = {
+				assignment: `Today:task:${taskId ?? runId}`,
+				...(assignmentSource ? { assignmentSource } : {}),
 			};
 			return Object.freeze(metadata);
 		} catch {
