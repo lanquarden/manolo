@@ -47,7 +47,7 @@ test('independent ledger: every grouping partitions recorded counts and retains 
 });
 
 test('all dimensions use their own keys; missing evidence never falls back to a model or project name', () => {
-  const keys = 'workspace session provider requested served effort requestedEffort initiative grid sector agent task trigger activity deliverable outcome'.split(' ');
+  const keys = 'workspace session provider requested served effort requestedEffort initiative grid sector agent task assignment assignmentSource trigger activity deliverable outcome'.split(' ');
   assert.deepEqual(dimensions, keys);
   const values = Object.fromEntries(keys.map(key => [key, `id:${key}`]));
   const marked = row(current.end, '', values);
@@ -96,4 +96,48 @@ test('invalid dates, selectors and comparison windows fail even on empty snapsho
   for (const range of [baseline, { start: baseline.end, end: current.start }, { ...current, end: current.start }]) {
     assert.throws(() => compareUsage(empty, { baseline, current: range, groupBy: 'agent' }), RangeError);
   }
+});
+
+test('assignment and source do not borrow task or trigger identities', () => {
+  const item = row(current.start, 'a', { task: 't', trigger: 'manual' });
+  for (const groupBy of ['assignment', 'assignmentSource']) {
+    assert.equal(queryUsage({ rows: [item] }, { ...all, groupBy }).groups[0].value, 'Unknown');
+  }
+});
+
+test('model and effort groups and filters require one shared known provider per matched pair', () => {
+  for (const key of ['served', 'requested', 'effort', 'requestedEffort']) {
+    const period = (day, providers) => providers.map(provider => row(day, 'a', { provider, [key]: 'same' }));
+    for (const selection of [{ groupBy: key }, { groupBy: 'workspace', filters: { [key]: 'same' } }]) {
+      const compare = (a, b) => compareUsage({ rows: [...period(baseline.start, a), ...period(current.end, b)] },
+        { baseline, current, ...selection });
+      assert.equal(compare(['p', 'p'], ['p']).matched.length, 1);
+      for (const [a, b] of [
+        [['p'], ['q']], [[undefined], [' ']], [['Unknown'], ['Unknown']], [['p', 'q'], ['p']],
+        [['p'], ['p', undefined]], [['p', 'q'], ['p', 'q']],
+      ]) {
+        const result = compare(a, b);
+        assert.deepEqual(result.matched, []);
+        assert.deepEqual(result.baselineOnly, result.baseline.groups);
+        assert.deepEqual(result.currentOnly, result.current.groups);
+      }
+    }
+  }
+});
+
+test('evidence counts explicit reports, not rows, and keeps reasoning out of token arithmetic', () => {
+  const data = { rows: [
+    row(current.start, 'a', { requests: 4, output: 8, tokens: 8, reasoning: 5, reasoningReports: 2,
+      elapsedMs: 150, elapsedReports: 3 }),
+    row(current.end, 'a', { reasoning: 0, reasoningReports: 1, elapsedMs: 0, elapsedReports: 1 }),
+    rows[1],
+  ] };
+  const result = queryUsage(data, all);
+  assert.deepEqual(result.evidence, { reasoning: 5, reasoningReports: 3, elapsedMs: 150, elapsedReports: 4, residualTokens: 17 });
+  assert.equal(result.totals.tokens, 25);
+  assert.equal(result.totals.requests, 6);
+  const filtered = queryUsage(data, { ...all, filters: { workspace: 'a' } });
+  assert.deepEqual(filtered.evidence, { ...result.evidence, residualTokens: 0 });
+  assert.deepEqual(result.groups.find(g => g.value === 'a').evidence, filtered.evidence);
+  assert.equal(queryUsage(snapshot, all).evidence.residualTokens, 17);
 });

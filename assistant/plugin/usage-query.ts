@@ -3,7 +3,7 @@ import { add, empty, rank, type Row } from "./usage.ts";
 
 export const dimensions = [
 	"workspace", "session", "provider", "requested", "served", "effort", "requestedEffort", "initiative", "grid",
-	"sector", "agent", "task", "trigger", "activity", "deliverable", "outcome",
+	"sector", "agent", "task", "assignment", "assignmentSource", "trigger", "activity", "deliverable", "outcome",
 ] as const;
 export type Dimension = (typeof dimensions)[number];
 export type Filters = Partial<Record<Dimension, string>>;
@@ -45,6 +45,19 @@ function label(row: Row, key: Dimension) {
 	return value?.trim() ? value : unknown;
 }
 
+function evidence(rows: Row[]) {
+	const sum = { reasoning: 0, reasoningReports: 0, elapsedMs: 0, elapsedReports: 0, residualTokens: 0 };
+	for (const row of rows) {
+		sum.reasoning += row.reasoning ?? 0;
+		sum.reasoningReports += row.reasoningReports ?? 0;
+		sum.elapsedMs += row.elapsedMs ?? 0;
+		sum.elapsedReports += row.elapsedReports ?? 0;
+		// Reasoning is already included in output; total-only records lack components.
+		sum.residualTokens += row.tokens - row.input - row.output - row.cacheRead - row.cacheWrite;
+	}
+	return sum;
+}
+
 export function queryUsage(snapshot: UsageSnapshot, { start, end, groupBy, filters }: Range & Selection) {
 	span({ start, end });
 	dimension(groupBy);
@@ -52,9 +65,17 @@ export function queryUsage(snapshot: UsageSnapshot, { start, end, groupBy, filte
 	const rows = snapshot.rows.filter((row) => row.day >= start && row.day <= end &&
 		entries.every(([key, value]) => label(row, key) === value));
 	const groups = rank(rows, (row) => label(row, groupBy)).map(({ first, counts, rows }) => ({
-		value: label(first, groupBy), counts, rows,
+		value: label(first, groupBy), counts, rows, evidence: evidence(rows),
 	}));
-	return { rows, groups, totals: rows.reduce(add, empty()) };
+	return { rows, groups, totals: rows.reduce(add, empty()), evidence: evidence(rows) };
+}
+
+const providerScoped = new Set<Dimension>(["served", "requested", "effort", "requestedEffort"]);
+
+function sameProvider(before: Row[], after: Row[]) {
+	const provider = label(before[0], "provider");
+	const matches = (row: Row) => label(row, "provider") === provider;
+	return provider !== unknown && before.every(matches) && after.every(matches);
 }
 
 export function compareUsage(snapshot: UsageSnapshot, options: Selection & { baseline: Range; current: Range }) {
@@ -64,6 +85,10 @@ export function compareUsage(snapshot: UsageSnapshot, options: Selection & { bas
 	}
 	const baseline = queryUsage(snapshot, { ...a, groupBy, filters });
 	const current = queryUsage(snapshot, { ...b, groupBy, filters });
+	// A model or effort filter also scopes the comparison, even when grouping by workspace.
+	const scopedFilters = criteria(filters).filter(([key]) => providerScoped.has(key));
+	const scoped = providerScoped.has(groupBy) || scopedFilters.length > 0;
+	const knownFilters = scopedFilters.every(([, value]) => value !== unknown);
 	// Unknown is a bucket, not evidence of shared identity across windows.
 	const remaining = new Map(current.groups.map((group) => [group.value, group]));
 	const matched = [];
@@ -71,7 +96,7 @@ export function compareUsage(snapshot: UsageSnapshot, options: Selection & { bas
 	for (const group of baseline.groups) {
 		const { value, counts } = group;
 		const other = remaining.get(value);
-		if (value !== unknown && other) {
+		if (value !== unknown && other && knownFilters && (!scoped || sameProvider(group.rows, other.rows))) {
 			matched.push({ value, baseline: counts, current: other.counts });
 			remaining.delete(value);
 		} else baselineOnly.push(group);
