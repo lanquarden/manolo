@@ -357,18 +357,15 @@ function Explorer({
 		show(10);
 	}
 	const selected = dimensions.filter((key) => filters[key] !== undefined);
+	const { reasoning, reasoningReports, elapsedMs, elapsedReports, residualTokens } = selection.evidence;
 	const evidence = rows.reduce(
 		(sum, row) => {
-			sum.reasoning += row.reasoning ?? 0;
 			if (row.effort && row.effort !== "Unknown") sum.effort += row.requests;
 			if (row.requestedEffort && row.requestedEffort !== "Unknown") sum.requestedEffort += row.requests;
 			if (row.outcome && row.outcome !== "Unknown") sum.outcomes += row.requests;
-			sum.reports += row.reasoningReports ?? 0;
-			sum.ms += row.elapsedMs ?? 0;
-			sum.timed += row.elapsedReports ?? 0;
 			return sum;
 		},
-		{ reasoning: 0, reports: 0, ms: 0, timed: 0, effort: 0, requestedEffort: 0, outcomes: 0 },
+		{ effort: 0, requestedEffort: 0, outcomes: 0 },
 	);
 	return (
 		<section className={`${s.panel} ${s.explorer}`} aria-label="Usage and outcomes" data-usage-explorer="">
@@ -441,10 +438,10 @@ function Explorer({
 					{fmt(evidence.effort)} calls · Requested effort: {fmt(evidence.requestedEffort)} calls · Linked to
 					verified outcomes: {fmt(evidence.outcomes)}
 					<br />
-					<Components c={totals} /> · Reasoning subset:{" "}
-					{evidence.reports ? `${fmt(evidence.reasoning)} tokens (${fmt(evidence.reports)} calls)` : "Unknown"} ·
+					<Components c={totals} /> · Tokens without a component breakdown: {fmt(residualTokens)} · Reasoning subset:{" "}
+					{reasoningReports ? `${fmt(reasoning)} tokens (${fmt(reasoningReports)} calls)` : "Unknown"} ·
 					Call durations (may overlap):{" "}
-					{evidence.timed ? `${fmt(evidence.ms)} ms (${fmt(evidence.timed)} calls)` : "Unknown"}
+					{elapsedReports ? `${fmt(elapsedMs)} ms (${fmt(elapsedReports)} calls)` : "Unknown"}
 				</small>
 			)}
 			<div className={s.ranks}>
