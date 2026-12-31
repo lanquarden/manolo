@@ -1,10 +1,22 @@
-# Usage · assistant 0.15.0
+# Usage · assistant 0.25.0 (draft)
 
 Open **Manolo → Usage**. Pick 7, 30 (default) or 90 days, inclusive UTC dates or a daily bar. The ranking is by recorded tokens, not price. Select a project and expand a model or session. **Refresh** takes another snapshot. No background collection.
 
 [Desktop preview](usage-1180.png) · [Phone preview](usage-390.png) — disposable home, synthetic provider.
 
 **Models across all projects** ranks provider and model IDs by token share for the selected dates. The same breakdown appears for a project and inside each expanded session, including model changes and delegated calls. Each result uses pi-ai’s `responseModel` when supplied, even if a router was requested. Otherwise **recorded ID** means the message’s `model` (possibly an alias), not proof of the backend model. Missing IDs stay Unknown. Mixed groups flag fallback IDs. No inference from current settings.
+
+## Usage & Outcomes: what the figures mean
+
+This is a current, owner-authorized view of **the home**, not proof of who initiated a request. Counting work visible to an administrator is different from attributing personal spending. There is no global collector, billing integration or automatic model selection. No session is restored for accounting. An archived workspace is unreadable even to the owner; a residual worker database does not confer access. A completed grid task may survive removal of an agent, but the task alone cannot authorize recovery of hidden usage. Archive and restore can change coverage. A child conversation retained inside an accessible live session is not an archived workspace.
+
+The read-only [query module](plugin/usage-query.ts) operates on an authorized `Dashboard.usage()` snapshot, not arbitrary paths or owner IDs. For example, `queryUsage(snapshot, { start: "2026-03-01", end: "2026-03-07", groupBy: "served", filters: { workspace: projectId } })` groups a project by reported served ID. Swap `groupBy` to `workspace` and filter by `served` to explore the reverse direction. Include `provider` when IDs might collide. Narrow other dimensions with the same exact filters; a missing field is **Unknown**, not zero, the current setting or evidence of an identical actor. This API has no write or dispatch operation.
+
+`compareUsage` accepts `baseline` and `current` ranges of equal length with no overlapping UTC dates. Use complete days inside the available snapshot, apply the same filters and compare the same measured group. Unknown and unmatched groups stay separate. Matching IDs do not control for changing workload, provider pricing, incomplete coverage or differences between requested and served models. These are descriptive comparisons, not evidence that a different model would improve an outcome.
+
+A task receipt can demonstrate that an answer exists. It does not show that a person accepted it or that a delivery, deployment or business result occurred. One answer may have multiple inputs; intermediate model calls need not have an exact task reference. Never multiply one call across related tasks or count a receipt again as usage. Historical sector membership and general initiative IDs cannot be reconstructed from current names, branches or session titles. A verified outcome requires independent evidence, not agent prose. Absent evidence stays unknown.
+
+[Query tests](usage-query.spec.mjs) use invented records to reconcile filtered totals and show how component gaps affect comparisons. An external total is comparable only for the same UTC window, home, units, source coverage and treatment of cache, errors and retries. Show the difference separately; do not allocate it to a project, task or model by proportion. Provider quota, a settled invoice and catalog cost are distinct. A recorded duration is elapsed time, not human activity or CPU time; overlapping work cannot be summed into time saved.
 
 ## Record audit and limits
 
@@ -16,6 +28,6 @@ Open **Manolo → Usage**. Pick 7, 30 (default) or 90 days, inclusive UTC dates 
 
 ## Verification and release gates
 
-Run `mise exec -- node --test assistant/usage.spec.mjs assistant/channels.spec.mjs assistant/clipboard.browser.mjs`. Set `USAGE_PREVIEW=1` for the browser test to regenerate both previews. It uses a local scripted endpoint, temporary home and Chromium.
+Run `mise exec -- node --test assistant/usage*.spec.mjs assistant/channels.spec.mjs assistant/clipboard.browser.mjs`. Set `USAGE_PREVIEW=1` for the browser test to regenerate both previews. It uses a local scripted endpoint, temporary home and Chromium.
 
-Ship server and web together (Dashboard v3) through the existing signed assistant release process; reload clients. No schema migration, new grants or routing changes. Before rollout verify the pinned internal storage layout, owner access and read-only local store availability in a disposable canary. Benchmark representative histories: date filters reuse a 90-day aggregate but the on-demand read scans each session's entry table synchronously and is not a cheap indexed range query. Revalidate before any Roam upgrade. Roll back with the previous signed assistant bundle.
+Ship server and web together (Dashboard v4) through the existing signed assistant release process; reload clients. No schema migration, new grants or routing changes. Before rollout verify the pinned internal storage layout, owner access and read-only local store availability in a disposable canary. Benchmark representative histories: date filters reuse a 90-day aggregate but the on-demand read scans each session's entry table synchronously and is not a cheap indexed range query. Revalidate before any Roam upgrade. Roll back with the previous signed assistant bundle.
