@@ -44,7 +44,7 @@ for (const name of selected) {
   // errors nor assertions are safe to print verbatim (even for synthetic accounts).
   const child = spawn('prlimit', ['--cpu=120', '--core=0', '--', process.execPath, ...cases[name]], {
     detached: true, stdio: ['ignore', 'pipe', 'pipe'],
-    env: { HOME: dir, TMPDIR: dir, PATH: process.env.PATH, LANG: 'C.UTF-8', TZ: 'UTC',
+    env: { HOME: dir, TMPDIR: dir, XDG_RUNTIME_DIR: dir, PATH: process.env.PATH, LANG: 'C.UTF-8', TZ: 'UTC',
       CHROMIUM_BIN: process.env.CHROMIUM_BIN || 'chrome-headless-shell', NODE_OPTIONS: '--max-old-space-size=768' },
   });
   let tail = '';

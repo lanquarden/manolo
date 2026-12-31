@@ -139,7 +139,7 @@ test("private home admits the gateway, mints independent native sessions and clo
   assert.equal((await request(metrics, admitted, "POST")).status, 404);
   const snapshot = await request(metrics, admitted);
   assert.equal(snapshot.status, 200);
-  assert.deepEqual(JSON.parse(snapshot.body), { roam: "1.11.0" });
+  assert.deepEqual(JSON.parse(snapshot.body), { roam: "1.12.0" });
   assert.equal((await request("/__roam_proxy/healthz")).status, 200);
   assert.equal((await request("/__roam_proxy/healthz", {}, "POST")).status, 403);
   assert.equal((await request("/")).status, 403);

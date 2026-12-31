@@ -69,8 +69,7 @@ const MARK: PixelGlyph = {
 };
 
 /**
- * Manolo as Home's tile beside Coding (Home's one tile slot; the first tile part in plugin order
- * is drawn, and Manolo's Chord name sorts before onboarding's). Tells Home before the page
+ * Manolo as one of Home's named tiles beside Coding. Tells Home before the page
  * paints; only an owner sees it because the app admits owners only.
  */
 function ManoloTile({ onTile }: HomeTileProps) {

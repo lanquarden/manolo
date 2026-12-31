@@ -2,6 +2,25 @@
 
 The first home in `ai` follows the signed canary channel. Once a home runs the updater-enabled image and has its mounts, changing a plugin or skill does not require a new container, Helm change or pod replacement. The gateway, Roam, updater and external services still need ordinary runtime releases. The [offline updater trial](../updates/interface.md) is a different fixture, not the production control plane.
 
+## Experimental 1.12 runtime rehearsal
+
+**Blocked for an existing channel.** Roam 1.12.0 rejects a signed 1.11.0 combination even when the incompatible member isn't selected. The publisher also verifies the previous channel head before advancing it, so it refuses the same transition. A new component version does not fix that. Do not delete the channel, relax host/API/storage gates, or assume a previous-host rollback works. An operator-reviewed transition and recovery plan is required before any publication or rollout.
+
+The standalone pair uses stock Kurowire 0.18.0. Collecting its sources plus the managed extensions as before yields 530 files, over the 512-file limit. The **experimental** `manolo.kurowire` 0.15.0 candidate bundles private dialog and sheet code before signing (498 files); it is not the previous signed selection. Shared contexts and CSS stay separate. Each catalog version changes because `requiresRoam` is signed. No change to grants, release verification or schema versions.
+
+Reproduce in a clean checkout with `.check/base` absent, after the [trial setup](roam-results.md):
+
+```sh
+mkdir -p .check/base
+git archive 8c4ccdec7a187647bed2529447006f0997bad3e2 | tar -x -C .check/base
+mise exec -- npm ci --prefix .check/base --ignore-scripts
+mise exec -- node --test updates/controller.test.mjs
+mise exec -- node scripts/check-grid-retention.mjs
+mise exec -- node scripts/check-runtime-upgrade.mjs
+```
+
+The grid rehearsal reopens synthetic owner/project/grid settings with the next stock or managed pair. The runtime rehearsal installs real baseline selections with temporary signing keys and loopback OCI, restarts each home with updates disabled and enabled, checks old-channel refusal, then tests a separate disposable candidate registry and incompatible rollback refusal. This is not a migration of a live repository or proof of arbitrary retained data compatibility.
+
 ## What ships together
 
 The [catalog and publisher](../updates/scripts/publish.mjs) build one OCI artifact per component. Change a plugin's `plugin.json` version, or a skill's catalog version, whenever its bytes or metadata change. Existing version tags may only be reused for identical content. The publisher reads back the artifacts and signs an ordered list of their immutable digests, versions, permissions, compatibility and source commit. A home follows **one signed combination**, not independent floating plugin tags.

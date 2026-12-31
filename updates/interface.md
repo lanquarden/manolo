@@ -4,7 +4,7 @@ This is the offline trial. For the home supervisor, CLI and signed OCI artifacts
 
 This directory is a standalone, offline-verifiable implementation of U1. It uses one base shopping fixture plus
 version deltas, generates release bundles and a registry in a temporary directory, and applies updates only through
-stock Roam 1.11.0 plugin controls.
+stock Roam 1.12.0 plugin controls.
 
 ## Layout
 
@@ -29,7 +29,7 @@ $ROAM_NODE updates/scripts/build-releases.mjs --out /tmp/manolo-releases
 ```
 
 This writes `/tmp/manolo-releases/releases/<id>/` and `/tmp/manolo-releases/release-registry.json`. The registry records
-each artifact digest, every file hash, the pinned `@earendil-works/pi-roam` host version `1.11.0` plus bundled-file
+each artifact digest, every file hash, the pinned `@earendil-works/pi-roam` host version `1.12.0` plus bundled-file
 closure, API/storage versions, capabilities, diffs, tests and rollback version. The fixture has no external runtime
 npm dependencies; the host and all bundled files are hash-pinned. Re-run this command after editing a fixture or delta.
 
@@ -45,7 +45,7 @@ Write a config naming operator-owned release paths, state, and one or more homes
   "roam": {
     "node": "/path/to/node",
     "cli": "/path/to/@earendil-works/pi-roam/dist/pi-roam.js",
-    "version": "1.11.0"
+    "version": "1.12.0"
   },
   "pluginName": "manolo.household",
   "supported": { "apiVersions": [1], "storageVersions": [1] },
@@ -111,13 +111,13 @@ directory only updates the Roam plugin.
 ## Verify
 
 Prerequisites: Linux x64, `bwrap`, `chrome-headless-shell` (or `CHROMIUM_BIN`), and a fresh checkout with only
-`node_modules` containing the pinned `@earendil-works/pi-roam` 1.11.0, `node-linux-x64` and `playwright-core`.
+`node_modules` containing the pinned `@earendil-works/pi-roam` 1.12.0, `node-linux-x64` and `playwright-core`.
 
 ```bash
 bash updates/harness/run.sh
 ```
 
-The harness runs offline in bubblewrap with three disposable real stock Roam 1.11.0 homes (validation, canary, pinned)
+The harness runs offline in bubblewrap with three disposable real stock Roam 1.12.0 homes (validation, canary, pinned)
 and the pilot household service. It verifies release cards, changed-artifact refusal, validation on a disposable home,
 2.0.0 canary apply with an already-open page and new phone session preserving list state, pinned home staying 1.0.0,
 broken build keeping last-good code, runtime-regression 2.1.0 activation and phone rollback to 2.0.0, incompatible
@@ -126,7 +126,7 @@ storage migration refusal, owner/target binding, and recorded requested/running 
 ## Boundaries and tradeoffs
 
 - Plugin-only changes hot-apply live; no base-image rebuild or pod edit is used, and no restart was needed in the
-  pinned 1.11.0 flow. Stock reports "restart needed" only for base changes, which this updater does not manage.
+  pinned 1.12.0 flow. Stock reports "restart needed" only for base changes, which this updater does not manage.
 - The updater's post-apply verification uses stock controls (loaded state and running manifest version), not a full
   browser assertion; a runtime regression can therefore activate and is recovered by the owner's rollback, as the
   harness demonstrates. Validation is only as strong as the disposable-home apply/load check and metadata checks.

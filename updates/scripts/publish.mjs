@@ -14,7 +14,7 @@ const catalog = [
   { dir: 'assistant/plugin', capabilities: ['assistant'], changes: 'Personal assistant app: chat, reminders, tasks, feedback and the Home tile.' },
   { dir: 'decisions/plugin', capabilities: ['classify'], changes: 'Classify JSON via Jev on the home model proxy.' },
   { dir: 'identity/admin', capabilities: ['co-owner-sign-in'], changes: 'Optional sign-in for an enrolled additional owner.' },
-  { dir: 'updates/skills/manolo-updates', name: 'manolo-updates', version: '1.1.1',
+  { dir: 'updates/skills/manolo-updates', name: 'manolo-updates', version: '1.1.2',
     capabilities: ['update-request'], changes: 'Check local updates and guide branch testing, CI promotion and fleet rollout.' },
 ];
 

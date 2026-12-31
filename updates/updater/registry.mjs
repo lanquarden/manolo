@@ -78,7 +78,7 @@ export function verifyReleaseArtifact(release, releasesDir) {
 			if (
 				entry.name !== "@earendil-works/pi-roam" ||
 				entry.version !== release.requiresRoam ||
-				entry.version !== "1.11.0" ||
+				entry.version !== "1.12.0" ||
 				entry.pinned !== true
 			) {
 				return { ok: false, reason: `release ${release.id} host dependency is not pinned` };

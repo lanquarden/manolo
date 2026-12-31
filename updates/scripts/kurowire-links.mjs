@@ -374,9 +374,10 @@ export function connectDelegations(path, source) {
       `await linkTasks(grid, from, given, root);
         await give(grid, me, given, root);`,
     );
+    if (source.split('report: ({ progress, ...telling }, ctx) =>').length !== 2) throw Error('Review report hook');
     replace(
       'return null;\n\t\t\t}),\n\t\tcheck:',
-      `if (state === 'blocked' || state === 'review') await signal(grid, sessionOfAgent(caller), state, '', root);
+      `if (telling.state === 'blocked' || telling.state === 'review') await signal(grid, by, telling.state, '', root);
         return null;
       }),
       check:`,
