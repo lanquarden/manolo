@@ -14,6 +14,8 @@ mise exec -- node scripts/orchestration.mjs
 
 [CI](../.github/workflows/ci.yaml) invokes this same [runner](../scripts/orchestration.mjs) through `npm run check -- --ci`. The [trial runner](../trial.mjs) still includes assistant specs when invoked directly with `npm run roam -- controls`. During `check` they run only in orchestration. The other Roam trials, Helm, image and release checks are not part of this focused command.
 
+The [scoped two-Lead diagnostic](initiative-collaboration.md) runs separately from the grouped replay.
+
 ## Coverage matrix
 
 Each row is independently replayable. Rows use separate owners and homes, not one shared transcript.
