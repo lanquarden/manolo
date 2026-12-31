@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const MANIFEST = 'application/vnd.oci.image.manifest.v1+json';
 const EMPTY = Buffer.from('{}');
@@ -46,7 +47,7 @@ function parse(bytes) {
 // Do not surface signed URLs, response content, or underlying fetch errors.
 async function request(url, options) {
   try {
-    return await fetch(url, { ...options, redirect: 'manual', signal: AbortSignal.timeout(30_000) });
+    return await fetch(url, { ...options, redirect: 'manual', signal: options.signal ?? AbortSignal.timeout(30_000) });
   } catch {
     throw new Error('OCI request failed or timed out');
   }
@@ -107,10 +108,10 @@ export function createRegistry({ repository, username, password }) {
 
   // Each operation starts without credentials. Never trust a challenge to choose
   // the Basic auth destination, service or repository permission scope.
-  function session(write) {
+  function session(write, signal) {
     let bearer;
     return async (url, { method = 'GET', body, headers = {} } = {}) => {
-      const send = () => request(url, { method, body, headers: bearer ? { ...headers, Authorization: bearer } : headers });
+      const send = () => request(url, { method, body, signal, headers: bearer ? { ...headers, Authorization: bearer } : headers });
       const response = await send();
       if (response.status !== 401 || bearer) return response;
       discard(response);
@@ -121,7 +122,7 @@ export function createRegistry({ repository, username, password }) {
       tokenUrl.searchParams.set('service', tokenUrl.host);
       tokenUrl.searchParams.set('scope', `repository:${name}:${write ? 'pull,push' : 'pull'}`);
       const auth = username ? { Authorization: `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}` } : {};
-      const data = parse(await read(await request(tokenUrl, { headers: auth }), MAX_METADATA));
+      const data = parse(await read(await request(tokenUrl, { headers: auth, signal }), MAX_METADATA));
       const token = data?.token ?? data?.access_token;
       if (typeof token !== 'string' || !/^[\w.~+/-]+=*$/.test(token)) throw new Error('Invalid OCI bearer token');
       bearer = `Bearer ${token}`;
@@ -147,7 +148,7 @@ export function createRegistry({ repository, username, password }) {
     checkDigest(result, digest);
   }
 
-  async function download(send, path, accept, limit) {
+  async function download(send, path, accept, limit, signal) {
     let url = new URL(`${origin}${root}${path}`);
     const headers = { Accept: accept };
     let response = await send(url, { headers });
@@ -162,7 +163,13 @@ export function createRegistry({ repository, username, password }) {
       const safe = local ? url.protocol === 'http:' && url.hostname === '127.0.0.1'
         : url.origin === origin || url.origin === 'https://pkg-containers.githubusercontent.com';
       if (!safe) throw new Error('Unsafe OCI download redirect');
-      response = await request(url, { headers }); // Never forward bearer or answer CDN challenges.
+      response = await request(url, { headers, signal }); // Never forward bearer or answer CDN challenges.
+    }
+    // A validated layer may not yet be visible on this registry replica or CDN.
+    // Never classify this as a missing manifest, even after the last attempt.
+    if (accept === 'application/octet-stream' && response.status === 404) {
+      discard(response);
+      return undefined;
     }
     const bytes = await read(response, limit);
     const digest = hash(bytes);
@@ -190,8 +197,9 @@ export function createRegistry({ repository, username, password }) {
     async get(ref, kind) {
       if (typeof ref !== 'string' || !(TAG.test(ref) || DIGEST.test(ref))) throw new Error('Invalid OCI reference');
       const type = mediaType(kind);
-      const send = session(false);
-      const { digest, bytes } = await download(send, `manifests/${ref}`, MANIFEST, MAX_METADATA);
+      const signal = AbortSignal.timeout(30_000);
+      const send = session(false, signal);
+      const { digest, bytes } = await download(send, `manifests/${ref}`, MANIFEST, MAX_METADATA, signal);
       if (DIGEST.test(ref) && ref !== digest) throw new Error('OCI manifest digest mismatch');
       const manifest = parse(bytes);
       const config = manifest?.config;
@@ -201,7 +209,16 @@ export function createRegistry({ repository, username, password }) {
           !Array.isArray(manifest.layers) || manifest.layers.length !== 1 || layer?.mediaType !== type ||
           typeof layer.digest !== 'string' || !DIGEST.test(layer.digest) || !Number.isSafeInteger(layer.size) ||
           layer.size < 1 || layer.size > MAX_JSON) throw new Error('Invalid OCI manifest, kind or layer size');
-      const blob = await download(send, `blobs/${layer.digest}`, 'application/octet-stream', layer.size);
+      // Restart at the registry, not a stale signed URL. Never resolve a moving tag again.
+      const fetchLayer = () => download(send, `blobs/${layer.digest}`, 'application/octet-stream', layer.size, signal);
+      let blob = await fetchLayer();
+      for (const wait of [500, 1500]) {
+        if (blob) break;
+        try { await delay(wait, undefined, { signal }); }
+        catch { throw new Error('OCI request failed or timed out'); }
+        blob = await fetchLayer();
+      }
+      if (!blob) throw new Error('OCI layer unavailable (404)');
       if (blob.bytes.length !== layer.size) throw new Error('OCI layer size mismatch');
       if (blob.digest !== layer.digest) throw new Error('OCI layer digest mismatch');
       return { digest, value: parse(blob.bytes) };

@@ -162,3 +162,103 @@ test('rejects ambiguous repository, reference and kind before network access', a
   await assert.rejects(registry.get('stable', 'other'), /kind/);
   await assert.rejects(registry.put(wrong, 'artifact', value), /tag/);
 });
+
+for (const redirected of [false, true]) {
+  test(`pinned layer: transient 404 at ${redirected ? 'CDN' : 'registry'} retries only the original blob GET`, async t => {
+    const calls = [], locations = [];
+    let payload, attempt = 0;
+    const cdn = await testRegistry(t, (req, res) => {
+      locations.push([req.url, req.headers.authorization]);
+      if (attempt === 1) res.writeHead(404).end();
+      else res.end(payload);
+      return true;
+    });
+    const repository = await testRegistry(t, (req, res, url, { blobs, manifests }) => {
+      if (req.method !== 'GET' && !calls.length) return;
+      if (url.pathname === '/token') {
+        res.end(JSON.stringify({ token: 'readonly' }));
+      } else if (req.headers.authorization !== 'Bearer readonly') {
+        res.writeHead(401, { 'WWW-Authenticate': `Bearer realm="${url.origin}/token"` }).end();
+      } else {
+        calls.push([req.method, url.pathname.split('/').slice(-2).join('/')]);
+        if (!url.pathname.includes('/blobs/')) return;
+        // A mutable tag could change while the validated descriptor stays pinned.
+        manifests.delete('canary');
+        payload = blobs.get(url.pathname.split('/').at(-1));
+        attempt++;
+        if (redirected) res.writeHead(307, { Location: `${new URL(cdn).origin}/signed-${attempt}` }).end();
+        else if (attempt === 1) res.writeHead(404).end();
+        else return;
+      }
+      return true;
+    });
+    const registry = createRegistry({ repository, ...credentials });
+    const digest = await registry.put('canary', 'release', value);
+    assert.deepEqual(await registry.get('canary', 'release'), { digest, value });
+    const path = `blobs/sha256:${createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
+    assert.deepEqual(calls, [['GET', 'manifests/canary'], ['GET', path], ['GET', path]]);
+    assert.deepEqual(locations, redirected ? [['/signed-1', undefined], ['/signed-2', undefined]] : []);
+  });
+}
+
+test('a redirected blob 404 cannot authorize tag reuse; corruption after a miss is terminal', async t => {
+  let attempts = 0, corrupt = false;
+  const repository = await testRegistry(t, (req, res, url) => {
+    if (req.method !== 'GET') return;
+    if (url.pathname.includes('/blobs/')) {
+      attempts++;
+      res.writeHead(302, { Location: '/object?opaque=not-for-errors' }).end();
+    } else if (url.pathname === '/object') {
+      if (corrupt && attempts > 1) res.end(Buffer.alloc(Buffer.byteLength(JSON.stringify(value))));
+      else res.writeHead(404).end();
+    } else return;
+    return true;
+  });
+  const registry = createRegistry({ repository });
+  const digest = await registry.put('version', 'artifact', value);
+  await assert.rejects(registry.get(digest, 'artifact'), error =>
+    error.status === undefined && /404/.test(error.message) && !error.message.includes('opaque'));
+  assert.equal(attempts, 3);
+  attempts = 0;
+  corrupt = true;
+  await assert.rejects(registry.get(digest, 'artifact'), /layer digest mismatch/);
+  assert.equal(attempts, 2);
+});
+
+test('one GET deadline covers manifest, blob and retry backoff', async t => {
+  let attempts = 0;
+  const deadline = new AbortController();
+  const repository = await testRegistry(t, (req, res, url) => {
+    if (req.method !== 'GET' || !url.pathname.includes('/blobs/')) return;
+    attempts++;
+    res.writeHead(404).end();
+    setTimeout(() => deadline.abort(), 50);
+    return true;
+  });
+  const registry = createRegistry({ repository });
+  await registry.put('stable', 'artifact', value);
+  const timeout = t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+  await assert.rejects(registry.get('stable', 'artifact'), /timed out/);
+  assert.equal(timeout.mock.callCount(), 1);
+  assert.deepEqual(timeout.mock.calls[0].arguments, [30000]);
+  assert.equal(attempts, 1);
+});
+
+test('no 404 retry for manifests, token exchange or writes', async t => {
+  const calls = [];
+  const repository = await testRegistry(t, (req, res, url) => {
+    calls.push(`${req.method} ${url.pathname.split('/').at(-1)}`);
+    if (url.pathname.endsWith('/challenge')) res.writeHead(401, { 'WWW-Authenticate': `Bearer realm="${url.origin}/token"` });
+    else if (url.pathname.endsWith('/moved')) res.writeHead(307, { Location: '/missing' });
+    else res.writeHead(404);
+    res.end();
+    return true;
+  });
+  const registry = createRegistry({ repository });
+  await assert.rejects(registry.get('absent', 'release'), { status: 404 });
+  for (const tag of ['moved', 'challenge']) {
+    await assert.rejects(registry.get(tag, 'release'), error => !error.status && /404/.test(error.message));
+  }
+  await assert.rejects(registry.put('stable', 'release', value), /404/);
+  assert.deepEqual(calls, ['GET absent', 'GET moved', 'GET missing', 'GET challenge', 'GET token', 'POST ']);
+});
