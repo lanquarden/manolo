@@ -87,6 +87,7 @@ export async function authorizedUsage(
 		const rows = selection.list.value.rows;
 		pinned = directory(rows);
 		const projects = new Map<string, () => boolean>();
+		const privateProjects = new Set<string>();
 		const sessions = new Map<string, () => boolean>();
 		const scope = { grids: new Map<string, string>(), sessions: new Set<string>() };
 		for (const row of rows) {
@@ -124,7 +125,9 @@ export async function authorizedUsage(
 					workspace,
 					() => present() && rights.state.value.kind === "live" && rights.answers.value === answers,
 				);
-				if (!info.private || !answers[workspace]?.ticks.includes("share")) continue;
+				if (!info.private) continue;
+				privateProjects.add(workspace);
+				if (!answers[workspace]?.ticks.includes("share")) continue;
 				for (const [grid, grant] of Object.entries(answers)) {
 					if (grant.depth !== 0 || grant.kind !== "manolo.kurowire.grid" || !grant.ticks.includes("edit"))
 						continue;
@@ -133,8 +136,8 @@ export async function authorizedUsage(
 				}
 			}
 		}
-		const gridProjects = new Set(scope.grids.values());
-		for (const row of rows) if (!gridProjects.has(row.parent)) scope.sessions.delete(row.row);
+		// Owner-specific Today tasks need no grid. Kurowire also checks grid and project identity.
+		for (const row of rows) if (!privateProjects.has(row.parent)) scope.sessions.delete(row.row);
 		function guard(session?: string) {
 			// The scanner treats individual store errors as missing. Latch any
 			// denial so it can never turn into a partial or empty success.

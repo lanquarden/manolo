@@ -117,7 +117,7 @@ test('real live holds fence directory, archive and owner changes before scan and
           assert.equal(owner, by.person);
           assert.equal(dir, server.dataDir);
           assert.equal(scope.grids.size, 0);
-          assert.equal(scope.sessions.size, 0);
+          assert.deepEqual([...scope.sessions], [session]);
           assert.ok(rows.some((row) => row.row === session));
           guard(session);
           await mutate(guard);
@@ -175,6 +175,10 @@ test('attribution scope follows only direct editable managed grids in selected p
   const dash = await client.get(Dashboard, {}, ctx);
   const { workspace } = await dash.createProject({ name: 'Attribution scope' }, ctx);
   const project = withTicks(await client.get(Workspace, { workspace }, ctx), 'make', 'move');
+  const { workspace: other } = await dash.createProject({ name: 'Shared project' }, ctx);
+  const shared = withTicks(await client.get(Workspace, { workspace: other }, ctx), 'make', 'share');
+  await shared.setPrivate({ private: false }, ctx);
+  await shared.makeWorkspace({ kind: 'pi.sessions.session', name: 'Private', input: { shared: false } }, ctx);
   const { thing } = await project.makeThing(
     { kind: 'manolo.kurowire.grid', name: 'Synthetic grid', input: {} },
     ctx,
