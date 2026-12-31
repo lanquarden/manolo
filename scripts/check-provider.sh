@@ -127,6 +127,8 @@ const server = http.createServer(async (req, res) => {
           cd "$(mktemp -d)"
           git init -q
           git commit -qm test --allow-empty
+          # Leave an interrupted tool's grandchild for PID 1, not the next session.
+          sh -c 'sleep 60 </dev/null >/dev/null 2>&1 & echo $! >/out/tool-pid; kill -TERM $$' || :
           git log -1 --format='%an <%ae>%n%cn <%ce>' >/out/git-ident`;
         const code = `const providers = await tools.pi__providers__model_provider__models({});
           const ids = providers.flatMap(p => p.models.map(m => m.model)).sort();
@@ -344,6 +346,24 @@ if (!process.env.DECISIONS_ONLY) {
   console.log("PASS agent bash used gh, mise, PVC shims and both Git identities without inheriting launcher credentials");
 }
 await client.close(ctx);
+if (!process.env.DECISIONS_ONLY) {
+  const { existsSync } = await import('node:fs');
+  const { execFileSync } = await import('node:child_process');
+  const tool = Number(await readFile('/out/tool-pid', 'utf8'));
+  assert.ok(Number.isInteger(tool) && tool > 1);
+  assert.match(await readFile(`/proc/${tool}/status`, 'utf8'), /^PPid:\s+1$/m);
+  process.kill(tool, 'SIGTERM');
+  const processes = execFileSync('ps', ['-eo', 'pid,args'], { encoding: 'utf8' });
+  const worker = processes.match(/^\s*(\d+) .*\/pi-roam\/dist\/worker\.js$/m);
+  assert.ok(worker, 'expected a stock session worker');
+  process.kill(Number(worker[1]), 'SIGKILL');
+  for (const pid of [tool, worker[1]]) {
+    for (let i = 0; i < 50 && existsSync(`/proc/${pid}`); i++) await delay(100);
+    assert.ok(!existsSync(`/proc/${pid}`), 'interrupted process was not reaped');
+  }
+  assert.ok((await fetch(proxy + '/__roam_proxy/readyz')).ok);
+  console.log('PASS interrupted agent tool and killed stock worker were reaped; home still ready');
+}
 console.log("PASS real provider resolved !cat /etc/manolo-model/api-key and called the mock proxy");
 JS
 then

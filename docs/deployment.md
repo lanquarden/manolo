@@ -11,12 +11,15 @@ mise exec -- npm run check
 podman build --target gateway -t localhost/manolo-gateway:check .
 podman build --target home -t localhost/manolo-home:check .
 CONTAINER_ENGINE=podman bash scripts/check-image.sh localhost/manolo-home:check localhost/manolo-gateway:check
+CONTAINER_ENGINE=podman mise exec -- bash scripts/check-reaper.sh localhost/manolo-home:check
 CONTAINER_ENGINE=podman mise exec -- bash scripts/check-release.sh localhost/manolo-home:check
 mise exec -- bash scripts/check-provider.sh localhost/manolo-home:check
 mise exec -- helm package helm/manolo --destination .check
 ```
 
 The [smoke test](../scripts/check-image.sh) starts both entry points without a network, using read-only filesystems, temporary writable mounts and a disposable key. It checks private owner sign-in and the gateway health probe. The [Helm tests](../helm/test.sh) exercise two homes and rejection paths, not a live API server. They check resource labels against the version in `helm/manolo/Chart.yaml`; a version bump needs no test fixture edit.
+
+The [PID 1 check](../scripts/check-reaper.sh) verifies both chart modes inherit the image command, then runs the real home without `--init` against a disposable volume. It checks adopted children, signal handling, failure status and state across replacements. Use chart 0.6.1 and the matching home image together. Compare rendered pod templates before approval: moving from 0.5.1 also picks up 0.6.0's optional admin Secret references, including a **gateway restart** even without a gateway image change. Stop for separate review if the gateway template changes. A shared Dockerfile change selects home, gateway and WhatsApp image publication on main, not deployment.
 
 The [release smoke test](../scripts/check-release.sh) pulls a pinned Distribution image and uses only a disposable local registry, signing keys and home. See [signed capability updates](capabilities.md) for the separate release process. The chart defaults to disabled; the first home follows canary.
 
