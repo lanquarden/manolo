@@ -4,7 +4,9 @@ The first home in `ai` follows the signed canary channel. Once a home runs the u
 
 ## Experimental 1.12 runtime rehearsal
 
-**Blocked for an existing channel.** Roam 1.12.0 rejects a signed 1.11.0 combination even when the incompatible member isn't selected. The publisher also verifies the previous channel head before advancing it, so it refuses the same transition. A new component version does not fix that. Do not delete the channel, relax host/API/storage gates, or assume a previous-host rollback works. An operator-reviewed transition and recovery plan is required before any publication or rollout.
+The publisher requires an explicit **`transitionFrom`** workflow input to move a channel from 1.11.0 to 1.12.0. Use the reviewed immutable release digest of that channel's current head, not an image or component digest. No automatic push authorizes this transition. The publisher checks the previous signature under the same channel key, exact digest, every member's 1.11.0 host, API 1 and storage 1, and increasing sequence. It signs that predecessor digest into the new 1.12.0 release. Stable needs its **own** predecessor plus the tested new `canaryDigest`. Keep one writer per channel: a registry tag update is not a compare-and-swap. A refused attempt can leave unreferenced component tags, never permission to reuse a version for different bytes.
+
+This path only verifies publisher history. A home still refuses a signed 1.11.0 release on the new host even if only an unselected member is incompatible. Do not delete the channel or assume a previous-host rollback works. An operator-reviewed transition and recovery plan is required before publication or rollout.
 
 The standalone pair uses stock Kurowire 0.18.0. Collecting its sources plus the managed extensions as before yields 530 files, over the 512-file limit. The **experimental** `manolo.kurowire` 0.15.0 candidate bundles private dialog and sheet code before signing (498 files); it is not the previous signed selection. Shared contexts and CSS stay separate. Each catalog version changes because `requiresRoam` is signed. No change to grants, release verification or schema versions.
 
@@ -12,14 +14,14 @@ Reproduce in a clean checkout with `.check/base` absent, after the [trial setup]
 
 ```sh
 mkdir -p .check/base
-git archive 8c4ccdec7a187647bed2529447006f0997bad3e2 | tar -x -C .check/base
+git archive 6c6471b1a7f68e41ad39796e0c68a8d909a05379 | tar -x -C .check/base
 mise exec -- npm ci --prefix .check/base --ignore-scripts
 mise exec -- node --test updates/controller.test.mjs
 mise exec -- node scripts/check-grid-retention.mjs
 mise exec -- node scripts/check-runtime-upgrade.mjs
 ```
 
-The grid rehearsal reopens synthetic owner/project/grid settings with the next stock or managed pair. The runtime rehearsal installs real baseline selections with temporary signing keys and loopback OCI, restarts each home with updates disabled and enabled, checks old-channel refusal, then tests a separate disposable candidate registry and incompatible rollback refusal. This is not a migration of a live repository or proof of arbitrary retained data compatibility.
+The grid rehearsal reopens synthetic owner/project/grid settings with the next stock or managed pair. The runtime rehearsal installs real baseline selections with temporary signing keys and loopback OCI, restarts each home with updates disabled and enabled, checks old-channel refusal, then checks the same-channel forward transition, loaded versions, file hashes, plugin health and another restart. This is not a migration of a live repository or proof of arbitrary retained data compatibility.
 
 ## What ships together
 
@@ -55,7 +57,7 @@ These grants constrain **managed installations**, not execution inside a fully o
 
 ## Jev classifier
 
-`opencode-go/jev-1.16` is a classifier, **not a chat model**. Keep it out of `modelProxy.models`, including the default slot. In pinned Roam 1.11.0 the compatible provider has no typed catalog or classifier transport; `models.json` only describes chat models. [Decisions](../decisions/plugin/worker.ts) contributes a separate code-mode tool without replacing a provider or expanding its catalog. It does not appear in the stock model picker or `pi.model-tools` list. Its calls do not use Roam's chat usage accounting.
+`opencode-go/jev-1.16` is a classifier, **not a chat model**. Keep it out of `modelProxy.models`, including the default slot. In pinned Roam 1.12.0 the compatible provider has no typed catalog or classifier transport; `models.json` only describes chat models. [Decisions](../decisions/plugin/worker.ts) contributes a separate code-mode tool without replacing a provider or expanding its catalog. It does not appear in the stock model picker or `pi.model-tools` list. Its calls do not use Roam's chat usage accounting.
 
 1. Configure the [per-home model proxy](../helm/manolo/README.md) with at least one chat model. Independently allow **only the intended home's key** to call Jev through `POST /v1/decisions` at the proxy. The proxy enforces authorization and billing limits; plugin selection alone is not a security boundary.
 2. Wait until the home's selected signed release includes `manolo.decisions`. Earlier releases cannot satisfy its grant and would block the update. Add it to the home's `updates.grants`, keeping all other desired components. For the default selection plus Decisions:

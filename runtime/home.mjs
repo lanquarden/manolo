@@ -84,7 +84,7 @@ async function redeem() {
   return token;
 }
 
-// Roam 1.11's foreground server uses IPC to report readiness when supervised
+// Roam 1.12's foreground server uses IPC to report readiness when supervised
 // and skips printing an initial owner link. Never pipe CLI output to pod logs.
 const roam = spawn(process.execPath, [cli, "server", "--pi", "default", "--port", roamPort], {
   ...options, stdio: ["ignore", "ignore", "ignore", "ipc"],

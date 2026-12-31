@@ -3,8 +3,8 @@ import { createPrivateKey, sign } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createRegistry } from '../oci.mjs';
-import { describe, digestPattern, hostVersion, sha256, signedBytes, verifyArtifact, verifyRelease } from '../release.mjs';
+import { createRegistry, manifestDigest } from '../oci.mjs';
+import { describe, digestPattern, hostVersion, sha256, signedBytes, verifyArtifact, verifyPredecessor, verifyRelease } from '../release.mjs';
 
 import { kurowireArtifact } from './kurowire.mjs';
 
@@ -54,7 +54,11 @@ async function store(registry, artifact) {
   return { ...describe(artifact), digest };
 }
 
-async function publish(registry, manifest, pem) {
+async function publish(registry, manifest, pem, transitionFrom) {
+  if (transitionFrom !== undefined) {
+    if (typeof transitionFrom !== 'string' || !digestPattern.test(transitionFrom)) throw Error('Invalid transition digest');
+    manifest.transitionFrom = transitionFrom;
+  }
   const key = createPrivateKey(pem);
   if (key.asymmetricKeyType !== 'ed25519') throw Error('Expected an Ed25519 signing key');
   const signature = sign(null, signedBytes(manifest), key).toString('base64');
@@ -63,8 +67,12 @@ async function publish(registry, manifest, pem) {
   let prior;
   try { prior = await registry.get(manifest.channel, 'release'); }
   catch (error) { if (error.status !== 404) throw error; }
+  if (transitionFrom && (prior?.digest !== transitionFrom || manifestDigest('release', prior.value) !== transitionFrom)) {
+    throw Error('Transition head mismatch');
+  }
   if (prior) {
-    const last = verifyRelease(prior.value, { [manifest.channel]: key }, manifest.channel);
+    const verifyHead = transitionFrom ? verifyPredecessor : verifyRelease;
+    const last = verifyHead(prior.value, { [manifest.channel]: key }, manifest.channel);
     if (JSON.stringify(last) === JSON.stringify(manifest)) return prior.digest;
     if (last.sequence >= manifest.sequence) throw Error('Refusing to rewind a channel');
   }
@@ -75,24 +83,26 @@ async function publish(registry, manifest, pem) {
   return digest;
 }
 
-export async function canary({ registry, artifacts, sequence, commit, key }) {
+export async function canary({ registry, artifacts, sequence, commit, key, transitionFrom }) {
   const members = [];
   for (const artifact of artifacts) members.push(await store(registry, artifact));
-  return publish(registry, { schema: 1, commit, sequence, channel: 'canary', artifacts: members }, key);
+  return publish(registry, { schema: 1, commit, sequence, channel: 'canary', artifacts: members }, key, transitionFrom);
 }
 
-export async function promote({ registry, digest, canaryKey, key, sequence }) {
+export async function promote({ registry, digest, canaryKey, key, sequence, transitionFrom }) {
   if (!digestPattern.test(digest)) throw Error('Promotion requires an immutable canary digest');
   const source = await registry.get(digest, 'release');
   const canary = verifyRelease(source.value, { canary: canaryKey }, 'canary');
   for (const member of canary.artifacts) verifyArtifact((await registry.get(member.digest, 'artifact')).value, member);
-  return publish(registry, { ...canary, channel: 'stable', sequence, promotedFrom: digest }, key);
+  // A canary's predecessor is not the stable channel's predecessor.
+  const { transitionFrom: _canaryHead, ...tested } = canary;
+  return publish(registry, { ...tested, channel: 'stable', sequence, promotedFrom: digest }, key, transitionFrom);
 }
 
 if (import.meta.main) {
   const env = process.env;
   const registry = createRegistry({ repository: env.MANOLO_UPDATE_REPOSITORY, username: env.GITHUB_ACTOR, password: env.GITHUB_TOKEN });
-  const config = { registry, key: env.MANOLO_SIGNING_KEY, sequence: Number(env.GITHUB_RUN_NUMBER) };
+  const config = { registry, transitionFrom: env.TRANSITION_FROM || undefined, key: env.MANOLO_SIGNING_KEY, sequence: Number(env.GITHUB_RUN_NUMBER) };
   const action = process.argv[2];
   if (action === 'canary') console.log(await canary({ ...config, commit: env.GITHUB_SHA, artifacts: await build() }));
   else if (action === 'stable') console.log(await promote({ ...config, digest: env.CANARY_DIGEST, canaryKey: env.CANARY_PUBLIC_KEY }));

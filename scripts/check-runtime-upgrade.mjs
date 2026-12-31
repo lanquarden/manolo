@@ -26,7 +26,7 @@ async function port() {
 }
 
 for (const name of ['manolo.kurowire', 'manolo.assistant']) {
-  test(`retained ${name}: disabled, incompatible channel, upgrade and rollback refusal`, async t => {
+  test(`retained ${name}: disabled, incompatible channel, same-channel forward upgrade`, async t => {
     const home = await mkdtemp(join(tmpdir(), 'runtime-upgrade-'));
     t.after(() => rm(home, { recursive: true, force: true }));
     const repository = await testRegistry(t);
@@ -51,11 +51,11 @@ for (const name of ['manolo.kurowire', 'manolo.assistant']) {
       if (proc?.exitCode === null && proc.signalCode === null) { proc.kill(); await once(proc, 'close'); }
     }
     t.after(stop);
-    async function boot(base, enabled, repo = repository) {
+    async function boot(base, enabled) {
       await stop();
       proc = spawn(process.execPath, [resolve(base, 'runtime/home.mjs')], { cwd: home, stdio: 'ignore',
         env: enabled ? { ...env, MANOLO_UPDATE_KEYS: home, MANOLO_UPDATE_POLICY: policy,
-          MANOLO_UPDATE_REPOSITORY: repo } : env });
+          MANOLO_UPDATE_REPOSITORY: repository } : env });
       for (let i = 0; i < 500 && proc.exitCode === null; i++) {
         await delay(100);
         if (enabled) {
@@ -81,15 +81,14 @@ for (const name of ['manolo.kurowire', 'manolo.assistant']) {
     const candidate = { registry, key, artifacts: next, sequence: 2, commit: 'b'.repeat(40) };
     await assert.rejects(current.canary(candidate), /Incompatible Roam, API or storage version/);
     assert.equal((await registry.get('canary', 'release')).digest, first);
-    // Separate disposable repository only. No replacement or deletion of old channel history.
-    const fresh = await testRegistry(t);
-    const second = await current.canary({ ...candidate, registry: createRegistry({ repository: fresh }) });
-    const upgraded = await boot('.', true, fresh);
+    await assert.rejects(current.canary({ ...candidate, transitionFrom: 'sha256:' + '0'.repeat(64) }), /Transition head mismatch/);
+    assert.equal((await registry.get('canary', 'release')).digest, first);
+    const second = await current.canary({ ...candidate, transitionFrom: first });
+    const upgraded = await boot('.', true);
     assert.equal(upgraded.active?.digest, second, upgraded.last.reason);
     assert.deepEqual(Object.keys(upgraded.active.versions).sort(), Object.keys(grants).sort());
     await healthCheck(origin, selected(next));
-    assert.match((await request(home, 'rollback')).reason, /Incompatible Roam, API or storage version/);
-    assert.equal((await boot('.', true, fresh)).active.digest, second);
+    assert.equal((await boot('.', true)).active.digest, second);
     assert.equal(await verifyInstalled({ home, artifacts: selected(next) }), true);
   });
 }

@@ -164,7 +164,7 @@ async function verifyFiles(selected, owned) {
 
 async function verify(home, selected, owned) {
   await verifyFiles(selected, owned);
-  // 1.11.0 only prints the version in the human table. For own plugins
+  // 1.12.0 only prints the version in the human table. For own plugins
   // the source column is blank; distinguish exact names, not prefixes.
   const { plugins } = JSON.parse(await stock(home, "plugin", "list", "--json"));
   const rows = (await stock(home, "plugin", "list")).trim().split("\n").map(line => line.trim().split(/\s+/));

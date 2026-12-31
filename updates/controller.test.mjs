@@ -85,6 +85,42 @@ test('valid signatures do not override exact host, API or storage requirements',
   }
 });
 
+test('only an exact signed 1.11.0 channel head can authorize a forward publication', async t => {
+  const registry = createRegistry({ repository: await testRegistry(t) });
+  const dev = pair(), ops = pair();
+  const artifact = (await build()).find(item => item.kind === 'skill');
+  const release = { registry, key: dev.privateKey, sequence: 7, commit: 'a'.repeat(40), artifacts: [artifact] };
+  async function seed(channel, key, overrides = {}) {
+    const prior = { ...artifact, requiresRoam: '1.11.0', version: '1.1.1', ...overrides };
+    const digest = await registry.put('prior-skill', 'artifact', prior);
+    const { files, ...metadata } = prior;
+    const manifest = { channel, commit: 'b'.repeat(40), schema: 1, sequence: 6, artifacts: [{ ...metadata, digest }] };
+    const signature = sign(null, signedBytes(manifest), key).toString('base64');
+    return registry.put(channel, 'release', { manifest, signature });
+  }
+  await assert.rejects(canary({ ...release, transitionFrom: 'sha256:' + '0'.repeat(64) }), /Transition head mismatch/);
+  for (const change of [{ requiresRoam: '1.10.0' }, { requiresRoam: '1.12.0' }, { apiVersion: 2 }, { storageVersion: 2 }]) {
+    const transitionFrom = await seed('canary', dev.privateKey, change);
+    await assert.rejects(canary({ ...release, transitionFrom }), /Incompatible Roam/);
+    assert.equal((await registry.get('canary', 'release')).digest, transitionFrom);
+  }
+  const foreign = await seed('canary', ops.privateKey);
+  await assert.rejects(canary({ ...release, transitionFrom: foreign }), /Untrusted release/);
+  const transitionFrom = await seed('canary', dev.privateKey);
+  await assert.rejects(canary({ ...release, transitionFrom, sequence: 6 }), /rewind/);
+  const digest = await canary({ ...release, transitionFrom });
+  const approved = verifyRelease((await registry.get(digest, 'release')).value, { canary: dev.publicKey }, 'canary');
+  assert.equal(approved.transitionFrom, transitionFrom);
+  const stable = await seed('stable', ops.privateKey);
+  const promotion = { registry, digest, canaryKey: dev.publicKey, key: ops.privateKey, sequence: 8 };
+  await assert.rejects(promote({ ...promotion, transitionFrom }), /Transition head mismatch/);
+  const promoted = await promote({ ...promotion, transitionFrom: stable });
+  const result = verifyRelease((await registry.get(promoted, 'release')).value, { stable: ops.publicKey }, 'stable');
+  assert.equal(result.transitionFrom, stable);
+  assert.equal(result.promotedFrom, digest);
+  assert.deepEqual(result.artifacts, approved.artifacts);
+});
+
 test('promotion signs the exact tested combination, never the moving canary tag', async t => {
   const { registry, keys, artifacts, publish, stable } = await releases(t);
   const first = await publish(1);
