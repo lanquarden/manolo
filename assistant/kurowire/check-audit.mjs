@@ -1,5 +1,5 @@
-import { callerKeyOf, withTicks } from '@earendil-works/pi-roam/v1';
-import { SessionAccess } from '@earendil-works/pi-roam/v1/server';
+import { PI_WORKSPACE, callerKeyOf, withTicks } from '@earendil-works/pi-roam/v1';
+import { RolePersons, SessionAccess } from '@earendil-works/pi-roam/v1/server';
 import { AgentConversation, AgentKind, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
 import { callAnswer, person, testModelProvider } from '@earendil-works/pi-roam/v1/testing';
 import assert from 'node:assert/strict';
@@ -245,6 +245,72 @@ export async function checkAudit({
         range: 'whole',
         kinds: ['tool', 'delegation', 'return'],
       };
+      await assert.rejects(guest.get(InvestigationOwner, {}, ctx));
+      await assert.rejects(worker.get(InvestigationOwner, {}, ctx));
+      const visitor = await person(server, { name: 'Visitor' }, ctx),
+        party = { kind: 'person', person: visitor.person },
+        agentParty = { kind: 'agent', session: analyst.id };
+      const group = await store.makeGroup({ name: 'Trial group', managedBy: { kind: 'people' } }, ctx);
+      const groupParty = { kind: 'group', group };
+      const sourceOf = { kind: 'manual' };
+      const role = (row, rung = 'viewer') =>
+        store.setRole({ ...row, role: rung, source: sourceOf, by: sourceOf }, ctx);
+      const elevate = (row) => store.elevate({ ...row, until: Date.now() + 60000, by: sourceOf }, ctx);
+      const candidates = [
+        { session: auditor, grid: source },
+        { session: lead.id, grid: thing },
+      ];
+      const eligible = () => ctl.eligible({ candidates }, ctx);
+      const listed = () =>
+        server.host.root(async (c) => {
+          const roster = await c.get(RolePersons, { workspace: PI_WORKSPACE });
+          await roster.persons.watch(c);
+          return roster.persons.value.includes(visitor.person);
+        }, ctx);
+      const refuse = async (label) => {
+        assert.ok((await eligible()).length < 2, label);
+        await assert.rejects(ctl.start(base, ctx), label);
+      };
+      const direct = { workspace: auditor, party };
+      const inherited = { workspace, party: agentParty };
+      const elevated = { workspace: lead.id, party: agentParty };
+      if (!process.argv.includes('--investigation-fault')) {
+        await coord.setGrant({ ...route, delegate: true, remove: false }, ctx);
+        assert.equal((await eligible()).length, 2);
+        await coord.setGrant({ ...route, delegate: true, remove: true }, ctx);
+        await role({ workspace: analyst.id, party });
+        assert.equal(await listed(), true);
+        assert.equal((await eligible()).length, 2);
+        await store.unsetRole({ workspace: analyst.id, party }, ctx);
+        await store.addToGroup({ group, person: visitor.person, source: sourceOf }, ctx);
+        for (const [label, row, rung] of [
+          ['direct reader', direct, 'viewer'],
+          ['target group', { workspace: lead.id, party: groupParty }, 'viewer'],
+          ['inherited admin', { workspace, party }, 'admin'],
+          ['inherited agent', inherited, 'admin'],
+          ['direct agent', { workspace: auditor, party: agentParty }, 'viewer'],
+        ]) {
+          await role(row, rung);
+          assert.equal(await listed(), row.party.kind !== 'agent', label);
+          await refuse(label);
+          await store.unsetRole(row, ctx);
+          assert.equal((await eligible()).length, 2, label);
+        }
+        await store.setOwner({ person: visitor.person, owner: true }, ctx);
+        assert.equal(await listed(), true);
+        await refuse('co-owner');
+        await store.setOwner({ person: visitor.person, owner: false }, ctx);
+        for (const row of [direct, elevated, { workspace: auditor, party: groupParty }]) {
+          await elevate(row);
+          assert.equal(await listed(), false);
+          await refuse('elevation only');
+          await store.takeBack(row, ctx);
+          assert.equal((await eligible()).length, 2);
+        }
+        console.log(
+          'PASS ordinary coordination preserves eligibility, direct/group/inherited/other owner/agent and elevation-only audience denied',
+        );
+      }
       const runTool = async (job, code, requestId = job.grant) => {
         const before = await submissions(),
           n = before.filter((e) => e.kind === 'pi.assistant').length;
@@ -282,6 +348,45 @@ export async function checkAudit({
         console.log(
           'PASS absent worker acknowledgment and failed receipt commit cannot establish a since baseline',
         );
+        for (const [label, add, remove] of [
+          ['new person', () => role(direct), () => store.unsetRole(direct, ctx)],
+          ['inherited agent', () => role(inherited, 'admin'), () => store.unsetRole(inherited, ctx)],
+          [
+            'group grant',
+            () => role({ workspace: lead.id, party: groupParty }),
+            () => store.unsetRole({ workspace: lead.id, party: groupParty }, ctx),
+          ],
+          ['temporary elevation', () => elevate(elevated), () => store.takeBack(elevated, ctx)],
+          [
+            'roster only',
+            () => role({ workspace: analyst.id, party }),
+            () => store.unsetRole({ workspace: analyst.id, party }, ctx),
+          ],
+        ]) {
+          const scope = { ...base, kinds: ['anchor'] };
+          const job = await ctl.start(scope, ctx);
+          const attempt = runTool(job, read(job));
+          await pauseUntil(() => existsSync(join(dir, 'wait-' + job.grant)), label);
+          await add();
+          await writeFile(join(dir, 'go-' + job.grant), '');
+          assert.equal((await attempt).denied, true, label);
+          await remove();
+          assert.equal((await status(job)).reason, 'failed');
+          await assert.rejects(ctl.start({ ...scope, range: 'since' }, ctx));
+        }
+        console.log('PASS final release blocks new roster, reader, inherited agent and temporary elevation');
+        const lateScope = { ...base, kinds: ['return'] };
+        const late = await ctl.start(lateScope, ctx);
+        assert.equal((await runTool(late, read(late))).denied, true);
+        await assert.rejects(ctl.start({ ...lateScope, range: 'since' }, ctx));
+        const ackScope = { ...base, kinds: ['compaction'] };
+        const ackJob = await ctl.start(ackScope, ctx);
+        const completed = await runTool(ackJob, read(ackJob));
+        assert.equal(completed.more, false);
+        assert.equal((await status(ackJob)).reason, 'exhausted');
+        const since = await ctl.start({ ...ackScope, range: 'since' }, ctx);
+        assert.equal((await status(since)).lower, completed.upper);
+        console.log('PASS expiry after staging completion returns success and establishes matching since');
         for (let i = 0; i < 105; i++)
           await targetFeed.submit(
             { parts: ['CHAT_SECRET'], whenBusy: 'followUp', to: 'people', requestId: 'expiry-' + i },
@@ -708,6 +813,33 @@ export async function investigationFaults(dir) {
       text.replace(marker, () => replacement),
     );
   };
+  const path = join(dir, 'audit-server.ts');
+  await writeFile(
+    path,
+    `import {existsSync,writeFileSync} from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';` +
+      (await readFile(path, 'utf8')),
+  );
+  await patch(
+    'audit-server.ts',
+    'release();',
+    `if(plan.kinds.length===1&&plan.kinds[0]==='anchor'){
+    writeFileSync(${JSON.stringify(join(dir, 'wait-'))}+grant,'');
+    for(let i=0;!existsSync(${JSON.stringify(join(dir, 'go-'))}+grant);i++){
+      if(i>400)throw denied();await pause(25);
+    }
+  }release();`,
+  );
+  await patch(
+    'audit-server.ts',
+    "await receipts.change({ owner: r.owner, grant, page, op: 'complete' }, root);",
+    `if(r.plan.kinds[0]==='compaction')globalThis.testExpiry=()=>{r.deadline=0;r.progress.expires=epochNow()-1;};
+  await receipts.change({ owner: r.owner, grant, page, op: 'complete' }, root);`,
+  );
+  await patch(
+    'audit-receipts.ts',
+    'const now = epochNow();',
+    `const now = (op==='complete'&&record.scope.kinds[0]==='return')?record.scope.expires:epochNow();`,
+  );
   // Expire only the first investigation after its first real native page.
   await patch(
     'audit-server.ts',
@@ -727,6 +859,7 @@ export async function investigationFaults(dir) {
     'audit-receipts.ts',
     'tx.put(table, { ...row, record });',
     `tx.put(table, { ...row, record });
-    if(op==='complete'&&record.scope.kinds.includes('usage'))throw denied();`,
+    if(op==='complete'&&record.scope.kinds.includes('usage'))throw denied();
+    if(op==='complete'&&record.scope.kinds[0]==='compaction')globalThis.testExpiry();`,
   );
 }

@@ -4,6 +4,8 @@ import {
   allow,
   bool,
   type PersonId,
+  PI_WORKSPACE,
+  ShareList,
   SessionId,
   ThingId,
   callerKeyOf,
@@ -16,6 +18,7 @@ import {
 } from '@earendil-works/pi-roam/v1';
 import {
   Gives,
+  RolePersons,
   admitOwner,
   OwnerAccess,
   ServerRuntime,
@@ -408,6 +411,48 @@ const SessionFence = kurowirePlugin.local('investigation-fence', {
   params: { session: SessionId, grid: ThingId },
   members: { eligible: bool() },
 });
+// Read the entire native share list of the agent thing, not workspace
+// privacy flags or just locally-set rows. The list includes inherited roles
+// and elevations, including grants to agents not in a Kurowire grid.
+// A person can get ticks through combined group membership. Cover the whole
+// installation, not just direct rows in this session. Keep all answers alive
+// and compare the complete sorted roster again after the last await.
+async function audienceGuard(owner: PersonId, session: SessionId, thing: ThingId, root: Root) {
+  const audience = await root.get(ShareList, { workspace: session, thing });
+  await audience.list.watch(root);
+  function exclusive() {
+    const rows = audience.list.value.rows;
+    return (
+      rows.length === 2 &&
+      rows.some(({ party }) => party.kind === 'person' && party.person === owner) &&
+      rows.some(({ party }) => party.kind === 'agent' && party.session === session)
+    );
+  }
+  const roster = await root.get(RolePersons, { workspace: PI_WORKSPACE });
+  await roster.persons.watch(root);
+  const people = [...roster.persons.value];
+  check(people.includes(owner) && people.length <= 64 && exclusive());
+  const others = await Promise.all(
+    people
+      .filter((person) => person !== owner)
+      .map((person) =>
+        root.get(SessionAccess, { session, callerKey: callerKeyOf({ kind: 'person', person }) }),
+      ),
+  );
+  return () => {
+    const now = roster.persons.value;
+    check(
+      audience.state.value.kind === 'live' &&
+        exclusive() &&
+        roster.state.value.kind === 'live' &&
+        now.length === people.length &&
+        now.every((person, i) => person === people[i]) &&
+        others.every(
+          (access) => access.state.value.kind === 'live' && !access.answer.value?.ticks.includes('read'),
+        ),
+    );
+  };
+}
 type Pair = Pick<Plan, 'agent' | 'source' | 'operator' | 'target' | 'conversation'>;
 type Run = {
   owner: PersonId;
@@ -421,6 +466,7 @@ type Run = {
   acknowledgement?: string;
 };
 const duration = (extended: boolean) => (extended ? 86400000 : 15 * 60000);
+const cancelled = (r: Run) => r.progress.reason === 'cancelled';
 const active = (r: Run) =>
   ['ready', 'scanning', 'awaiting'].includes(r.progress.reason) &&
   epochNow() >= r.issued &&
@@ -454,9 +500,12 @@ async function scopeGuard(owner: PersonId, p: Pair, root: Root) {
       const access = await root.get(SessionAccess, { session, callerKey: key });
       const thing = access.answer.value?.agentThing;
       check(thing);
+      const exclusive = await audienceGuard(owner, session, thing, root);
+      exclusive();
       const agent = withTicks(await root.get(AgentKind.contract, { workspace: session, thing }), 'read');
       check(agent);
       return () => {
+        exclusive();
         const w = workspace.info.value,
           pro = project.info.value,
           ticks = access.answer.value?.ticks;
@@ -705,8 +754,16 @@ function serveInvestigations(host: PluginHost) {
                 await endpoint(owner, grid, session, root);
                 const w = await root.get(Workspace, { workspace: session });
                 const fence = await root.get(SessionFence, { session, grid });
-                if (w.info.value.present && w.info.value.private && fence.eligible.value)
+                if (w.info.value.present && w.info.value.private && fence.eligible.value) {
+                  const access = await root.get(SessionAccess, {
+                    session,
+                    callerKey: callerKeyOf({ kind: 'person', person: owner }),
+                  });
+                  const thing = access.answer.value?.agentThing;
+                  check(thing && access.answer.value?.ticks.includes('read'));
+                  (await audienceGuard(owner, session, thing, root))();
                   allowed.push(candidate);
+                }
               } catch {
                 /* Ineligible or uncertain: never offer it. */
               }
@@ -1031,8 +1088,10 @@ function serveInvestigations(host: PluginHost) {
               live();
               check(active(r) && !ctx.abortSignal?.aborted && r.acknowledgement === nonce);
               await receipts.change({ owner: r.owner, grant, page, op: 'complete' }, root);
-              check(active(r));
-              r.progress.reason = 'exhausted';
+              // The receipt transaction is the sole decision point. A clock
+              // tick after its commit cannot turn a committed acknowledgment
+              // into a denial. Explicit cancellation still wins independently.
+              if (!cancelled(r)) r.progress.reason = 'exhausted';
               return null;
             }, ctx);
           } catch {

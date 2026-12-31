@@ -380,6 +380,11 @@ export function InvestigationView({ agents }: { agents: Choice[] }) {
         Frozen or capped grids, restricted sessions and insufficient access can also prevent selection. Review
         sharing separately; this form never changes it.
       </p>
+      <p>
+        Only you and each session’s own agents may have access. Other owners, groups, inherited admins and
+        temporary access can block either session. Auditor inputs, tool results and reports can remain in its
+        history and reach its model. Later sharing can expose them. Cancellation cannot erase them.
+      </p>
       <fieldset disabled={action.pending} onChange={reset}>
         <label>
           Auditor session{' '}
