@@ -20,6 +20,9 @@ on:
         type: choice
         options: [none, canary, stable]
         default: none
+      transitionFrom:
+        description: Exact prior channel digest (only for a reviewed Roam 1.11.0 to 1.12.0 transition)
+        type: string
       canaryDigest:
         description: Exact tested canary manifest digest (required for stable)
         type: string
@@ -139,6 +142,7 @@ jobs:
         env:
           CHANNEL: ${{ inputs.release == 'stable' && 'stable' || 'canary' }}
           MANOLO_UPDATE_REPOSITORY: ghcr.io/lanquarden/manolo-capabilities
+          TRANSITION_FROM: ${{ inputs.transitionFrom }}
           CANARY_DIGEST: ${{ inputs.canaryDigest }}
           CANARY_PUBLIC_KEY: ${{ vars.MANOLO_CANARY_PUBLIC_KEY }}
           MANOLO_SIGNING_KEY: ${{ secrets.MANOLO_SIGNING_KEY }}

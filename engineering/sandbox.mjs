@@ -12,7 +12,7 @@ assert.ok(
     .flat()
     .every((address) => address.internal),
 );
-assert.equal(JSON.parse(readFileSync('/node_modules/@earendil-works/pi-roam/package.json')).version, '1.11.0');
+assert.equal(JSON.parse(readFileSync('/node_modules/@earendil-works/pi-roam/package.json')).version, '1.12.0');
 export const dir = '/tmp/manolo-home';
 export const origin = 'http://127.0.0.1:8890';
 const mkdir = (path) => mkdirSync(path, { recursive: true, mode: 0o700 });

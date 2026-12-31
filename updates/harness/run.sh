@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline U1 proof: real stock Roam 1.11.0 homes, restricted updater, canary update and rollback.
+# Offline U1 proof: real stock Roam 1.12.0 homes, restricted updater, canary update and rollback.
 set -euo pipefail
 
 fail() { printf 'roam updates: %s\n' "$*" >&2; exit 1; }
@@ -13,7 +13,7 @@ repo_root=$(cd -- "$updates_root/.." && pwd -P)
 node_modules=$(readlink -f "$repo_root/node_modules") || fail 'missing node_modules; install the pinned dependencies first'
 [[ -f "$node_modules/@earendil-works/pi-roam/package.json" ]] || fail "missing pinned pi-roam in $node_modules"
 version=$(node -p "require('$node_modules/@earendil-works/pi-roam/package.json').version" 2>/dev/null || true)
-[[ $version == 1.11.0 ]] || fail "expected pinned pi-roam 1.11.0, found ${version:-missing}"
+[[ $version == 1.12.0 ]] || fail "expected pinned pi-roam 1.12.0, found ${version:-missing}"
 [[ -f "$node_modules/node-linux-x64/bin/node" ]] || fail 'missing pinned Node 26 binary'
 [[ -f "$repo_root/pilots/roam/household.mjs" ]] || fail 'missing pilot household service'
 [[ -f "$updates_root/harness/proof.mjs" ]] || fail 'missing harness/proof.mjs'

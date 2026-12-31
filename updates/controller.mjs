@@ -3,9 +3,9 @@ import { once } from 'node:events';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
-import { install, readReceipt, saveReceipt, verifyInstalled } from './install.mjs';
+import { install, recover, stageStartup, readReceipt, saveReceipt, verifyInstalled } from './install.mjs';
 import { createRegistry, manifestDigest } from './oci.mjs';
-import { hostVersion, checkPolicy, select, verifyArtifact, verifyRelease } from './release.mjs';
+import { hostVersion, checkPolicy, select, verifyArtifact, verifyPredecessor, verifyRelease } from './release.mjs';
 import { commands, socketPath } from './request.mjs';
 
 const read = file => readFile(file, 'utf8');
@@ -58,6 +58,52 @@ async function candidate({ registry, keys, policy }, state, rollback) {
     artifacts.push(verifyArtifact(value, descriptor));
   }
   return { digest, envelope, artifacts };
+}
+
+// Nothing under a managed path may run before local bytes and release identity
+// agree. Disabled homes have no external trust anchor; never consult the registry.
+export async function prepareStartup({ home, origin, env = process.env }) {
+  const { good, receipt } = await recover(home);
+  if (!good.length) return;
+  const active = receipt?.active;
+  const { envelope, digest } = active;
+  if (manifestDigest('release', envelope) !== digest) throw Error('Release digest mismatch');
+  const config = env.MANOLO_UPDATE_REPOSITORY ? await settings(env) : null;
+  const migrating = good[0].requiresRoam !== hostVersion;
+  if (migrating && !config) throw Error('Disabled updater cannot migrate retained capabilities');
+  const verifyHead = migrating ? verifyPredecessor : verifyRelease;
+  const manifest = config
+    ? verifyHead(envelope, config.keys, migrating ? envelope.manifest.channel : 'pinned')
+    : envelope.manifest;
+  const grants = config?.policy.grants ?? Object.fromEntries(good.map(item => [item.name, item.capabilities]));
+  const selected = select(manifest, grants);
+  if (selected.length !== good.length) throw Error('Startup selection changed');
+  for (const [index, item] of good.entries()) {
+    if (manifestDigest('artifact', item) !== selected[index].digest) throw Error('Artifact digest mismatch');
+    if (!migrating) verifyArtifact(item, selected[index]);
+  }
+  if (!migrating) return;
+  // The old release is verified history only; never load it on the new host.
+  const next = await candidate(config, receipt, false);
+  const { channel, sequence } = next.envelope.manifest;
+  if (channel !== manifest.channel || sequence <= manifest.sequence || next.digest === receipt.blocked ||
+      receipt.rejected === JSON.stringify([next.digest, next.artifacts.map(item => item.name)])) {
+    throw Error('Unexpected startup release');
+  }
+  const checkConfig = async () => {
+    const latest = await settings(env);
+    if (JSON.stringify([config.policy, config.keys]) !== JSON.stringify([latest.policy, latest.keys])) {
+      throw Error('Policy changed during startup');
+    }
+  };
+  await checkConfig();
+  const commit = await stageStartup(home, next.artifacts);
+  const seen = { ...receipt.seen };
+  if (config.policy.channel !== 'pinned') seen[channel] = { sequence, digest: next.digest };
+  return () => commit(async () => {
+    await healthCheck(origin, next.artifacts);
+    await checkConfig();
+  }, { active: next, seen, last: { command: 'apply', digest: next.digest, ok: true, at: new Date().toISOString() } });
 }
 
 // Only allow catalog version numbers and the outcome bit out of the supervisor.

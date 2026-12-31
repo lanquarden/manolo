@@ -29,11 +29,16 @@ export function connectDelegations(path, source) {
     );
   }
   if (path === 'stands.ts') {
+    // Durable appends blocking compaction summaries as user-role messages,
+    // not submissions. Never exempt authored inputs or generic user entries.
+    replace('import { AssistantEntry }', 'import { AssistantEntry, CompactionEntry }');
     replace('request: string): Promise<Stand', 'request: string, isolated = false): Promise<Stand');
     replace(
       'return answered(tx, id, input.entry, input.answer);',
       `if (isolated) {
-        const next = await firstAfter(tx, id, input.entry, entry => isInput(entry) || entry.model?.[0]?.role === 'user');
+        const next = await firstAfter(tx, id, input.entry, entry =>
+          isInput(entry) || (entry.model?.[0]?.role === 'user' &&
+            !(entry.kind === CompactionEntry.kind && entry.head !== undefined && entry.head < entry.id)));
         if (next && next.id < input.answer) return { kind: 'ended', reason: 'Mixed inputs', read: true };
       }
       const result = await answered(tx, id, input.entry, input.answer);
@@ -374,9 +379,10 @@ export function connectDelegations(path, source) {
       `await linkTasks(grid, from, given, root);
         await give(grid, me, given, root);`,
     );
+    if (source.split('report: ({ progress, ...telling }, ctx) =>').length !== 2) throw Error('Review report hook');
     replace(
       'return null;\n\t\t\t}),\n\t\tcheck:',
-      `if (state === 'blocked' || state === 'review') await signal(grid, sessionOfAgent(caller), state, '', root);
+      `if (telling.state === 'blocked' || telling.state === 'review') await signal(grid, by, telling.state, '', root);
         return null;
       }),
       check:`,

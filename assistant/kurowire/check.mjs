@@ -175,7 +175,7 @@ try {
     withAbortSignal(AbortSignal.timeout(20000), ctx),
   );
   assert.equal(grid.tasks.value[0].state, 'done');
-  assert.match(grid.tasks.value[0].result, /Three letters/);
+  assert.match((await grid.readTask({ id: grid.tasks.value[0].id }, ctx)).result, /Three letters/);
   await page.reload();
   await app.getByRole('button', { name: 'Open grid · Home team ↗' }).waitFor();
   await app.getByText(/3 agents/).waitFor();

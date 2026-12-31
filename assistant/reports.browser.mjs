@@ -99,7 +99,7 @@ try {
   await page.goto(`${origin}/_pi-roam/signed-in`);
   await page.evaluate(([key, value]) => localStorage.setItem(key, value), [SIGN_IN_STORAGE, token]);
   await page.goto(`${origin}/`);
-  const tile = page.locator('[data-app-tile="tile"]');
+  const tile = page.locator('[data-app-tile="manolo.assistant.home-tile"]');
   await tile.waitFor();
   assert.match(await tile.innerText(), /Manolo/);
   await tile.click();
