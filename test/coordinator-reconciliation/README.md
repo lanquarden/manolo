@@ -1,0 +1,33 @@
+# Server-only receipt checklist experiment
+
+**Disabled, disposable test only.** `runtime-observability-01` reproduces the gap in the [managed coordinator](../../assistant/kurowire/README.md): a Lead reports completion, but its coordinator's automatic status turn cannot fetch results. Here a trusted server read records **result available**, not **work succeeded**. There is no tool-enabled follow-up turn, checklist UI, new approval, external action or replay. No production plugin, publisher, worker, grant, wake policy or image is changed.
+
+## Run
+
+With the repository Node pin and a short path for Unix sockets, run each scenario in a fresh process:
+
+```sh
+mise exec -- npm ci --include=dev --ignore-scripts
+for mode in direct branch decision loss; do
+  mise exec -- node --import @earendil-works/pi-roam/v1/testing/register \
+    test/coordinator-reconciliation/trial.mjs --"$mode" || exit 1
+done
+```
+
+[The driver](trial.mjs) redirects DM, Discord and broker configuration to empty temporary directories and disables status before loading the managed copy. It uses Roam 1.11.0 `testServer`, private synthetic owner and sessions, Kurowire 0.16.1 and a disposable copy of the scripted provider with two barriers. No device, service or live model is needed. The switched-main denial deliberately selects an absent conversation; Roam may log that it could not follow conversation 2.
+
+## What the proof covers
+
+1. An existing native owner grant permits delegation and tool-free notices. **Separately**, the trusted driver explicitly pre-arms one exact fresh grant generation, source, destination and fixed request before dispatch. Ordinary wake consent alone cannot arm the experiment. No historical import. The only human input starts the synthetic check. The coordinator actually calls the packaged delegation tool; the Lead marks `complete` on the linked turn. While its final answer is held there is no available result.
+2. [Test-only installation](install.mjs) adds a private Chord table to the extracted trace store and one server-only Queue receipt method to that temporary copy. It checks insertion markers for drift. The existing notice author, notification code, lineage checks and notice lock are untouched. The trace's revision-checked settlement transaction also marks the pre-armed row pending on the one newly admitted direct completion. This survives native trace deactivation. A pending scan returns only random opaque references. No prose is stored in this row. The three-minute deadline limits eligibility, not retention.
+3. Admission is not delivery proof. The driver holds the notice while active and checks refusal. The real status turn attempts a write and code mode; the existing gate blocks both. The [server scanner](reconcile.mjs) requires an accepted ticket, exact direct root and final explicit Lead marker, current grants, ordinary endpoints, live owner, private sessions and projects, membership, read/send rights, pinned main, no freeze/cap, empty inbox, idle workers and no other conversations. It conservatively refuses any live native question (including `meanwhile` and undelivered replies), task, run or active trace in this disposable installation.
+4. Supported worker Durable transactions read the exact completed input submissions and numeric answer IDs for both plugin authors. The notice must follow the single scripted owner dispatch with its recorded call and matching tool result. The direct Lead must be fresh. Later entries, ambiguous authors, continuations without exact proof, missing or bounded-out history and failed runs are not accepted. The strict operator stand and existing `progress()` receipt must agree on one nonempty, untruncated answer. It is read as data only, never parsed as instructions, approval or proof of external success.
+5. The scanner rechecks receipts and authority, then compares the private row, reference and settled trace revision in a transaction. Two concurrent scans race to one update. A duplicate scan and a second server restart cannot repeat it. The entire coordinator transcript remains unchanged, with one human input, one status notice and no Lead result text. The private projection returns only `{ref,state}` after fresh proof. Sharing either session, a freeze, missing receipt, wrong reference, wrong main, wrong viewer or withdrawn opt-in fails closed; replacing or revoking the grant hides the previous projection.
+
+The `branch` run **does not support delegated returns**. A real Builder task returns to the Lead and an explicit completion still produces no checklist update. `decision` independently proves refusal when the Lead has a real unresolved nonblocking native question despite its completion. `loss` injects a terminal synthetic provider failure on the already admitted notice: no completed receipt, no update and no new notice after server restart. This is not a simulation of every worker or storage failure. Ambiguous delivery is for inspection; the scanner has no dispatch operation.
+
+## Limits and why no ordinary turn
+
+This is a finite server test harness, not a deployed daemon. It explicitly invokes read-only scans, including after server restart; it does not persist or authenticate the driver's own fixture configuration across process replacement. The trusted driver supplies the current viewer from the test owner; there is no public endpoint. Only direct, single-use, otherwise empty private sessions are covered. The known synthetic dispatch call and owner input are checked, not a general causal authorization ledger. The local checklist CAS is atomic with respect to the trace, **not** to remote worker activity, ACL or grant edits. Rechecks narrow that window; a stale internal status is never action authority. No claim-before-send protocol is added because reconciliation sends nothing. Arbitrary task trees, background jobs, skipped or pending decisions and external effects require independent proof or inspection.
+
+Stock `SessionControl.answer` is a recent-answer window, not a per-request receipt. `SessionControl.send` does not install an isolated per-turn permission set. Durable `beforeTool` exceptions block initial tool calls, but a parked wake or safe replay can resume execution without repeating the hook (`pi-durable/dist/harness/tool.js`, call, wake and intent branches). Steers can join runs; a continuation can retain or lack an input boundary. A completed answer placed into ordinary shared history could influence later ordinary tools. A prompt or one-time hook cannot enforce isolation. The existing notice therefore stays tool-free, and this experiment does not authorize an ordinary coordinator to continue, answer a question or act on a Lead's words.
