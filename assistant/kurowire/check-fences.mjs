@@ -1,3 +1,5 @@
+import { until, withAbortSignal } from '@earendil-works/pi-roam/v1';
+import { ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
@@ -80,4 +82,29 @@ export async function atGate(dir, grant, run, add, remove) {
   assert.ok(!existsSync(flag + '.timeout'), 'Worker barrier timed out');
   assert.ok(existsSync(flag + '.released'), 'Worker did not observe go');
   assert.equal((await settled).value.denied, true);
+}
+
+// setModel commits desired settings. Only the worker's conversation report
+// confirms that its own pi.agent document now uses this exact faux provider.
+export async function workerModel(reports, provider, ctx, timeout = 12000) {
+  const deadline = AbortSignal.timeout(timeout);
+  try {
+    await until(
+      reports,
+      ({ rows }) =>
+        rows.some(
+          ({ conversation, model, run }) =>
+            conversation === ROOT_MAIN &&
+            run.kind === 'idle' &&
+            model?.provider === provider &&
+            model.model === 'faux-1' &&
+            model.thinking === 'off',
+        ),
+      withAbortSignal(deadline, ctx),
+    );
+  } catch (error) {
+    if (!deadline.aborted) throw error;
+    console.error('audit gate: provider-timeout');
+    assert.fail('Worker did not report the configured faux provider before submission');
+  }
 }

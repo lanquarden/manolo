@@ -1,4 +1,4 @@
-import { atGate, finish, gate } from './check-fences.mjs';
+import { atGate, finish, gate, workerModel } from './check-fences.mjs';
 import { PI_WORKSPACE, callerKeyOf, withTicks } from '@earendil-works/pi-roam/v1';
 import { RolePersons, SessionAccess } from '@earendil-works/pi-roam/v1/server';
 import { AgentConversation, AgentKind, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
@@ -74,7 +74,7 @@ export async function checkAudit({
     await assert.rejects(guest.get(AuditOwner, {}, ctx));
     await assert.rejects(client.get(Auditor, {}, ctx));
     await grid.updateAgent({ id: lead.id, operator: true }, ctx);
-    async function script(session, name, script) {
+    async function script(session, name, script, waitForWorker = false) {
       const provider = await testModelProvider(server, { workspace, by, name, script }, ctx);
       const agentThing = await server.host.root(
         async (c) =>
@@ -99,6 +99,7 @@ export async function checkAudit({
         { conversation: ROOT_MAIN, model: { provider, model: 'faux-1', thinking: 'off' } },
         ctx,
       );
+      if (waitForWorker) await workerModel(controller.conversations, provider, ctx);
     }
     const route = { source, agent: auditor, target: thing, operator: lead.id };
     await assert.rejects(
@@ -383,11 +384,12 @@ export async function checkAudit({
       const runTool = async (job, code, requestId = job.grant) => {
         const before = await submissions(),
           n = before.filter((e) => e.kind === 'pi.assistant').length;
-        await script(auditor, 'Read ' + n, [
-          ...Array(n).fill('unused'),
-          callAnswer('codemode', { code }),
-          'Done',
-        ]);
+        await script(
+          auditor,
+          'Read ' + n,
+          [...Array(n).fill('unused'), callAnswer('codemode', { code }), 'Done'],
+          true,
+        );
         await feed.submit({ parts: ['Investigate'], whenBusy: 'followUp', requestId }, ctx);
         const turn = await finishedTurn(requestId);
         const results = turn.filter((e) => e.kind === 'pi.tool-result');

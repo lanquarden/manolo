@@ -86,7 +86,7 @@ for (const name of selected) {
       const last = stages.at(-1);
       if (last) {
         result.phase = last[1];
-        result.gate = [...tail.slice(last.index).matchAll(/^audit gate: (reach|mutate|verify)$/gm)].at(-1)?.[1];
+        result.gate = [...tail.slice(last.index).matchAll(/^audit gate: (reach|mutate|verify|provider-timeout)$/gm)].at(-1)?.[1];
       }
       result.cleanup = [...tail.matchAll(/^fixture cleanup: (unblock|drain|restore|guest|worker|broker|browser|client|server|sockets|temp)$/gm)].map(m => m[1]);
     }

@@ -1,10 +1,12 @@
+import { BACKGROUND_CONTEXT } from '@earendil-works/pi-roam/v1';
+import { ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { atGate, finish, gate } from './kurowire/check-fences.mjs';
+import { atGate, finish, gate, workerModel } from './kurowire/check-fences.mjs';
 
 // Exercise the exact fragment injected into the disposable server. No worker
 // or credentials: delayed delivery and timeout are controlled by this test.
@@ -91,4 +93,33 @@ test('client failure cannot skip server shutdown or become a pass', async () => 
     /close failed/,
   );
   assert.ok(closed);
+});
+
+test('delay one submission until the main worker applies the requested provider', async () => {
+  const report = (provider, conversation = ROOT_MAIN, kind = 'idle') => ({
+    rows: [{ conversation, run: { kind }, model: { provider, model: 'faux-1', thinking: 'off' } }],
+  });
+  const started = Promise.withResolvers();
+  let submissions = 0,
+    stopped = false;
+  const reports = {
+    watch: async () => ({
+      value: report('previous'),
+      closed: new Promise(() => {}),
+      start: (notify) => started.resolve((value) => notify({ kind: 'value', value })),
+      stop: () => {
+        stopped = true;
+      },
+    }),
+  };
+  const turn = workerModel(reports, 'new', BACKGROUND_CONTEXT).then(() => submissions++);
+  const publish = await started.promise;
+  await publish(report('new', 'other'));
+  await publish(report('new', ROOT_MAIN, 'busy'));
+  await publish(report('previous'));
+  assert.equal(submissions, 0);
+  await publish(report('new'));
+  await turn;
+  assert.equal(submissions, 1);
+  assert.equal(stopped, true);
 });
