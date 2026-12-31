@@ -647,15 +647,18 @@ export async function checkCoordination({
     testModelProvider(server, { workspace, by, name: 'Worker B', script: ['Second report'] }, ctx),
     hold('Worker C', releaseC, 'Third report'),
   ]);
+  const lineageSessions = new Map();
   for (const [name, provider] of [
     ['Worker A', lineageWorkers[0]],
     ['Worker B', lineageWorkers[1]],
     ['Worker C', lineageWorkers[2]],
-  ])
-    await lineage.dest.addAgent(
+  ]) {
+    const { id } = await lineage.dest.addAgent(
       { name, model: { provider, model: 'faux-1', thinking: 'off' } },
       ctx,
     );
+    lineageSessions.set(name, id);
+  }
   const lineageProvider = await testModelProvider(
     server,
     { workspace: source, by, name: 'Lineage Lead', script: ['Idle', 'Idle', 'Idle', 'Idle'] },
@@ -678,13 +681,54 @@ export async function checkCoordination({
   const lineageBridge = await (
     await server.client({ kind: 'worker', session: lineageLead.id }, ctx)
   ).get(GridBridge, {}, ctx);
+  const { GrantStore: LineageGrants } = await import(join(dir, 'coordination-store.ts'));
+  const { Traces: LineageTraces } = await import(join(dir, 'trace-store.ts'));
+  const { KurowireStore: LineageTasks } = await import(join(dir, 'store.ts'));
+  const { requestsOf } = await import(join(dir, 'deliver.ts'));
+  const lineageGeneration = await server.host.root(async (c) => {
+    const binding = await (await c.get(LineageGrants, {})).getGrant(
+      { agent: lineageLead.id, target: lineage.target },
+      c,
+    );
+    return binding.generation;
+  }, ctx);
+  // track can return waits during graph mutation, before the native task
+  // exists or the Lead finishes assigning it. Overlap the workers, not the
+  // operator's turns. Use the same barrier before revoking C's grant.
+  async function waitForAssignment(item, name) {
+    const request = `manolo:grid:${lineageGeneration}:${item.request}`;
+    await server.host.root(async (c) => {
+      const queue = await c.get(Queue, { session: lineage.operator });
+      const traces = await c.get(LineageTraces, {});
+      const tasks = await c.get(LineageTasks, {});
+      await waitFor(async () => {
+        const trace = await traces.find({ request }, c);
+        const link = trace?.graph.links.find(
+          (l) => l.kind === 'task' && l.parent === request && l.session === lineageSessions.get(name),
+        );
+        if (!link || trace.destination !== ROOT_MAIN) return false;
+        const row = await tasks.task({ id: link.id }, c);
+        if (!row) return false;
+        assert.equal(row.grid, lineage.target);
+        assert.equal(row.task.from, lineage.operator);
+        assert.equal(row.task.to, link.session);
+        assert.equal(requestsOf(row.task).task, link.input);
+        assert.equal(row.task.state, 'open');
+        const [root] = await queue.stands({ requests: [request], main: ROOT_MAIN, strict: true }, c);
+        if (root?.request !== request || root.stand.kind !== 'answered') return false;
+        if ((await lineageBridge.track(item, ctx)).state !== 'waits') return false;
+        const operator = await queue.context({}, c);
+        return operator.main === ROOT_MAIN && !operator.busy;
+      });
+    }, ctx);
+  }
   const lineageA = { grid: lineage.target, request: 'lineage-a' };
   const lineageB = { grid: lineage.target, request: 'lineage-b' };
   assert.equal(
     (await lineageBridge.delegate({ ...lineageA, task: 'Run lineage A' }, ctx)).state,
     'accepted',
   );
-  await waitFor(async () => (await lineageBridge.track(lineageA, ctx)).state === 'waits');
+  await waitForAssignment(lineageA, 'Worker A');
   assert.equal(
     (await lineageBridge.delegate({ ...lineageB, task: 'Run lineage B' }, ctx)).state,
     'accepted',
@@ -713,17 +757,11 @@ export async function checkCoordination({
   assert.equal(lineageNotices.filter((text) => text.includes('lineage-a')).length, 1);
   assert.equal(lineageNotices.filter((text) => text.includes('lineage-b')).length, 1);
   assert.ok(lineageNotices.every((text) => text.includes('complete')));
-  const { GrantStore: LineageGrants } = await import(join(dir, 'coordination-store.ts'));
-  const { Traces: LineageTraces } = await import(join(dir, 'trace-store.ts'));
   const { owns } = await import(join(dir, 'trace-links.ts'));
-  const lineageGeneration = await server.host.root(async (c) => {
-    const binding = await (await c.get(LineageGrants, {})).getGrant(
-      { agent: lineageLead.id, target: lineage.target },
-      c,
-    );
+  await server.host.root(async (c) => {
     const traces = await c.get(LineageTraces, {});
-    const reqA = `manolo:grid:${binding.generation}:lineage-a`;
-    const reqB = `manolo:grid:${binding.generation}:lineage-b`;
+    const reqA = `manolo:grid:${lineageGeneration}:lineage-a`;
+    const reqB = `manolo:grid:${lineageGeneration}:lineage-b`;
     const traceA = await traces.find({ request: reqA }, c);
     const traceB = await traces.find({ request: reqB }, c);
     for (const [trace, other, ownReq, otherReq] of [
@@ -753,7 +791,6 @@ export async function checkCoordination({
       assert.equal(owns(trace, lineage.operator, otherReq), false);
       assert.equal(owns(other, lineage.operator, ownReq), false);
     }
-    return binding.generation;
   }, ctx);
   console.log('PASS exact marker ownership and one wake per authorized overlapping request');
   const lineageC = { grid: lineage.target, request: 'lineage-c' };
@@ -761,7 +798,7 @@ export async function checkCoordination({
     (await lineageBridge.delegate({ ...lineageC, task: 'Run lineage C' }, ctx)).state,
     'accepted',
   );
-  await waitFor(async () => (await lineageBridge.track(lineageC, ctx)).state === 'waits');
+  await waitForAssignment(lineageC, 'Worker C');
   await owner.setGrant({ ...lineageGrant, remove: true }, ctx);
   await writeFile(releaseC, '');
   const lineageLog = async () =>
