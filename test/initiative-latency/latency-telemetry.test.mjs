@@ -138,6 +138,31 @@ test('transcript entries emit only >180s numeric samples and never read names, p
   assert.equal(second.categories.providerRequest.invalidDuration, 1);
 });
 
+test('delayed ingestion keeps only the remaining window from completion', () => {
+  const completedAt = 1_000_000;
+  const windowMs = 60_000;
+  let now = completedAt + windowMs - 1;
+  const telemetry = createLatencyTelemetry({ enabled: true, now: () => now, windowMs });
+  const entries = [
+    toolEntry({ durationMs: 200_000, timestamp: completedAt }),
+    assistantEntry({ durationMs: 300_000, timestamp: completedAt - 300_000 }),
+  ];
+  const initial = telemetry.observeTranscript(entries);
+  assert.deepEqual(initial.samples.map(sample => sample.category), ['toolElapsed', 'providerRequest']);
+
+  now += 1;
+  const expired = telemetry.report();
+  assert.deepEqual(expired.samples, []);
+  assert.deepEqual(expired.categories, initial.categories);
+
+  const rescanned = telemetry.observeTranscript(entries);
+  assert.deepEqual(rescanned.samples, []);
+  for (const category of ['toolElapsed', 'providerRequest']) {
+    assert.equal(rescanned.categories[category].stale, 1);
+    assert.equal(rescanned.categories[category].observed, 1);
+  }
+});
+
 test('controlled clock expires samples but keeps bounded counters; maxEvents drops oldest with count', () => {
   let now = 50_000_000;
   const windowMs = 60_000;

@@ -117,7 +117,7 @@ export function createLatencyTelemetry(options = {}) {
     events = events.filter(event => event.expiresAt > at);
   }
 
-  function recordSample(category, durationMs, basis, observedAt) {
+  function recordSample(category, durationMs, basis, completedAt) {
     const bucket = categories[category];
     bucket.observed = bump(bucket.observed);
     if (durationMs > bucket.maxMs) bucket.maxMs = durationMs;
@@ -127,7 +127,7 @@ export function createLatencyTelemetry(options = {}) {
       events.shift();
       droppedEvents = bump(droppedEvents);
     }
-    events.push(Object.freeze({ category, durationMs, basis, expiresAt: observedAt + windowMs }));
+    events.push(Object.freeze({ category, durationMs, basis, expiresAt: completedAt + windowMs }));
   }
 
   function report() {
@@ -177,7 +177,7 @@ export function createLatencyTelemetry(options = {}) {
         if (!message || message.role !== 'toolResult') continue;
         // ToolResultMessage.timestamp is result creation (completion) time.
         const completedAt = message.timestamp;
-        if (!Number.isFinite(completedAt) || completedAt < windowStart || completedAt > at + CLOCK_SKEW_MS) {
+        if (!Number.isFinite(completedAt) || completedAt <= windowStart || completedAt > at + CLOCK_SKEW_MS) {
           categories.toolElapsed.stale = bump(categories.toolElapsed.stale);
           continue;
         }
@@ -193,7 +193,7 @@ export function createLatencyTelemetry(options = {}) {
         }
         // durationMs is Durable's elapsed from task start to settle, including
         // parks, reruns and downtime; it is not active execution time only.
-        recordSample('toolElapsed', bounded, TOOL_ELAPSED_BASIS, at);
+        recordSample('toolElapsed', bounded, TOOL_ELAPSED_BASIS, completedAt);
       } else if (AssistantEntry.is(entry)) {
         const message = Array.isArray(entry.model) && entry.model.length === 1 ? entry.model[0] : undefined;
         if (!message || message.role !== 'assistant') continue;
@@ -215,11 +215,11 @@ export function createLatencyTelemetry(options = {}) {
         // but completed inside it is still a recent completed observation.
         const completedAt = startedAt + bounded;
         if (!Number.isFinite(startedAt) || !Number.isFinite(completedAt) ||
-            completedAt < windowStart || completedAt > at + CLOCK_SKEW_MS) {
+            completedAt <= windowStart || completedAt > at + CLOCK_SKEW_MS) {
           categories.providerRequest.stale = bump(categories.providerRequest.stale);
           continue;
         }
-        recordSample('providerRequest', bounded, PROVIDER_MESSAGE_BASIS, at);
+        recordSample('providerRequest', bounded, PROVIDER_MESSAGE_BASIS, completedAt);
       }
     }
     return report();

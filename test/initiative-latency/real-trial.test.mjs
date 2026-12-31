@@ -52,13 +52,27 @@ function shortTrustedTemp() {
 }
 
 test('real disposable Roam transcript supplies genuine tool/provider durations; >180s uses constructed records', { timeout: 90000 }, async (t) => {
-  process.umask(0o077);
   const dir = shortTrustedTemp();
   const envKeys = [
     'TMPDIR', 'HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
     'XDG_RUNTIME_DIR', 'MANOLO_DM_DIR', 'MANOLO_DISCORD_DIR', 'MANOLO_STATUS_DIR', 'MANOLO_STATUS_V1',
   ];
   const savedEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
+  const savedUmask = process.umask(0o077);
+  let server;
+  t.after(async () => {
+    try {
+      await server?.close(ctx);
+    } finally {
+      for (const key of envKeys) {
+        if (savedEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = savedEnv[key];
+      }
+      process.umask(savedUmask);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   const isolated = join(dir, 'env');
   const runtime = join(dir, 'r');
   mkdirSync(isolated, { mode: 0o700 });
@@ -74,16 +88,7 @@ test('real disposable Roam transcript supplies genuine tool/provider durations; 
   process.env.MANOLO_DISCORD_DIR = join(isolated, 'no-discord');
   process.env.MANOLO_STATUS_DIR = join(isolated, 'no-status');
   process.env.MANOLO_STATUS_V1 = 'disabled';
-  t.after(() => {
-    for (const key of envKeys) {
-      if (savedEnv[key] === undefined) delete process.env[key];
-      else process.env[key] = savedEnv[key];
-    }
-    rmSync(dir, { recursive: true, force: true });
-  });
 
-  let server;
-  t.after(async () => { await server?.close(ctx).catch(() => {}); });
   server = await testServer({ plugins: [TEST_MODEL_PROVIDER] }, ctx);
   const by = await owner(server, ctx);
   const client = await server.client(by, ctx);
