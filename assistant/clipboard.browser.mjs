@@ -377,6 +377,10 @@ test('Today and steering isolate pasted drafts and deliver image bytes to the se
   const usage = app.locator('[data-usage]');
   await usage.getByText('Daily tokens').waitFor();
   await usage.locator('strong').filter({hasText:/^640$/}).waitFor();
+  const coverage = (await (await client.get(Dashboard, {}, context)).usage(context)).attemptCoverage;
+  assert.ok(coverage && coverage.sessions >= 2, 'Expected attempt evidence from both native sessions');
+  assert.deepEqual([coverage.attempts, coverage.generations, coverage.repeatedAttempts, coverage.unlinkedAttempts], [4, 4, 0, 0]);
+  assert.match(await usage.locator('[data-usage-attempts]').innerText(), /4 recorded attempts · 4 linked generations · 0 repeats · 0 unlinked/);
   for (const [name, session] of [['Manolo', main.session], ['general', task.session]]) {
     await usage.getByRole("button", {name: new RegExp(`^${name}.*320`)}).click();
     await usage.getByText(`Session · ${session.slice(-8)} — 320 tokens`, {exact:true}).waitFor();
