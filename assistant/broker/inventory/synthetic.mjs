@@ -94,6 +94,19 @@ export function inventoryTrial(home, authority, listItems) {
     return { items, next: rows[start + limit] ? position(rows[start + limit]) : null };
   }
 
+  function targets() {
+    const { rows, vaults, revision } = snapshot(true);
+    return { revision, choices: vaults.flatMap((vault, index) => {
+      const name = `Vault ${index + 1}`;
+      return [
+        { ref: token('vault', epoch, vault), name, vault, id: null, ...resolve({ vault, id: null }) },
+        ...rows.filter(row => row.vault === vault).map(row => ({
+          vault, id: row.id, ref: row.ref, name: `${name} / ${row.name}`, ...resolve(row),
+        })),
+      ];
+    }) };
+  }
+
   function preview(vault, id, policy) {
     const { rows, revision, vaults } = snapshot(true);
     check(vaults.includes(vault));
@@ -108,10 +121,12 @@ export function inventoryTrial(home, authority, listItems) {
     for (const row of rows) {
       const before = resolve(row), after = resolve(row, proposed);
       if (before.policy !== after.policy || before.source !== after.source) {
-        affected.push(Object.freeze({ name: row.name, ref: row.ref, before: before.policy, after: after.policy }));
+        affected.push(Object.freeze({ name: row.name, ref: row.ref, before: before.policy, after: after.policy, from: before.source, to: after.source }));
       }
     }
-    const review = Object.freeze({ vault, id, policy, affected: Object.freeze(affected) });
+    const review = Object.freeze({ vault, id, policy, revision,
+      before: Object.freeze(resolve({ vault, id })), after: Object.freeze(resolve({ vault, id }, proposed)),
+      affected: Object.freeze(affected) });
     previews.set(review, { revision, proposed });
     return review;
   }
@@ -135,5 +150,5 @@ export function inventoryTrial(home, authority, listItems) {
     return { ...resolve(row), revision: binding };
   }
 
-  return { agent: { list_secrets }, owner: { preview, apply }, recheck };
+  return { agent: { list_secrets }, owner: { targets, preview, apply }, recheck };
 }

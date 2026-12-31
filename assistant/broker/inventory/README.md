@@ -16,6 +16,21 @@ One instance per independently authenticated home and share epoch. The broker su
 
 Observed disappearance or version change rotates all handles and converts prior exceptions on the affected identity to Deny pending explicit owner review. A move uses the destination default; moving back cannot revive an observed stale Allow override. This does not detect unobserved out-and-back moves, ID reuse between snapshots, share revocation and restoration between checks or rollback after restart. Require independent lifecycle continuity and durable invalidation before live use. The recheck revision binds the exact reference, version and snapshot; it is **not approval**, authorization or a replay fence.
 
+## Disposable Settings slice (#314)
+
+With the repository dependencies and `chrome-headless-shell` available, run:
+
+```sh
+mise exec -- node --test assistant/broker/settings.test.mjs
+mise exec -- node --import @earendil-works/pi-roam/v1/testing/register assistant/broker/settings/check.mjs
+```
+
+The [test harness](../settings/check.mjs) contributes a temporary [Secrets row](../settings/web.tsx) to stock Roam 1.12.0 `PiSettings` → This Pi. It binds a test-server facet to one disposable owner and the synchronous synthetic inventory above, **not** to the TLS reader or a live provider. No managed plugin, worker tool, credential operation, release manifest or shared settings file is changed. The browser check is a separate focused command; the broker test glob includes the editor tests.
+
+`admitOwner` gates the hold, `OwnerAccess` checks current ownership, and managed `signedOwner` checks the bound person and signed caller. The [editor](../settings/editor.mjs) retains one pending immutable policy change per instance. A new preview replaces it. The same person and sign-in must present its random ticket within 30 seconds; commit consumes it and compares the underlying inventory and policy revision. The browser sees opaque choices, approved labels, effective policies and affected rows, not provider IDs. Inherit is only for items. Saving Ask does not approve any use.
+
+This is not independent broker authentication. The test process models the trusted authority and shares memory with the server. It cannot detect owner loss followed by restoration between observations without an independent monotonic ownership epoch. There is no durable policy store, provider configuration UI, trusted approval display or Today decision flow here. The trial's short list is not a large-inventory UI.
+
 ## Integration gates, not shipped behavior
 
 - **#314 Today → Settings → Secrets.** Independently authenticate current ownership at the broker for both preview and commit, including provider/share edits. Show vault defaults, item exceptions, inherited source and affected items. Preview uses broker IDs, never name matching. Inherit deletes the item rule. The fixture's frozen review identity and synchronous compare-and-set model single-use edits; production needs authenticated, expiring transactions with durable revision checks. No home API or agent file can write policy. A policy edit invalidates pending use snapshots even when changed back.

@@ -80,7 +80,7 @@ test('owner-only preview, compare-and-set, revocation and invalidation even acro
   const { ref } = agent.list_secrets().items[0];
   assert.deepEqual(Object.keys(agent), ['list_secrets']);
   const preview = owner.preview(a, null, 'Ask');
-  assert.deepEqual(preview.affected, [{ name: 'Example', ref, before: 'Deny', after: 'Ask' }]);
+  assert.deepEqual(preview.affected, [{ name: 'Example', ref, before: 'Deny', after: 'Ask', from: 'fallback', to: 'vault' }]);
   assert.throws(() => owner.apply({ ...preview, policy: 'Allow' }));
   access.owner = false;
   assert.throws(() => owner.apply(preview));
