@@ -284,6 +284,8 @@ const labels: Record<Dimension, string> = {
 	served: "Served model",
 	effort: "Provider effort",
 	requestedEffort: "Requested effort",
+	assignment: "Today session assignment",
+	assignmentSource: "Today assignment source",
 	initiative: "Initiative",
 	grid: "Grid",
 	sector: "Sector",
@@ -387,6 +389,11 @@ function Explorer({
 				don’t establish a value. Outcome counts are model calls, not distinct results. Filter by provider to
 				distinguish shared model IDs. Requested effort is not proof of provider effort.
 			</small>
+			<small>
+				Today assignments describe the session, not the cause of later calls. Task receipts are deliverables,
+				not proof of success. Historical sectors, initiatives and verified outcomes have no linked source yet.
+				Refresh to reflect moves or archives.
+			</small>
 			<div className={s.filters}>
 				<label>
 					Group by
@@ -470,7 +477,7 @@ function Explorer({
 					<h3>Compare by {labels[groupBy].toLowerCase()} · UTC</h3>
 					<small>
 						Previous: {since} – {previous} · Selected: {start} – {end}. Same filters, equal calendar days. Today may
-						be partial. Unknown is never matched. These observations do not measure efficiency: workload and
+						be partial. Unknown is never matched. Model and effort matches require one common provider. These observations do not measure efficiency: workload and
 						coverage can differ.
 					</small>
 					<div>
