@@ -75,6 +75,13 @@ const Action = union([
 ]);
 export type Action = Static<typeof Action>;
 const UsageSnapshot = obj({
+	attemptCoverage: opt(obj({ sessions: int(), attempts: int(), generations: int(), repeatedAttempts: int(), unlinkedAttempts: int() })),
+	errors: opt(int()),
+	aborted: opt(int()),
+	deferred: opt(int()),
+	compactions: opt(int()),
+	duplicates: opt(int()),
+
 	sessions: int(),
 	missing: int(),
 	skipped: int(),
@@ -98,13 +105,33 @@ const UsageSnapshot = obj({
 			estimates: int(),
 			bills: int(),
 			partialCache: int(),
+			provider: opt(str()),
+			requested: opt(str()),
+			served: opt(str()),
+			effort: opt(str()),
+			requestedEffort: opt(str()),
+			assignment: opt(str()),
+			assignmentSource: opt(str()),
+			initiative: opt(str()),
+			grid: opt(str()),
+			sector: opt(str()),
+			agent: opt(str()),
+			task: opt(str()),
+			trigger: opt(str()),
+			activity: opt(str()),
+			deliverable: opt(str()),
+			outcome: opt(str()),
+			reasoning: opt(num()),
+			reasoningReports: opt(num()),
+			elapsedMs: opt(num()),
+			elapsedReports: opt(num()),
 		}),
 	),
 });
 export type UsageSnapshot = Static<typeof UsageSnapshot>;
 
 export const Dashboard = assistant.remote("dashboard", {
-	version: 3,
+	version: 4,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),

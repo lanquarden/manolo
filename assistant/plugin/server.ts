@@ -1,11 +1,11 @@
 import { projectDefaults } from "./dispatch.ts";
 import type { WorkspaceId } from "@earendil-works/pi-roam/v1";
-import { usage } from "./usage-server.ts";
+import { authorizedUsage } from "./usage-access.ts";
 import { registerBackground } from "./background.ts";
 import { join } from "node:path";
 import { type Ctx, defineFacet, forbidden, type PiRoamPrincipal } from "@earendil-works/pi-roam/v1";
 import { admitOwner, Http, ServerRuntime, serveSelections } from "@earendil-works/pi-roam/v1/server";
-import { ChannelRows, channelRows, channels, markChannels, createChannel, createProject } from "./channels.ts";
+import { ChannelRows, channels, markChannels, createChannel, createProject } from "./channels.ts";
 import { type Action, Dashboard } from "./contract.ts";
 import { Planner } from "./planner.ts";
 import { registerRequests } from "./requests-server.ts";
@@ -39,7 +39,7 @@ export default defineFacet((host, facet) => {
 	serveSelections(host, [ChannelRows]);
 	host.serve(
 		Dashboard,
-		(_params, _principal, _admitted, self) => {
+		(_params, principal, _admitted, self) => {
 			const runtime = self.registry(ServerRuntime);
 			function plan(ctx: Ctx<PiRoamPrincipal>, action?: Action) {
 				const person = owner(ctx);
@@ -51,10 +51,7 @@ export default defineFacet((host, facet) => {
 				}
 			}
 			return {
-				usage: async (ctx) => {
-					const person = owner(ctx);
-					return usage(runtime.value.dataDir, person, await channelRows(ctx));
-				},
+				usage: (ctx) => authorizedUsage(ctx, principal, runtime.value.dataDir),
 				projects: async (ctx) => {
 					const person = owner(ctx);
 					const groups = await channels(ctx);
