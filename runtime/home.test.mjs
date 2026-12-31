@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { cp, mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -23,8 +23,9 @@ async function bind(server) {
   return server.address().port;
 }
 
-async function launch(t, script, env) {
+async function launch(t, script, env, prepare) {
   const home = await mkdtemp(join(tmpdir(), "home-test-"));
+  await prepare?.(home);
   if (env.MANOLO_ADMIN_BINDING) await cp(resolve("identity/admin"), join(home, ".config/pi/server/default/plugins/manolo.admin"), { recursive: true });
   const reservation = http.createServer();
   const port = await bind(reservation);
@@ -220,4 +221,58 @@ test('native admin needs separate enrollment and live co-owner grant; never the 
   await people.setOwner({ person: other.person, owner: false }, ctx);
   assert.equal((await admin()).status, 403);
   assert.equal((await primary.get(Me, {}, ctx)).me.value.owner, true);
+});
+
+// Probe both actual plugin processes in a fresh Home. No prompts, grants or
+// credentials in the observations, only the allowlist decisions.
+test('Home forwards only the exact Auditor opt-in to Roam server and session worker', { timeout: 90000 }, async t => {
+  const { BACKGROUND_CONTEXT, createHost, Workspace, webSocketLink, withAbortSignal } = await import('@earendil-works/pi-roam/v1');
+  const { AgentConversation, ROOT_MAIN } = await import('@earendil-works/pi-roam/v1/sessions');
+  for (const value of ['enabled', 'enabled ', undefined]) {
+    let folder;
+    const env = { MANOLO_HOME_KEY: key, MANOLO_AUDITOR_OTHER: 'sentinel' };
+    if (value !== undefined) env.MANOLO_AUDITOR_V1 = value;
+    const home = await launch(t, 'home.mjs', env, async root => {
+      folder = root;
+      const plugin = join(root, '.config/pi/server/default/plugins/test.audit');
+      await mkdir(plugin, { recursive: true });
+      await writeFile(join(plugin, 'plugin.json'), JSON.stringify({
+        name: 'test.audit', version: '1.0.0', title: 'Environment probe', description: 'Disposable launcher check',
+      }));
+      for (const facet of ['server', 'worker']) {
+        await writeFile(join(plugin, facet + '.ts'), `
+          import { defineFacet } from '@earendil-works/pi-roam/v1';
+          import { writeFileSync } from 'node:fs';
+          export default defineFacet(() => {
+            writeFileSync(${JSON.stringify(join(root, facet + '.json'))}, JSON.stringify({
+              enabled: process.env.MANOLO_AUDITOR_V1 === 'enabled',
+              present: 'MANOLO_AUDITOR_V1' in process.env,
+              leaked: 'MANOLO_HOME_KEY' in process.env || 'MANOLO_AUDITOR_OTHER' in process.env,
+            }));
+          });
+        `);
+      }
+    });
+    await home.ready();
+    const ctx = withAbortSignal(AbortSignal.timeout(20000), BACKGROUND_CONTEXT);
+    const response = await home.request(session, admitted, 'POST');
+    assert.equal(response.status, 200);
+    const client = createHost({ onError: () => {} });
+    const socket = new WebSocket(`ws://127.0.0.1:${home.roamPort}/chord`, ['pi-roam', `pi.token.${JSON.parse(response.body).token}`]);
+    try {
+      client.connect(webSocketLink(socket), { principal: { kind: 'server' } }, ctx);
+      await client.load([], ctx);
+      const pi = await client.get(Workspace, { workspace: '' }, ctx);
+      const made = await pi.makeWorkspace({ kind: 'pi.sessions.session', name: 'Probe', input: { shared: false, location: null } }, ctx);
+      await client.get(AgentConversation, { session: made.workspace, conversation: ROOT_MAIN }, ctx);
+      for (const facet of ['server', 'worker']) {
+        const observed = JSON.parse(await readFile(join(folder, facet + '.json'), 'utf8'));
+        assert.deepEqual(observed, { enabled: value === 'enabled', present: value === 'enabled', leaked: false }, facet);
+      }
+    } finally {
+      await client.close(BACKGROUND_CONTEXT).catch(() => {});
+      socket.close();
+      await home.stop();
+    }
+  }
 });

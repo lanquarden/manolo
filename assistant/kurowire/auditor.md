@@ -2,6 +2,8 @@
 
 Disabled by default. `mise exec -- npm run test:kurowire -- --managed --audit` sets `MANOLO_AUDITOR_V1=enabled` inside the fixture. The test uses a temporary Roam owner, two grids, scripted models, native tasks, a real owner turn and six pages of subsequent activity. It matches a pre-handoff task anchor and the native handoff and compaction timestamps after both context changes. It then restarts the server and checks that old page requests fail while receipts survive. Add `--audit-fault` to exercise a failed page-authorization transaction on the disposable artifact. Use `--audit-barrier` instead to freeze, demote or cap the Lead after the final worker proof in a disposable copy. The test checks that none of those pages disclose metadata despite a committed authorization, and that an unchanged control succeeds. No installation changes ship here.
 
+The Home launcher forwards only the exact `MANOLO_AUDITOR_V1=enabled` opt-in at startup to Roam and its session workers. It requires the managed Auditor artifact and creates no routes or audit grants. The chart does not set it. Leave it unset outside an approved trial.
+
 ## Owner steps in the trial
 
 Open **Today → Cross-grid grants → Lead metadata audits**. Select the existing Auditor → Lead route, check the exact session IDs, choose event types (none selected initially), then **Grant five-minute audit**. By default this covers the previous 15 minutes on the original main conversation. For an older incident, select **Choose a past window**, set the exclusive UTC end and 1–15 preceding minutes within the last seven days. Check the displayed UTC interval. The five-minute grant lifetime starts now, not at the incident.

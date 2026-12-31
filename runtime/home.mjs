@@ -30,6 +30,8 @@ const options = {
   env: { HOME: home, PATH: process.env.PATH, LANG: "C.UTF-8", TMPDIR: "/tmp", NODE_ENV: "production",
     MANOLO_PROJECT_DIR: project, PI_HOUSEHOLD_MEMBER_FILE: resolve(home, "manolo/household.json") },
 };
+// Opt in to the managed Auditor surface, never to a route or an audit grant.
+if (process.env.MANOLO_AUDITOR_V1 === "enabled") options.env.MANOLO_AUDITOR_V1 = "enabled";
 // The optional binding is a home-specific, operator-provisioned digest.
 const adminBinding = process.env.MANOLO_ADMIN_BINDING;
 if (adminBinding && /^[a-f0-9]{64}$/.test(adminBinding)) {
