@@ -62,8 +62,8 @@ test('raw Kurowire 0.18 exceeds the managed file budget; only the distinct packa
   const root = join(import.meta.dirname, '..');
   await assert.rejects(kurowireArtifact(root, { foldDialogs: false }), /Artifact mismatch/);
   const packaged = await kurowireArtifact(root);
-  assert.equal(packaged.files.length, 498);
-  assert.equal(packaged.version, '0.15.1');
+  assert.equal(packaged.files.length, 503);
+  assert.equal(packaged.version, '0.15.2');
   assert.equal(packaged.requiresRoam, '1.12.0');
   assert.equal(packaged.apiVersion, 1);
   assert.equal(packaged.storageVersion, 1);
@@ -210,7 +210,7 @@ test('real home pulls signed OCI, reloads without restart, gates grants, pins an
   const { 'manolo.assistant': _legacy, ...other } = grants;
   await configure('stable', undefined, { ...other, 'manolo.kurowire': ['assistant', 'orchestration'] });
   const swapped = await cli('apply');
-  assert.equal(swapped.active?.versions['manolo.kurowire'], '0.15.1');
+  assert.equal(swapped.active?.versions['manolo.kurowire'], '0.15.2');
   assert.equal(swapped.active.versions['manolo.assistant'], undefined);
   await configure('stable');
   const restored = await cli('apply');

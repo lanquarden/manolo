@@ -4,6 +4,19 @@ export function connectDelegations(path, source) {
     if (source.split(marker).length !== 2) throw Error(`Review delegation hook in ${path}: ${marker}`);
     source = source.replace(marker, () => value);
   }
+  // Share the pinned page query verbatim. saidIn itself projects text and is not an audit API.
+  if (path === 'transcript.ts') {
+    const begin = source.indexOf('const { items, more } = await feed.entries(');
+    const end = source.indexOf('// By their ids', begin);
+    if (begin < 0 || end < begin) throw Error('Review transcript paging');
+    const query = source.slice(begin, end).trim();
+    replace(query, 'const { items, more } = await transcriptPage(feed, before, root);');
+    replace('const PAGE = 100;', `const PAGE = 100;
+      export async function transcriptPage(feed: {entries: (args: {order:"descending",limit:number,maxEntry?:never}, root: Root)=>Promise<{items:unknown[],more:boolean}>},before:number|undefined,root:Root){
+        ${query}
+        return {items,more};
+      }`);
+  }
   if (path === 'worker.ts') {
     source =
       `import { HarnessPlugins } from '@earendil-works/pi-roam/v1/worker/harness';\nimport { noticeLock } from './notice-lock.ts';\n` +

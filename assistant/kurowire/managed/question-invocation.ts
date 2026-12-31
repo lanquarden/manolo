@@ -20,7 +20,7 @@ export function proves(
 }
 export async function invoke<T>(
   { api, raising }: Told,
-  action: Purpose,
+  action: Purpose | 'audit',
   args: { grant: string; grid: string; request: string; choice?: number },
   send: (nonce: string) => Promise<T>,
 ) {
