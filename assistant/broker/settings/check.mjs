@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, copyFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright-core';
-import { BACKGROUND_CONTEXT as ctx, defineFacet, forbidden, SIGN_IN_STORAGE } from '@earendil-works/pi-roam/v1';
+import { BACKGROUND_CONTEXT as ctx, defineFacet, forbidden, SIGN_IN_STORAGE, until, withAbortSignal } from '@earendil-works/pi-roam/v1';
 import { SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
 import { admitOwner, callerKey, OwnerAccess } from '@earendil-works/pi-roam/v1/server';
 import { testServer, person, thingsStore } from '@earendil-works/pi-roam/v1/testing';
@@ -30,8 +30,10 @@ try {
   await mkdir(dir);
   for (const file of ['web.tsx', 'contract.ts']) await copyFile(join(import.meta.dirname, file), join(dir, file));
   await writeFile(join(dir, 'plugin.json'), JSON.stringify({ name: 'manolo.secrets-trial', version: '0.0.1', title: 'Secrets trial', description: 'Offline settings test' }));
-  const policy = editor(inventory.owner, actor => actor.person === by?.person && access.owner && access.ownership);
   const facet = defineFacet(host => host.serve(Secrets, (_, principal, _admitted, self) => {
+    // A Chord admission loss retires this served instance, even when the
+    // rejected RPC never reaches our method. Never share its previews.
+    const policy = editor(inventory.owner, actor => actor.person === by?.person && access.owner && access.ownership);
     const live = self.get(OwnerAccess, { callerKey: callerKey(principal) });
     const call = method => async (args, context) => {
       try {
@@ -68,6 +70,17 @@ try {
   const changed = await first.list({}, ctx);
   const clear = await first.preview({ revision: changed.revision, ref: choices[1].ref, policy: 'Inherit' }, ctx);
   await first.commit({ ticket: clear.ticket }, ctx);
+  const beforeLoss = await first.list({}, ctx);
+  const stale = await first.preview({ revision: beforeLoss.revision, ref: choices[1].ref, policy: 'Allow' }, ctx);
+  await store.setOwner({ person: by.person, owner: false }, ctx);
+  await assert.rejects(first.commit({ ticket: stale.ticket }, ctx));
+  await store.setOwner({ person: by.person, owner: true }, ctx);
+  const restored = first;
+  await until(restored.state, s => s.kind === "live", withAbortSignal(AbortSignal.timeout(5000), ctx));
+  assert.equal(restored.state.value.kind, "live");
+  await assert.rejects(restored.commit({ ticket: stale.ticket }, ctx), /unavailable|forbidden/i);
+  assert.equal((await restored.list({}, ctx)).choices[1].policy, 'Deny');
+  console.log('PASS same signed client cannot revive a preview after native owner loss');
   await a.close(ctx);
   await b.close(ctx);
   browser = await chromium.launch({ executablePath: execFileSync('which', ['chrome-headless-shell'], {encoding:'utf8'}).trim() });
