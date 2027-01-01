@@ -14,7 +14,7 @@ function options({ identity, stock, ownerId }) {
     owner: caller => caller === principal ? ownerId : null,
   };
 }
-export function initialize({identity, stock, temp, ownerId = 'synthetic-owner'}) {
+export function initialize({identity, stock, temp, ownerId}) {
   const roster = { identity, stock, temp, ownerId };
   mkdirSync(join(dir,'private'), {mode:0o700});
   writeFileSync(join(dir,'roster'),JSON.stringify(roster),{flag:'wx',mode:0o400});

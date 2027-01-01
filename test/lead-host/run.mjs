@@ -8,6 +8,11 @@ import { patch, replace } from './patch.mjs';
 if (import.meta.main && process.argv.length > 2) {
   assert.deepEqual(process.argv.slice(2), ['proof']);
   process.umask(0o077);
+  await import('../../assistant/kurowire/managed/lead-enrollment.ts');
+  for (const scope of ['MD', 'Home Ops', 'Personal Brand']) run(scope);
+}
+
+function run(scope) {
   const root = resolve(import.meta.dirname, '../..');
   const tmp = mkdtempSync('/tmp/lh.');
   try {
@@ -24,6 +29,7 @@ if (import.meta.main && process.argv.length > 2) {
     const end = source.indexOf('\n}\ntry {\n  await run();');
     assert.ok(start > 0 && end > start);
     source = source.slice(0,start) + read('./cases.txt') + source.slice(end);
+    source = replace(source, "scope: 'MD', mode: 'rolling'", `scope: ${JSON.stringify(scope)}, mode: 'rolling'`);
     source = replace(source, "  async function restart() {", `  await (await import("../../authority.mjs")).initialize({identity,stock:[stock,altStock,sibling],ownerId:by.person,temp});
   async function restart() {`);
     source = replace(source, '    await f.submit({', `    if (options.syntheticNewTask) writeFileSync('facts.pending', JSON.stringify({
@@ -46,13 +52,23 @@ if (import.meta.main && process.argv.length > 2) {
                 if (response.stopReason === 'error') record({kind:'replayDenied'});
               }
               if (state().observerFault`));
+    writeFileSync(worker, replace(readFileSync(worker,'utf8'), `beforeProviderRequest: async ({ payload }) =>
+              state().rewrite ? { payload: { ...payload, messages: [] } } : undefined,`,
+      `beforeProviderRequest: async ({ payload }) => {
+        if (state().pauseDispatch) {
+          record({kind:'dispatchBarrier'});
+          for (let i=0;i<200 && state().pauseDispatch;i++) await new Promise(resolve=>setTimeout(resolve,10));
+          if (state().pauseDispatch) throw Error('Timed out waiting for withdrawal');
+        }
+        return state().rewrite ? {payload:{...payload,messages:[]}} : undefined;
+      },`));
     writeFileSync(join(tmp,'test/lead-window/proof.mjs'),source);
     const child = spawnSync(process.execPath,['--import','@earendil-works/pi-roam/v1/testing/register','test/lead-window/proof.mjs','--negative'],{
       cwd:tmp, env:{ HOME:tmp, PATH:'/usr/bin:/bin', TMPDIR:tmp, XDG_RUNTIME_DIR:tmp }, timeout:120000, encoding:'utf8',
     });
-    if (child.status !== 0) console.error('Host proof failed', child.signal ?? child.status);
+    if (child.status !== 0) console.error('Host proof failed', scope, child.signal ?? child.status);
     assert.equal(child.status,0);
     assert.match(child.stdout,/PASS host/);
-    console.log(child.stdout.trim());
+    console.log(scope, child.stdout.trim());
   } finally { rmSync(tmp,{recursive:true,force:true}); }
 }

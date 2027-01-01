@@ -1,8 +1,10 @@
   const blocked = { expected: [], reason: 'model_error' };
   const facts = () => JSON.parse(readFileSync('facts','utf8'));
-  await step(1,{target:stock,mark:'RUN090'});
+  const stockControl = await step(1,{target:stock,mark:'RUN090'});
+  assert.ok(!stockControl.log.some(e=>['prepared','started'].includes(e.kind)));
   await selectFor(altStock,alternate);
-  await step(1,{target:altStock,mark:'RUN091'});
+  const independent = await step(1,{target:altStock,mark:'RUN091'});
+  assert.ok(independent.log.some(e=>e.kind==='independent'));
   for(let i=1;i<=8;i++) {
     const {wire:[w]} = await step(1,{padding:5000});
     if (i===3) assert.ok(w.past.includes(2));
@@ -44,14 +46,26 @@
   assert.equal(delivery.reason,'model_error');
   assert.ok(!facts().refused.includes(delivery.first));
   assert.ok((await step(1)).wire[0].returned);
-  await step(90000,blocked); // unmarked person input is NOT positive disposal authority
-  await step(1,blocked);
+  if (identity.scope === 'MD') {
+    await step(90000,blocked); // unmarked person input is NOT positive disposal authority
+    await step(1,blocked);
+    await (await import('../../authority.mjs')).withdraw();
+  } else {
+    const pending = step(1,{...blocked,pauseDispatch:true});
+    await waitFor(()=>events().some(e=>e.kind==='dispatchBarrier'));
+    await (await import('../../authority.mjs')).withdraw();
+    save('switch',JSON.stringify({binding}));
+    const late = await pending;
+    assert.ok(late.log.some(e=>e.kind==='prepared'));
+    assert.ok(!late.log.some(e=>e.kind==='started'));
+  }
   assert.deepEqual(facts().refused,rejected);
-  await (await import('../../authority.mjs')).withdraw();
   const revoked = await step(1,blocked);
   assert.ok(!revoked.log.some(e=>['prepared','started'].includes(e.kind)));
   rmSync('private/lead.sqlite');
   await restart();
   await step(1,blocked);
-  await step(1,{target:stock,mark:'RUN092'});
+  const isolated = await step(1,{target:stock,mark:'RUN092'});
+  assert.ok(isolated.wire[0].marks.includes('RUN090'));
+  assert.ok(!isolated.log.some(e=>['prepared','started'].includes(e.kind)));
   console.log('PASS host',calls.length,'requests');

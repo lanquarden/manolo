@@ -74,3 +74,31 @@ test('no context or preparation, alternate registrations, stale generations and 
   current = false;
   assert.throws(()=>g.authorize(route,model,{messages:[]},runtime.signal));
 });
+
+test('enrollment start rechecks recovery and consumes the signal even if the revision changed', async ()=>{
+  let revision = 1, entries = 0;
+  const g = gate(session, {
+    stock:()=>false,
+    prepare:()=>({kind:'target',permit:{},generation:1,binding}),
+    dispatch(_permit,route,start) {
+      assert.deepEqual(route,{...binding,conversation:'1'});
+      entries++;
+      revision++;
+      start();
+    },
+  });
+  const signal = new AbortController().signal;
+  const runtime = {conversationId:1,signal};
+  assert.ok(g.begin(runtime,{provider:model.provider,modelId:model.id},1));
+  g.seal(signal,binding,[],()=>revision===1);
+  assert.ok(g.ready(runtime,model,[]));
+  const provider = g.register({id:'one',streamSimple(){}});
+  g.authorize(provider,model,{messages:[]},signal);
+  g.held(signal,'one',model,[]);
+  const transport = g.transport(signal,model);
+  transport.payload({messages:[]});
+  const invoke = () => transport.fetch(binding.endpoint+'/chat/completions',{method:'POST',body:'{"messages":[]}'});
+  await assert.rejects(invoke,/Lead request withheld/);
+  await assert.rejects(invoke,/Lead request withheld/);
+  assert.equal(entries,1);
+});
