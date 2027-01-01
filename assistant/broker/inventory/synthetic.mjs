@@ -8,6 +8,10 @@ function check(ok) {
 const uuid = value => typeof value === 'string' && /^[a-z0-9]{26}$/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
 
+// Only the synchronous, file-backed fixture can share its policy lock with a spend.
+const durableTrials = new WeakMap();
+export const boundHome = trial => durableTrials.get(trial);
+
 export function inventoryTrial(home, authority, listItems, binding) {
   let key = randomBytes(32);
   const token = (...parts) => createHmac('sha256', key).update(JSON.stringify([home, ...parts])).digest('base64url');
@@ -191,11 +195,13 @@ export function inventoryTrial(home, authority, listItems, binding) {
   }
 
   const guarded = fn => (...args) => run(() => fn(...args));
-  return {
+  const trial = Object.freeze({
     agent: { list_secrets: guarded(list_secrets) },
     owner: { targets: guarded(targets), preview: guarded(preview), apply: guarded(apply) },
     recheck: guarded(recheck),
     // Broker-only synchronous transition under the same policy write lock.
     fence: guarded((ref, expected, transition) => transition(recheck(ref, expected))),
-  };
+  });
+  if (transact) durableTrials.set(trial, home);
+  return trial;
 }

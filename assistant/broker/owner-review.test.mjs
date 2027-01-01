@@ -1,0 +1,148 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { inventoryTrial } from './inventory/synthetic.mjs';
+import { provisionPolicy } from './inventory/policy-store.mjs';
+import { independentTrial, initializeTrial, invocation, readiness } from './inventory/owner-review.mjs';
+import { required } from './workload/synthetic.mjs';
+
+function fixture(t, policy = 'Ask', pause) {
+  const dir = mkdtempSync(join(tmpdir(), 'independent-ask-'));
+  const file = join(dir, 'decision.sqlite');
+  const vault = 'v'.repeat(26);
+  const binding = provisionPolicy(join(dir, 'policy.sqlite'), 'first', 1, [vault]);
+  initializeTrial(file);
+  const access = { home: 'first', epoch: 1, owner: true, shared: [vault], revision: 1, ownership: 1 };
+  const item = { id: 'i'.repeat(26), version: 1, publicLabel: 'Office', vault: { id: vault } };
+  const inventory = inventoryTrial('first', () => access, () => ({ revision: access.revision, items: [item] }), binding);
+  const set = value => inventory.owner.apply(inventory.owner.preview(vault, null, value));
+  if (policy) set(policy);
+  const ref = inventory.agent.list_secrets().items[0].ref;
+  const control = {
+    time: 100, host: { scope: { ...invocation }, live: { ...required }, todayIntent: true },
+    owner: { home: 'first', person: 'owner', origin: 'https://owner.invalid', independentSession: 'owner-1', generation: 1, live: true },
+  };
+  const connections = [];
+  t.after(() => {
+    for (const api of connections) api.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  function boot(source = inventory) {
+    const api = independentTrial({ file, inventory: source, ref, now: () => control.time, pause,
+      host: () => control.host, identity: () => control.owner, decision: () => control.proof });
+    connections.push(api);
+    return api;
+  }
+  const api = boot();
+  function prepare(choice = 'approve') {
+    assert.deepEqual(api.worker.begin(), { status: 'owner-review' });
+    const review = api.owner.review();
+    control.proof = { choice, review: { ...review }, independentSession: 'owner-1', verified: true, present: true };
+    return review;
+  }
+  return { api, control, boot, set, access, item, prepare, inventory };
+}
+
+test('no caller scope, home evidence or Today intent substitutes for a separate owner decision', async t => {
+  const { api, control, boot, inventory } = fixture(t);
+  assert.deepEqual(Object.keys(api.worker), ['begin']);
+  assert.throws(() => boot({ ...inventory, home: 'first' }));
+  assert.throws(() => api.worker.begin({ ...invocation, destination: 'https://other.invalid' }));
+  control.host.live.frozen = true;
+  assert.throws(() => api.worker.begin());
+  control.host.live.frozen = false;
+  api.worker.begin();
+  control.owner.independentSession = invocation.signIn;
+  assert.throws(() => api.owner.review());
+  control.owner.independentSession = 'owner-1';
+  assert.throws(() => api.owner.review({ person: 'owner' }));
+  const review = api.owner.review();
+  await assert.rejects(api.finish({ review, choice: 'approve' }));
+  assert.deepEqual(await api.finish(), { status: 'refused' });
+  assert.equal(api.effects(), 0);
+});
+
+test('exact independent review binds every field, including parameters, item and audience', async t => {
+  const first = fixture(t).prepare();
+  assert.equal(first.audience, 'first/owner only');
+  assert.equal(first.parameters, 'no query, body or redirects; 204 only');
+  assert.equal(Object.isFrozen(first), true);
+  assert.doesNotMatch(JSON.stringify(first), /v{26}|i{26}/);
+  for (const key of Object.keys(first)) {
+    const x = fixture(t);
+    x.prepare();
+    x.control.proof.review[key] = 'substituted';
+    assert.equal((await x.api.finish()).status, 'refused', key);
+    assert.equal(x.api.effects(), 0);
+  }
+  for (const mutate of [
+    x => x.control.proof.review = first, x => x.control.proof.verified = false,
+    x => x.control.proof.present = false, x => x.control.proof.independentSession = 'today-1',
+    x => x.control.owner.origin = 'https://other.invalid', x => x.control.owner.person = 'other',
+    x => x.control.host.scope.task = 'other', x => x.control.host.scope.home = 'second',
+    x => x.control.host.todayIntent = false, x => x.control.time += 30000, x => x.control.time--,
+    x => { x.set('Deny'); x.set('Ask'); }, x => x.access.ownership++, x => x.access.shared = [],
+    x => { x.item.version++; x.access.revision++; }, x => x.control.proof.redirect = true,
+  ]) {
+    const x = fixture(t);
+    x.prepare();
+    mutate(x);
+    assert.equal((await x.api.finish()).status, 'refused');
+    assert.equal(x.api.state(), 'retired');
+    assert.equal(x.api.effects(), 0);
+  }
+});
+
+test('Deny is final, Allow still requires live authority, no provisioning after simulated success', async t => {
+  for (const policy of [null, 'Deny']) {
+    const { api } = fixture(t, policy);
+    assert.match(api.worker.begin().reason, /Settings → Secrets/);
+    assert.throws(() => api.owner.review());
+    await assert.rejects(api.finish());
+    assert.equal(api.effects(), 0);
+  }
+  const denied = fixture(t);
+  denied.prepare('deny');
+  assert.equal((await denied.api.finish()).status, 'denied');
+  await assert.rejects(denied.api.finish());
+  assert.equal(denied.boot().state(), 'denied');
+  for (const frozen of [false, true]) {
+    const { api, control } = fixture(t, 'Allow');
+    assert.equal(api.worker.begin().status, 'eligible');
+    assert.throws(() => api.owner.review());
+    control.host.live.frozen = frozen;
+    assert.equal((await api.finish()).status, frozen ? 'refused' : 'simulated');
+    assert.equal(api.effects(), frozen ? 0 : 1);
+  }
+  assert.deepEqual(readiness, { ready: false, provision: false, reason: 'protected host attestation absent' });
+  assert.throws(() => { readiness.ready = true; });
+});
+
+test('spend once across contenders; reopen retires pending and fences interrupted work', async t => {
+  const f = fixture(t);
+  const second = f.boot();
+  f.prepare();
+  assert.throws(() => second.worker.begin());
+  const result = await Promise.allSettled([f.api.finish(), f.api.finish(), second.finish()]);
+  assert.deepEqual(result.map(r => r.status), ['fulfilled', 'rejected', 'rejected']);
+  assert.equal(result[0].value.status, 'simulated');
+  assert.equal(f.api.effects(), 1);
+  assert.equal(f.boot().state(), 'done');
+  const pending = fixture(t);
+  pending.prepare();
+  assert.equal(pending.boot().state(), 'retired');
+  await assert.rejects(pending.api.finish());
+  for (const stage of ['spent', 'dispatch']) {
+    for (const change of [x => x.set('Deny'), x => x.control.owner.live = false,
+      x => x.control.host.live.revoked = true, x => x.control.time += 30000, x => x.boot()]) {
+      const x = fixture(t, 'Ask', phase => { if (phase === stage) change(x); });
+      x.prepare();
+      assert.deepEqual(await x.api.finish(), { status: 'unknown' });
+      assert.equal(x.api.effects(), stage === 'spent' ? 0 : 1);
+      assert.equal(x.boot().state(), 'unknown');
+      await assert.rejects(x.api.finish());
+    }
+  }
+});
