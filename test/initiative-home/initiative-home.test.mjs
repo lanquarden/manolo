@@ -1171,3 +1171,20 @@ test('a previously opened per-origin writer cannot bypass keyed mode; no implici
   assert.throws(() => initiativeHome({ home: old.home, db, ...old.callbacks(), resolveAction: () => null }),
     { code: 'ERR_INITIATIVE_ACTION_MODE' });
 });
+
+test('async action resolvers deny without leaking a rejection or consuming a claim', async t => {
+  const f = actionFixture(t);
+  const { h, refs } = await f.ready('a', 'one');
+  const identity = f.actions.get(refs.initiative);
+  const reject = async () => { throw new Error('synthetic-private-resolver-failure'); };
+  for (const resolve of [() => Promise.resolve(identity), reject]) {
+    f.actions.set(refs.initiative, resolve());
+    assert.equal(await h.reserveWork(refs, 'vpn.read'), false);
+    await new Promise(resolve => setImmediate(resolve)); // pass the unhandled rejection checkpoint
+  }
+  f.actions.set(refs.initiative, identity);
+  assert.equal(await h.reserveWork(refs, 'vpn.read'), true);
+  f.actions.set(refs.initiative, reject());
+  assert.equal(await h.readWork(refs), null);
+  await new Promise(resolve => setImmediate(resolve));
+});

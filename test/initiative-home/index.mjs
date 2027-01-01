@@ -587,7 +587,13 @@ export function initiativeHome({
   function actionFor(refs, native) {
     const fields = ['key', 'target', 'revision'];
     try {
-      return snapshot(resolveAction(refs, native, WORK), fields, allOpaque(fields));
+      const action = resolveAction(refs, native, WORK);
+      if (typeof action?.then === 'function') {
+        // Observe failures without logging private details or accepting async authority.
+        void Promise.resolve(action).catch(() => {});
+        return null;
+      }
+      return snapshot(action, fields, allOpaque(fields));
     } catch { return null; }
   }
 
