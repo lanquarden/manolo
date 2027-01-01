@@ -8,6 +8,7 @@
 - [Update skill: branch tests and fleet rollout](../updates/skills/manolo-updates/SKILL.md) — choose CI, signed promotion or a GitOps image change.
 - [Capability releases](capabilities.md) — sign, promote, pin and roll back plugins and skills in running homes.
 - [Manolo assistant](../assistant/README.md) — personal conversations, scheduling, task supervision and agent feedback.
+- [Interactive Inbox preview proposal](inbox-preview-proposal.md) — owner review and isolation verification plan only.
 - [Assistant continuity ADR draft](assistant-continuity.md) — proposed native history, scoped work and private result delivery.
 - [Combined initiative continuity trial](initiative-continuity.md) — disposable verified DM → scoped diagnostic → owner Work projection fixture.
 - [Kurowire and Today](../assistant/kurowire/README.md) — isolated replacement build and browser example.
