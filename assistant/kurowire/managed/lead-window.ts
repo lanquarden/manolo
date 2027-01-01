@@ -1,3 +1,6 @@
+// Offline recovery contract and limitations: ../../../test/lead-window/recovery.md
+import { createHash } from 'node:crypto';
+import { serialize } from 'node:v8';
 import { isDeepStrictEqual } from 'node:util';
 import type { ContextView, Message } from '@earendil-works/pi-roam/v1/worker';
 
@@ -7,8 +10,64 @@ export type Window = {
   starts: number[];
   inputs: number[];
   assignments: number[];
+  recoverySession?: string;
+  recoveryConversation?: number;
+  refusalCount?: number;
+  refusalDigest?: string;
 };
 export const emptyWindow = (): Window => ({ starts: [], inputs: [], assignments: [] });
+
+// Host-only, synchronous and local to this module instance. Not a wire token.
+export type RecoveryScope = { session: string; conversationId: number; revision: string };
+export type RecoveryEvidence = RecoveryScope & {
+  completed: readonly number[];
+  superseded: readonly number[];
+  settled: readonly number[];
+  refused: readonly number[];
+};
+declare const marker: unique symbol;
+export type Recovery = { readonly [marker]: true };
+const recoveries = new WeakMap<Recovery, {
+  view: ContextView; first: number; previous: Window; evidence: RecoveryEvidence;
+  check: () => void; used: boolean;
+}>();
+function requireRecovery(ok: unknown): asserts ok {
+  if (!ok) throw Error('Invalid or stale Lead recovery');
+}
+const digest = (value: unknown) => createHash('sha256').update(serialize(value)).digest('hex');
+
+export function recoveryMarks(view: ContextView, first: number, previous: Window,
+  evidence: RecoveryEvidence, current: () => RecoveryScope): Recovery {
+  const { session, conversationId, revision } = evidence;
+  requireRecovery(typeof session === 'string' && session.trim() && typeof revision === 'string' && revision.trim() &&
+    Number.isSafeInteger(conversationId) && conversationId > 0 && typeof current === 'function' &&
+    view.entries.every(e => e.conversationId === conversationId));
+  const scope = { session, conversationId, revision };
+  const snapshot = structuredClone(evidence);
+  const fingerprint = digest([view, previous]);
+  let valid = true;
+  const check = () => {
+    requireRecovery(valid);
+    // Any observed drift permanently invalidates this attempt, even on restore.
+    valid = false;
+    const live = current();
+    if (live instanceof Promise) void live.catch(() => {});
+    requireRecovery(isDeepStrictEqual(live, scope) && isDeepStrictEqual(snapshot, evidence) &&
+      digest([view, previous]) === fingerprint);
+    valid = true;
+  };
+  check();
+  const key = Object.freeze({}) as Recovery;
+  recoveries.set(key, { view, first, previous, evidence: snapshot, check, used: false });
+  return key;
+}
+
+// Call synchronously at the host's final dispatch fence, not just at preparation.
+export function assertRecoveryCurrent(key: Recovery) {
+  const record = recoveries.get(key);
+  requireRecovery(record?.used);
+  record.check();
+}
 
 // A projection may never send half a tool exchange, even on a malformed view.
 function paired(messages: readonly Message[]) {
@@ -34,7 +93,7 @@ export function projectWindow(
   messages: readonly Message[],
   first: number,
   previous: Window,
-  marks: { inputs: number[] },
+  marks: { inputs: number[]; recovery?: Recovery },
   model: { contextWindow: number; maxTokens: number },
 ) {
   const { contextWindow, maxTokens } = model;
@@ -43,10 +102,22 @@ export function projectWindow(
     throw Error('Invalid Lead budget or run');
   if (view.entries.length !== view.contributions.length || view.head || !isDeepStrictEqual(messages, view.messages) || view.entries.some((e) => e.edits?.length))
     throw Error('Unsupported Lead context');
+  const recovery = marks.recovery === undefined ? undefined : recoveries.get(marks.recovery);
+  if (marks.recovery !== undefined) {
+    requireRecovery(recovery && !recovery.used && recovery.view === view && recovery.previous === previous && recovery.first === first);
+    recovery.check();
+  }
+  if (previous.recoverySession !== undefined || previous.recoveryConversation !== undefined ||
+    previous.refusalCount !== undefined || previous.refusalDigest !== undefined) {
+    requireRecovery(recovery && previous.recoverySession === recovery.evidence.session &&
+      previous.recoveryConversation === recovery.evidence.conversationId && previous.refusalCount !== undefined &&
+      previous.refusalDigest !== undefined);
+  }
   const starts = [...previous.starts];
-  if (starts.some((id, i) => !(id > (starts[i - 1] ?? 0) && id <= first))) throw Error('Invalid Lead cursor');
+  if (starts.some((id, i) => !Number.isSafeInteger(id) || !(id > (starts[i - 1] ?? 0) && id <= first))) throw Error('Invalid Lead cursor');
   if (starts.at(-1) !== first) starts.push(first);
   const assignments = new Set(previous.assignments);
+  const assignmentCalls = new Set<number>();
   const pins = new Set([...previous.inputs, ...marks.inputs]);
   const rounds = new Set<number>();
   const validInputs = new Set<number>();
@@ -75,16 +146,17 @@ export function projectWindow(
         message.role === 'assistant' &&
         message.content.some((part) => part.type === 'toolCall' && part.name === 'assign_task')
       ) {
+        assignmentCalls.add(id);
         // If a hook missed a run, the preceding known interval is a safe
         // superset. Never guess its start from a user or assistant role.
         const start = starts.findLast((n) => n <= id);
         if (start !== undefined) rounds.add(start);
-        else if (!assignments.has(id)) throw Error('Untracked retired assignment');
+        else if (!assignments.has(id) && !recovery) throw Error('Untracked retired assignment');
       }
     }
   }
   if (!starts.every((id) => ids.has(id)) || view.messages.length !== owners.size) throw Error('Missing contribution');
-  // Keep every assignment round even after a return. A gathered result is not
+  // By default keep every assignment round even after a return. A gathered result is not
   // proof that all parallel work was delivered. Never infer settlement from text.
   let run = 0;
   for (const id of ids) {
@@ -93,7 +165,59 @@ export function projectWindow(
   }
   for (const id of pins) if (!validInputs.has(id)) throw Error('Missing pinned input');
   for (const id of assignments) if (!ids.has(id)) throw Error('Missing assignment entry');
-  const state = { starts, inputs: [...pins], assignments: [...assignments] };
+  const refused = new Set<number>();
+  const incomplete = new Set<number>();
+  const refusalHash = (ids: number[]) => createHash('sha256').update(JSON.stringify(ids)).digest('hex');
+  if (recovery) {
+    const { completed, superseded, settled, refused: rejected } = recovery.evidence;
+    for (const list of [completed, superseded, settled, rejected]) {
+      requireRecovery(Array.isArray(list) && list.length === new Set(list).size &&
+        list.every(id => Number.isSafeInteger(id) && ids.has(id) && id < first));
+    }
+    const closed = new Set(completed);
+    const boundaries = [...new Set([...completed, ...starts])].sort((a, b) => a - b);
+    const runOf = new Map<number, number>();
+    let index = 0;
+    for (const id of ids) {
+      while (index + 1 < boundaries.length && boundaries[index + 1]! <= id) index++;
+      if (id >= boundaries[0]!) runOf.set(id, boundaries[index]!);
+    }
+    for (const id of starts) if (!closed.has(id)) incomplete.add(id);
+    for (const id of [...superseded, ...rejected]) {
+      requireRecovery(validInputs.has(id) && closed.has(runOf.get(id)!) && pins.delete(id));
+    }
+    // Refusals are append-only in commitment order. Losing a receipt must
+    // never cause an earlier rejected turn to reappear on a later send.
+    if (previous.refusalCount !== undefined || previous.refusalDigest !== undefined) {
+      const count = previous.refusalCount;
+      requireRecovery(count !== undefined && Number.isSafeInteger(count) && count >= 0 && count <= rejected.length &&
+        previous.refusalDigest === refusalHash(rejected.slice(0, count)));
+    }
+    for (const id of rejected) refused.add(id);
+    const resolved = new Set(settled);
+    for (const id of resolved) requireRecovery(assignmentCalls.has(id) && closed.has(runOf.get(id)!));
+    // Settlement of one assistant entry does not settle a second assignment
+    // in the same interval. Never use a returned message as evidence of either.
+    const open = new Set<number>();
+    for (const id of assignmentCalls) {
+      const start = runOf.get(id);
+      requireRecovery(start !== undefined);
+      if (!resolved.has(id)) open.add(start);
+    }
+    for (const [id, start] of runOf) {
+      if (open.has(start)) assignments.add(id);
+      else if (closed.has(start)) assignments.delete(id);
+    }
+    for (const id of refused) requireRecovery(!assignments.has(id));
+    paired(view.messages);
+  }
+  const state: Window = { starts, inputs: [...pins], assignments: [...assignments] };
+  if (recovery) {
+    state.recoverySession = recovery.evidence.session;
+    state.recoveryConversation = recovery.evidence.conversationId;
+    state.refusalCount = refused.size;
+    state.refusalDigest = refusalHash([...refused]);
+  }
   let bytes = 1;
   const weights = new Map<number, number>();
   let index = 0;
@@ -110,7 +234,8 @@ export function projectWindow(
       message.role === 'system' ||
       (message.role === 'user' && pins.has(id)) ||
       assignments.has(id);
-    const start = pinned ? Infinity : id < starts[0]! ? 0 : starts[index]!;
+    // A definitive rejection is never replayed, even below the watermark.
+    const start = refused.has(id) ? 0 : pinned ? Infinity : id < starts[0]! ? 0 : starts[index]!;
     if (start >= starts[0]!) {
       const weight = Buffer.byteLength(JSON.stringify(message)) + 1;
       bytes += weight;
@@ -118,16 +243,20 @@ export function projectWindow(
     }
     return { start, message };
   });
-  const high = Math.floor(usable * 0.5),
-    low = Math.floor(usable * 0.1);
+  const high = Math.floor(usable / 2),
+    low = Math.floor(usable / 10);
   const before = Math.ceil(bytes / 4);
   let cut = 0;
   if (before >= high) {
-    while (cut < starts.length - 1 && Math.ceil(bytes / 4) > low) bytes -= weights.get(starts[cut++]!) ?? 0;
+    while (cut < starts.length - 1 && !incomplete.has(starts[cut]!) && Math.ceil(bytes / 4) > low) bytes -= weights.get(starts[cut++]!) ?? 0;
   }
   state.starts = starts.slice(cut);
   const kept = rows.filter((r) => r.start >= state.starts[0]!).map((r) => r.message);
   paired(kept);
   const after = Math.ceil(bytes / 4);
+  if (recovery) {
+    recovery.check();
+    recovery.used = true;
+  }
   return { state, before, after, high, low, overflow: after > usable, messages: kept };
 }
