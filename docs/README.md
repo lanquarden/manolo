@@ -3,6 +3,7 @@
 - [Getting started](../README.md) · [Contributor instructions](../AGENTS.md)
 - [Architecture](roam-architecture.md) — one Google entry point, separate Roam owners, storage and trust boundaries.
 - [External MCP access](adr/0001-external-mcp.md) — workload isolation, household calendar permissions and adding backends.
+- [Broker-owned HA state check](broker-owned-ha-state.md) — proposal-only homes, independent owner confirmation and blocked release gates.
 - [Deployment](deployment.md) — prepare, verify and roll back the Kubernetes release in `ai`.
 - [Offline retention inventory](retention.md) — stopped snapshot metadata only; no pruning.
 - [Update skill: branch tests and fleet rollout](../updates/skills/manolo-updates/SKILL.md) — choose CI, signed promotion or a GitOps image change.
