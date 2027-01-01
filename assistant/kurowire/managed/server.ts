@@ -1,3 +1,4 @@
+import { AuditReceipts } from './audit-receipts.ts';
 import { serveLifecycle } from "./lifecycle-server.ts";
 import { serveDiscord } from "./discord-server.ts";
 import { serveDecisions } from "./decision-server.ts";
@@ -20,7 +21,18 @@ export default defineFacet((host, self) => {
   self.contribute(Http, { routes: {
     'GET /__manolo/health/manolo.kurowire': {
       public: true,
-      handler: async () => ({ kind: 'json', value: { ok: GridKind.name === 'manolo.kurowire.grid' } }),
+      handler: async (_, ctx) => {
+        let ok = GridKind.name === 'manolo.kurowire.grid';
+        if (process.env.MANOLO_AUDITOR_V1 === 'enabled') {
+          try {
+            // Require activation, not any receipt, principal or grant.
+            await ctx.get(AuditReceipts, {}, { readyTimeout: 2500 });
+          } catch {
+            ok = false;
+          }
+        }
+        return { kind: 'json', value: { ok } };
+      },
     },
   } });
 });

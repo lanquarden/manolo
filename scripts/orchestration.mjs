@@ -10,11 +10,17 @@ const cases = {
   brokerToday: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--broker"],
   gridChannel: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/whatsapp-grid.test.mjs"],
   decisions: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--decisions"],
+  receiptCompatibility: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check-receipt-compatibility.mjs"],
+  investigationFault: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--audit", "--investigation", "--investigation-fault"],
+  investigation: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--audit", "--investigation"],
+  auditBarrier: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--audit", "--audit-barrier"],
+  auditFault: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--audit", "--audit-fault"],
+  auditor: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--audit"],
   questionAccess: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--question-access"],
   questionBarrier: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--question-barrier"],
   managedGrid: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed"],
   kurowire: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs"],
-  controls: tests('test/lead-context-contract.test.mjs', 'assistant/*.spec.mjs', 'scripts/model-smoke.test.mjs'),
+  controls: tests('assistant/kurowire/audit-inventory.test.mjs', 'test/audit-excerpt.test.mjs', 'test/lead-context-contract.test.mjs', 'assistant/*.spec.mjs', 'scripts/model-smoke.test.mjs'),
   initiativeHome: ['--import', '@earendil-works/pi-roam/v1/testing/register', ...tests('test/initiative-home/*.test.mjs')],
   initiativeE2E: ['--import', '@earendil-works/pi-roam/v1/testing/register', ...tests('test/initiative-e2e/*.test.mjs')],
   isolation: tests('gateway/*.test.mjs', 'runtime/*.test.mjs', 'test/entrypoint.test.mjs'),
@@ -44,7 +50,7 @@ for (const name of selected) {
   // errors nor assertions are safe to print verbatim (even for synthetic accounts).
   const child = spawn('prlimit', ['--cpu=120', '--core=0', '--', process.execPath, ...cases[name]], {
     detached: true, stdio: ['ignore', 'pipe', 'pipe'],
-    env: { HOME: dir, TMPDIR: dir, PATH: process.env.PATH, LANG: 'C.UTF-8', TZ: 'UTC',
+    env: { HOME: dir, TMPDIR: dir, XDG_RUNTIME_DIR: dir, PATH: process.env.PATH, LANG: 'C.UTF-8', TZ: 'UTC',
       CHROMIUM_BIN: process.env.CHROMIUM_BIN || 'chrome-headless-shell', NODE_OPTIONS: '--max-old-space-size=768' },
   });
   let tail = '';
@@ -68,10 +74,23 @@ for (const name of selected) {
     const status = interrupted ? 'cancelled' : timeout ? 'timeout' : exit === 0 ? 'pass' : 'fail';
     const counts = Object.fromEntries([...tail.matchAll(/^(?:ℹ|#) (tests|pass|fail|skipped|cancelled) (\d+)$/gm)]
       .map(([, key, n]) => [key, Number(n)]));
-    const sites = [...new Set([...tail.matchAll(/\b(?:(?:assistant|test|runtime|gateway|scripts|assets\/brand\/orbit)\/[\w.-]+|assistant\/kurowire\/check(?:-coordination)?)\.mjs:\d+:\d+/g)].map(m => m[0]))].slice(-6);
+    const sites = [...new Set([...tail.matchAll(/\b(?:(?:assistant|test|runtime|gateway|scripts|assets\/brand\/orbit)\/[\w.-]+|assistant\/kurowire\/check(?:-coordination|-audit|-fences|-receipt-compatibility)?)\.mjs:\d+:\d+/g)].map(m => m[0]))].slice(-6);
     // Remote Chord errors can have no local stack. Only accept fixed
     // checkpoints and exception categories, never error text or arguments.
     const result = { name, status, exit, ms: Date.now() - start, counts, sites };
+    if (status !== 'pass' && ['auditor','auditFault','auditBarrier','investigation','investigationFault'].includes(name)) {
+      result.category = /\bERR_ASSERTION\b/.test(tail) ? 'assertion'
+        : /^  code: 'forbidden',?$/m.test(tail) ? 'forbidden'
+        : /^  code: 'released',?$/m.test(tail) ? 'released'
+        : /\bTimeoutError\b/.test(tail) ? 'timeout' : 'other';
+      const stages = [...tail.matchAll(/^audit phase: (completion|audience|reader|expiry|renewal)$/gm)];
+      const last = stages.at(-1);
+      if (last) {
+        result.phase = last[1];
+        result.gate = [...tail.slice(last.index).matchAll(/^audit gate: (reach|mutate|verify|provider-timeout)$/gm)].at(-1)?.[1];
+      }
+      result.cleanup = [...tail.matchAll(/^fixture cleanup: (unblock|drain|restore|guest|worker|broker|browser|client|server|sockets|temp)$/gm)].map(m => m[1]);
+    }
     if (name === 'managedGrid' && status !== 'pass') {
       result.stage = [...tail.matchAll(/^managedGrid stage: (grants|manual|daemon|notice|worker|outcomes|lineage|fifo|restart|decision|revocation)$/gm)].at(-1)?.[1] ?? 'setup';
       result.category = /\bERR_ASSERTION\b/.test(tail) ? 'assertion'

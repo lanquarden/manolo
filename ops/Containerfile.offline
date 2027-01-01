@@ -1,5 +1,5 @@
 # Offline local-trial image using the pinned dependencies installed under
-# node_modules (Node 26.15.1 + @earendil-works/pi-roam 1.11.0). Build from
+# node_modules (Node 26.15.1 + @earendil-works/pi-roam 1.12.0). Build from
 # the repository root after `npm ci --ignore-scripts`:
 #   podman build --ignorefile ops/containerignore \
 #     -f ops/Containerfile.offline -t localhost/roam-pilot:local .
