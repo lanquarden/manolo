@@ -12,6 +12,7 @@
 - [Kurowire and Today](../assistant/kurowire/README.md) — isolated replacement build and browser example.
 - [Trials and evidence](roam-results.md) — local setup, offline demo, test journeys and what they do **not** establish.
 - [Lead context contract](lead-context-contract.md) — offline watermark simulation and the missing host boundary.
+- [Guarded Lead rolling](lead-window.md) — loopback-only projection, dispatch gate and matched stock controls.
 - [Remaining work](roam-plan.md) — adoption gates beyond the first personal homes.
 - [Private browser trial](../test/seat/README.md) — synthetic sign-in, exclusive takeover and explicit handback.
 - [WhatsApp routing trial](../gateway/whatsapp.md) — offline admin API, provider limits and cutover gates.
