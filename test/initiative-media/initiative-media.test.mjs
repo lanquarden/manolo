@@ -1420,3 +1420,23 @@ test('real codec path: synthetic screenshot, voice note and ordinary audio throu
   assert.equal(ordinary.result.reply.kind, 'text');
   assert.equal(ordinary.result.reply.text, 'Text answer for ordinary audio.');
 });
+
+for (const ack of [null, undefined, 0, 'sent', 1, { ok: true }, false]) {
+  test(`only literal true acknowledges artifacts and replies; quarantine ${JSON.stringify(ack)}`, async t => {
+    const { media, refs } = setup(t);
+    t.after(() => media.close());
+    const artifact = media.ingest({
+      refs, purpose: 'reply-artifact', provenance, kind: 'image', mime: 'image/png', bytes: syntheticPng(),
+    });
+    const { result } = await mediaTurn(media, refs);
+    for (const deliver of [
+      send => media.send({ refs, id: artifact.id, send }),
+      send => deliverReply({ media, refs, reply: result.reply, send }),
+    ]) {
+      let calls = 0;
+      await assert.rejects(deliver(async () => { calls++; return ack; }), /rejected/);
+      await assert.rejects(deliver(() => { calls++; return true; }), /rejected/);
+      assert.equal(calls, 1);
+    }
+  });
+}
