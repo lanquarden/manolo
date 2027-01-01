@@ -1,11 +1,12 @@
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inventoryTrial } from './inventory/synthetic.mjs';
 import { provisionPolicy } from './inventory/policy-store.mjs';
-import { independentTrial, initializeTrial, invocation, readiness } from './inventory/owner-review.mjs';
+import { dispatchFacts, independentTrial, initializeTrial, invocation, readiness } from './inventory/owner-review.mjs';
 import { required } from './workload/synthetic.mjs';
 
 function fixture(t, policy = 'Ask', pause, { epoch = 1, ownership = 1 } = {}) {
@@ -13,7 +14,6 @@ function fixture(t, policy = 'Ask', pause, { epoch = 1, ownership = 1 } = {}) {
   const file = join(dir, 'decision.sqlite');
   const vault = 'v'.repeat(26);
   const binding = provisionPolicy(join(dir, 'policy.sqlite'), 'first', epoch, [vault]);
-  initializeTrial(file);
   const access = { home: 'first', epoch, owner: true, shared: [vault], revision: 1, ownership };
   const item = { id: 'i'.repeat(26), version: 1, publicLabel: 'Office', vault: { id: vault } };
   const hooks = {};
@@ -24,7 +24,10 @@ function fixture(t, policy = 'Ask', pause, { epoch = 1, ownership = 1 } = {}) {
   const set = value => inventory.owner.apply(inventory.owner.preview(vault, null, value));
   if (policy) set(policy);
   const ref = inventory.agent.list_secrets().items[0].ref;
+  const witness = join(dir, 'witness.sqlite');
+  const recovery = initializeTrial({ file, witness, ref });
   const control = {
+    action: { ...dispatchFacts },
     time: 100, host: { scope: { ...invocation }, live: { ...required }, todayIntent: true },
     owner: { home: 'first', person: 'owner', origin: 'https://owner.invalid', independentSession: 'owner-1', generation: 1, live: true },
   };
@@ -33,8 +36,8 @@ function fixture(t, policy = 'Ask', pause, { epoch = 1, ownership = 1 } = {}) {
     for (const api of connections) api.close();
     rmSync(dir, { recursive: true, force: true });
   });
-  function boot(source = inventory) {
-    const api = independentTrial({ file, inventory: source, ref, control, pause });
+  function boot(source = inventory, itemRef = ref, binding = recovery) {
+    const api = independentTrial({ file, recovery: binding, inventory: source, ref: itemRef, control, pause });
     connections.push(api);
     return api;
   }
@@ -45,7 +48,7 @@ function fixture(t, policy = 'Ask', pause, { epoch = 1, ownership = 1 } = {}) {
     control.proof = { choice, review: { ...review }, independentSession: 'owner-1', verified: true, present: true };
     return review;
   }
-  return { api, control, boot, set, access, item, prepare, inventory, hooks };
+  return { api, control, boot, set, access, item, prepare, inventory, hooks, file, witness };
 }
 
 test('no caller scope, home evidence or Today intent substitutes for a separate owner decision', async t => {
@@ -126,12 +129,15 @@ test('Deny is final, Allow still requires live authority, no provisioning after 
 test('spend once across contenders; reopen retires pending and fences interrupted work', async t => {
   const f = fixture(t);
   const second = f.boot();
-  f.prepare();
-  assert.throws(() => second.worker.begin());
-  const result = await Promise.allSettled([f.api.finish(), f.api.finish(), second.finish()]);
+  assert.throws(() => f.api.worker.begin()); // even a ready row has an exclusive writer
+  assert.equal(second.worker.begin().status, 'owner-review');
+  const review = second.owner.review();
+  f.control.proof = { choice: 'approve', review, independentSession: 'owner-1', verified: true, present: true };
+  const result = await Promise.allSettled([second.finish(), second.finish(), f.api.finish()]);
   assert.deepEqual(result.map(r => r.status), ['fulfilled', 'rejected', 'rejected']);
   assert.equal(result[0].value.status, 'simulated');
-  assert.equal(f.api.effects(), 1);
+  assert.equal(second.effects(), 1);
+  assert.equal(f.api.effects(), 0);
   assert.equal(f.boot().state(), 'done');
   const pending = fixture(t);
   pending.prepare();
@@ -230,4 +236,59 @@ test('no final proof getter or proxy can run between authority checks and dispat
     assert.equal(called, false);
     assert.equal(x.api.effects(), 0);
   }
+});
+
+test('independent dispatcher binds action, parameters, peer and audience through release', async t => {
+  for (const key of Object.keys(dispatchFacts)) {
+    const x = fixture(t, 'Ask', stage => { if (stage === 'spent') x.control.action[key] = 'substitute'; });
+    x.prepare();
+    assert.deepEqual(await x.api.finish(), { status: 'unknown' }, key);
+    assert.equal(x.api.effects(), 0, key);
+    x.control.action[key] = dispatchFacts[key];
+    assert.throws(() => x.boot().worker.begin(), /unavailable/);
+  }
+  const x = fixture(t);
+  assert.throws(() => x.boot(x.inventory, 'other-ref'), /unavailable/);
+  assert.throws(() => x.boot(x.inventory, undefined, {}), /unavailable/);
+});
+
+test('intact older decision database restored in place cannot revive an invocation', async t => {
+  const x = fixture(t);
+  const old = readFileSync(x.file);
+  x.prepare();
+  assert.deepEqual(await x.api.finish(), { status: 'simulated' });
+  x.api.close();
+  writeFileSync(x.file, old); // keep the inode; SQLite image is still valid
+  assert.throws(() => x.boot(), /unavailable/);
+});
+
+test('witness loss between spend and dispatch denies, without initializing a replacement', async t => {
+  const x = fixture(t, 'Ask', stage => { if (stage === 'spent') rmSync(x.witness); });
+  x.prepare();
+  assert.deepEqual(await x.api.finish(), { status: 'unknown' });
+  assert.equal(x.api.effects(), 0);
+  assert.throws(() => x.boot());
+});
+
+
+test('a local commit failure after the witness write quarantines on restart', t => {
+  const x = fixture(t);
+  const reader = new DatabaseSync(x.file);
+  try {
+    let scanned = false;
+    x.hooks.scan = () => {
+      if (scanned) return;
+      scanned = true;
+      reader.exec('BEGIN');
+      reader.prepare('SELECT state FROM decision').get(); // blocks local COMMIT only
+    };
+    assert.throws(() => x.api.worker.begin());
+    assert.equal(scanned, true);
+    assert.equal(reader.prepare('SELECT state FROM decision').get().state, 'ready');
+    const authority = new DatabaseSync(x.witness, { readOnly: true });
+    try { assert.equal(authority.prepare('SELECT state FROM decision').get().state, 'review'); }
+    finally { authority.close(); }
+  } finally { reader.close(); }
+  assert.equal(x.api.effects(), 0);
+  assert.throws(() => x.boot(), /unavailable/);
 });
