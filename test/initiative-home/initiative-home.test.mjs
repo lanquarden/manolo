@@ -1001,3 +1001,173 @@ test('route authorization seam checks six-field origin before claim and seven re
   assert.equal(await room.linkNative(refs, nativeRef()), true);
   assert.equal(await room.linkNative(refs, nativeRef()), false);
 });
+
+// Each connection represents a trusted server adapter for one authenticated
+// agent. No identifier or scope supplied by an agent is a claim credential.
+function actionFixture(t) {
+  const f = fixture(t);
+  const actions = new Map();
+  const receipts = new Map();
+  function open(agent, home = 'h1', legacy = false) {
+    const callbacks = f.callbacks();
+    const ledger = initiativeHome({
+      ...callbacks, home, db: f.path,
+      authorizeOwner: async (viewer, initiative, scope) => scope === home && viewer === 'owner' && opaque(initiative),
+      authorize: async (refs, context) => {
+        if (refs.home !== home || context.home !== home) return false;
+        if (refs.initiative && receipts.get(refs.initiative)?.session !== agent) return false;
+        return f.state.grant;
+      },
+      verifyNative: async (refs, native) => {
+        await f.state.onVerifyNative?.(refs, native);
+        return f.state.native && same(receipts.get(refs.initiative), native);
+      },
+      ...(!legacy && { resolveAction(refs, native, intent) {
+        if (!Object.isFrozen(refs) || !Object.isFrozen(native) || intent !== 'vpn.read' || native.session !== agent)
+          return null;
+        return actions.get(refs.initiative);
+      } }),
+    });
+    t.after(() => ledger.close());
+    return ledger;
+  }
+  async function ready(agent, event, home = 'h1', key = 'private-action') {
+    const h = open(agent, home);
+    const input = origin({ home, event, audience: `private-${agent}`, thread: `thread-${agent}` });
+    const refs = { ...input, ...await h.claimOrigin(input) };
+    const entry = 10 + receipts.size * 3;
+    const native = nativeRef({ session: agent, requestId: `request-${event}`, entry, answer: entry + 2 });
+    receipts.set(refs.initiative, native);
+    actions.set(refs.initiative, { key, target: 'private-target', revision: 'r1' });
+    assert.equal(await h.linkNative(refs, native), true);
+    assert.equal(await h.claimDelivery(refs, 'ack'), true);
+    assert.equal(await h.settleDelivery(refs, 'ack', 'sent'), true);
+    return { h, refs, agent };
+  }
+  return { ...f, actions, open, ready };
+}
+
+test('two agents, distinct private origins, one explicit action: one claim across connections and reopen', async t => {
+  const f = actionFixture(t);
+  const contenders = [await f.ready('a', 'one'), await f.ready('b', 'two')];
+  let waiting = 0;
+  const both = Promise.withResolvers();
+  f.state.onVerifyNative = async () => {
+    if (++waiting === 2) both.resolve();
+    await both.promise;
+  };
+  const results = await Promise.all(contenders.map(({ h, refs }) => h.reserveWork(refs, 'vpn.read')));
+  assert.deepEqual([...results].sort(), [false, true]);
+  f.state.onVerifyNative = null;
+  const winner = contenders[results.indexOf(true)], loser = contenders[results.indexOf(false)];
+  for (const { h } of contenders) h.close(); // lost response before task linkage
+  const a = f.open(winner.agent), b = f.open(loser.agent);
+  for (const [h, refs] of [[a, winner.refs], [b, loser.refs]])
+    assert.equal(await h.reserveWork(refs, 'vpn.read'), false);
+  assert.equal(await b.readWork(loser.refs), null);
+  assert.equal(await b.readWork(winner.refs), null);
+  assert.equal(await b.reserveWork(winner.refs, 'vpn.read'), false);
+  assert.equal(await b.linkTask(loser.refs, taskRef(loser.refs)), false);
+  const pinned = f.actions.get(winner.refs.initiative);
+  pinned.target = 'changed';
+  assert.equal(await a.linkTask(winner.refs, taskRef(winner.refs)), false);
+  assert.equal(await a.readWork(winner.refs), null);
+  pinned.target = 'private-target';
+  assert.equal(await a.linkTask(winner.refs, taskRef(winner.refs)), true);
+  f.state.onVerifyOutcome = () => { pinned.revision = 'r2'; };
+  assert.equal(await a.recordOutcome(winner.refs, 'vpn.ok', evidenceRef(winner.refs)), false);
+  f.state.onVerifyOutcome = null;
+  pinned.revision = 'r1';
+  assert.equal(await b.recordOutcome(loser.refs, 'vpn.ok', evidenceRef(winner.refs)), false);
+  assert.equal(await a.recordOutcome(winner.refs, 'vpn.ok', evidenceRef(loser.refs)), false);
+  f.state.grant = false;
+  assert.equal(await a.recordOutcome(winner.refs, 'vpn.ok', evidenceRef(winner.refs)), false);
+  f.state.grant = true;
+  assert.equal(await a.recordOutcome(winner.refs, 'vpn.ok', evidenceRef(winner.refs)), true);
+  assert.equal(await a.recordOutcome(winner.refs, 'vpn.down', evidenceRef(winner.refs)), false);
+  assert.equal(await b.claimDelivery(loser.refs, 'result', 'vpn.ok'), false);
+  pinned.revision = 'r3';
+  assert.equal(await a.claimDelivery(winner.refs, 'result', 'vpn.ok'), false);
+  pinned.revision = 'r1';
+  assert.equal(await a.claimDelivery(winner.refs, 'result', 'vpn.ok'), true);
+  assert.equal(await a.claimDelivery(winner.refs, 'result', 'vpn.ok'), false);
+  assert.equal(await b.projectWork('guest', winner.refs.initiative), null);
+  assert.deepEqual(await b.projectWork('owner', loser.refs.initiative), {
+    initiative: loser.refs.initiative, operation: 'vpn.read', status: 'acknowledged',
+  });
+  assert.deepEqual(await a.projectWork('owner', winner.refs.initiative), {
+    initiative: winner.refs.initiative, operation: 'vpn.read', status: 'complete', outcome: 'vpn.ok',
+  });
+  // Neither changing the loser's key nor reopening without a resolver releases a retry.
+  f.actions.get(loser.refs.initiative).key = 'new-key';
+  assert.equal(await b.reserveWork(loser.refs, 'vpn.read'), false);
+  assert.equal(await f.open(loser.agent, 'h1', true).reserveWork(loser.refs, 'vpn.read'), false);
+});
+
+test('same key conflicts stay closed; distinct keys and homes do not deduplicate identical intent', async t => {
+  const f = actionFixture(t);
+  const first = await f.ready('a', 'one');
+  assert.equal(await first.h.reserveWork(first.refs, 'vpn.read'), true);
+  for (const field of ['target', 'revision']) {
+    const { h, refs } = await f.ready('b', field);
+    f.actions.get(refs.initiative)[field] = 'different';
+    assert.equal(await h.reserveWork(refs, 'vpn.read'), false);
+    assert.equal(await h.readWork(refs), null);
+  }
+  const distinct = await f.ready('b', 'other', 'h1', 'explicitly-distinct');
+  assert.equal(await distinct.h.reserveWork(distinct.refs, 'vpn.read'), true);
+  const remote = await f.ready('a', 'one', 'h2');
+  assert.equal(await remote.h.reserveWork(remote.refs, 'vpn.read'), true);
+  assert.equal(await remote.h.projectWork('owner', first.refs.initiative), null);
+  assert.equal(await remote.h.readWork(first.refs), null);
+  const rows = await first.h.listWork('owner');
+  assert.equal(rows.length, 4);
+  assert.doesNotMatch(JSON.stringify(rows), /private-|explicitly-distinct|request-|thread-|different/);
+});
+
+test('key is not a grant: deny spoofing, missing identity, proof failure and in-flight changes', async t => {
+  const f = actionFixture(t);
+  const { h, refs } = await f.ready('a', 'one');
+  const action = f.actions.get(refs.initiative);
+  assert.equal(await f.open('other').reserveWork(refs, 'vpn.read'), false);
+  assert.equal(await h.reserveWork({ ...refs, key: action.key }, 'vpn.read'), false);
+  assert.equal(await h.reserveWork(refs, 'vpn.read', action), false);
+  assert.equal(await h.reserveWork(refs, 'vpn.write'), false);
+  assert.equal(await h.reserveWork({ ...refs, audience: 'other' }, 'vpn.read'), false);
+  for (const invalid of [undefined, {}, { ...action, key: 'bad key' }, { ...action, grant: true }]) {
+    f.actions.set(refs.initiative, invalid);
+    assert.equal(await h.reserveWork(refs, 'vpn.read'), false);
+  }
+  f.actions.set(refs.initiative, action);
+  f.state.native = false;
+  assert.equal(await h.reserveWork(refs, 'vpn.read'), false);
+  f.state.native = true;
+  f.state.onVerifyNative = () => { action.revision = 'r2'; };
+  assert.equal(await h.reserveWork(refs, 'vpn.read'), false);
+  f.state.onVerifyNative = () => { f.state.grant = false; };
+  assert.equal(await h.reserveWork(refs, 'vpn.read'), false);
+  f.state.onVerifyNative = null;
+  f.state.grant = true;
+  assert.equal(await h.readWork(refs), null);
+  assert.equal(await h.reserveWork(refs, 'vpn.read'), true);
+});
+
+test('a previously opened per-origin writer cannot bypass keyed mode; no implicit backfill', async t => {
+  const f = actionFixture(t);
+  const legacy = f.open('a', 'h1', true);
+  const { h, refs } = await f.ready('a', 'one');
+  assert.equal(await legacy.reserveWork(refs, 'vpn.read'), false);
+  assert.equal(await h.reserveWork(refs, 'vpn.read'), true);
+  const old = fixture(t);
+  const plain = old.open();
+  const prior = { ...origin(), ...await plain.claimOrigin(origin()) };
+  assert.equal(await plain.linkNative(prior, nativeRef()), true);
+  assert.equal(await plain.claimDelivery(prior, 'ack'), true);
+  assert.equal(await plain.settleDelivery(prior, 'ack', 'sent'), true);
+  assert.equal(await plain.reserveWork(prior, 'vpn.read'), true);
+  plain.close();
+  const db = new DatabaseSync(old.path);
+  t.after(() => db.close());
+  assert.throws(() => initiativeHome({ home: old.home, db, ...old.callbacks(), resolveAction: () => null }),
+    { code: 'ERR_INITIATIVE_ACTION_MODE' });
+});
