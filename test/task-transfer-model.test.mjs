@@ -18,6 +18,21 @@ function fixture() {
 const find = (s, id) => s.tasks.find(t => t.id === id);
 const move = { key: 'replace', actor: 'A', from: 'old', to: 'new', children: [['one', 0], ['two', 0]] };
 
+function ancestry(s, id, owner) {
+  const seen = new Set();
+  for (;;) {
+    assert.ok(typeof id === 'string' && id && !seen.has(id), 'invalid ancestry');
+    seen.add(id);
+    const matches = s.tasks.filter(t => t.id === id);
+    assert.equal(matches.length, 1, 'missing or ambiguous ancestry');
+    const [t] = matches;
+    assert.equal(t.owner, owner, 'foreign ancestry');
+    assert.equal(t.state, 'running', 'inactive ancestry');
+    if (t.parent === null) return seen;
+    id = t.parent;
+  }
+}
+
 // Each transition represents one serialized commit. A throw leaves the input intact.
 function transfer(state, command = move) {
   const s = reopen(state);
@@ -29,11 +44,9 @@ function transfer(state, command = move) {
     return s;
   }
   assert.ok(children.length && from !== to);
-  for (const id of [from, to]) {
-    const parent = find(s, id);
-    assert.equal(parent.owner, actor);
-    assert.equal(parent.state, 'running');
-  }
+  ancestry(s, from, actor);
+  const destination = ancestry(s, to, actor);
+  assert.ok(!destination.has(from), 'replacement must survive retirement');
   for (const [id, epoch] of children) {
     const t = find(s, id);
     assert.equal(t.owner, actor);
@@ -41,7 +54,7 @@ function transfer(state, command = move) {
     assert.equal(t.epoch, epoch);
     assert.equal(t.state, 'running');
     assert.ok(!s.events.some(e => e.task === id && e.status === 'uncertain'));
-    for (let p = find(s, to); p; p = find(s, p.parent)) assert.notEqual(p.id, id);
+    assert.ok(!destination.has(id));
     t.parent = to;
     t.epoch++;
   }
@@ -60,9 +73,22 @@ function finish(state, id) {
   const s = reopen(state), t = find(s, id);
   if (t.state === 'done') return s;
   assert.equal(t.state, 'running');
+  ancestry(s, id, t.owner);
+  assert.ok(!s.tasks.some(c => c.parent === id && c.state === 'running'));
+  checkRetirement(s, new Set([id]));
   t.state = 'done';
   s.events.push({ id: 'final-' + t.run, task: id, kind: 'wake', status: 'pending' });
   return s;
+}
+
+// A terminal child's unresolved work must drain, not disappear with its parent.
+function checkRetirement(s, retiring) {
+  for (const e of s.events) {
+    if (e.status !== 'pending' && e.status !== 'uncertain') continue;
+    const source = find(s, e.task);
+    if (retiring.has(source.parent)) assert.ok(retiring.has(source.id), 'drain before retirement');
+    if (retiring.has(source.id)) assert.notEqual(e.status, 'uncertain');
+  }
 }
 
 function cancel(state, id, parent, epoch) {
@@ -70,13 +96,19 @@ function cancel(state, id, parent, epoch) {
   assert.equal(t.parent, parent);
   assert.equal(t.epoch, epoch);
   assert.equal(t.state, 'running');
-  assert.ok(!s.events.some(e => e.task === id && e.status === 'uncertain'));
-  t.state = 'cancelled';
-  for (const child of s.tasks.filter(c => c.parent === id && c.state === 'running')) {
-    assert.ok(!s.events.some(e => e.task === child.id && e.status === 'uncertain'));
-    child.state = 'cancelled'; // one direct cascade step only
+  ancestry(s, id, t.owner);
+  const retiring = new Set([id]);
+  for (const supervisor of retiring) {
+    for (const c of s.tasks.filter(c => c.parent === supervisor && c.state === 'running')) {
+      ancestry(s, c.id, t.owner);
+      retiring.add(c.id);
+    }
   }
-for (const e of s.events) if (e.status === "pending" && find(s, e.task).state === "cancelled") e.status = "withdrawn";
+  checkRetirement(s, retiring);
+  for (const child of retiring) find(s, child).state = 'cancelled';
+  for (const e of s.events) {
+    if (e.status === 'pending' && retiring.has(e.task)) e.status = 'withdrawn';
+  }
   return s;
 }
 
@@ -88,6 +120,7 @@ function consume(state, claim, uncertain = false) {
   const s = reopen(state), e = s.events.find(row => row.id === claim.id);
   assert.deepEqual(claim, ticket(s, claim.id));
   assert.equal(e.status, 'pending');
+  ancestry(s, claim.parent, find(s, e.task).owner);
   assert.notEqual(find(s, e.task).state, 'cancelled');
   e.status = uncertain ? 'uncertain' : 'settled';
   e.receipt = reopen(claim);
@@ -143,7 +176,7 @@ test('finish before transfer blocks batch; finish after transfer wakes replaceme
 });
 
 test('cancel first prevents replacement; old parent and stale cascades cannot stop moved work', () => {
-assert.ok(cancel(fixture(), "old", null, 0).events.every(e => e.status === "withdrawn"));
+  assert.ok(cancel(fixture(), 'old', null, 0).events.every(e => e.status === 'withdrawn'));
   assert.throws(() => transfer(reopen(cancel(fixture(), 'old', null, 0))));
   const s = reopen(cancel(transfer(fixture()), 'old', null, 0));
   for (const [id] of move.children) {
@@ -167,4 +200,53 @@ test('pending Inbox and notices follow new parent; settled and uncertain claims 
     assert.throws(() => route(unknown, 'mock-dm', 0));
     assert.throws(() => consume(unknown, claim));
   }
+});
+
+test('restart: drain completed child notices and wake before retiring either supervisor', () => {
+  for (const [initial, parent] of [[fixture(), 'old'], [transfer(fixture()), 'new']]) {
+    const s = reopen(finish(initial, 'two'));
+    const wake = ticket(s, 'final-run-two');
+    const retire = state => cancel(state, parent, null, 0);
+    assert.throws(() => retire(s));
+    const drained = reopen(consume(s, ticket(s, 'progress')));
+    assert.throws(() => retire(drained));
+    assert.throws(() => retire(reopen(consume(drained, wake, true))));
+    const retired = reopen(retire(reopen(consume(drained, wake))));
+    assert.equal(find(retired, parent).state, 'cancelled');
+    assert.throws(() => consume(retired, wake));
+    for (const status of ['cancelled', 'done']) {
+      const stale = reopen(drained);
+      find(stale, parent).state = status;
+      assert.throws(() => consume(stale, wake));
+    }
+  }
+});
+
+test('restart: an unmoved sibling subtree cannot host the replacement', () => {
+  for (const to of ['one', 'nested']) {
+    const s = fixture();
+    assert.throws(() => transfer(reopen(s), { ...move, to, children: [['two', 0]] }));
+    assert.deepEqual(s, fixture());
+  }
+});
+
+test('restart: both supervisor chains require explicit roots and unique ancestors', () => {
+  for (const id of ['old', 'new']) {
+    for (const parent of ['missing', undefined, id, 'loop']) {
+      const s = fixture();
+      find(s, id).parent = parent;
+      s.tasks.push({ ...find(s, id), id: 'loop', parent: id });
+      assert.throws(() => transfer(reopen(s)), /ancestry/);
+    }
+  }
+});
+
+test('restart: grandchild wake blocks ancestor cascade, then receipt survives retirement', () => {
+  const s = reopen(finish(fixture(), 'nested'));
+  assert.throws(() => cancel(s, 'old', null, 0));
+  assert.throws(() => finish(s, 'one'));
+  const drained = reopen(consume(s, ticket(s, 'final-run-nested')));
+  const retired = reopen(cancel(drained, 'old', null, 0));
+  assert.equal(find(retired, 'one').state, 'cancelled');
+  assert.equal(retired.events.at(-1).status, 'settled');
 });
