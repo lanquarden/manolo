@@ -164,7 +164,7 @@ async function verifyFiles(selected, owned) {
 
 async function verify(home, selected, owned) {
   await verifyFiles(selected, owned);
-  // 1.11.0 only prints the version in the human table. For own plugins
+  // 1.12.0 only prints the version in the human table. For own plugins
   // the source column is blank; distinguish exact names, not prefixes.
   const { plugins } = JSON.parse(await stock(home, "plugin", "list", "--json"));
   const rows = (await stock(home, "plugin", "list")).trim().split("\n").map(line => line.trim().split(/\s+/));
@@ -204,7 +204,9 @@ async function restore(s, pending, running) {
 export async function recover(home) {
   const s = await state(home);
   if (s.pending) await restore(s, s.pending, false);
+  else await verifyFiles(s.previous, s.previous);
   await rm(s.work, { recursive: true, force: true });
+  return { good: s.good, receipt: s.receipt };
 }
 
 export async function verifyInstalled({ home, artifacts }) {
@@ -245,4 +247,27 @@ export async function install({ home, artifacts, health, receipt }) {
     // Cleanup is not a commit point. Recovery also clears abandoned staging.
     await rm(s.work, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+// Before discovery, journal the previous selection exactly as for hot install.
+// On failure leave the journal for recovery after the stock process has exited.
+export async function stageStartup(home, artifacts) {
+  const s = await state(home);
+  if (s.pending) throw Error('recovery required');
+  validate(artifacts);
+  const selected = targets(home, artifacts);
+  if (selected.size !== s.previous.size || [...selected.keys()].some(path => !s.previous.has(path))) {
+    throw Error('Startup selection changed');
+  }
+  await stage(s, selected, s.previous);
+  const pending = artifacts.map(({ kind, name }) => ({ kind, name }));
+  await s.save({ good: s.good, pending, receipt: s.receipt });
+  await publish(s, selected, s.previous);
+  await verifyFiles(selected, s.previous);
+  return async (health, receipt) => {
+    await verify(home, selected, s.previous);
+    await health();
+    await s.save({ good: artifacts, receipt: metadata(receipt) });
+    await rm(s.work, { recursive: true, force: true }).catch(() => {});
+  };
 }

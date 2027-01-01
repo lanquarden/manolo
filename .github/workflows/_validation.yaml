@@ -1,0 +1,76 @@
+name: Manolo validation
+on: workflow_call
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out integration
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          # Personal DM and feedback upgrade exercise pinned historical fixtures.
+          fetch-depth: 0
+      - name: Verify integration checkout
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Install pinned tools
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+      - name: Cache npm downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.npm/_cacache
+          key: manolo-npm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', 'package-lock.json', 'bridge/package-lock.json', 'assistant/broker/external/package-lock.json') }}
+      - name: Install root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Install media tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg poppler-utils
+      - name: Install status broker dependencies
+        run: npm ci --prefix assistant/broker/external --ignore-scripts --no-audit --no-fund
+      - name: Test WhatsApp bridge
+        run: npm ci --prefix bridge --ignore-scripts --no-audit --no-fund && npm test --prefix bridge
+      - name: Test Discord agent
+        run: node --import @earendil-works/pi-roam/v1/testing/register bridge/discord-agent-check.mjs
+      - name: Test Kurowire lifecycle
+        run: node --import @earendil-works/pi-roam/v1/testing/register assistant/kurowire/check-lifecycle.mjs
+      - name: Test personal DM
+        run: node --import @earendil-works/pi-roam/v1/testing/register assistant/personal-dm.test.mjs
+      - name: Test personal DM worker loss
+        run: node --import @earendil-works/pi-roam/v1/testing/register assistant/personal-dm.test.mjs --worker-loss
+      - name: Run repository checks
+        run: npm run check -- --ci
+
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out integration
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify integration checkout
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Install pinned tools
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        with:
+          install_args: node helm
+      - name: Install root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check independent runtime images
+        run: |
+          docker build --target home -t manolo-home:check .
+          docker build --target gateway -t manolo-gateway:check .
+          docker build --target whatsapp -t manolo-whatsapp:check .
+          docker build --platform linux/amd64 -t localhost/manolo-status-v1:check assistant/broker/external
+          bash scripts/check-status-image.sh
+          docker build -f Dockerfile.discord -t manolo-discord:check .
+          docker run --rm --network none --read-only manolo-discord:check
+          docker run --rm --network none --read-only manolo-whatsapp:check node --input-type=module -e "import './bridge/service.mjs'; if (process.getuid() !== 10001) process.exit(1)"
+          bash scripts/check-image.sh
+          bash scripts/check-reaper.sh
+          bash scripts/check-release.sh

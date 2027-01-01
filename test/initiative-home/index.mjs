@@ -21,6 +21,7 @@ const OUTCOMES = new Set(['vpn.ok', 'vpn.down', 'vpn.unknown']);
 const PHASES = new Set(['ack', 'result']);
 const STATES = new Set(['sent', 'uncertain']);
 const WORK = 'vpn.read';
+const MAX_LIST = 64;
 
 // Canonical key order for frozen snapshots and returned internal copies.
 const REF_FIELDS = ['home', 'binding', 'generation', 'audience', 'thread', 'event', 'initiative'];
@@ -143,6 +144,7 @@ export function initiativeHome({
   verifyTask,
   verifyOutcome,
   verifySettlement,
+  resolveAction,
   limits = {},
   now = Date.now,
 } = {}) {
@@ -153,6 +155,7 @@ export function initiativeHome({
   if (typeof verifyTask !== 'function') throw new TypeError('initiativeHome requires verifyTask');
   if (typeof verifyOutcome !== 'function') throw new TypeError('initiativeHome requires verifyOutcome');
   if (typeof verifySettlement !== 'function') throw new TypeError('initiativeHome requires verifySettlement');
+  if (resolveAction !== undefined && typeof resolveAction !== 'function') throw new TypeError('Invalid action resolver');
   if (typeof now !== 'function') throw new TypeError('initiativeHome requires a clock');
   const maxOrigins = limits.maxOrigins ?? 4096;
   const maxPerThread = limits.maxPerThread ?? 256;
@@ -241,6 +244,8 @@ export function initiativeHome({
       );
       CREATE INDEX IF NOT EXISTS origins_thread
         ON origins(home, binding, generation, audience, thread);
+      CREATE INDEX IF NOT EXISTS origins_home
+        ON origins(home, id);
       CREATE TABLE IF NOT EXISTS native_links (
         origin_id INTEGER PRIMARY KEY REFERENCES origins(id),
         home TEXT NOT NULL,
@@ -269,6 +274,21 @@ export function initiativeHome({
         operation TEXT NOT NULL CHECK(operation='vpn.read'),
         created INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS action_homes (
+        home TEXT PRIMARY KEY NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS action_attempts (
+        origin_id INTEGER PRIMARY KEY REFERENCES origins(id),
+        action_key TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS action_claims (
+        home TEXT NOT NULL,
+        action_key TEXT NOT NULL,
+        target TEXT NOT NULL,
+        revision TEXT NOT NULL,
+        origin_id INTEGER NOT NULL UNIQUE REFERENCES action_attempts(origin_id),
+        PRIMARY KEY(home, action_key)
+      );
       CREATE TABLE IF NOT EXISTS tasks (
         origin_id INTEGER PRIMARY KEY REFERENCES origins(id),
         home TEXT NOT NULL,
@@ -296,7 +316,18 @@ export function initiativeHome({
     const meta = db.prepare('SELECT * FROM store_meta WHERE id=1').get();
     if (!meta) db.prepare('INSERT INTO store_meta(id, version) VALUES(1, 1)').run();
     else if (meta.version !== 1) throw failure('Unsupported initiative store version', 'ERR_INITIATIVE_VERSION');
+    // A home cannot silently fall back to per-origin reservations on restart.
+    // Never retrofit keys onto work which already passed that older boundary.
+    if (resolveAction && !actionHome()) {
+      if (db.prepare('SELECT 1 FROM work JOIN origins ON origins.id=work.origin_id WHERE home=?').get(home))
+        throw failure('Existing unkeyed work', 'ERR_INITIATIVE_ACTION_MODE');
+      db.prepare('INSERT INTO action_homes(home) VALUES(?)').run(home);
+    }
   });
+
+  function actionHome() {
+    return !!db.prepare('SELECT 1 FROM action_homes WHERE home=?').get(home);
+  }
 
   async function permitted(input) {
     const refs = snapshotRefs(input);
@@ -454,6 +485,7 @@ export function initiativeHome({
     if (!(await allowed(refs, 'delivery', { phase, code }))) return false;
     if (!(await verified(verifyOutcome, refs, task, outcome.code, evidence))) return false;
     if (!(await allowed(refs, 'delivery', { phase, code }))) return false;
+    if (!stillAssigned(origin.id, refs, native)) return false;
     try {
       return write(() => {
         const current = getOrigin(refs);
@@ -550,24 +582,65 @@ export function initiativeHome({
     }
   }
 
+  // Trusted, synchronous lookup against the authenticated server assignment.
+  // No caller-chosen operation key and no comparison of message bodies.
+  function actionFor(refs, native) {
+    const fields = ['key', 'target', 'revision'];
+    try {
+      const action = resolveAction(refs, native, WORK);
+      if (typeof action?.then === 'function') {
+        // Observe failures without logging private details or accepting async authority.
+        void Promise.resolve(action).catch(() => {});
+        return null;
+      }
+      return snapshot(action, fields, allOpaque(fields));
+    } catch { return null; }
+  }
+
+  // Recheck the winning assignment after async proofs, not just at admission.
+  function stillAssigned(originId, refs, native) {
+    if (!actionHome()) return true;
+    if (!resolveAction) return false;
+    const stored = db.prepare(`SELECT action_key AS key, target, revision FROM action_claims
+                               WHERE home=? AND origin_id=?`).get(home, originId);
+    return sameValues(stored, actionFor(refs, native));
+  }
+
   async function reserveWork(inputRefs, intent) {
     const refs = snapshotRefs(inputRefs);
-    if (!refs || refs.home !== home || intent !== WORK) return false;
+    if (arguments.length !== 2 || !refs || refs.home !== home || intent !== WORK) return false;
+    if (actionHome() !== !!resolveAction) return false;
     const origin = getOrigin(refs);
     if (!origin) return false;
     const ack = deliveryOf(origin.id, 'ack');
     const native = storedNative(nativeOfOrigin(origin.id));
     if (!ack || ack.status !== 'sent' || !native || workOf(origin.id)) return false;
     if (!(await allowed(refs, 'work', { intent }))) return false;
+    const action = resolveAction && actionFor(refs, native);
+    if (resolveAction && !action) return false;
     if (!(await verified(verifyNative, refs, native))) return false;
     if (!(await allowed(refs, 'work', { intent }))) return false;
+    if (action && !sameValues(action, actionFor(refs, native))) return false;
     try {
       return write(() => {
         const current = getOrigin(refs);
-        if (!current) return false;
+        if (!current || actionHome() !== !!action) return false;
         const ackNow = deliveryOf(current.id, 'ack');
         if (!ackNow || ackNow.status !== 'sent') return false;
-        if (!nativeOfOrigin(current.id) || workOf(current.id)) return false;
+        if (!sameValues(storedNative(nativeOfOrigin(current.id)), native) || workOf(current.id)) return false;
+        if (action) {
+          // Even a losing or conflicting origin cannot retry under a new key.
+          const attempt = db.prepare('INSERT OR IGNORE INTO action_attempts(origin_id, action_key) VALUES(?, ?)')
+            .run(current.id, action.key);
+          if (!attempt.changes) return false;
+          const existing = db.prepare('SELECT 1 FROM action_claims WHERE home=? AND action_key=?')
+            .get(home, action.key);
+          // Conflict and duplicate are equally opaque. Never attach a second
+          // origin to the winner's work, task, evidence or result audience.
+          if (existing) return false;
+          db.prepare(`INSERT INTO action_claims(home, action_key, target, revision, origin_id)
+                      VALUES(?, ?, ?, ?, ?)`).run(home, action.key, action.target, action.revision, current.id);
+        }
         db.prepare('INSERT INTO work(origin_id, operation, created) VALUES(?, ?, ?)')
           .run(current.id, intent, now());
         return true;
@@ -594,6 +667,7 @@ export function initiativeHome({
     if (!(await allowed(refs, 'task'))) return false;
     if (!(await verified(verifyTask, refs, task))) return false;
     if (!(await allowed(refs, 'task'))) return false;
+    if (!stillAssigned(origin.id, refs, native)) return false;
     try {
       return write(() => {
         const current = getOrigin(refs);
@@ -640,6 +714,7 @@ export function initiativeHome({
     if (!(await allowed(refs, 'outcome', { code }))) return false;
     if (!(await verified(verifyOutcome, refs, task, code, evidence))) return false;
     if (!(await allowed(refs, 'outcome', { code }))) return false;
+    if (!stillAssigned(origin.id, refs, native)) return false;
     try {
       return write(() => {
         const current = getOrigin(refs);
@@ -681,10 +756,12 @@ export function initiativeHome({
     if (!(await verified(verifyNative, refs, native))) return null;
     if (!(await allowed(refs, 'read', { intent: WORK }))) return null;
     const taskRow = taskOfOrigin(origin.id);
+    if (!stillAssigned(origin.id, refs, native)) return null;
     if (!taskRow) return { operation: work.operation };
     const task = storedTask(taskRow, refs);
     if (!task || !(await verified(verifyTask, refs, task))) return null;
     if (!(await allowed(refs, 'read', { intent: WORK }))) return null;
+    if (!stillAssigned(origin.id, refs, native)) return null;
     return { operation: work.operation, task };
   }
 
@@ -738,6 +815,28 @@ export function initiativeHome({
     };
   }
 
+  async function listWork(viewer, options = {}) {
+    if (!plain(options)) return [];
+    const keys = Object.keys(options);
+    if (keys.some(key => key !== 'limit')) return [];
+    const limit = Object.hasOwn(options, 'limit') ? options.limit : MAX_LIST;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST) return [];
+    const candidates = db.prepare(
+      'SELECT initiative FROM origins WHERE home=? ORDER BY id DESC LIMIT ?',
+    ).all(home, limit);
+    const rows = [];
+    for (const { initiative } of candidates) {
+      const row = await projectWork(viewer, initiative);
+      if (row) rows.push(row);
+    }
+    if (!rows.length) return [];
+    // Final viewer-wide fence after all per-row awaits. A revocation that
+    // arrives while a later row's proof is in flight must not release rows
+    // already assembled. Resource-specific checks remain per row.
+    if (!(await ownerAllowed(viewer, rows[0].initiative))) return [];
+    return rows;
+  }
+
   function close() {
     if (closed) return;
     closed = true;
@@ -757,6 +856,7 @@ export function initiativeHome({
     recordOutcome,
     readWork,
     projectWork,
+    listWork,
     close,
   };
 }

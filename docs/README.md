@@ -4,14 +4,21 @@
 - [Architecture](roam-architecture.md) — one Google entry point, separate Roam owners, storage and trust boundaries.
 - [External MCP access](adr/0001-external-mcp.md) — workload isolation, household calendar permissions and adding backends.
 - [Deployment](deployment.md) — prepare, verify and roll back the Kubernetes release in `ai`.
+- [Offline retention inventory](retention.md) — stopped snapshot metadata only; no pruning.
 - [Update skill: branch tests and fleet rollout](../updates/skills/manolo-updates/SKILL.md) — choose CI, signed promotion or a GitOps image change.
 - [Capability releases](capabilities.md) — sign, promote, pin and roll back plugins and skills in running homes.
 - [Manolo assistant](../assistant/README.md) — personal conversations, scheduling, task supervision and agent feedback.
+- [Interactive Inbox preview proposal](inbox-preview-proposal.md) — owner review and isolation verification plan only.
+- [In-flight Task transfer proposal](task-transfer-proposal.md) — ownership versus delivery, races and synthetic model.
 - [Assistant continuity ADR draft](assistant-continuity.md) — proposed native history, scoped work and private result delivery.
+- [Combined initiative continuity trial](initiative-continuity.md) — disposable verified DM → scoped diagnostic → owner Work projection fixture.
 - [Kurowire and Today](../assistant/kurowire/README.md) — isolated replacement build and browser example.
 - [Trials and evidence](roam-results.md) — local setup, offline demo, test journeys and what they do **not** establish.
+- [Fresh topic workers](fresh-topic.md) — isolated native comparison, pending reports and input measurements.
 - [Server-only receipt checklist](../test/coordinator-reconciliation/README.md) — offline direct-Lead proof and limits on ordinary coordinator turns.
 - [Lead context contract](lead-context-contract.md) — offline watermark simulation and the missing host boundary.
+- [Shared-agent inspection fixture](shared-inspection.md) — synthetic read boundaries only, not a shared login or operator surface.
+- [On-demand scoped report](scoped-request.md) — request, metadata-only evidence links and bounded owner access history in a disposable fixture.
 - [Remaining work](roam-plan.md) — adoption gates beyond the first personal homes.
 - [Private browser trial](../test/seat/README.md) — synthetic sign-in, exclusive takeover and explicit handback.
 - [WhatsApp routing trial](../gateway/whatsapp.md) — offline admin API, provider limits and cutover gates.

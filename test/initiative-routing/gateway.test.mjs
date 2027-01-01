@@ -9,7 +9,64 @@ import { DatabaseSync } from 'node:sqlite';
 import { initiativeGateway, diagnostic } from './initiative-gateway.mjs';
 import { initiativePeer, outcomes } from './initiative.mjs';
 import { handoff, deliver, settlementChannel } from '../../assistant/initiative-dm.mjs';
+import { initiativeHome } from '../initiative-home/index.mjs';
 const secret = () => randomBytes(32);
+function durableLedgerDir(t) {
+  const root = join(import.meta.dirname, '../../.check');
+  mkdirSync(root, { recursive: true });
+  const dir = mkdtempSync(join(root, 'ledger-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return { dbPath: join(dir, 'home.sqlite') };
+}
+
+function durableStatus(dbPath, refs, phase) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const row = db.prepare(
+      `SELECT deliveries.status AS status
+       FROM deliveries JOIN origins ON origins.id = deliveries.origin_id
+       WHERE origins.home = ? AND origins.initiative = ? AND deliveries.phase = ?`,
+    ).get(refs.home, refs.initiative, phase);
+    return row?.status ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+function durableHome(dbPath, verifySettlement, interrupt = () => false) {
+  const native = {
+    session: 'sealed-session', conversation: 'main',
+    requestId: 'personal-dm:event-e', entry: 10, answer: 12,
+  };
+  return initiativeHome({
+    home: 'h0',
+    db: dbPath,
+    authorize: async (refs, context) => {
+      if (context.kind === 'settlement' && interrupt()) throw Error('interrupted before durable commit');
+      return refs?.home === 'h0' && context?.home === 'h0';
+    },
+    authorizeOwner: async (viewer, initiative, home) =>
+      viewer === 'owner' && typeof initiative === 'string' && home === 'h0',
+    verifyNative: async (_refs, value) =>
+      value.session === native.session &&
+      value.conversation === native.conversation &&
+      value.requestId === native.requestId &&
+      value.entry === native.entry &&
+      value.answer === native.answer,
+    verifyTask: async () => false,
+    verifyOutcome: async () => false,
+    verifySettlement,
+  });
+}
+
+const durableOrigin = Object.freeze({
+  home: 'h0', binding: 'b0', generation: 'g0', audience: 'a0', thread: 't0', event: 'e0',
+});
+const durableNative = Object.freeze({
+  session: 'sealed-session', conversation: 'main',
+  requestId: 'personal-dm:event-e', entry: 10, answer: 12,
+});
+
 function fixture(t) {
   const root = join(import.meta.dirname, '../../.check');
   mkdirSync(root, { recursive: true });
@@ -339,6 +396,120 @@ test('lost authenticated ack confirmation or uncertain settlement never starts w
   );
   assert.deepEqual(claims, [['result', 'vpn.down']]);
   assert.equal(f.sent.length, 2);
+});
+
+test('cancellation after the durable claim and before send stays uncertain and non-replayable after reopen', async (t) => {
+  const { dbPath } = durableLedgerDir(t);
+  const key = randomBytes(32);
+  let exchangeCalls = 0;
+  const channel = settlementChannel({
+    peer: initiativePeer({ home: 'h0', key }),
+    exchange: async () => {
+      exchangeCalls++;
+      throw Error('provider must not be contacted after cancellation');
+    },
+  });
+  let home = durableHome(dbPath, channel.verifySettlement);
+  const { initiative } = await home.claimOrigin(durableOrigin);
+  const refs = Object.freeze({ ...durableOrigin, initiative });
+  assert.equal(await home.linkNative(refs, durableNative), true);
+  let permittedCalls = 0;
+  await assert.rejects(deliver({
+    refs,
+    phase: 'ack',
+    channel,
+    permitted: async (current) => {
+      assert.deepEqual(current, refs);
+      permittedCalls++;
+      return permittedCalls === 1;
+    },
+    claimDelivery: (...args) => home.claimDelivery(...args),
+    settleDelivery: (...args) => home.settleDelivery(...args),
+  }));
+  assert.equal(permittedCalls, 2);
+  assert.equal(exchangeCalls, 0);
+  assert.equal(durableStatus(dbPath, refs, 'ack'), 'uncertain');
+  assert.equal((await home.projectWork('owner', initiative)).status, 'uncertain');
+  assert.equal(await home.reserveWork(refs, 'vpn.read'), false);
+  assert.equal(channel.verifySettlement(refs, 'ack', 'sent'), false);
+  home.close();
+
+  let reopenedCalls = 0;
+  const reopenedChannel = settlementChannel({
+    peer: initiativePeer({ home: 'h0', key }),
+    exchange: async () => {
+      reopenedCalls++;
+      throw Error('no retry after reopen');
+    },
+  });
+  home = durableHome(dbPath, reopenedChannel.verifySettlement);
+  assert.equal(durableStatus(dbPath, refs, 'ack'), 'uncertain');
+  assert.equal(await home.settleDelivery(refs, 'ack', 'sent'), false);
+  assert.equal(await home.settleDelivery(refs, 'ack', 'uncertain'), false);
+  assert.equal(await home.reserveWork(refs, 'vpn.read'), false);
+  assert.equal(await home.claimDelivery(refs, 'ack'), false);
+  assert.equal((await home.projectWork('owner', initiative)).status, 'uncertain');
+  assert.equal(reopenedCalls, 0);
+  home.close();
+});
+
+test('interruption after confirmed acceptance before settlement stays unresolved and non-replayable after reopen', async (t) => {
+  const { dbPath } = durableLedgerDir(t);
+  const key = randomBytes(32);
+  const peer = initiativePeer({ home: 'h0', key });
+  const remote = initiativePeer({ home: 'h0', key });
+  let sent = 0;
+  const channel = settlementChannel({
+    peer,
+    exchange: async (envelope) => {
+      sent++;
+      return remote.receive(envelope, async () => 'sent');
+    },
+  });
+  let interrupt = false;
+  let home = durableHome(dbPath, channel.verifySettlement, () => interrupt);
+  const { initiative } = await home.claimOrigin(durableOrigin);
+  const refs = Object.freeze({ ...durableOrigin, initiative });
+  assert.equal(await home.linkNative(refs, durableNative), true);
+  interrupt = true;
+  await assert.rejects(deliver({
+    refs,
+    phase: 'ack',
+    channel,
+    permitted: () => true,
+    claimDelivery: (...args) => home.claimDelivery(...args),
+    settleDelivery: (...args) => home.settleDelivery(...args),
+  }));
+  assert.equal(sent, 1);
+  assert.equal(durableStatus(dbPath, refs, 'ack'), 'claimed');
+  assert.equal(channel.verifySettlement(refs, 'ack', 'sent'), false);
+  assert.equal(await home.reserveWork(refs, 'vpn.read'), false);
+  home.close();
+
+  interrupt = false;
+  let reopenedSends = 0;
+  const reopenedChannel = settlementChannel({
+    peer: initiativePeer({ home: 'h0', key }),
+    exchange: async () => {
+      reopenedSends++;
+      throw Error('no replay after reopen');
+    },
+  });
+  home = durableHome(dbPath, reopenedChannel.verifySettlement);
+  assert.equal(durableStatus(dbPath, refs, 'ack'), 'claimed');
+  // The durable claim is still unresolved; no witness survives the interruption.
+  assert.equal(await home.settleDelivery(refs, 'ack', 'sent'), false);
+  assert.equal(await home.claimDelivery(refs, 'ack'), false);
+  assert.equal(await home.reserveWork(refs, 'vpn.read'), false);
+  assert.equal((await home.projectWork('owner', initiative)).status, 'received');
+  assert.equal(reopenedSends, 0);
+  // Only an explicit uncertain disposition is permitted, and still never advances.
+  assert.equal(await home.settleDelivery(refs, 'ack', 'uncertain'), false);
+  assert.equal(durableStatus(dbPath, refs, 'ack'), 'uncertain');
+  assert.equal(await home.reserveWork(refs, 'vpn.read'), false);
+  assert.equal((await home.projectWork('owner', initiative)).status, 'uncertain');
+  assert.equal(sent, 1);
+  home.close();
 });
 
 test('only the exact signed result attempt supplies a synchronous, one-use home witness', async (t) => {

@@ -24,3 +24,8 @@ Relevant source locations in both packages (Durable paths relative to `dist/harn
 4. Roam `plugins/harness/runtime.ts:479-482` owns `Harness.open` and model selection. The supported session harness is useful for inspection, not a pre-dispatch veto. Changing `setCompaction` alone risks inherited choices in forks and children (pinned `plugins/harness/contract.worker.ts:176-193`). Preserve unrelated conversations, manual operations and workers; handle an explicit handoff/reset or ownership transition separately.
 
 **Prefer a supported upstream preparation decision** with unchanged, retained-start and terminal-refusal outcomes. A maintained host adapter would have to own the same ordering, isolation and recovery guarantees, track every pinned release, and pass differential tests; wrapping a provider alone is insufficient. Neither approach is installed here. Before adoption use disposable real-harness scripted models to inspect actual received messages, test threshold-crossing jumps and concurrent compactions, interrupt/reopen at each commit boundary, check history access, demotion and forks, and compare token estimates with measured usage without logging prompts.
+
+For an opt-in witness of the retained projection on a **different, pinned fork
+worker**, see the [local RequestPolicy fixture](../test/lead-fork/README.md).
+It tests synthetic authority, not admission or dispatch in stock Roam. It does
+not change the rollout decision above.

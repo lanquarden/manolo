@@ -14,7 +14,7 @@ for mode in direct branch decision loss; do
 done
 ```
 
-[The driver](trial.mjs) redirects DM, Discord and broker configuration to empty temporary directories and disables status before loading the managed copy. It uses Roam 1.11.0 `testServer`, private synthetic owner and sessions, Kurowire 0.16.1 and a disposable copy of the scripted provider with two barriers. No device, service or live model is needed. The switched-main denial deliberately selects an absent conversation; Roam may log that it could not follow conversation 2.
+[The driver](trial.mjs) redirects DM, Discord and broker configuration to empty temporary directories and disables status before loading the managed copy. It uses stock Roam 1.12.0 `testServer`, a private synthetic owner and sessions, and a disposable copy of the scripted provider with two barriers. The driver extracts the managed `manolo.kurowire` artifact built from upstream Kurowire 0.18.0; on main the managed artifact version is 0.16.1. No device, service or live model is needed. The switched-main denial deliberately selects an absent conversation; Roam may log that it could not follow conversation 2.
 
 ## What the proof covers
 
