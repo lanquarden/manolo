@@ -39,3 +39,7 @@ TOKENIZER="$tok" mise exec -- node test/fresh-topic/run.mjs compare
 | Total | 18 | 74,777 | 70,044 | 234,641 | 220,689 |
 
 Counts are js-tiktoken 1.0.21 **o200k_base** tokens and UTF-8 bytes of JSON.stringify(context) at each faux provider request, including system sections, tool declarations, arguments, prior results and transcript metadata. Count each call independently. These are serialized provider-input bytes, **not** HTTP traffic (no network wire exists), vendor chat framing, billing, cache usage or output tokens. UUIDs and timing vary. Without TOKENIZER only bytes are reported. The refusal and late-return probes are excluded. Worker input fell about 48%, but including supervisor overhead the reduction was about 6.3%. No inference about real workload quality or savings follows.
+
+## Owner report retrieval rehearsal
+
+The [Auditor report browser fixture](../test/auditor-report/README.md) adds explicit request and retrieval to a disposable copy of Today. It separates worker acknowledgment from delivery and rechecks the original signer, issuer and report binding after restart. It does not enable investigations or change shipped Kurowire.
