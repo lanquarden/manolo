@@ -43,7 +43,7 @@ import { AskedStore } from './questions/store.ts';
 import type { Matter, Asked } from './questions/kept.ts';
 import { Queue } from './queue-contract.ts';
 import type { PluginHost, Root } from './root.ts';
-import { noticePrefix } from './trace-links.ts';
+import { isNoticeInput } from './trace-links.ts';
 import { Traces } from './trace-store.ts';
 import { DAY, MINUTE } from './time.ts';
 
@@ -275,7 +275,7 @@ async function live(
   check(
     a.main === origin &&
       b.main === destination &&
-      (!worker || !a.inputs.some((i) => i.startsWith(noticePrefix))),
+      (!worker || !a.inputs.some(isNoticeInput)),
   );
   const fresh = await (await root.get(AskedStore, {})).one({ id }, root);
   check(fresh && revision(fresh) === version && epochNow() < q.at + 90 * DAY);

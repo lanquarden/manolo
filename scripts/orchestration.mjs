@@ -18,6 +18,7 @@ const cases = {
   auditor: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--audit"],
   questionAccess: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--question-access"],
   questionBarrier: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed", "--question-barrier"],
+  leadNotices: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check-lead-notices.mjs"],
   managedGrid: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs", "--managed"],
   kurowire: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs"],
   controls: tests('assistant/kurowire/audit-inventory.test.mjs', 'test/audit-excerpt.test.mjs', 'test/lead-context-contract.test.mjs', 'assistant/*.spec.mjs', 'scripts/model-smoke.test.mjs'),
@@ -74,7 +75,7 @@ for (const name of selected) {
     const status = interrupted ? 'cancelled' : timeout ? 'timeout' : exit === 0 ? 'pass' : 'fail';
     const counts = Object.fromEntries([...tail.matchAll(/^(?:ℹ|#) (tests|pass|fail|skipped|cancelled) (\d+)$/gm)]
       .map(([, key, n]) => [key, Number(n)]));
-    const sites = [...new Set([...tail.matchAll(/\b(?:(?:assistant|test|runtime|gateway|scripts|assets\/brand\/orbit)\/[\w.-]+|assistant\/kurowire\/check(?:-coordination|-audit|-fences|-receipt-compatibility)?)\.mjs:\d+:\d+/g)].map(m => m[0]))].slice(-6);
+    const sites = [...new Set([...tail.matchAll(/\b(?:(?:assistant|test|runtime|gateway|scripts|assets\/brand\/orbit)\/[\w.-]+|assistant\/kurowire\/check(?:-lead-notices|-completion|-coordination|-audit|-fences|-receipt-compatibility)?)\.mjs:\d+:\d+/g)].map(m => m[0]))].slice(-6);
     // Remote Chord errors can have no local stack. Only accept fixed
     // checkpoints and exception categories, never error text or arguments.
     const result = { name, status, exit, ms: Date.now() - start, counts, sites };
@@ -92,7 +93,7 @@ for (const name of selected) {
       result.cleanup = [...tail.matchAll(/^fixture cleanup: (unblock|drain|restore|guest|worker|broker|browser|client|server|sockets|temp)$/gm)].map(m => m[1]);
     }
     if (name === 'managedGrid' && status !== 'pass') {
-      result.stage = [...tail.matchAll(/^managedGrid stage: (grants|manual|daemon|notice|worker|outcomes|lineage|fifo|restart|decision|revocation)$/gm)].at(-1)?.[1] ?? 'setup';
+      result.stage = [...tail.matchAll(/^managedGrid stage: (grants|manual|daemon|notice|worker|outcomes|lineage|fifo|restart|decision|revocation|completion)$/gm)].at(-1)?.[1] ?? 'setup';
       result.category = /\bERR_ASSERTION\b/.test(tail) ? 'assertion'
         : /^  code: 'forbidden',?$/m.test(tail) ? 'forbidden'
         : /\bTimeoutError\b/.test(tail) ? 'timeout' : 'other';

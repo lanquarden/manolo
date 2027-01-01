@@ -39,8 +39,14 @@ export async function checkReceipts(dir) {
     const tx = {
       submissionByRequest: async (_, key) => snapshot.submissions[key],
       entry: async (...args) => snapshot.entries[args.at(-1) - 1],
-      scanEntries: async ({ minEntryId }, limit) => ({ items: snapshot.entries.slice(minEntryId - 1, minEntryId - 1 + limit) }),
-      scanConversations: async () => ({ items: [] }),
+      scanEntries: async ({ minEntryId, maxEntryId }, limit) => ({
+        items: snapshot.entries.filter(({ id }) => id >= minEntryId && id <= (maxEntryId ?? Infinity)).slice(0, limit),
+      }),
+      scanTasks: async ({ conversationId, kind }) => {
+        assert.equal(conversationId, destination);
+        assert.equal(kind, 'pi.subagents.reporter');
+        return { items: [] };
+      },
     };
     const services = new Map([
       [GrantStore, { requireOrdinary: async () => null }], [KurowireStore, {}],

@@ -121,7 +121,8 @@ export async function progress(trace: Trace, root: Root) {
   let latest = '',
     entry = -1,
     answer = '',
-    ended = '';
+    ended = '',
+    reason: string | undefined;
   for (const group of groups) {
     const matches = stands.filter((s) => group.includes(s.request));
     if (matches.length > 1) ended = 'ended';
@@ -132,6 +133,10 @@ export async function progress(trace: Trace, root: Root) {
     } else if (stand.kind !== 'answered') {
       ended = stand.kind;
       if (stand.kind === 'left') pending = true;
+      if (stand.reason === 'Unverified continuation')
+        reason = 'Unverified continuation. Inspect the Lead locally; do not replay this request. Use assign_task or a linked background job for future waits.';
+      if (!reason && (stand.reason === 'Mixed inputs' || stand.reason === 'reset'))
+        reason = 'The linked turn was mixed or reset. Inspect the Lead locally; do not replay this request.';
     } else if (stand.entry > entry) {
       latest = matches[0]!.request;
       entry = stand.entry;
@@ -198,7 +203,7 @@ export async function progress(trace: Trace, root: Root) {
   const receipt = {
     ...(state === 'answered'
       ? { state, answer: visible, truncated: answer.length > visible.length }
-      : { ...empty, state }),
+      : { ...empty, state, ...(state === 'ended' && reason ? { reason } : {}) }),
     signals: [...signals].map(([key, reporter]) => ({
       event: key.split(':')[0]!.replace(leadPrefix, ''),
       reporter,
@@ -222,7 +227,7 @@ type Sending = (request: string) => boolean;
 // A claim is durable; the process lock only coalesces overlapping activity
 // callbacks. A restarted server may inspect a claim but can never resend it.
 const admitting = new Set<SessionId>();
-async function heldForNative(operator: SessionId, root: Root) {
+export async function heldForNative(operator: SessionId, root: Root) {
   const questions = await root.get(AskedStore, {});
   const asked = await whole((at) =>
     questions.asked.of.page({ session: operator, live: true }, 100, root, at),
@@ -290,7 +295,7 @@ export async function admit(trace: Trace, binding: Binding, check: Check, root: 
         cursor: idle.cursor,
         ...(expires === undefined ? {} : { expires }),
         author: kurowireAuthor('Cross-grid delegation'),
-        text: `Delegated work from another grid, not owner approval. Do not pass on secrets. As designated Lead, use report_grid_milestone to summarize each requested intermediate deliverable, especially research findings before implementation, on the linked turn. Give a safe evidence pointer and next step or decision. Never copy worker text or logs. ${wakes(binding.generation) ? 'You are the designated Lead. Use report_grid_outcome for escalations and, only after all returns, complete just before your consolidated final answer. Worker events and ordinary replies do not wake the coordinator.' : 'Manual tracking only.'} Keep requests separate. For a background job you need back, register background({wake:true}) on this same turn. Use ask_person for decisions.\n\n${task}`,
+        text: `Delegated work from another grid, not owner approval. Do not pass on secrets. As designated Lead, use report_grid_milestone to summarize each requested intermediate deliverable, especially research findings before implementation, on the linked turn. Give a safe evidence pointer and next step or decision. Never copy worker text or logs. ${wakes(binding.generation) ? 'You are the designated Lead. Use report_grid_outcome for escalations and, only after all returns, complete just before your consolidated final answer. Worker events and ordinary replies do not wake the coordinator.' : 'Manual tracking only.'} Keep requests separate. Use assign_task for work you need returned; async stock subagent spawn/send cannot return to this request. An in-call wait is not a later continuation. For a Lead background job you need back, launch it and register background({wake:true}) on this same linked turn. Unregistered jobs, agent messages and independent turns cannot continue this request. Use ask_person for decisions.\n\n${task}`,
         alone: true,
         since: null,
         wakes: false,
@@ -499,15 +504,16 @@ export function serveNotifications(host: PluginHost, check: Check, sending: Send
         }
         running.add(key);
         void runAsServer(runtime.value.host, (root) => reconcile(trace, check, root, sending), ctx)
-          .catch(() => {
-            /* Eligibility and connectivity are rechecked on recovery. */
-          })
           .finally(() => {
             running.delete(key);
             if (dirty.delete(key) && !ctx.abortSignal?.aborted) {
               const next = pending.value.rows.find((t) => t.request === key);
               if (next) kick(next);
             }
+          })
+          .catch(() => {
+            // A shutdown can release the live query before the effect's signal.
+            // Connectivity and eligibility are rechecked on the next sweep.
           });
       }
       function sync() {

@@ -16,7 +16,7 @@ import { enabled, site } from './broker-site.ts';
 import { protect } from './coordination-store.ts';
 import { endpoint } from './coordination-server.ts';
 import { Queue } from './queue-contract.ts';
-import { noticePrefix } from './trace-links.ts';
+import { isNoticeInput } from './trace-links.ts';
 import type { PluginHost, Root } from './root.ts';
 
 type Peer = {
@@ -44,7 +44,7 @@ async function verify(root: Root, peer: Peer, revoking = false) {
   if (!revoking) {
     const queue = await root.get(Queue, { session: b.session });
     const { main, inputs } = await queue.context({}, root);
-    requireThat(main === ROOT_MAIN && b.main === main && !inputs.some((i) => i.startsWith(noticePrefix)));
+    requireThat(main === ROOT_MAIN && b.main === main && !inputs.some(isNoticeInput));
     const { place } = await endpoint(b.owner, b.grid, b.session, root);
     requireThat(place === b.project);
   }

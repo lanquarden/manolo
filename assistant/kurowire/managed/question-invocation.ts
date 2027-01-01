@@ -5,6 +5,7 @@ import { conversationKey, inputAuthor } from '@earendil-works/pi-roam/v1/harness
 import { LiveDoc } from '@earendil-works/pi-roam/v1/worker';
 import { topLevel } from '@earendil-works/pi-roam/v1/worker/harness';
 import type { Told } from './tools/on-grid.ts';
+import { noticeCall, type Compose } from './lead-notices.ts';
 import type { Purpose } from './question-access.ts';
 
 const active = new Map<
@@ -20,8 +21,8 @@ export function proves(
 }
 export async function invoke<T>(
   { api, raising }: Told,
-  action: Purpose | 'audit' | 'investigate',
-  args: { grant: string; grid: string; request: string; choice?: number },
+  action: Purpose | 'audit' | 'investigate' | 'notice-send' | 'notice-read' | 'notice-ack',
+  args: { grant: string; grid: string; request: string; choice?: number; item?: Compose | { id: string; receipt: string } },
   send: (nonce: string) => Promise<T>,
 ) {
   const denied = () => forbidden('Question access unavailable');
@@ -32,7 +33,8 @@ export async function invoke<T>(
   const by = await api.commit(async (tx) => inputAuthor(await tx.entry(first)), raising);
   if (by?.kind !== 'person' || raising.abortSignal?.aborted) throw denied();
   const nonce = randomUUID();
-  const call = JSON.stringify([action, args.grant, args.grid, args.request, args.choice ?? 0]);
+  const call = action.startsWith('notice-') ? noticeCall(action.slice(7), args.grid, args.item)
+    : JSON.stringify([action, args.grant, args.grid, args.request, args.choice ?? 0]);
   const clear = () => active.delete(nonce);
   active.set(
     nonce,

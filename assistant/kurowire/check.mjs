@@ -262,3 +262,8 @@ try {
     temp: () => rm(temp, {recursive:true,force:true}),
   });
 }
+
+if (process.argv.length === 3 && process.argv[2] === '--managed') {
+  console.log('managedGrid stage: completion');
+  await import('./check-completion.mjs');
+}
