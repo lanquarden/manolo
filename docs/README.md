@@ -19,6 +19,7 @@
 - [Lead context contract](lead-context-contract.md) — offline watermark simulation and the missing host boundary.
 - [Shared-agent inspection fixture](shared-inspection.md) — synthetic read boundaries only, not a shared login or operator surface.
 - [On-demand scoped report](scoped-request.md) — request, metadata-only evidence links and bounded owner access history in a disposable fixture.
+- [Lead native output budgets](lead-native-budgets.md) — stock limits, script overrides and a proposed session-only trial.
 - [Remaining work](roam-plan.md) — adoption gates beyond the first personal homes.
 - [Private browser trial](../test/seat/README.md) — synthetic sign-in, exclusive takeover and explicit handback.
 - [WhatsApp routing trial](../gateway/whatsapp.md) — offline admin API, provider limits and cutover gates.

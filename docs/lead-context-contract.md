@@ -29,3 +29,100 @@ For an opt-in witness of the retained projection on a **different, pinned fork
 worker**, see the [local RequestPolicy fixture](../test/lead-fork/README.md).
 It tests synthetic authority, not admission or dispatch in stock Roam. It does
 not change the rollout decision above.
+
+## Offline comparison: native output caps vs. 50/10 replacement
+
+This is a **historical, opt-in** experiment, not a benchmark of the current
+root locks. It does not activate trimming, change live settings, or depend on a
+live model. The current root pins Roam 1.12.0 / Kurowire 0.18.0; the benchmark
+requires Roam and Durable 1.11.0 / Kurowire 0.16.1 and has not been ported. Do not downgrade or reuse dependencies in your main checkout.
+
+To reproduce, use a disposable Linux checkout, a short sticky `/dev/shm`, the
+locally available Git objects below, and a pre-provisioned `mise` toolchain and
+npm cache for the historical lock. From a trusted local Manolo repository:
+
+```sh
+set -eu
+export GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1
+repo=$(git rev-parse --show-toplevel)
+study=74027d5ec5a27a56d41dbbbba7d6fec2d86e9d8d
+fixture=de7f18a716d248fea69dc48575ee416953c2a8a9
+git -C "$repo" cat-file -e "$study^{commit}"
+git -C "$repo" cat-file -e "$fixture^{commit}"
+trial=$(mktemp -d /tmp/lead-budget-study.XXXXXX)
+git init -q "$trial"
+git -C "$trial" -c protocol.allow=never -c protocol.file.allow=always fetch --no-tags "$repo" "$study" "$fixture"
+git -C "$trial" checkout --detach "$study"
+cd "$trial"
+test "$(git rev-parse HEAD)" = "$study"
+mise exec -- npm ci --offline --ignore-scripts --no-audit --no-fund
+mise exec -- node --test test/lead-native-budgets/*.mjs
+mise exec -- node test/lead-native-budgets/run.mjs verify
+```
+
+This copies both commits from the local repository without merging #298 or
+contacting a remote. The topic checkout supplies its own exact root lockfile
+and toolchain pins. Stop if the objects, tools or cached packages are missing.
+`verify` checks the Git objects and transformation anchors only; it does not
+load the historical runtime or run the benchmark. For an explicitly requested
+synthetic replay only, from that same checkout after the checks above:
+
+```sh
+mise exec -- node test/lead-native-budgets/run.mjs matched
+mise exec -- node test/lead-native-budgets/run.mjs stress
+```
+
+The [launcher](../test/lead-native-budgets/run.mjs) does nothing without an explicit
+mode during test discovery. With a valid mode it verifies the full commit and
+both exact blob IDs for #298 and aborts if the objects are missing (including in a
+shallow checkout). It does not fetch. The [adapter](../test/lead-native-budgets/transform.mjs)
+checks the exact source anchors and works on disposable copies only. The original
+50/10 worker logic is unchanged. The trial uses disposable Roam 1.11.0 / Kurowire
+0.16.1 sessions, a synthetic Git repository, direct stock coding tools and the
+loopback provider adapter. Only tuned Lead sessions receive a native coding
+tools override: 8 KiB / 250 lines versus stock 50 KiB / 2,000 lines. The owner
+reads back the override (locked device policy may prevent nearer overrides); the trial checks effective tool declarations and actual
+read/bash results, not just configuration. The same-grid nonoperator sibling
+and a separate nonoperator named Lead keep stock limits and do not enter the
+replacement hook. This is not a general permission, fork or egress test.
+
+One run of the [matched workload](../test/lead-native-budgets/workload.mjs) gave
+these estimated input totals (rounded to thousands; lower is less input):
+
+| Arm | Matched 21-turn core, incl. summaries | All-in, incl. summaries, retry and recovery | Recovery tool rounds | Placed heads |
+| --- | ---: | ---: | ---: | ---: |
+| Stock | 1,211k | 1,536k | 0 | 2 |
+| Native output caps only | 1,211k | 1,794k | 4 | 2 |
+| 50/10 only | 749k | 976k | 0 | 0 |
+| Combined | 749k | 1,342k | 4 | 0 |
+
+The 21-turn core repeats the same inputs with a restart after turn 10. It makes
+no coding tool calls, so it is a negative control for output caps. The full
+workload adds a long file read, two local Git diffs with nonzero exits and a
+scripted retryable error. Under tighter caps the driver followed two continuation
+hints to reach the file ending. Both diffs retained the tail and exit code but
+omitted the **same** early marker already seen in the initial file read. The
+scripted policy forced a line-one lookup after each omission, not recovery of
+two new errors. These repeated lookups were not necessary to learn the marker.
+All four extra rounds (eight generation requests per tuned arm) count in the
+table. The difference measures this policy, not unavoidable recovery cost.
+These are native direct-tool limits, not a hard Code Mode cap, and not a result
+about tools other than `read` and `bash`.
+
+The loopback counts every generation and summary attempt, full request bytes,
+and `ceil(bytes(JSON({messages, tools}))/4)` as the input proxy. It also reports
+shared serialized prefix bytes against the previous same-model request of each
+kind in the same arm. That is a cache-eligibility proxy, not a provider hit,
+pricing or tokenizer claim. Current instructions, ordinary current-turn markers
+and paired tool IDs are checked. Separately, worker-side history search with an
+explicit bound and an exact entry read find an old marker; owner search and read
+prove owner access separately. Observer entry polls on workers are bounded and
+reported separately from model requests; this does not exercise model-driven
+delegation or polling. Arm totals exclude the standalone isolation and fallback
+probes. After both observers send distinct markers, the driver resumes the
+combined Lead and checks all request messages, including any summaries, for
+either marker. That extra request is outside the matched totals. Repeated identical assistant text yielded no mapping fault in the short
+probe; no deduplication changed the worker's behavior. A scripted overflow did
+cause blocking native fallback and bring two trimmed run markers back. The
+separate tool stress (540,000 bytes of filler plus boundary markers) lost the current-user marker while keeping the
+tool pair. Neither experiment gives the hook dispatch authority. **Keep it off.**
