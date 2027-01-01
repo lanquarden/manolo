@@ -101,9 +101,11 @@ const loop = createServer(async (req, res) => {
   for await (const chunk of req) chunks.push(chunk);
   const { model, messages, stream } = JSON.parse(Buffer.concat(chunks));
   assert.ok(stream && model === 'faux-1');
-  calls.push(JSON.stringify(messages).match(/RUN\d{3}/g) ?? []);
+  const marks = JSON.stringify(messages).match(/(?:RUN|PAST)\d{3}/g) ?? [];
+  calls.push(marks);
+  const answer = 'PAST' + marks.at(-1).slice(3) + ' story'.repeat(5000);
   res.writeHead(200, { 'content-type': 'text/event-stream' });
-  for (const [delta, finish_reason] of [[{ role: 'assistant', content: 'ANSWER' }, null], [{}, 'stop']]) {
+  for (const [delta, finish_reason] of [[{ role: 'assistant', content: answer }, null], [{}, 'stop']]) {
     const choices = [{ index: 0, delta, finish_reason }];
     res.write(`data: ${JSON.stringify({ id: 'trial', object: 'chat.completion.chunk', model, created: 1, choices })}\n\n`);
   }
@@ -157,41 +159,55 @@ try {
   await grid.updateAgent({ id: session, operator: true }, ctx);
   const ends = join(base, 'ends');
   writeFileSync(ends, '');
-  async function restart(mode) {
+  const identity = { session, workspace, grid: thing, provider, endpoint, scope: 'MD', model: 'faux-1' };
+  function record(kind, record, options) {
+    const signature = sign(null, Buffer.from(JSON.stringify({ kind, record })), privateKey).toString('base64');
+    writeFileSync(join(base, kind), JSON.stringify({ record, signature }), options);
+  }
+  record('enrollment', { [session]: identity }, { flag: 'wx', mode: 0o400 });
+  const rolling = { ...identity, mode: 'rolling' };
+  async function restart(binding) {
     await client.close(ctx);
-    const binding = { session, workspace, grid: thing, provider, endpoint, scope: 'MD', model: 'faux-1', mode };
-    const signature = sign(null, Buffer.from(JSON.stringify(binding)), privateKey).toString('base64');
-    writeFileSync(join(base, 'binding'), JSON.stringify({ binding, signature }));
+    record('settings', { binding });
     server = await server.restart(ctx);
     client = await server.client(by, ctx);
   }
-  async function turn(i, paused = false) {
+  async function turn(i, denied = false) {
     const mark = 'RUN' + String(i).padStart(3, '0');
     const feed = withTicks(await client.get(AgentConversation, { session, conversation: ROOT_MAIN }, ctx), 'send');
     const prior = calls.length;
-    await feed.submit({ parts: [mark + ' story'.repeat(paused ? 1 : 5000)], requestId: mark, whenBusy: 'followUp' }, ctx);
+    await feed.submit({ parts: [mark + ' story'], requestId: mark, whenBusy: 'followUp' }, ctx);
     for (let n = 0; n < 300 && read(ends).split('\n').length <= i; n++) await delay(50);
-    assert.equal(read(ends).split('\n')[i - 1], paused ? 'aborted' : 'answer');
-    assert.equal(calls.length, prior + (paused ? 0 : 1));
-    if (!paused) {
+    assert.equal(read(ends).split('\n')[i - 1], denied ? 'aborted' : 'answer');
+    assert.equal(calls.length, prior + (denied ? 0 : 1));
+    if (!denied) {
       assert.ok(calls.at(-1).includes(mark) && calls.at(-1).includes('RUN001'));
-      if (i >= 8) assert.ok(!calls.at(-1).includes('RUN002'));
+      if (i >= 8) {
+        assert.ok(calls.at(-1).includes('RUN002'), 'owner constraint lost');
+        assert.ok(!calls.at(-1).includes('PAST002'), 'retired assistant output sent');
+      }
     }
   }
-  await restart('rolling');
+  await restart(rolling);
   for (let i = 1; i <= 8; i++) await turn(i);
-  assert.ok(calls[1].includes('RUN002'));
-  await restart('paused');
-  await turn(9, true);
-  await restart('rolling');
-  await turn(10);
+  assert.ok(calls[2].includes('PAST002'));
+  // Validly signed settings are insufficient without the independent identity match.
+  let seq = 8;
+  for (const bad of [undefined, { ...rolling, scope: 'Home Ops' }, { ...rolling, session: 'other' },
+    { ...rolling, mode: 'paused' }]) {
+    await restart(bad);
+    await turn(++seq, true);
+  }
+  console.log('PASS missing binding, wrong scope/session and paused: zero dispatch across restarts');
+  await restart(rolling);
+  await turn(++seq);
   // Close the last worker before counting, including any late dispatch.
   await client.close(ctx);
   client = undefined;
   await server.close(ctx);
   server = undefined;
   assert.equal(calls.length, 9);
-  console.log('PASS same-session pause: zero dispatch; resumed without retired RUN002');
+  console.log('PASS resumed with owner RUN002 and without retired assistant PAST002');
 } finally {
   try {
     await client?.close(ctx);

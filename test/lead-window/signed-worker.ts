@@ -11,15 +11,23 @@ import { leadProvider } from './lead-guard.ts';
 const { base, endpoint, publicKey } = SIGNED_FIXTURE;
 export default defineFacet((host, self) => {
   thingHarness(self, FauxModelProvider);
-  const { binding, signature } = JSON.parse(readFileSync(base + '/binding', 'utf8'));
-  if (!binding || binding.endpoint !== endpoint || binding.model !== 'faux-1' ||
-      !verify(null, Buffer.from(JSON.stringify(binding)), publicKey, Buffer.from(signature, 'base64')))
-    throw Error('Missing or invalid fixture enrollment');
-  // The unselected path in the candidate is stock. Never offer this adapter there.
+  function read(kind: string) {
+    const { record, signature } = JSON.parse(readFileSync(base + '/' + kind, 'utf8'));
+    if (!verify(null, Buffer.from(JSON.stringify({ kind, record })), publicKey, Buffer.from(signature, 'base64')))
+      throw Error('Invalid signed fixture record');
+    return record;
+  }
+  const inventory = (session: string) => {
+    try {
+      const roster = read('enrollment');
+      return Object.hasOwn(roster, session) ? roster[session] : undefined;
+    } catch { return undefined; }
+  };
+  const binding = read('settings').binding;
+  // No stock exception in this dedicated provider. Observe even refused runs.
   let selected = false;
   contribute(host, fauxPlugin.id('observer'), (part) => {
-    selected = part.registry(WorkerRuntime).value.session === binding.session;
-    if (!selected) return;
+    selected = !!inventory(part.registry(WorkerRuntime).value.session);
     part.contribute(HarnessPlugins, [defineExtension({
       name: fauxPlugin.id('settled'),
       hooks: [hook(GenerationTask, {
@@ -27,12 +35,12 @@ export default defineFacet((host, self) => {
       })],
     })]);
   });
-  self.contribute(ModelProviderCode, [leadProvider(host, {
+  const gated = leadProvider(host, {
     kind: FauxModelProvider.name,
     load: async () => {
       const api = openAICompletionsApi();
       const send = (method) => (model, input, options) => {
-        if (!selected || model.baseUrl !== endpoint || model.id !== binding.model || model.api !== 'openai-completions')
+        if (!selected || model.baseUrl !== endpoint || model.id !== 'faux-1' || model.api !== 'openai-completions')
           throw Error('Not the fixture route');
         return api[method](model, input, options);
       };
@@ -42,5 +50,6 @@ export default defineFacet((host, self) => {
         stream: send('stream'), streamSimple: send('streamSimple'),
       };
     },
-  }, binding)]);
+  }, inventory, binding);
+  self.contribute(ModelProviderCode, [gated(FauxModelProvider.name)]);
 });
