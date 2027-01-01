@@ -1,0 +1,57 @@
+  const blocked = { expected: [], reason: 'model_error' };
+  const facts = () => JSON.parse(readFileSync('facts','utf8'));
+  await step(1,{target:stock,mark:'RUN090'});
+  await selectFor(altStock,alternate);
+  await step(1,{target:altStock,mark:'RUN091'});
+  for(let i=1;i<=8;i++) {
+    const {wire:[w]} = await step(1,{padding:5000});
+    if (i===3) assert.ok(w.past.includes(2));
+    if (i===8) assert.ok(!w.past.includes(2));
+  }
+  await selectFor(session,alternate);
+  const altBlocked = await step(1,{throwHook:true,...blocked});
+  assert.ok(!altBlocked.log.some(e=>['independent','hookFault','started'].includes(e.kind)));
+  await selectFor(session,provider);
+  await step(1,{throwHook:true,...blocked});
+  await step(1,{rewrite:true,...blocked});
+  await step(1,{lateFault:true,...blocked});
+  const replay = await step(1,{probe:true});
+  assert.ok(replay.log.some(e=>e.kind==='replayDenied'));
+  const sent = await step(1,{responses:['denial'],expected:['denial'],reason:'model_error'});
+  assert.ok(sent.log.some(e=>e.kind==='started'));
+  assert.ok(!facts().refused.includes(sent.end.first));
+  const retry = await step(1,{responses:['retry'],expected:['retry','answer']});
+  for (const kind of ['prepared','started']) assert.equal(retry.log.filter(e=>e.kind===kind).length,2);
+  await step(1,{responses:['overflow'],expected:['overflow'],reason:'model_error'});
+  await step(1,{responses:['tool'],tool:55000,expected:['tool','answer']});
+  assert.ok(!events().some(e=>['compact','decline'].includes(e.kind)));
+  assert.deepEqual(facts().refused,[]);
+  for (let i=1;i<=2;i++) {
+    const denied = await step(90000,{...blocked,syntheticNewTask:true});
+    assert.equal(facts().refused.length,i);
+    assert.equal(facts().refused.at(-1),denied.end.first);
+    await restart();
+    const recovered = await step(1);
+    assert.ok(!recovered.wire[0].marks.includes(tag(seq-1)));
+  }
+  const rejected = facts().refused;
+  await step(1,{responses:['assign'],expected:['assign','answer']});
+  save('switch',JSON.stringify({binding,small:true}));
+  const from = events().length;
+  review.resolve();
+  await waitFor(()=>events().slice(from).some(e=>e.kind==='end' && e.session===session));
+  const delivery = events().slice(from).find(e=>e.kind==='end' && e.session===session);
+  assert.equal(delivery.reason,'model_error');
+  assert.ok(!facts().refused.includes(delivery.first));
+  assert.ok((await step(1)).wire[0].returned);
+  await step(90000,blocked); // unmarked person input is NOT positive disposal authority
+  await step(1,blocked);
+  assert.deepEqual(facts().refused,rejected);
+  await (await import('../../authority.mjs')).withdraw();
+  const revoked = await step(1,blocked);
+  assert.ok(!revoked.log.some(e=>['prepared','started'].includes(e.kind)));
+  rmSync('private/lead.sqlite');
+  await restart();
+  await step(1,blocked);
+  await step(1,{target:stock,mark:'RUN092'});
+  console.log('PASS host',calls.length,'requests');

@@ -21,7 +21,18 @@ import {
   type Tx,
 } from '@earendil-works/pi-roam/v1/worker';
 import { HarnessPlugins, HeldThings, SessionHarness, SessionSettings } from '@earendil-works/pi-roam/v1/worker/harness';
-import { emptyWindow, projectWindow, type Window } from './lead-window.ts';
+import { emptyWindow, projectWindow, recoveryMarks, assertRecoveryCurrent, type RecoveryEvidence, type RecoveryScope, type Window } from './lead-window.ts';
+
+// Optional for the unchanged stock negative control only. Patched host requires
+// a seal regardless of plugin availability. See ../../../test/lead-host/proof.md.
+const fence = (globalThis as typeof globalThis & { __offlineLead?: {
+  stock(): boolean;
+  primary(provider: Provider): void;
+  recovery(signal: AbortSignal, conversation: number): { evidence: RecoveryEvidence; current: () => RecoveryScope } | undefined;
+  overflow(signal: AbortSignal, first: number, person: string, request: string): void;
+  seal(signal: AbortSignal, binding: Binding, messages: readonly Message[], current: () => boolean): void;
+  transport(signal: AbortSignal, model: Model<Api>): { fetch: typeof fetch; payload(value: unknown): void };
+} }).__offlineLead;
 
 const cursor = defineDoc<Window>({
   kind: 'manolo.lead-window',
@@ -96,7 +107,7 @@ function leadGuard(host: Host, inventory: Inventory, supplied?: Binding): (provi
   let current = () => false;
   contribute(host, name, (part) => {
     const runtime = part.registry(WorkerRuntime).value;
-    selected = inventory(runtime.session) !== 'stock' || binding?.session === runtime.session;
+    selected = fence ? !fence.stock() : inventory(runtime.session) !== 'stock' || binding?.session === runtime.session;
     if (!selected) return;
     const harness = part.registry(SessionHarness),
       main = part.registry(SessionSettings),
@@ -151,8 +162,16 @@ function leadGuard(host: Host, inventory: Inventory, supplied?: Binding): (provi
                 const previous = (await api.snapshot(cursor, api.conversationId, ctx)) ?? emptyWindow();
                 const inputs = await anchors(run.inputs, (id) =>
                   open.durable.commit((tx) => tx.submission(id), ctx), api);
+                // Native, server-attributed direct inputs only. Even these are not
+                // disposable without a separate one-shot host admission record.
+                const candidate = inputs.length === 1 && inputs[0] === run.first && run.turns === 0 &&
+                  !previous.starts.includes(run.first) ? inputAuthor(view.entries.find(e => e.id === run.first && e.kind === 'pi.harness.input')) : undefined;
                 for (const entry of view.entries) if (inputAuthor(entry)) inputs.push(entry.id);
-                const marks = { inputs };
+                const proof = fence?.recovery(ctx.abortSignal, api.conversationId);
+                if (proof && (proof.evidence.session !== runtime.session || proof.evidence.conversationId !== api.conversationId))
+                  throw Error('Wrong Lead evidence');
+                const recovery = proof && recoveryMarks(view, run.first, previous, proof.evidence, proof.current);
+                const marks = { inputs, ...(recovery ? { recovery } : {}) };
                 const plan = projectWindow(view, messages, run.first, previous, marks, model);
                 await root.commit(async (tx) => {
                   const doc = await tx.doc(cursor, api.conversationId);
@@ -163,11 +182,25 @@ function leadGuard(host: Host, inventory: Inventory, supplied?: Binding): (provi
                     (await tx.doc(LiveDoc, api.conversationId)).run?.taskId !== api.taskId
                   )
                     throw Error('Stale Lead');
+                  if (recovery) assertRecoveryCurrent(recovery);
                   Object.assign(doc, plan.state);
                 }, ctx);
                 // A rejected plan does not mint a permit. The dedicated provider returns a
                 // nonretryable, actionable model error, without even an empty HTTP call.
-                if (plan.overflow) return { messages: [] };
+                if (plan.overflow) {
+                  if (fence && candidate?.kind === 'person') {
+                    const submission = await open.durable.commit(tx => tx.submission(run.inputs[0]!), ctx);
+                    if (submission?.type === 'input' && submission.status === 'placed' &&
+                        submission.conversationId === api.conversationId && submission.entry === run.first &&
+                        submission.requestId?.startsWith(`sessions:${candidate.person}:`))
+                      fence.overflow(ctx.abortSignal, run.first, candidate.person, submission.requestId);
+                  }
+                  return { messages: [] };
+                }
+                fence?.seal(ctx.abortSignal, binding, plan.messages, () => {
+                  if (recovery) assertRecoveryCurrent(recovery);
+                  return current() && open === harness.value;
+                });
                 permits.set(ctx.abortSignal, {
                   hash: digest(plan.messages),
                   id: model.id,
@@ -228,8 +261,10 @@ function leadGuard(host: Host, inventory: Inventory, supplied?: Binding): (provi
         permit.hash !== digest(messages)
       )
         throw Error(denied);
+      const transport = fence?.transport(signal, model);
       return {
         ...options!,
+        ...(transport ? { fetch: transport.fetch, maxRetries: 0 } : {}),
         onPayload: async (payload: unknown, sent: Model<Api>) => {
           const original = JSON.stringify(payload);
           const replacement = await options?.onPayload?.(payload, sent);
@@ -241,11 +276,13 @@ function leadGuard(host: Host, inventory: Inventory, supplied?: Binding): (provi
             Buffer.byteLength(original) > 4 * (permit.window - permit.reserve)
           )
             throw Error(denied);
-          return JSON.parse(original);
+          const exact = JSON.parse(original);
+          transport?.payload(exact);
+          return exact;
         },
       };
     }
-    return {
+    const guarded: Provider = {
       ...provider,
       stream(model, input, options) {
         return provider.stream(model, input, check(model, input.messages, options));
@@ -254,5 +291,7 @@ function leadGuard(host: Host, inventory: Inventory, supplied?: Binding): (provi
         return provider.streamSimple(model, input, check(model, input.messages, options));
       },
     };
+    if (primary) fence?.primary(guarded);
+    return guarded;
   };
 }
