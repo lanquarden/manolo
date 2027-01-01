@@ -15,6 +15,7 @@
 - [Kurowire and Today](../assistant/kurowire/README.md) — isolated replacement build and browser example.
 - [Trials and evidence](roam-results.md) — local setup, offline demo, test journeys and what they do **not** establish.
 - [Fresh topic workers](fresh-topic.md) — isolated native comparison, pending reports and input measurements.
+- [Server-only receipt checklist](../test/coordinator-reconciliation/README.md) — offline direct-Lead proof and limits on ordinary coordinator turns.
 - [Lead context contract](lead-context-contract.md) — offline watermark simulation and the missing host boundary.
 - [Shared-agent inspection fixture](shared-inspection.md) — synthetic read boundaries only, not a shared login or operator surface.
 - [On-demand scoped report](scoped-request.md) — request, metadata-only evidence links and bounded owner access history in a disposable fixture.
