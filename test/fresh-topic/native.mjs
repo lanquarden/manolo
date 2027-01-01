@@ -23,8 +23,8 @@ async function run() {
   const roles = ['Investigator', 'Researcher'];
   const topics = roles.flatMap(role => [1, 2, 3].map(i => ({
     role, tag: 'TOPIC_' + role + '_' + i + '_END',
-    report: { reportId: randomUUID(), status: i === 3 ? 'incomplete' : 'observed', scanned: 64, failures: i - 1, gaps: i === 3,
-      evidence: i === 3 ? [] : [randomUUID()], nextAction: ['no-action','review-evidence','review-coverage'][i - 1] },
+    report: { reportId: randomUUID(), status: i === 3 ? 'incomplete' : 'observed', scanned: 64, failures: i === 1 ? 0 : 1, gaps: i === 3,
+      evidence: i === 1 ? [] : [randomUUID()], nextAction: ['no-action','review-evidence','review-coverage'][i - 1] },
   })));
   const brief = 'Use synthetic rows only. Return the closed report, never delegate or contact anyone.';
   const totals = {};
@@ -70,9 +70,10 @@ async function run() {
         const prior = records.filter(r => r.role === role);
         const spawn = arm === 'fresh' || !prior.length;
         const name = role + (arm === 'fresh' ? prior.length + 1 : 1);
-        const ref = index.reserve(owner, h.session, tag);
+
         const task = [role, brief, tag, ...Array.from({ length: 64 }, (_, n) =>
           'invented row ' + n + ' sample ' + (n * 17 % 31))].join('\n');
+        const ref = index.reserve(owner, h.session, tag, task);
         const code = spawn ? script('spawn', { name, context: 'fresh', tools: [], task, wait: true }) :
           script('send', { to: name, message: task, wait: true });
         let isolated = false, verified = false;
@@ -103,7 +104,7 @@ async function run() {
         const conversation = worker.conversation;
         assert.equal(records.some(p => p.conversation === conversation), !spawn);
         if (!spawn) assert.equal(conversation, prior[0].conversation);
-        index.bind(owner, ref, conversation);
+        await index.bind(owner, ref, conversation, h);
         assert.equal(index.read(owner, ref), null);
         records.push({ role, tag, ref, conversation, report });
         // Deliberately leave results unindexed while the next topic completes.
@@ -163,9 +164,10 @@ async function run() {
     let db = open();
     try {
       const [a, b] = topics;
+      const taskFor = topic => [topic.role, brief, topic.tag].join('\n');
       const start = topic => call(script('spawn', { name: topic.tag, context: 'fresh', tools: [],
-        task: [topic.role, brief, topic.tag].join('\n'), wait: topic === b }));
-      const refs = [a, b].map(t => db.reserve(owner, h.session, t.tag));
+        task: taskFor(topic), wait: topic === b }));
+      const refs = [a, b].map(t => db.reserve(owner, h.session, t.tag, taskFor(t)));
       const seen = [];
       const respond = async c => {
         const body = JSON.stringify(c);
@@ -177,7 +179,7 @@ async function run() {
           if (topic === a) await release.promise;
           return answer(JSON.stringify(topic.report));
         }
-        if (body.includes(a.report.evidence[0])) {
+        if (body.includes(a.report.reportId)) {
           delivered.resolve();
           return answer('Recorded late result');
         }
@@ -190,7 +192,7 @@ async function run() {
         assert.equal((await h.ask('PRIVATE_ROOT ' + (i ? 'SECOND' : 'FIRST'), ctx)).status, 'done');
         const worker = result(h).agents.find(x => x.name === topic.tag);
         assert.deepEqual(worker.tools, []);
-        db.bind(owner, refs[i], worker.conversation);
+        await db.bind(owner, refs[i], worker.conversation, h);
       }
       await db.reconcile(owner, refs[1], h);
       assert.deepEqual(db.read(owner, refs[1]), b.report);
