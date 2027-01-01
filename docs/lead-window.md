@@ -43,3 +43,23 @@ mise exec -- node --import @earendil-works/pi-roam/v1/testing/register test/lead
 The [driver](../test/lead-window/signed.mjs) signs **only** a one-off `manolo.guardtrial` 0.0.1 fixture with an in-memory key and synthetic commit. Its [worker](../test/lead-window/signed-worker.ts) registers the guard on a dedicated test provider with a fixed loopback listener. The stock CLI applies this plugin in an empty home. The installer checks loaded version and bytes. A separate disposable Roam test server then loads the installed provider directory alongside the ordinary unsigned grid test dependency. Neither the production catalog nor its subscriptions participate. There is no registry, promotion, updater policy or home identity test.
 
 Expect rejection of a changed signed manifest and a substituted worker even after rehashing its file. The driver writes an independent, signed inventory once before the first turn. Eight fresh synthetic turns must retire assistant output `PAST002`, not the owner input `RUN002`. Restart with each of four signed settings: missing binding, wrong scope, wrong session and `paused`. Each must abort a new turn without dispatch. After another restart in `rolling`, a new turn must retain `RUN001` and `RUN002` without `PAST002`. This is a mode change, **not** release rollback. It does not test replay of old settings, malicious replacement of local files, redirects or alternative providers. Do not remove the guard or replay a withheld prompt.
+
+## Offline negative readiness check
+
+From the repository root after the install above:
+
+```sh
+mise exec -- node test/lead-window/readiness.mjs
+```
+
+The [check](../test/lead-window/readiness.mjs) emits one JSON object. **Exit 2, `status: "blocked"`, `ready: false`** means it reproduced all three blockers. Exit 1 (`unverified`) means a probe failed or its expected behavior changed. Missing output, timeout, other exit codes and unknown schemas are also refusals. There is no passing or enabling path. Run the loopback part directly for diagnostics:
+
+```sh
+mise exec -- timeout 125 node --import @earendil-works/pi-roam/v1/testing/register test/lead-window/run.mjs --negative
+```
+
+- This separate negative mode registers the alternate provider outside the wrapper, using the same fixed loopback transport. It sees `PAST002` before a cut, verifies its absence after the cut, then observes the injected hook failure, independent dispatch and retired output in the HTTP body. It does **not** disable the primary gate. A successful diagnostic run demonstrates a leak, not safe coverage. Require a host-wide veto or independently enforced exclusive routing.
+- After restoring the primary selection, the fixture removes only its disposable enrollment file and restarts. The enrolled session stays denied, but the previously working stock twin also loses service. Require stock isolation without an enrolled fallback to stock.
+- The projection probe accumulates 300-character owner inputs under a 1,000-unit estimated input budget. Twelve fit; the thirteenth and a short follow-up overflow. These are synthetic estimates, not billed tokens. Require bounded recovery with verified retrieval, not silent removal of obligations.
+
+These are rolling-context blockers, not an upgrade acceptance test or a deployment decision. The probes do not cover every provider, real homes, interrupted writes or production recovery.

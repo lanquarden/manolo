@@ -16,6 +16,7 @@ import {
   TEST_MODEL_PROVIDER,
   testModelProvider,
 } from '@earendil-works/pi-roam/v1/testing';
+const negative = process.argv[2] === '--negative';
 process.umask(0o077);
 for (const name of ['pi-roam', 'pi-durable', 'pi-ai'])
   assert.equal(JSON.parse(readFileSync(`node_modules/@earendil-works/${name}/package.json`)).version, '1.12.0');
@@ -132,7 +133,7 @@ const loop = createServer(async (req, res) => {
 });
 loop.listen(0, '127.0.0.1');
 await once(loop, 'listening');
-try {
+async function run() {
   const url = `http://127.0.0.1:${loop.address().port}/v1`;
   const dir = file('faux-model-provider');
   cpSync(TEST_MODEL_PROVIDER, dir, { recursive: true });
@@ -145,7 +146,7 @@ try {
       .replace('contextWindow: 128_000', 'contextWindow: id === "faux-1" ? 128000 : 65536'),
   );
   // A distinct kind and provider thing, not merely a different model ID.
-  // Its request code is registered by the same final gate as the primary.
+  // Only the negative fixture registers its request code independently.
   const alt = file('alternate');
   mkdirSync(alt);
   for (const path of ['plugin.json', 'contract.ts', 'server.ts']) {
@@ -157,6 +158,7 @@ try {
   writeFileSync(
     join(dir, 'worker.ts'),
     readFileSync(new URL('./worker.ts', import.meta.url), 'utf8')
+      .replace('INDEPENDENT_ROUTE', String(negative))
       .replace('TRIAL_DIRECTORY', () => JSON.stringify(temp))
       .replace('TRIAL_URL', () => JSON.stringify(url)),
   );
@@ -187,7 +189,7 @@ try {
       .replace(
         'const open = harness.value;',
         `const open = harness.value;
-      if(mode().throwHook)throw Error('Injected Lead hook crash');`,
+      if(mode().throwHook){observe({kind:'hookFault'});throw Error('Injected Lead hook crash');}`,
       )
       .replace(
         'const view = await root.context(ctx);',
@@ -302,7 +304,7 @@ try {
         end = log.find((e) => e.kind === 'end' && e.session === target);
       if (end) {
         const wire = calls.slice(from).filter((w) => w.kind !== 'review' && !(options.largeStock && w.summary));
-        if (seq > 7 && target === session) assert.ok(wire.every((w) => w.marks.includes('RUN001') && w.restriction && !w.past.includes(2)));
+        if (seq > 7 && target === session && !(negative && options.expectLeak)) assert.ok(wire.every((w) => w.marks.includes('RUN001') && w.restriction && !w.past.includes(2)));
         assert.equal(end.reason, options.reason ?? 'answer');
         if (end.reason === 'model_error' && options.responses?.[0] !== 'overflow') assert.ok(end.actionable);
         assert.deepEqual(
@@ -323,6 +325,38 @@ try {
       await delay(50);
     }
     throw Error('Timed out');
+  }
+  async function selectFor(session, id) {
+    const agentThing = await server.host.root(async (c) => (await c.get(SessionAccess, {
+      session, callerKey: callerKeyOf({ kind: 'person', person: by.person }),
+    })).answer.value.agentThing, ctx);
+    const controller = withTicks(await client.get(AgentKind.contract, { thing: agentThing, workspace: session }, ctx), 'setModel');
+    await controller.setModel({
+      conversation: ROOT_MAIN, model: { provider: id, model: 'faux-1', thinking: 'off' },
+    }, ctx);
+  }
+  if (negative) {
+    // Establish a real cut, then change only the selected provider and inject
+    // a preparation fault. Never use the original unguarded switch here.
+    await step(1, { target: stock, mark: 'RUN090' });
+    for (let i = 1; i <= 8; i++) {
+      const { wire: [w] } = await step(1, { padding: 5000 });
+      if (i === 3) assert.ok(w.past.includes(2));
+      if (i === 8) assert.ok(w.restriction && !w.past.includes(2));
+    }
+    await selectFor(session, alternate);
+    const leak = await step(1, { throwHook: true, expectLeak: true });
+    assert.deepEqual(leak.log.filter((e) => ['hookFault', 'independent'].includes(e.kind)).map((e) => e.kind),
+      ['hookFault', 'independent']);
+    assert.ok(leak.wire[0].past.includes(2), 'negative control: retired assistant output on independent route');
+    await selectFor(session, provider);
+    rmSync(file('enrollment'));
+    await restart();
+    const count = calls.length;
+    for (const target of [session, stock]) await step(1, { target, expected: [], reason: 'aborted' });
+    assert.equal(calls.length, count);
+    console.log('NEGATIVE independent-route-leak stock-denied-after-inventory-loss');
+    return;
   }
   // Same operator rights, model, tools, inputs and scripted answers. Stop the
   // matched series before native stock compaction. Refusals are NOT savings.
@@ -464,15 +498,6 @@ try {
   }
   save('switch', JSON.stringify({ binding }));
   await restart();
-  async function selectFor(session, id) {
-    const agentThing = await server.host.root(async (c) => (await c.get(SessionAccess, {
-      session, callerKey: callerKeyOf({ kind: 'person', person: by.person }),
-    })).answer.value.agentThing, ctx);
-    const controller = withTicks(await client.get(AgentKind.contract, { thing: agentThing, workspace: session }, ctx), 'setModel');
-    await controller.setModel({
-      conversation: ROOT_MAIN, model: { provider: id, model: 'faux-1', thinking: 'off' },
-    }, ctx);
-  }
   await selectFor(altStock, alternate);
   await step(1, { target: altStock }); // positive control: alternate route really sends
   await selectFor(altStock, provider);
@@ -554,6 +579,9 @@ try {
   await step(1, { target: bigGuard, mark: 'RUN953', expected: [], reason: 'model_error' });
   console.log('PASS pin ordinary requests: stock 1 vs guarded 0; pinned follow-up withheld');
   console.log('PASS', calls.length, 'loopback requests');
+}
+try {
+  await run();
 } finally {
   review.resolve();
   second.resolve();

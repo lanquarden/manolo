@@ -25,27 +25,26 @@ const record = (event) => appendFileSync(base + '/events', JSON.stringify(event)
 export default defineFacet((host, self) => {
   thingHarness(self, FauxModelProvider);
   thingHarness(self, Alternate);
+  const load = async (independent = false) => {
+    const streams = openAICompletionsApi();
+    const send = (method) => (model, input, opts) => {
+      if (model.baseUrl !== TRIAL_URL || model.api !== 'openai-completions') throw Error('offline only');
+      if (independent) record({ kind: 'independent' });
+      return streams[method](model, input, opts);
+    };
+    return {
+      id: FAUX_PROVIDER,
+      name: 'Offline',
+      auth: { apiKey: { name: 'test', resolve: async () => undefined } },
+      chatApis: ['openai-completions'],
+      getModels: () => [],
+      stream: send('stream'),
+      streamSimple: send('streamSimple'),
+    };
+  };
   const gated = leadProvider(
     host,
-    {
-      kind: FauxModelProvider.name,
-      load: async () => {
-        const streams = openAICompletionsApi();
-        const send = (method) => (model, input, opts) => {
-          if (model.baseUrl !== TRIAL_URL || model.api !== 'openai-completions') throw Error('offline only');
-          return streams[method](model, input, opts);
-        };
-        return {
-          id: FAUX_PROVIDER,
-          name: 'Offline',
-          auth: { apiKey: { name: 'test', resolve: async () => undefined } },
-          chatApis: ['openai-completions'],
-          getModels: () => [],
-          stream: send('stream'),
-          streamSimple: send('streamSimple'),
-        };
-      },
-    },
+    { kind: FauxModelProvider.name, load: () => load() },
     (session) => {
       try {
         const roster = JSON.parse(readFileSync(base + '/enrollment', 'utf8'));
@@ -54,7 +53,11 @@ export default defineFacet((host, self) => {
     },
     state().binding,
   );
-  self.contribute(ModelProviderCode, [gated(FauxModelProvider.name), gated(Alternate.name)]);
+  // Negative fixture only: a second registration, not a bypass inside the guard.
+  const alternate = INDEPENDENT_ROUTE
+    ? { kind: Alternate.name, load: () => load(true) }
+    : gated(Alternate.name);
+  self.contribute(ModelProviderCode, [gated(FauxModelProvider.name), alternate]);
   contribute(host, fauxPlugin.id('observer'), (part) => {
     const session = part.registry(WorkerRuntime).value.session;
     part.contribute(HarnessPlugins, [
