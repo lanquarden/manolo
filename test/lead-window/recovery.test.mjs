@@ -132,9 +132,11 @@ test('recovery requires live scope and revision, exact immutable view and one pr
   assert.throws(() => f.plan(clean, undefined, f.evidence));
   assert.throws(() => f.plan(clean, undefined, { ...f.recovery }));
   assert.throws(() => prepare(clean, 1, emptyWindow(), { conversationId: 2 }));
-  f.plan();
+  assert.throws(() => f.plan(), /recovery/);
+  const fresh = prepare(clean, 1, emptyWindow());
+  fresh.plan();
   clean.messages[0].content = 'edited';
-  assert.throws(() => assertRecoveryCurrent(f.recovery));
+  assert.throws(() => assertRecoveryCurrent(fresh.recovery));
 });
 
 test('refuse wrong kinds, unknown IDs, current IDs and inconsistent dispositions', () => {
@@ -242,4 +244,65 @@ test('a detached message with identical values breaks contribution identity at d
   f.plan();
   view.messages[0] = structuredClone(view.messages[0]);
   assert.throws(() => assertRecoveryCurrent(f.recovery), /recovery/);
+});
+
+test('preflight rejects restored drift, getters and proxies before any view inspection and consumes failures', () => {
+  for (const field of ['head', 'edits', 'messages', 'content', 'entries', 'ordinary head', 'extra messages']) {
+    const view = history([user('ok')]), previous = emptyWindow(), messages = view.messages;
+    const f = prepare(view, 1, previous);
+    let calls = 0;
+    const target = field === 'edits' ? view.entries[0] : field === 'content' ? messages[0] : view;
+    const key = field === 'ordinary head' ? 'head' : field;
+    const original = Object.getOwnPropertyDescriptor(target, key);
+    const restore = () => original ? Object.defineProperty(target, key, original) : delete target[key];
+    let supplied = messages;
+    const traps = { get(t, k) { calls++; return Reflect.get(t, k); }, ownKeys(t) { calls++; return Reflect.ownKeys(t); } };
+    if (field === 'entries') view.entries = new Proxy(view.entries, traps);
+    else if (field === 'ordinary head') view.head = 1;
+    else if (field === 'extra messages') supplied = new Proxy(messages, traps);
+    else Object.defineProperty(target, key, { configurable: true, enumerable: true,
+      get() { calls++; restore(); return original?.value; } });
+    assert.throws(() => projectWindow(view, supplied, 1, previous, { inputs: [], recovery: f.recovery }, model), /recovery/, field);
+    assert.equal(calls, 0, field);
+    restore();
+    assert.throws(() => f.plan(), /recovery/, field);
+    assert.throws(() => assertRecoveryCurrent(f.recovery), /recovery/, field);
+  }
+});
+
+test('final recovery check binds the detached plan as well as native history', () => {
+  const view = history([user('ok')]);
+  const f = prepare(view, 1, emptyWindow());
+  const plan = f.plan();
+  assertRecoveryCurrent(f.recovery);
+  plan.messages[0] = user('replacement');
+  assert.equal(view.messages[0].content, 'ok');
+  assert.throws(() => assertRecoveryCurrent(f.recovery), /recovery/);
+  plan.messages[0] = view.messages[0];
+  assert.throws(() => assertRecoveryCurrent(f.recovery), /recovery/);
+});
+
+test('marks require own data fields; getters, inherited fields and proxy traps never run', () => {
+  for (const kind of ['getter', 'restore', 'proxy', 'inherited', 'inputs', 'no proof', 'nested proxy']) {
+    const view = history([user('ok')]), previous = emptyWindow();
+    const { recovery } = prepare(view, 1, previous);
+    let calls = 0;
+    function trap() { calls++; throw Error('unexpected trap'); }
+    const traps = { get: trap, getPrototypeOf: trap, getOwnPropertyDescriptor: trap, ownKeys: trap };
+    let marks = { inputs: [], recovery };
+    if (kind === 'proxy') marks = new Proxy(marks, traps);
+    else if (kind === 'nested proxy') marks.inputs = new Proxy([], traps);
+    else if (kind === 'inherited') marks = Object.create({ get recovery() { return trap(); } },
+      { inputs: { value: [], enumerable: true } });
+    else if (kind === 'inputs' || kind === 'no proof') {
+      if (kind === 'no proof') delete marks.recovery;
+      Object.defineProperty(marks, 'inputs', { get: trap });
+    } else Object.defineProperty(marks, 'recovery', { get() {
+      calls++;
+      if (kind === 'restore') Object.defineProperty(marks, 'recovery', { value: recovery });
+      return recovery;
+    } });
+    assert.throws(() => projectWindow(view, view.messages, 1, previous, marks, model), /recovery/, kind);
+    assert.equal(calls, 0, kind);
+  }
 });

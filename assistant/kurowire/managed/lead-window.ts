@@ -28,7 +28,7 @@ declare const marker: unique symbol;
 export type Recovery = { readonly [marker]: true };
 const recoveries = new WeakMap<Recovery, {
   view: ContextView; first: number; previous: Window; evidence: RecoveryEvidence;
-  check: () => void; used: boolean;
+  check: () => void; phase: 'fresh' | 'spent' | 'ready';
 }>();
 function requireRecovery(ok: unknown): asserts ok {
   if (!ok) throw Error('Invalid or stale Lead recovery');
@@ -104,14 +104,14 @@ export function recoveryMarks(view: ContextView, first: number, previous: Window
   };
   check();
   const key = Object.freeze({}) as Recovery;
-  recoveries.set(key, { view, first, previous, evidence: snapshot.evidence, check, used: false });
+  recoveries.set(key, { view, first, previous, evidence: snapshot.evidence, check, phase: 'fresh' });
   return key;
 }
 
 // Call synchronously at the host's final dispatch fence, not just at preparation.
 export function assertRecoveryCurrent(key: Recovery) {
   const record = recoveries.get(key);
-  requireRecovery(record?.used);
+  requireRecovery(record?.phase === 'ready');
   record.check();
 }
 
@@ -142,17 +142,37 @@ export function projectWindow(
   marks: { inputs: number[]; recovery?: Recovery },
   model: { contextWindow: number; maxTokens: number },
 ) {
+  // Spend before inspecting even the first live field. A failed projection
+  // must neither be retried after restoration nor authorize a dispatch.
+  // Never read a capability through a getter, inherited field or proxy trap.
+  requireRecovery(marks !== null && typeof marks === 'object' && !types.isProxy(marks) &&
+    Object.getPrototypeOf(marks) === Object.prototype);
+  const field = Object.getOwnPropertyDescriptor(marks, 'recovery');
+  requireRecovery(!field || (field.enumerable && Object.hasOwn(field, 'value')));
+  const key = field?.value;
+  const recovery = key === undefined ? undefined : recoveries.get(key);
+  if (key !== undefined) {
+    requireRecovery(recovery && recovery.phase === 'fresh');
+    recovery.phase = 'spent';
+    requireRecovery(recovery.view === view && recovery.previous === previous && recovery.first === first);
+  }
+  const inputs = Object.getOwnPropertyDescriptor(marks, 'inputs');
+  requireRecovery(inputs?.enumerable && Object.hasOwn(inputs, 'value'));
+  const checked = freezeSnapshot(marks);
+  requireRecovery(Array.isArray(checked.inputs));
+  if (recovery) {
+    recovery.check();
+    // The provider may supply an independent, equal array. Validate that too
+    // before comparing it, and read other projection arguments as plain data.
+    if (messages !== view.messages) freezeSnapshot(messages);
+    freezeSnapshot(model);
+  }
   const { contextWindow, maxTokens } = model;
   const usable = contextWindow - maxTokens;
   if (![first, contextWindow, maxTokens, usable].every((n) => Number.isSafeInteger(n) && n > 0) || usable < 10)
     throw Error('Invalid Lead budget or run');
   if (view.entries.length !== view.contributions.length || view.head || !isDeepStrictEqual(messages, view.messages) || view.entries.some((e) => e.edits?.length))
     throw Error('Unsupported Lead context');
-  const recovery = marks.recovery === undefined ? undefined : recoveries.get(marks.recovery);
-  if (marks.recovery !== undefined) {
-    requireRecovery(recovery && !recovery.used && recovery.view === view && recovery.previous === previous && recovery.first === first);
-    recovery.check();
-  }
   if (previous.recoverySession !== undefined || previous.recoveryConversation !== undefined ||
     previous.refusalCount !== undefined || previous.refusalDigest !== undefined) {
     requireRecovery(recovery && previous.recoverySession === recovery.evidence.session &&
@@ -164,7 +184,7 @@ export function projectWindow(
   if (starts.at(-1) !== first) starts.push(first);
   const assignments = new Set(previous.assignments);
   const assignmentCalls = new Set<number>();
-  const pins = new Set([...previous.inputs, ...marks.inputs]);
+  const pins = new Set([...previous.inputs, ...checked.inputs]);
   const rounds = new Set<number>();
   const validInputs = new Set<number>();
   const personal = new Set<number>();
@@ -314,9 +334,18 @@ export function projectWindow(
   const kept = rows.filter((r) => r.start >= state.starts[0]!).map((r) => r.message);
   paired(kept);
   const after = Math.ceil(bytes / 4);
+  const plan = { state, before, after, high, low, overflow: after > usable, messages: kept };
   if (recovery) {
     recovery.check();
-    recovery.used = true;
+    const check = recovery.check;
+    const payload = freezeSnapshot(plan);
+    recovery.check = () => {
+      recovery.phase = 'spent';
+      check();
+      requireRecovery(sameStructure(payload, freezeSnapshot(plan)));
+      recovery.phase = 'ready';
+    };
+    recovery.phase = 'ready';
   }
-  return { state, before, after, high, low, overflow: after > usable, messages: kept };
+  return plan;
 }
