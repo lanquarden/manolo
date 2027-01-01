@@ -34,7 +34,8 @@ test('one explicit owner request, one scoped report, opaque current-owner eviden
   assert.equal(f.use(f.owner, ticket), null);
   const [key] = report.evidence;
   assert.match(key, /^[a-f0-9-]{36}$/);
-  assert.deepEqual(report, { status: 'observed', scanned: 3, failures: 1, gaps: false,
+  assert.match(report.reportId, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(report, { reportId: report.reportId, status: 'observed', scanned: 3, failures: 1, gaps: false,
     evidence: [key], nextAction: 'review-evidence' });
   assert.equal(f.evidence({}, key), null);
   assert.equal(f.evidence(f.owner, key + '0'), null);
@@ -141,4 +142,75 @@ test('capacity never evicts a receipt or releases unrecorded reads', () => {
   assert.equal(f.request(f.owner, f.scope), null);
   assert.equal(f.history(f.owner), null);
   assert.equal(f.revoke(f.owner), true);
+});
+
+test('loss and restoration never revive a generation, even within a release', () => {
+  for (const key of Object.keys(createFixture().harness.live)) {
+    const f = createFixture();
+    const report = run(f);
+    assert.ok(f.approveStanding(f.owner, f.scope));
+    const ticket = f.request(f.owner, f.scope, 'standing');
+    const live = f.harness.live;
+    const prior = live[key];
+    live[key] = null;
+    live[key] = prior;
+    assert.equal(f.use(f.owner, ticket), null);
+    assert.equal(f.request(f.owner, f.scope, 'standing'), null);
+    assert.equal(f.evidence(f.owner, report.evidence[0]), null);
+    assert.equal(f.verify(f.owner, report), null);
+    assert.equal(f.history(f.owner), null);
+  }
+  const f = createFixture();
+  f.harness.beforeRelease(() => {
+    const live = f.harness.live;
+    delete live.role;
+    Object.defineProperty(live, 'role', { value: 'owner', enumerable: true });
+  });
+  assert.equal(run(f), null);
+});
+
+test('scope and report validation reject hidden keys, exotic objects and getters without invoking them', () => {
+  const f = createFixture();
+  const report = run(f);
+  let calls = 0;
+  const trip = () => { calls++; return 'failure'; };
+  for (const [source, array, field] of [[f.scope, 'kinds', 'operator'], [report, 'evidence', 'status']]) {
+    for (const mutate of [x => Object.defineProperty(x, 'hidden', { value: true }),
+      x => Object.defineProperty(x, field, { get: trip }), x => Object.setPrototypeOf(x, null),
+      x => Object.defineProperty(x[array], '0', { get: trip }), x => { x[array][Symbol()] = true; },
+      x => { x[array] = new Proxy(x[array], { get: trip, ownKeys: trip }); },
+      x => { x[field] = new Proxy({}, { get: trip }); }]) {
+      const copy = structuredClone(source);
+      mutate(copy);
+      if (source === f.scope) {
+        assert.equal(f.request(f.owner, copy), null);
+        assert.equal(f.approveStanding(f.owner, copy), false);
+      } else assert.equal(f.verify(f.owner, copy), null);
+    }
+  }
+  assert.equal(f.request(f.owner, new Proxy(f.scope, { getPrototypeOf: trip })), null);
+  assert.throws(() => createFixture({ get gaps() { return trip(); } }), /Invalid synthetic case/);
+  assert.equal(calls, 0);
+  assert.ok(f.request(f.owner, structuredClone(f.scope)));
+});
+
+test('issuer verifies every field and returns deeply frozen canonical data, even without evidence', () => {
+  for (const failure of [false, true]) {
+    const f = createFixture({ failure });
+    const report = run(f);
+    assert.ok(Object.isFrozen(report) && Object.isFrozen(report.evidence));
+    assert.throws(() => report.evidence.push('forged'), TypeError);
+    const copy = JSON.parse(JSON.stringify(report));
+    assert.equal(f.verify(f.owner, copy), report);
+    assert.equal(f.verify({}, copy), null);
+    const other = createFixture({ failure });
+    run(other);
+    assert.equal(other.verify(other.owner, copy), null);
+    for (const field of Object.keys(copy)) assert.equal(f.verify(f.owner, { ...copy, [field]: null }), null);
+    const fake = { ...copy, evidence: ['forged'] };
+    assert.equal(f.verify(f.owner, fake), null);
+    assert.equal(f.history(f.owner).at(-1).action, 'verify');
+    f.harness.beforeRelease(() => f.revoke(f.owner));
+    assert.equal(f.verify(f.owner, copy), null);
+  }
 });

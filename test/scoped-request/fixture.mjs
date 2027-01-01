@@ -1,6 +1,6 @@
 // A single private, synthetic pair. No adapter, work submission or content source.
 import { randomUUID } from 'node:crypto';
-import { isDeepStrictEqual as same } from 'node:util';
+import { isDeepStrictEqual as same, types } from 'node:util';
 
 const start = 1_800_000_000_000;
 const duration = 15 * 60_000;
@@ -11,6 +11,21 @@ const scope = Object.freeze({ ...pair, range: 'whole', kinds: Object.freeze(['fa
 const binding = Object.freeze({ ...pair, owner: 'fixture-owner', signIn: 'fixture-sign-in', role: 'owner',
   auditorRole: 'Auditor', privateAuditor: true, privateTarget: true, exclusive: true, editable: true });
 export const limit = 16;
+
+// Walk only the bounded, trusted shape. Never read a caller property or run
+// a proxy trap; arrays must have exactly the expected indices and length.
+function matches(input, expected) {
+  if (typeof expected !== 'object') return input === expected;
+  if (!input || typeof input !== 'object' || types.isProxy(input) ||
+      Array.isArray(input) !== Array.isArray(expected) ||
+      Object.getPrototypeOf(input) !== Object.getPrototypeOf(expected)) return false;
+  const keys = Reflect.ownKeys(expected);
+  return Reflect.ownKeys(input).length === keys.length && keys.every(key => {
+    const descriptor = Object.getOwnPropertyDescriptor(input, key);
+    return descriptor && Object.hasOwn(descriptor, 'value') &&
+      descriptor.enumerable === (key !== 'length') && matches(descriptor.value, expected[key]);
+  });
+}
 
 // One invented completed, acknowledged, single-batch case. Shapes from
 // managed/auditor.ts: AuditReceipt and InvestigationPage. Neither is authority.
@@ -26,10 +41,25 @@ function completed(gaps, failure, issued) {
   return { owner: binding.owner, record, page };
 }
 
-export function createFixture({ gaps = false, failure = true } = {}) {
-  if (typeof gaps !== 'boolean' || typeof failure !== 'boolean') throw Error('Invalid synthetic case');
+export function createFixture(options = {}) {
+  const cases = [{}, { gaps: true }, { gaps: false }, { failure: true }, { failure: false },
+    { gaps: true, failure: true }, { gaps: false, failure: true },
+    { gaps: true, failure: false }, { gaps: false, failure: false }];
+  const selected = cases.find(sample => matches(options, sample));
+  if (!selected) throw Error('Invalid synthetic case');
+  const { gaps = false, failure = true } = selected;
   const owner = Object.freeze({}); // identity by reference; separate from all request fields
-  const live = { ...binding };
+  // One fixture is one authorization generation. Latch transitions at the
+  // point of mutation, including changes restored between two reads.
+  const live = new Proxy({ ...binding }, {
+    set(target, key, value) {
+      if (!Object.hasOwn(binding, key) || value !== binding[key]) revoke(owner);
+      return Reflect.set(target, key, value);
+    },
+    deleteProperty(target, key) { revoke(owner); return Reflect.deleteProperty(target, key); },
+    defineProperty(target, key, desc) { revoke(owner); return Reflect.defineProperty(target, key, desc); },
+    setPrototypeOf() { revoke(owner); return false; },
+  });
   let now = start;
   let revoked = false;
   let standing = false;
@@ -38,6 +68,7 @@ export function createFixture({ gaps = false, failure = true } = {}) {
   let beforeRelease;
   const rows = [];
   const links = new Map();
+  const reports = new Map();
   const trusted = new Map();
   const stored = new Map();
   const valid = id => trusted.has(id) && same(stored.get(id), trusted.get(id));
@@ -57,10 +88,11 @@ export function createFixture({ gaps = false, failure = true } = {}) {
   }
 
   function request(who, plan, mode = 'once') {
-    if (!current(who) || pending || rows.length >= limit || !same(plan, scope)) return null;
+    if (!current(who) || pending || rows.length >= limit || !matches(plan, scope)) return null;
     if (mode !== 'once' && !(mode === 'standing' && standing)) return null;
     // The explicit one-shot request includes approval. Standing never creates a request.
     const ticket = Object.freeze({ id: randomUUID(), mode });
+    if (!current(who)) return null;
     pending = ticket;
     return ticket;
   }
@@ -75,17 +107,27 @@ export function createFixture({ gaps = false, failure = true } = {}) {
     trusted.set(id, expected);
     stored.set(id, structuredClone(expected));
     const { page } = stored.get(id);
-    const evidence = page.events.map(() => randomUUID());
-    const report = { status: page.gaps ? 'incomplete' : 'observed', scanned: page.scanned,
+    const evidence = Object.freeze(page.events.map(() => randomUUID()));
+    const report = Object.freeze({ reportId: randomUUID(), status: page.gaps ? 'incomplete' : 'observed', scanned: page.scanned,
       failures: evidence.length, gaps: page.gaps, evidence,
-      nextAction: page.gaps ? 'review-coverage' : evidence.length ? 'review-evidence' : 'no-action' };
+      nextAction: page.gaps ? 'review-coverage' : evidence.length ? 'review-evidence' : 'no-action' });
     const released = release(who, 'report', id, report);
-    if (released) evidence.forEach((key, index) => links.set(key, { id, index }));
-    else if (!rows.some(row => row.request === id)) {
+    if (released) {
+      reports.set(id, report);
+      evidence.forEach((key, index) => links.set(key, { id, index }));
+    } else if (!rows.some(row => row.request === id)) {
       trusted.delete(id);
       stored.delete(id);
     }
     return released;
+  }
+
+  function verify(who, copy) {
+    if (!current(who)) return null;
+    for (const [id, report] of reports) {
+      if (matches(copy, report)) return release(who, 'verify', id, report);
+    }
+    return null;
   }
 
   function evidence(who, key) {
@@ -121,9 +163,9 @@ export function createFixture({ gaps = false, failure = true } = {}) {
       stored.set(id, structuredClone(copy));
     },
   };
-  return { owner, scope, request, use, evidence, history, revoke, harness,
+  return { owner, scope, request, use, verify, evidence, history, revoke, harness,
     approveStanding(who, plan) {
-      if (!current(who) || !same(plan, scope)) return false;
+      if (who !== owner || !matches(plan, scope) || !current(who)) return false;
       standing = true;
       return true;
     } };
