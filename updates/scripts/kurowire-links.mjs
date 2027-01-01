@@ -386,7 +386,24 @@ export function connectDelegations(path, source) {
     );
   }
   if (path === 'store.ts') {
-    source = `import { Channels } from './coordination-store.ts';\n` + source;
+    source = `import { Channels } from './coordination-store.ts';\nimport { serializeNoticeBoards } from './lead-notice-store.ts';\n` + source;
+    // Fence every entry point that can change the authoritative board row.
+    // The fence is outside self.tx; no board transaction calls the inbox.
+    for (const [head, next] of [
+      ['start: ({ grid, place, at }, ctx) =>', 'take:'],
+      ['take: ({ grid, whole: all }, ctx) =>', 'read:'],
+      ['write: ({ grid, revision, board }, ctx) =>', 'whereAre:'],
+      ['drop: ({ grid }, ctx) =>', '};'],
+    ]) {
+      const at = source.indexOf(head);
+      if (at < 0) throw Error(`Review notice board fence in ${path}: ${head}`);
+      const suffix = source.indexOf(`\n${next === '};' ? '\t\t' : '\t\t\t'}${next}`, at);
+      if (suffix < 0) throw Error(`Review notice board fence end in ${path}: ${next}`);
+      const block = source.slice(at, suffix);
+      if (!block.endsWith('}, ctx),') || block.split('self.tx(').length !== 2)
+        throw Error(`Review notice board transaction in ${path}: ${head}`);
+      replace(block, block.replace('self.tx(', 'serializeNoticeBoards([grid], ctx, () => self.tx(').slice(0, -1) + '),');
+    }
     replace('putTasks: method(', 'reserveDM: method(obj({session: SessionId})), putTasks: method(');
     replace(
       'const tasks = self.table(Tasks);',

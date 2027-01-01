@@ -227,7 +227,7 @@ type Sending = (request: string) => boolean;
 // A claim is durable; the process lock only coalesces overlapping activity
 // callbacks. A restarted server may inspect a claim but can never resend it.
 const admitting = new Set<SessionId>();
-async function heldForNative(operator: SessionId, root: Root) {
+export async function heldForNative(operator: SessionId, root: Root) {
   const questions = await root.get(AskedStore, {});
   const asked = await whole((at) =>
     questions.asked.of.page({ session: operator, live: true }, 100, root, at),

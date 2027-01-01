@@ -1,3 +1,4 @@
+import { serveLeadNotices } from './lead-notice-server.ts';
 import { serveAudit } from './audit-server.ts';
 import { serveQuestionAccess } from './question-access-server.ts';
 import { admit, progress, serveNotifications } from './notifications.ts';
@@ -29,6 +30,7 @@ import {
   newGeneration,
   ordinary,
   serveGrants,
+  serializeLeadNotice,
   wakes,
   wakesQuestions,
   wakesMilestones,
@@ -290,6 +292,12 @@ async function transact(
 
 export function serveCoordination(host: PluginHost) {
   serveGrants(host);
+  serveLeadNotices(host, async (binding, root) => {
+    const { from, to } = await validate(binding, binding.owner, root);
+    if (!from.member.operator || from.place === to.place || from.place !== binding.from ||
+        to.place !== binding.to || from.board.settings.hourly > 0 || to.board.settings.hourly > 0)
+      throw denied();
+  });
   if (process.env.MANOLO_AUDITOR_V1 === 'enabled') serveAudit(host, permitted);
   const useQuestion = serveQuestionAccess(host, permitted);
   serveNotifications(host, permitted, (request) => inflight.has(request));
@@ -317,7 +325,15 @@ export function serveCoordination(host: PluginHost) {
         setGrant: async ({ remove, wake, milestoneWake, questionWake, ...grant }, ctx) => {
           if (ctx.principal?.kind !== 'person' || !ctx.principal.signIn || ctx.principal.person !== owner)
             throw denied();
-          if (remove) return store.remove({ ...grant, owner }, ctx);
+          if (remove) {
+            const old = await store.getGrant({ agent: grant.agent, target: grant.target }, ctx);
+            if (!old) return null;
+            return serializeLeadNotice(old.generation, async () => {
+              const current = await store.getGrant({ agent: grant.agent, target: grant.target }, ctx);
+              if (current?.generation !== old.generation) throw denied();
+              return store.remove({ ...grant, owner }, ctx);
+            });
+          }
           if ((wake && !grant.delegate) || ((questionWake || milestoneWake) && !wake)) throw denied();
           const old = await store.getGrant({ agent: grant.agent, target: grant.target }, ctx);
           const { from, to } = await runAsServer(
@@ -336,7 +352,7 @@ export function serveCoordination(host: PluginHost) {
             },
             ctx,
           );
-          return store.put(
+          const put = () => store.put(
             {
               binding: {
                 ...grant,
@@ -349,6 +365,7 @@ export function serveCoordination(host: PluginHost) {
             },
             ctx,
           );
+          return old ? serializeLeadNotice(old.generation, put) : put();
         },
       };
     },

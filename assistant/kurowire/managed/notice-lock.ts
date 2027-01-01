@@ -3,6 +3,7 @@ import { contribute } from '@earendil-works/pi-roam/v1';
 import { conversationKey, inputAuthor } from '@earendil-works/pi-roam/v1/harness';
 import { chord, defineExtension, hook, LiveDoc, ToolTask } from '@earendil-works/pi-roam/v1/worker';
 import { SessionHarness, type OpenHarness } from '@earendil-works/pi-roam/v1/worker/harness';
+import { proactiveAuthor } from './lead-notices.ts';
 import { GridBridge } from './coordination.ts';
 import { kurowirePlugin } from './plugin.ts';
 import type { PluginHost } from './root.ts';
@@ -25,7 +26,7 @@ export function noticeLock(host: PluginHost) {
         if (
           author?.kind === 'plugin' &&
           author.plugin === kurowirePlugin.name &&
-          author.name === 'Cross-grid status'
+          (author.name === 'Cross-grid status' || author.name === proactiveAuthor)
         ) {
           return { block: 'Status-only wakeup: no tools. End this turn.' };
         }
