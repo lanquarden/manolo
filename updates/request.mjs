@@ -4,7 +4,7 @@ import { connect } from 'node:net';
 import { join } from 'node:path';
 
 export const socketPath = home => join(home, 'manolo/updates/control.sock');
-export const commands = ['status', 'check', 'apply', 'rollback'];
+export const commands = ['status', 'check', 'usage-check', 'apply', 'rollback'];
 
 export async function request(home, command) {
   const socket = connect(socketPath(home));

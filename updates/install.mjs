@@ -201,8 +201,30 @@ async function restore(s, pending, running) {
   await s.save({ good: s.good, receipt: s.receipt });
 }
 
+function dropsUsage(good, next) {
+  return good.some(item => item.name === 'manolo.usage') && !next.some(item => item.name === 'manolo.usage');
+}
+
+// A legacy hot removal may have swapped the files without committing. Never
+// replay the old selection, even if a later policy now asks for Usage again.
+function legacyRemoval(s) {
+  if (!Array.isArray(s.pending) || !dropsUsage(s.good, s.pending)) return false;
+  const subset = s.good.filter(item => item.name !== 'manolo.usage').map(({kind,name}) => ({kind,name}));
+  if (JSON.stringify(s.pending) !== JSON.stringify(subset)) throw Error('Invalid legacy Usage removal');
+  return true;
+}
+
 export async function recover(home) {
   const s = await state(home);
+  if (legacyRemoval(s)) return {good:s.good, receipt:s.receipt, removingUsage:true};
+  // A forward-only Usage removal must never replay the old plugin. Its
+  // controller must revalidate the pin and signed bytes before resuming.
+  if (s.pending && !Array.isArray(s.pending)) {
+    if (!s.pending.removeUsage || s.pending.removeUsage !== s.receipt?.active?.digest || Object.keys(s.pending).length !== 1) {
+      throw Error('Invalid Usage removal journal');
+    }
+    return { good:s.good, receipt:s.receipt, removingUsage:true };
+  }
   if (s.pending) await restore(s, s.pending, false);
   else await verifyFiles(s.previous, s.previous);
   await rm(s.work, { recursive: true, force: true });
@@ -227,6 +249,7 @@ export async function verifyInstalled({ home, artifacts }) {
 export async function install({ home, artifacts, health, receipt }) {
   const s = await state(home);
   if (s.pending) throw Error("recover before starting Roam");
+  if (dropsUsage(s.good, artifacts)) throw Error('Usage removal requires stopped home');
   const selected = targets(home, artifacts);
   validate(artifacts);
   const pending = artifacts.map(({ kind, name }) => ({ kind, name }));
@@ -269,5 +292,55 @@ export async function stageStartup(home, artifacts) {
     await health();
     await s.save({ good: artifacts, receipt: metadata(receipt) });
     await rm(s.work, { recursive: true, force: true }).catch(() => {});
+  };
+}
+
+// Only a previously verified selection minus manolo.usage. Unlike a host
+// migration, leave every retained directory in place. The pending object
+// is not a hot-install array: recovery must resume, never undo, this removal.
+export async function stageUsageSubset(home, good, receipt, removing) {
+  const s = await state(home);
+  const digest = receipt.active.digest;
+  const name = 'manolo.usage';
+  const path = join(home, roots.get('plugin'), name);
+  const usage = s.previous.get(path);
+  const legacy = legacyRemoval(s);
+  if (JSON.stringify([s.good,s.receipt]) !== JSON.stringify([good,receipt]) ||
+      Boolean(usage) !== removing || (s.pending && (!removing || (!legacy && s.pending.removeUsage !== digest)))) {
+    throw Error('Usage startup state changed');
+  }
+  const subset = good.filter(item => item.name !== name);
+  const selected = targets(home, subset);
+  const absent = new Map([...selected, [path, { name, kind:'plugin' }]]);
+  if (removing) {
+    // On replay we may be on either side of the single rename. Refuse
+    // drift in retained files or in a still-present Usage directory.
+    if (!s.pending || await info(path)) await verifyFiles(s.previous, s.previous);
+    else await verifyFiles(selected, absent);
+    if (!s.pending || legacy) await s.save({good, receipt, pending:{removeUsage:digest}});
+    if (await info(path)) {
+      await directory(s.work);
+      await rename(path, join(s.work, 'removed-usage'));
+    }
+  }
+  await verifyFiles(selected, absent);
+  return async (health, checkConfig) => {
+    await verify(home, selected, absent);
+    await health(subset);
+    await verifyFiles(selected, absent);
+    const latest = await state(home);
+    if (JSON.stringify([latest.good,latest.receipt]) !== JSON.stringify([good,receipt]) ||
+        (removing ? latest.pending?.removeUsage !== digest : latest.pending !== undefined)) {
+      throw Error('Usage startup state changed');
+    }
+    await checkConfig();
+    if (!removing) return;
+    // Consume only an exact legacy rejection of this removal. Do not clear
+    // quarantine records for a different selection or release.
+    const committed = { ...receipt };
+    if (committed.rejected === JSON.stringify([digest,subset.map(item => item.name)])) delete committed.rejected;
+    await s.save({ good:subset, receipt:{ ...committed,
+      last:{command:'apply',digest,ok:true,at:new Date().toISOString()} } });
+    await rm(s.work, {recursive:true,force:true}).catch(() => {});
   };
 }

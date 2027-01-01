@@ -293,3 +293,24 @@ test('operations exposes only known component versions and the last outcome', ()
   artifact.name = 'private';
   assert.deepEqual(operationalMetrics(state), { roam: '1.12.0', lastOK: false });
 });
+
+test('operations preserves Home plus optional Usage, including managed Kurowire, and rejects unknowns', () => {
+  const artifacts = [
+    { name: 'manolo.home', version: '1.0.1' },
+    { name: 'manolo.usage', version: '0.1.2', files: ['private'] },
+  ];
+  const state = { active: { artifacts }, last: { ok: true, reason: 'private' } };
+  const base = { roam: '1.12.0', lastOK: true };
+  const versions = { 'manolo.home': '1.0.1', 'manolo.usage': '0.1.2' };
+  assert.deepEqual(operationalMetrics(state), { ...base, versions });
+  artifacts.push({ name: 'manolo.kurowire', version: '0.16.1' });
+  assert.deepEqual(operationalMetrics(state), { ...base, versions: { ...versions, 'manolo.kurowire': '0.16.1' } });
+  assert.deepEqual(operationalMetrics({ active: { artifacts: [artifacts[0], artifacts[2]] } }), {
+    roam: '1.12.0', versions: { 'manolo.home': '1.0.1', 'manolo.kurowire': '0.16.1' },
+  });
+  artifacts.push({ name: 'manolo.usage.extra', version: '1.0.0' });
+  assert.deepEqual(operationalMetrics(state), base);
+  artifacts.pop();
+  artifacts[1].version = '0.1.2-private';
+  assert.deepEqual(operationalMetrics(state), base);
+});
