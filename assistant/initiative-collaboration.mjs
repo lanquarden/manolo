@@ -36,7 +36,17 @@ function pin(refs) {
 
 // A fresh pair is dedicated to one objective. Neither its workspace nor its
 // ordinary signed-in grant comes from the channel or either model.
-export async function createScopedPair({
+export function createScopedPair(options) {
+  return scopedPair(options);
+}
+
+// Readback only. No registration, tool activation, grant creation or submission.
+// Locate the original grant via the native trace, not a saved authorization.
+export function reopenScopedProof({ server, dir, workspace, by, client, refs, task }) {
+  return scopedPair({ server, dir, workspace, by, client, refs }, task ?? null);
+}
+
+async function scopedPair({
   server,
   dir,
   workspace,
@@ -47,16 +57,18 @@ export async function createScopedPair({
   observation,
   barrier,
   exerciseDenials = false,
-}) {
-  check(codes.includes(observation) && by.kind === 'person' && server.restart && home.readWork);
-  const fixture = fixtureFor(dir);
+}, recovered) {
+  const readOnly = recovered !== undefined;
+  check(by.kind === 'person' && server.restart);
+  if (!readOnly) check(codes.includes(observation) && home.readWork);
+  const fixture = readOnly ? null : fixtureFor(dir);
   const { GridKind } = await import(join(dir, 'contract.ts'));
   const { Coordination } = await import(join(dir, 'coordination.ts'));
   const { GrantStore, wakes } = await import(join(dir, 'coordination-store.ts'));
   const { Traces } = await import(join(dir, 'trace-store.ts'));
   const { Queue } = await import(join(dir, 'queue-contract.ts'));
   const { endpoint } = await import(join(dir, 'coordination-server.ts'));
-  const project = withTicks(await client.get(Workspace, { workspace }, ctx), 'make');
+  const project = readOnly ? null : withTicks(await client.get(Workspace, { workspace }, ctx), 'make');
   async function lead(name, tool, script) {
     const { thing } = await project.makeThing({ kind: GridKind.name, name, input: {} }, ctx);
     const grid = withTicks(await client.get(GridKind.contract, { workspace, thing }, ctx), 'edit');
@@ -77,34 +89,49 @@ export async function createScopedPair({
     await grid.adopt({ session, name, operator: true }, ctx);
     return { session, thing };
   }
-  const a = await lead('Diagnostic Lead', 'vpn_delegate', [
-    ...(exerciseDenials
-      ? [
-          callsAnswer([
-            { tool: 'write', args: { path: 'must-not-exist', content: 'no' } },
-            { tool: 'codemode', args: { code: 'return 42;' } },
-            { tool: 'vpn_delegate', args: { grid: 'foreign', task: 'vpn.write' } },
-          ]),
-        ]
-      : []),
-    callAnswer('vpn_delegate', {}),
-    ...(exerciseDenials ? [callAnswer('vpn_delegate', {})] : []),
-    'Delegation noted.',
-  ]);
-  const b = await lead('Network Lead', 'vpn_observe', [
-    callAnswer('vpn_observe', {}),
-    'Private notes: vpn.ok; do not relay.',
-  ]);
-  const grant = {
-    source: a.thing,
-    agent: a.session,
-    target: b.thing,
-    operator: b.session,
-    delegate: true,
-    wake: false,
-    remove: false,
-  };
-  await (await client.get(Coordination, {}, ctx)).setGrant(grant, ctx);
+  let a, b, grant;
+  if (readOnly) {
+    check(recovered?.request && recovered.conversation === ROOT_MAIN);
+    const binding = await server.host.root(async root => {
+      const trace = await (await root.get(Traces, {})).find({ request: recovered.request }, root);
+      check(trace && trace.target === recovered.grid && trace.operator === recovered.session &&
+        trace.generation === recovered.generation);
+      return (await root.get(GrantStore, {})).getGrant({ agent: trace.agent, target: trace.target }, root);
+    }, ctx);
+    check(binding && binding.generation === recovered.generation && binding.from === workspace &&
+      binding.to === workspace && binding.operator === recovered.session);
+    a = { session: binding.agent, thing: binding.source };
+    b = { session: binding.operator, thing: binding.target };
+  } else {
+    a = await lead('Diagnostic Lead', 'vpn_delegate', [
+      ...(exerciseDenials
+        ? [
+            callsAnswer([
+              { tool: 'write', args: { path: 'must-not-exist', content: 'no' } },
+              { tool: 'codemode', args: { code: 'return 42;' } },
+              { tool: 'vpn_delegate', args: { grid: 'foreign', task: 'vpn.write' } },
+            ]),
+          ]
+        : []),
+      callAnswer('vpn_delegate', {}),
+      ...(exerciseDenials ? [callAnswer('vpn_delegate', {})] : []),
+      'Delegation noted.',
+    ]);
+    b = await lead('Network Lead', 'vpn_observe', [
+      callAnswer('vpn_observe', {}),
+      'Private notes: vpn.ok; do not relay.',
+    ]);
+    grant = {
+      source: a.thing,
+      agent: a.session,
+      target: b.thing,
+      operator: b.session,
+      delegate: true,
+      wake: false,
+      remove: false,
+    };
+    await (await client.get(Coordination, {}, ctx)).setGrant(grant, ctx);
+  }
   const rootCall = (fn) => server.host.root(fn, ctx);
   const grantOf = async (root) =>
     (await root.get(GrantStore, {})).getGrant({ agent: a.session, target: b.thing }, root);
@@ -125,6 +152,12 @@ export async function createScopedPair({
     conversation: ROOT_MAIN,
     generation,
   });
+  if (readOnly) {
+    check(same(task(), recovered) && binding.source === a.thing && binding.agent === a.session &&
+      binding.target === b.thing && binding.operator === b.session &&
+      binding.from === workspace && binding.to === workspace);
+    return { verifyTask, verifyOutcome };
+  }
   const counts = { delegations: 0, observations: 0 };
   async function scope(r) {
     check(!closed && same(bound, pin(r)));
@@ -275,7 +308,7 @@ export async function createScopedPair({
       if (!source || !(await linked(root))) return null;
       check(['accepted', 'queued'].includes(source.code));
       const result = await settled(root, b, request(), 'vpn_observe');
-      if (result) check(result.code === observation);
+      if (result) check(codes.includes(result.code) && (readOnly || result.code === observation));
       await live(root);
       return { task: task(), result };
     });

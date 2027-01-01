@@ -28,12 +28,12 @@ import { personalRoute } from '../bridge/service.mjs';
 import { personalSource } from '../bridge/runtime.mjs';
 import { initiativePeer, outcomes } from '../test/initiative-routing/initiative.mjs';
 import { initiativeGateway, diagnostic } from '../test/initiative-routing/initiative-gateway.mjs';
-import { handoff, deliver, settlementChannel } from './initiative-dm.mjs';
+import { handoff, deliver, deliverDeferred, settlementChannel } from './initiative-dm.mjs';
 export async function runInitiativeDM(options = {}) {
   return run(options, false);
 }
 
-async function run({ installScopedFixture, configureHome }, race) {
+async function run({ installScopedFixture, configureHome, restartHomes }, race) {
   const mask = process.umask(0o077);
   const base = join(import.meta.dirname, '..');
   mkdirSync(join(base, '.check'), { recursive: true });
@@ -178,9 +178,8 @@ async function run({ installScopedFixture, configureHome }, race) {
       key: hex(),
       revision,
     };
-    const forward = personalRoute(config, (file) =>
-      read(file === 'ca.crt' ? 'bridge.crt' : file === 'dm-ca.crt' ? 'ca.crt' : file),
-    );
+    const readRoute = file => read(file === 'ca.crt' ? 'bridge.crt' : file === 'dm-ca.crt' ? 'ca.crt' : file);
+    const forward = personalRoute(config, readRoute);
     const origin = { home, binding: hex(), generation, audience: hex(), thread: hex() };
     const events = [],
       errors = [];
@@ -372,7 +371,34 @@ async function run({ installScopedFixture, configureHome }, race) {
         assert.ok(Object.hasOwn(outcomes, terminal));
         return terminal;
       },
+      async stopHome() {
+        await hooks.stopHome();
+        await server.stop(ctx);
+        // The parent keeps only the gateway side of this test transport active.
+        // Reopened servers receive no ingress keys or original proof callbacks.
+        return {
+          home, dataDir: server.dataDir, binding: JSON.parse(read('binding.json')),
+          current: (r) => r.home === home && typeof r.initiative === 'string' && gateway.current(r),
+          openReturn: proofs => personalRoute({ ...config, deferred: true }, readRoute, {
+            ...proofs, resultKey, exchange, path: join(tempHome, 'return.sqlite'),
+          }).deferred,
+        };
+      },
+      deferred: !!hooks.claimDeferredResult,
+      async denyOtherRoute(other) {
+        // A correctly authenticated result carrying the other live DM's
+        // audience or thread must fail even before either grant is revoked.
+        for (const field of ['audience', 'thread']) {
+          const swapped = { ...refs, [field]: other.route[field] };
+          assert.equal(await permitted(swapped), false);
+          await assert.rejects(peer.send({ refs: swapped, phase: 'result', code: terminal }, exchange));
+        }
+      },
       async finish() {
+        if (hooks.claimDeferredResult) {
+          terminal = undefined;
+          return deliverDeferred({ ...callbacks, refs, claimDeferredResult: hooks.claimDeferredResult });
+        }
         await deliver({ ...callbacks, refs, phase: 'result', code: terminal });
       },
       async verify() {
@@ -428,6 +454,18 @@ async function run({ installScopedFixture, configureHome }, race) {
       });
     const cutoff = Math.floor(Date.now() / 1000) - 1;
     gateway = start();
+    ev.emit('messages.upsert', {
+      type: 'notify',
+      messages: [{
+        key: { remoteJid: '99@g.us', participant: a.route.chat, id: 'group', fromMe: false },
+        message: { conversation: diagnostic },
+        messageTimestamp: cutoff + 1,
+      }],
+    });
+    const signal = AbortSignal.timeout(60000);
+    while (gateway.pending) await wait(25, undefined, { signal });
+    assert.deepEqual(sent, []);
+    for (const h of homes) assert.deepEqual(h.events, []);
     for (const { route } of homes)
       ev.emit('messages.upsert', {
         type: 'notify',
@@ -440,7 +478,6 @@ async function run({ installScopedFixture, configureHome }, race) {
         ],
       });
     await Promise.all(homes.map((h) => h.web()));
-    const signal = AbortSignal.timeout(60000);
     if (race) await Promise.all(homes.map((h) => h.revokeDuringProof(signal)));
     while (gateway.pending) await wait(25, undefined, { signal });
     if (race) {
@@ -461,14 +498,22 @@ async function run({ installScopedFixture, configureHome }, race) {
       if (h.errors.length) throw h.errors[0];
       assert.deepEqual(h.events, ['origin', 'link', 'claim-ack', 'sent-ack', 'vpn.read']);
     }
-    assert.equal(sent.length, 2);
+    assert.deepEqual(sent.map(([chat]) => chat).sort(), [a.route.chat, b.route.chat].sort());
     gateway.close();
     gateway = undefined;
     gateway = start();
     const [code] = await Promise.all([a.outcome('vpn.ok'), b.outcome('vpn.down')]);
+    if (restartHomes) {
+      const stopped = await Promise.all(homes.map(h => h.stopHome()));
+      await restartHomes({ stopped, dir, temp, sent });
+      return;
+    }
+    await a.denyOtherRoute(b);
+    assert.equal(sent.length, 2);
     await b.revoke();
     await assert.rejects(b.finish());
     await a.finish();
+    if (a.deferred) await assert.rejects(a.finish(), /Initiative refused/);
     assert.equal(sent.length, 3);
     assert.deepEqual(sent.at(-1), [a.route.chat, outcomes[code]]);
     assert.doesNotMatch(JSON.stringify(sent), /private-h|unrelated|web-only|channel-only/);

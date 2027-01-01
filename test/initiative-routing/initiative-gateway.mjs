@@ -205,6 +205,7 @@ export function initiativeGateway({
           !!route &&
           !!row &&
           row.epoch === epoch &&
+          (origin.initiative === undefined || row.initiative === origin.initiative) &&
           row.expires > now() &&
           row.pin === authorize(route) &&
           ['binding', 'generation', 'audience', 'thread'].every((f) => origin[f] === route[f])

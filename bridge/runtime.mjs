@@ -4,6 +4,7 @@ import pino from 'pino';
 import { createHmac, randomUUID } from 'node:crypto';
 import { devicePairing } from '../gateway/whatsapp-pair.mjs';
 import { whatsappWeb } from '../gateway/whatsapp-web.mjs';
+import { controllerReturns } from './deferred.mjs';
 import { compileRoutes } from './routes.mjs';
 
 // No network on construction. Pair-only and message handling are separate lifetimes.
@@ -86,7 +87,7 @@ export function personalSource(key, { account, home, chat, family, grant }) {
 
 // A home only sees its scoped pseudonyms and input. `allowed` must independently
 // validate the current assignment, policy and permission to release each reply.
-export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, approval, probe, privateChat = false, family = false, collect = collectAttachment }) {
+export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, approval, probe, deferred, privateChat = false, family = false, collect = collectAttachment }) {
   const group = family && roster.homes.find(h => h.kind === 'group')?.groups?.[0]?.chat;
   if (family && (!privateChat || !group)) throw Error('Missing family scope');
   const route = compileRoutes(roster);
@@ -98,10 +99,26 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
   const queues = new Map();
   let active = false, blocked = false, pending = 0;
   const checks = { candidates:0, verified:0, admitted:0 };
+  if (deferred && (!privateChat || family || !approval || !deferred.privateApproval)) throw Error('Invalid deferred route');
+  let connection;
+  const releases = new Set();
+  const pinned = deferred && { home:probe.home, chat:probe.chat, account:roster.account };
+  const returns = deferred && controllerReturns({ ...pinned,
+    revision:deferred.revision, cutoff, ledger, adapters:deferred.adapters,
+    current: () => active && !blocked && connection?.available() &&
+      probe.home === pinned.home && probe.chat === pinned.chat && roster.account === pinned.account &&
+      allowed({ home:probe.home, kind:'adult' }) === true && deferred.privateApproval(probe.home, probe.chat),
+    send: text => connection.send(text),
+    block: () => { blocked = true; },
+  });
   function bind(socket) {
     if (active || blocked || ledger.unresolved() !== 0 || pending !== 0) throw Error('Dispatcher unavailable');
     const web = whatsappWeb(socket, roster.account, group);
     active = true;
+    connection = { available:web.available, async send(text) {
+      if (pending || blocked || !active || !web.available()) throw Error('Controller unavailable');
+      return (await socket.sendMessage(pinned.chat, { text, linkPreview:null }))?.key;
+    } };
     const revisions = new Map();
     const epoch = family ? randomUUID() : null;
     const since = probe ? Math.max(cutoff, Math.floor(Date.now()/1000)) : cutoff;
@@ -132,7 +149,13 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
             catch (e) { notice = e?.code === 'SIZE' ? 'Attachment too large (3 MiB maximum).' : 'Unsupported or unreadable attachment.'; }
             if (!current()) throw Error();
           }
-          const answer = notice ?? await submit(target.home, { kind: target.kind, requestId: ticket, ...(attachment ? { attachment } : {}),
+          let acknowledgment;
+          if (returns && event.text === returns.diagnostic) {
+            if (event.alternate != null || chat !== probe.chat || sender !== chat) throw Error();
+            acknowledgment = await returns.prepare(ticket,
+              personalSource(key, { account:roster.account, home:target.home, chat, family, grant }), grant);
+          }
+          const answer = acknowledgment?.text ?? notice ?? await submit(target.home, { kind: target.kind, requestId: ticket, ...(attachment ? { attachment } : {}),
             ...(privateChat && target.kind === 'adult'
               ? personalSource(key, { account: roster.account, home: target.home, chat, family, grant })
               : { conversation: family && chat === group ? digest('family', target.home, chat, epoch, revision, grant) : digest('chat', target.home, chat),
@@ -146,10 +169,13 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
             if (typeof answer !== 'string' || !answer.trim() || answer.length > 4096) throw Error();
             body = privateChat || target.kind === 'group' ? { text: answer, linkPreview: null } : { text: answer };
           }
-          const result = await socket.sendMessage(chat, body);
+          const result = acknowledgment
+            ? await acknowledgment.submit(() => socket.sendMessage(chat, body))
+            : await socket.sendMessage(chat, body);
           const ack = result?.key;
           if (ack?.fromMe !== true || ack.remoteJid !== chat || typeof ack.id !== 'string' || !ack.id) throw Error();
-          if (!ledger.mark(ticket, 'sent', ack.id)) throw Error();
+          if (acknowledgment) acknowledgment.commit(ack.id);
+          else if (!ledger.mark(ticket, 'sent', ack.id)) throw Error();
         } catch { blocked = true; ledger.mark(ticket, 'uncertain'); }
       }).catch(() => { blocked = true; }).finally(() => {
         pending--;
@@ -220,5 +246,12 @@ export function dispatcher({ roster, ledger, key, allowed, submit, cutoff, appro
     socket.ev.on('messages.update', receipts);
     return () => { active = false; unbind(); socket.ev.off('messages.update', receipts); };
   }
-  return { bind, drain: () => Promise.all([...queues.values()]), status: () => ({ active, pending, blocked, ...(probe ? { checks:{ ...checks } } : {}) }) };
+  async function release(request) {
+    if (!active || blocked || releases.size) throw Error('Deferred settlement refused');
+    const result = returns.release(request);
+    releases.add(result);
+    try { return await result; } finally { releases.delete(result); }
+  }
+  return { ...(returns && { deferred: { controllerRoute:returns.controllerRoute, proveController:returns.proveController, release } }),
+    bind, drain: () => Promise.allSettled([...queues.values(), ...releases]), status: () => ({ active, pending, blocked, ...(probe ? { checks:{ ...checks } } : {}) }) };
 }

@@ -441,6 +441,18 @@ export function initiativeHome({
     }
   }
 
+  // Trusted deferred return: derive the code here, never from a browser,
+  // model or retained completion callback. claimDelivery rechecks all proofs
+  // and atomically matches the same outcome before granting one attempt.
+  async function claimDeferredResult(inputRefs) {
+    const refs = snapshotRefs(inputRefs);
+    if (!refs || refs.home !== home) return null;
+    const origin = getOrigin(refs);
+    if (!origin) return null;
+    const code = outcomeOf(origin.id)?.code;
+    return await claimDelivery(refs, 'result', code) ? code : null;
+  }
+
   async function claimDelivery(inputRefs, phase, code) {
     const refs = snapshotRefs(inputRefs);
     if (!refs || refs.home !== home || !PHASES.has(phase)) return false;
@@ -561,6 +573,7 @@ export function initiativeHome({
     if (!(await allowed(refs, 'settlement', {
       phase, state, ...(phase === 'result' ? { code: row.code } : {}),
     }))) return false;
+    if (phase === 'result' && !stillAssigned(origin.id, refs, storedNative(nativeOfOrigin(origin.id)))) return false;
     try {
       return write(() => {
         const current = getOrigin(refs);
@@ -765,6 +778,24 @@ export function initiativeHome({
     return { operation: work.operation, task };
   }
 
+  // Internal proof only. Never return private evidence or infer permission
+  // to retry from this read; delivery still requires a fresh atomic claim.
+  async function readVerifiedOutcome(input) {
+    const refs = snapshotRefs(input);
+    if (!refs || refs.home !== home) return null;
+    const work = await readWork(refs);
+    if (!work?.task) return null;
+    const origin = getOrigin(refs);
+    const outcome = origin && outcomeOf(origin.id);
+    if (!outcome || !OUTCOMES.has(outcome.code)) return null;
+    const evidence = storedEvidence(outcome);
+    if (!evidence || !evidenceMatchesTask(work.task, evidence)) return null;
+    if (!(await verified(verifyOutcome, refs, work.task, outcome.code, evidence))) return null;
+    if (!(await allowed(refs, 'delivery', { phase: 'result', code: outcome.code }))) return null;
+    if (!stillAssigned(origin.id, refs, storedNative(nativeOfOrigin(origin.id)))) return null;
+    return outcome.code;
+  }
+
   async function projectWork(viewer, initiative) {
     if (!opaque(initiative)) return null;
     if (!(await ownerAllowed(viewer, initiative))) return null;
@@ -850,11 +881,13 @@ export function initiativeHome({
     claimOrigin,
     linkNative,
     claimDelivery,
+    claimDeferredResult,
     settleDelivery,
     reserveWork,
     linkTask,
     recordOutcome,
     readWork,
+    readVerifiedOutcome,
     projectWork,
     listWork,
     close,

@@ -19,7 +19,7 @@ function requireId(value) {
  * returns true only for the first matching sent -> delivered transition.
  * close() releases the connection. No content, raw IDs or retry queue persist.
  */
-export function openLedger({ path, key }) {
+export function openLedger({ path, key, deferred = false }) {
   if (!Buffer.isBuffer(key) || key.length !== 32) throw new TypeError('Expected a 32-byte ledger key');
   requireId(path);
   const secret = Buffer.from(key);
@@ -65,7 +65,47 @@ export function openLedger({ path, key }) {
     const deliver = db.prepare(`UPDATE messages SET status = 'delivered'
       WHERE chat = ? AND outgoing = ? AND status = 'sent'`);
     const unresolved = db.prepare("SELECT count(*) AS n FROM messages WHERE status IN ('claimed','submitted','uncertain')");
+    // Separate opt-in: the acknowledgment and its origin become durable in
+    // one transaction. A result uses the ordinary busy-chat and receipt fences.
+    let returns;
+    if (deferred) {
+      if (!path.startsWith('/')) throw Error('Persistent ledger required');
+      db.exec(`CREATE TABLE IF NOT EXISTS personal_origins (
+        ticket TEXT PRIMARY KEY, initiative TEXT NOT NULL UNIQUE, pin TEXT NOT NULL, expires INTEGER NOT NULL
+      ) WITHOUT ROWID`);
+      const record = db.prepare('INSERT INTO personal_origins VALUES (?,?,?,?)');
+      const sent = db.prepare(`UPDATE messages SET status='sent',outgoing=?
+        WHERE ticket=? AND chat=? AND status='submitted'`);
+      const lookup = db.prepare(`SELECT pin,expires,outgoing FROM personal_origins JOIN messages USING(ticket)
+        WHERE ticket=? AND chat=? AND status IN ('sent','delivered') AND outgoing IS NOT NULL`);
+      const used = db.prepare('SELECT 1 FROM messages WHERE ticket=?');
+      const pin = (scope, outgoing, expires) => digest('personal-origin-v1', scope, outgoing, expires);
+      const result = ticket => digest('personal-result-v1', ticket);
+      function matches(ticket, chat, scope) {
+        const row = lookup.get(ticket, digest('chat', chat));
+        return !!row && row.expires > Date.now() && row.pin === pin(scope, row.outgoing, row.expires);
+      }
+      returns = {
+        acknowledge(ticket, chat, scope, initiative, outgoingId) {
+          requireId(outgoingId);
+          const outgoing = digest('outgoing', outgoingId), expires = Date.now() + 300000;
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            if (sent.run(outgoing, ticket, digest('chat', chat)).changes !== 1) throw Error('Missing submission');
+            record.run(ticket, digest('initiative', initiative), pin(scope, outgoing, expires), expires);
+            db.exec('COMMIT');
+          } catch (error) { db.exec('ROLLBACK'); throw error; }
+        },
+        matches,
+        available: (ticket, chat, scope) => matches(ticket, chat, scope) && !used.get(result(ticket)),
+        claim(ticket, chat, scope) {
+          const id = result(ticket);
+          return matches(ticket, chat, scope) && insert.run(id, digest('chat', chat)).changes ? id : null;
+        },
+      };
+    }
     return {
+      ...(returns && { returns }),
       unresolved: () => unresolved.get().n,
       claim({ chat, sender, id }) {
         [chat, sender, id].forEach(requireId);

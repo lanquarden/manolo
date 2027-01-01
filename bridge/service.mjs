@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 import { join } from 'node:path';
 import { assignments } from './assignments.mjs';
+import { openDeferred } from './deferred.mjs';
 import { homeReceiver } from './home.mjs';
 import { openVault } from './vault.mjs';
 import { openLedger } from './ledger.mjs';
@@ -30,7 +31,7 @@ export function familyScope({ homes }, policy) {
 
 // The modes have different capabilities. Staging never opens a provider
 // socket. Pairing has no inbound dispatcher. Serving cannot bootstrap a device.
-export function controller({ config, dir, tls, permitted, make, exchange = post }) {
+export function controller({ config, dir, tls, permitted, make, exchange = post, deferred }) {
   const { mode, revision, account, homes, keys, cutoff } = config;
   check(['stage', 'pair', 'serve', 'probe', 'private', 'family'].includes(mode));
   const family = mode === 'family';
@@ -51,6 +52,10 @@ export function controller({ config, dir, tls, permitted, make, exchange = post 
     clients.set(home, endpoint({ home, kind, revision, media: family && kind === 'group', key: key(secret) }));
   }
   check(secrets.every(v => key(v).length === 32) && new Set(secrets).size === secrets.length);
+  const enabled = config.deferred === true;
+  check(config.deferred === undefined || config.deferred === false ||
+    (enabled && mode === 'private' && config.privateChat === true && Buffer.isBuffer(deferred?.resultKey) &&
+      !secrets.includes(deferred.resultKey.toString('hex'))));
   const approvals = assignments({ roster, revision, key: key(keys.assignments), path: join(dir, 'assignments.sqlite') });
   let vault, ledger, run, phone, closed = false;
   function dispose() { approvals.close(); vault?.close(); ledger?.close(); }
@@ -59,9 +64,10 @@ export function controller({ config, dir, tls, permitted, make, exchange = post 
       check(approvals.review().every(row => row.paired));
       vault = openVault({ account, path: join(dir, 'device.sqlite'), key: key(keys.auth) });
       if (dispatch) {
-        ledger = openLedger({ path: join(dir, 'ledger.sqlite'), key: key(keys.ledger) });
+        ledger = openLedger({ path: join(dir, 'ledger.sqlite'), key: key(keys.ledger), deferred:enabled });
         check(ledger.unresolved() === 0 && cutoff <= Math.floor(Date.now()/1000));
         run = dispatcher({ roster, ledger, cutoff, probe, family, privateChat: mode === 'private' || family, key: key(keys.pseudonyms), approval: approvals.allowed,
+          deferred: enabled && { revision, adapters:deferred, privateApproval:approvals.privateApproval },
           allowed: ({ home, kind }) => !closed && permitted(home, kind, revision) === true,
           submit: (home, input) => clients.get(home).send(input, envelope => exchange({
             media: family && input.kind === 'group', url: `https://manolo-wa-${home}:8443/exchange`, tls: { ...tls, peer: `home-${home}` }, envelope,
@@ -99,6 +105,7 @@ export function controller({ config, dir, tls, permitted, make, exchange = post 
     } finally { requesting = false; }
   }
   return {
+    ...(enabled && { deferred:run.deferred }),
     async start() { check(!closed); await phone?.start(); },
     handle(input) {
       check(!closed);
@@ -154,7 +161,7 @@ export function familyPermit(config, p, home, kind, revision) {
 
 // Only the private receiver sidecar shares the network namespace of its home.
 // A second independent trust root and key separate this hop from controller traffic.
-export function personalRoute(config, read) {
+export function personalRoute(config, read, deferred) {
   const { home, kind, revision, personalDM } = config;
   check(config.mode === 'receiver' && config.privateChat === true && config.family === undefined &&
     kind === 'adult' && dns(home) && config.probeHome === home && personalDM && personalDM.key !== config.key &&
@@ -166,12 +173,20 @@ export function personalRoute(config, read) {
     cert.keyUsage?.length === 1 && cert.keyUsage[0] === '1.3.6.1.5.5.7.3.2' &&
     new X509Certificate(tls.ca).fingerprint256 !== new X509Certificate(read('ca.crt')).fingerprint256);
   const url = `https://127.0.0.1:${personalDM.port}/exchange`;
-  return message => client.send(message, envelope => post({ tls, url, envelope }));
+  const forward = message => client.send(message, envelope => post({ tls, url, envelope }));
+  if (config.deferred === undefined || config.deferred === false) return forward;
+  // Programmatic capability only. Never interpret a DM, reply or JSON as an
+  // instruction to schedule a send. No implicit downgrade on failed opt-in.
+  check(config.deferred === true && Buffer.isBuffer(deferred?.resultKey) &&
+    !deferred.resultKey.equals(key(config.key)) && !deferred.resultKey.equals(key(personalDM.key)));
+  return Object.defineProperty(forward, 'deferred', { value: openDeferred(home, revision, deferred) });
 }
 
 export async function serve({ root = '/run/whatsapp', dir = '/state', host = '0.0.0.0', port = 8443 } = {}) {
   const read = name => readFileSync(join(root, name));
   const config = JSON.parse(read('config.json'));
+  // The installed service has no independent native proof or release RPCs.
+  check(config.deferred === undefined || config.deferred === false);
   const permitted = (home, kind, revision) => {
     try {
       const p = JSON.parse(read('policy.json'));
