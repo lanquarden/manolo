@@ -8,10 +8,37 @@ import { installScopedFixture } from '../../assistant/initiative-collaboration.m
 export async function installContinuityFixture(dir) {
   await installScopedFixture(dir);
   const key = `manolo.test.work.${randomUUID()}`;
+  await installWorkFiles(dir, key);
+  return bindWorkFixture(key);
+}
+
+export function bindWorkFixture(key) {
+  if (!/^manolo\.test\.work\.[0-9a-f-]{36}$/.test(key) || key in globalThis) throw Error('Invalid Work fixture');
   // Per-server facade references only; initiative IDs are never kept here.
   // Every owner discovery query reads the bounded home-local SQLite index.
   const bindings = new Map();
 
+  globalThis[key] = bindings;
+  return {
+    key,
+    bind(dataDir, binding) {
+      if (!dataDir || !binding || typeof binding.home?.listWork !== 'function') throw TypeError('Invalid work binding');
+      bindings.set(dataDir, Object.freeze({
+        homeName: binding.homeName,
+        home: binding.home,
+      }));
+    },
+    unbind(dataDir) {
+      bindings.delete(dataDir);
+    },
+    close() {
+      bindings.clear();
+      delete globalThis[key];
+    },
+  };
+}
+
+async function installWorkFiles(dir, key) {
   const contract = `import { arr, method, obj, oneOf, opt, Server, str } from '@earendil-works/pi-roam/v1';
 import { kurowirePlugin } from './plugin.ts';
 export const WorkRow = obj({
@@ -141,21 +168,4 @@ export function WorkView() {
       "  return (\n    <div style={{ display: 'contents' }} data-manolo-shell={me === undefined || me === null ? 'loading' : me.kind === 'person' && me.owner ? 'owner' : 'denied'}>\n      {me?.kind === 'person' && me.owner ? <Today key={me.person} /> : null}\n    </div>\n  );",
     ],
   ]);
-  globalThis[key] = bindings;
-  return {
-    bind(dataDir, binding) {
-      if (!dataDir || !binding || typeof binding.home?.listWork !== 'function') throw TypeError('Invalid work binding');
-      bindings.set(dataDir, Object.freeze({
-        homeName: binding.homeName,
-        home: binding.home,
-      }));
-    },
-    unbind(dataDir) {
-      bindings.delete(dataDir);
-    },
-    close() {
-      bindings.clear();
-      delete globalThis[key];
-    },
-  };
 }

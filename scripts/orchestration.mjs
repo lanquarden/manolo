@@ -22,7 +22,10 @@ const cases = {
   kurowire: ["--import", "@earendil-works/pi-roam/v1/testing/register", "assistant/kurowire/check.mjs"],
   controls: tests('assistant/kurowire/audit-inventory.test.mjs', 'test/audit-excerpt.test.mjs', 'test/lead-context-contract.test.mjs', 'assistant/*.spec.mjs', 'scripts/model-smoke.test.mjs'),
   initiativeHome: ['--import', '@earendil-works/pi-roam/v1/testing/register', ...tests('test/initiative-home/*.test.mjs')],
-  initiativeE2E: ['--import', '@earendil-works/pi-roam/v1/testing/register', ...tests('test/initiative-e2e/*.test.mjs')],
+  initiativeE2E: ['--import', '@earendil-works/pi-roam/v1/testing/register', ...tests('--test-skip-pattern=^fresh home process: late (revocation|freeze|hourly|operator)$', 'test/initiative-e2e/*.test.mjs')],
+  initiativeRouting: tests('test/initiative-routing/*.test.mjs'),
+  initiativeLateRevocation: ['--import', '@earendil-works/pi-roam/v1/testing/register',
+    ...tests('--test-name-pattern=^fresh home process: late (revocation|freeze|hourly|operator)$', 'test/initiative-e2e/restart.test.mjs')],
   isolation: tests('gateway/*.test.mjs', 'runtime/*.test.mjs', 'test/entrypoint.test.mjs'),
   orbit: ['assets/brand/orbit/browser.mjs'],
   cards: ['assistant/reports.browser.mjs'],
@@ -71,9 +74,10 @@ for (const name of selected) {
       child.once('error', () => resolve(null));
       child.once('close', resolve);
     });
-    const status = interrupted ? 'cancelled' : timeout ? 'timeout' : exit === 0 ? 'pass' : 'fail';
+    let status = interrupted ? 'cancelled' : timeout ? 'timeout' : exit === 0 ? 'pass' : 'fail';
     const counts = Object.fromEntries([...tail.matchAll(/^(?:ℹ|#) (tests|pass|fail|skipped|cancelled) (\d+)$/gm)]
       .map(([, key, n]) => [key, Number(n)]));
+    if (name === 'initiativeLateRevocation' && status === 'pass' && counts.pass !== 4) status = 'fail';
     const sites = [...new Set([...tail.matchAll(/\b(?:(?:assistant|test|runtime|gateway|scripts|assets\/brand\/orbit)\/[\w.-]+|assistant\/kurowire\/check(?:-coordination|-audit|-fences|-receipt-compatibility)?)\.mjs:\d+:\d+/g)].map(m => m[0]))].slice(-6);
     // Remote Chord errors can have no local stack. Only accept fixed
     // checkpoints and exception categories, never error text or arguments.

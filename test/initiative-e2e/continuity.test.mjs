@@ -22,7 +22,7 @@ import { AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/session
 import { person } from '@earendil-works/pi-roam/v1/testing';
 import { runInitiativeDM } from '../../assistant/initiative-dm.test.mjs';
 import { createScopedPair } from '../../assistant/initiative-collaboration.mjs';
-import { deliver, settlementChannel } from '../../assistant/initiative-dm.mjs';
+import { deliverDeferred, settlementChannel } from '../../assistant/initiative-dm.mjs';
 import { initiativeHome } from '../initiative-home/index.mjs';
 import { initiativePeer, outcomes } from '../initiative-routing/initiative.mjs';
 import { installContinuityFixture } from './fixture.mjs';
@@ -417,10 +417,8 @@ test('verified DM initiative reaches one scoped diagnostic and an authenticated 
           });
           let permittedCalls = 0;
           let revoked = false;
-          await assert.rejects(deliver({
+          await assert.rejects(deliverDeferred({
             refs,
-            phase: 'result',
-            code: observation,
             channel,
             permitted: async (current) => {
               permittedCalls++;
@@ -432,8 +430,7 @@ test('verified DM initiative reaches one scoped diagnostic and an authenticated 
               }
               return (await checkLivePermitted(current)) === true;
             },
-            claimDelivery: (current, phase, ...extra) =>
-              hooks.claimDelivery(current, phase, ...extra),
+            claimDeferredResult: hooks.claimDeferredResult,
             settleDelivery: (current, phase, disposition, ...extra) =>
               hooks.settleDelivery(current, phase, disposition, ...extra),
           }));
@@ -482,6 +479,11 @@ test('verified DM initiative reaches one scoped diagnostic and an authenticated 
           },
           linkNative: (refs, native) => state.homeInstance.linkNative(refs, native),
           claimDelivery,
+          async claimDeferredResult(refs) {
+            const code = await state.homeInstance.claimDeferredResult(refs);
+            if (code) state.pendingClaim = Object.freeze({ phase: 'result', code });
+            return code;
+          },
           settleDelivery,
           reserveWork: (refs, intent) => state.homeInstance.reserveWork(refs, intent),
           linkTask,
@@ -520,6 +522,11 @@ test('verified DM initiative reaches one scoped diagnostic and an authenticated 
               await state.reopen();
               const ownerWork = await client.get(state.Work, {}, ctx);
               if (home === 'h0') {
+                assert.equal(deliveryStatus(state, state.refs, 'result'), 'sent');
+                assert.deepEqual(state.pair.harness.counts(), { delegations: 1, observations: 1 });
+                await state.page.reload();
+                await waitWorkReady(state.page, outcomes[observation]);
+                assert.equal(await state.page.locator('[data-manolo-work] li').count(), 1);
                 assert.equal((await ownerWork.list({}, ctx)).length, 1);
                 const control = await client.get(Coordination, {}, ctx);
                 await control.setGrant({ ...state.pair.harness.grant, remove: true }, ctx);

@@ -239,8 +239,23 @@ test('restart between every claim and effect keeps exact state and never replays
   assert.equal(await h.recordOutcome(refs, 'vpn.down', evidenceRef(refs)), true);
   h.close(); h = f.open();
   assert.equal(await h.recordOutcome(refs, 'vpn.down', evidenceRef(refs)), false);
-  assert.equal(await h.claimDelivery(refs, 'result', 'vpn.down'), true);
+  for (const field of Object.keys(refs))
+    assert.equal(await h.claimDeferredResult({ ...refs, [field]: 'other' }), null);
+  for (const proof of ['grant', 'native', 'task', 'outcome']) {
+    f.state[proof] = false;
+    assert.equal(await h.readVerifiedOutcome(refs), null);
+    assert.equal(await h.claimDeferredResult(refs), null);
+    f.state[proof] = true;
+  }
+  assert.equal(await h.readVerifiedOutcome(refs), 'vpn.down');
+  f.state.onVerifyOutcome = () => { f.state.grant = false; };
+  assert.equal(await h.readVerifiedOutcome(refs), null);
+  f.state.onVerifyOutcome = null;
+  f.state.grant = true;
+  const claims = await Promise.all([h.claimDeferredResult(refs), h.claimDeferredResult(refs)]);
+  assert.deepEqual(claims.sort(), [null, 'vpn.down']);
   h.close(); h = f.open();
+  assert.equal(await h.claimDeferredResult(refs), null);
   assert.equal(await h.claimDelivery(refs, 'result', 'vpn.down'), false);
   assert.equal(await h.settleDelivery(refs, 'result', 'sent', 'vpn.down'), true);
   h.close(); h = f.open();
@@ -1086,10 +1101,18 @@ test('two agents, distinct private origins, one explicit action: one claim acros
   assert.equal(await a.recordOutcome(winner.refs, 'vpn.ok', evidenceRef(winner.refs)), true);
   assert.equal(await a.recordOutcome(winner.refs, 'vpn.down', evidenceRef(winner.refs)), false);
   assert.equal(await b.claimDelivery(loser.refs, 'result', 'vpn.ok'), false);
+  f.state.onVerifyOutcome = () => { pinned.revision = 'changed-after-proof'; };
+  assert.equal(await a.readVerifiedOutcome(winner.refs), null);
+  f.state.onVerifyOutcome = null;
   pinned.revision = 'r3';
   assert.equal(await a.claimDelivery(winner.refs, 'result', 'vpn.ok'), false);
   pinned.revision = 'r1';
-  assert.equal(await a.claimDelivery(winner.refs, 'result', 'vpn.ok'), true);
+  assert.equal(await a.claimDeferredResult(winner.refs), 'vpn.ok');
+  pinned.revision = 'changed-after-claim';
+  assert.equal(await a.settleDelivery(winner.refs, 'result', 'sent', 'vpn.ok'), false);
+  assert.equal(await a.settleDelivery(winner.refs, 'result', 'uncertain', 'vpn.ok'), false);
+  pinned.revision = 'r1';
+  assert.equal(await a.claimDeferredResult(winner.refs), null);
   assert.equal(await a.claimDelivery(winner.refs, 'result', 'vpn.ok'), false);
   assert.equal(await b.projectWork('guest', winner.refs.initiative), null);
   assert.deepEqual(await b.projectWork('owner', loser.refs.initiative), {

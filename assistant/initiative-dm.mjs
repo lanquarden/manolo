@@ -57,6 +57,17 @@ export async function deliver({ refs, phase, code, channel, claimDelivery, settl
   check((await (phase === 'ack' ? claimDelivery(refs, phase) : claimDelivery(refs, phase, code))) === true);
   await channel.sendAndSettle(delivery, permitted, settleDelivery);
 }
+// Separate trusted continuation, not a retry. The claim itself returns the
+// persisted, verified code. The channel checks authority again after claim.
+export async function deliverDeferred({ refs, channel, claimDeferredResult, settleDelivery, permitted }) {
+  refs = Object.freeze({ ...refs });
+  check((await permitted(refs)) === true);
+  const code = await claimDeferredResult(refs);
+  const delivery = Object.freeze({ refs, phase: 'result', code });
+  validate(delivery, refs.home);
+  await channel.sendAndSettle(delivery, permitted, settleDelivery);
+}
+
 export async function handoff(options) {
   const { refs, native, linkNative, reserveWork, permitted } = options;
   check((await permitted(refs)) === true && (await linkNative(refs, native)) === true);

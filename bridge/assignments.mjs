@@ -87,6 +87,14 @@ export function assignments({ path, key, roster, revision }) {
         }
         return false;
       },
+      // Re-read an existing private slot, not a synthetic inbound message.
+      // A replacement assignment has a different proof, even for the same PN.
+      privateApproval(home, chat) {
+        const target = chats.get(chat);
+        if (target?.kind !== 'adult' || target.home !== home) return null;
+        const current = state(target.slot);
+        return current?.paired ? hash('approval', target.slot, current.token) : null;
+      },
       allowed(event) {
         if (!route(event)) return null;
         const { slot } = chats.get(event.chat);

@@ -2,7 +2,7 @@
 
 **Opt-in, synthetic evidence only.** No deployment, account pairing, credential generation for live use, or existing session changes are part of this release. The [bridge](whatsapp.md) private receiver normally answers via a one-message model proxy. The old gateway grid pilot and `submitWhatsAppMain` are not on this path. With the new configuration, the only destination for a non-probe private text is the approved `ROOT_MAIN` conversation **of the channel session**, never the primary Manolo session. No agent, session, project, link, privilege or note is created. No history is copied. The exact diagnostic `Buenas Manolo` still stays local. Group media and group memory retain their separate receiver and policy. Private media was not supported and is not enabled here.
 
-See also the [offline verified initiative routing fixture](initiative-routing.md). It does not change this receiver or enable delayed sends.
+See also the [offline verified initiative routing fixture](initiative-routing.md). It does not enable delayed sends.
 
 ## Home Ops preflight (requires separate approval)
 
@@ -28,6 +28,20 @@ The sealed worker blocks tool invocations (including code mode), disables automa
 
 **Never downgrade to 0.3.0 while live.** It does not enforce the channel reservations or tool fence. **Rollback order:** stop the controller and block the receiver policy first; revoke in Today even if the linked note is gone. Check outstanding work, provider receipts and session status without resending; stop and archive the channel while the fence is still installed. Disable the sidecar and withdraw the private listener configuration. Only after quiescence and archival may Home Ops remove or downgrade the plugin or unpin the release. Never reopen this transcript under an unfenced worker. Keep the seal and all claim stores. To restore the prior stateless receiver requires separate approval, reconciled cutoff, its own model access, and removal of the sidecar option in **both** receiver config and policy while stopped; verify the single responder before enabling. Do not restore an older ledger.
 
+## Deferred settlement boundary
+
+The WhatsApp image includes `bridge/deferred.mjs` and `bridge/initiative.mjs`. **No live mode is available.** `serve` rejects `deferred: true` before listening. `personalRoute(config, read, adapters)` still returns the synchronous forwarder. Only a trusted programmatic caller supplying both literal `config.deferred === true` and independent adapters receives `forward.deferred.settle(refs, code)` and `forward.deferred.close()`. Neither incoming text nor a signed synchronous answer can request a delayed send. No HTTP endpoint, agent tool, model fallback or retry was added.
+
+The caller must pin a private persistent SQLite path, independent Ed25519 public keys, a separate per-home result transport key, a synchronous policy check and trusted proof and exchange adapters. Both signers must independently authorize the exact operation, not sign back caller input. The home checks the sealed turn, owner consent, current scoped diagnostic grant, observed outcome and active home claim. The controller checks the current verified account, assignment, original audience, event, acknowledgment and expiry. It must choose the original chat itself and recheck at provider submission. `proofBytes` binds role, revision, all seven origin references, phase, code, nonce and issue time. Both signatures must be fresh within five seconds before and after the atomic receiver claim. Only the fixed VPN codes are accepted. A signed controller receipt matching the randomized result request means accepted, not delivered or read.
+
+The receiver stores just an event digest and `uncertain` or `sent`. Once claimed, even a lost receipt, revocation, timeout or restart cannot trigger a second exchange. Preserve the same database; rollback or loss defeats this fence. Stop and reconcile manually. The receiver cannot retract an in-flight exchange. The separate home claim and gateway deduplication are still required.
+
+The matching **programmatic controller** requires private mode, one canonical adult chat, explicit opt-in and separate trusted adapters. Only `Please check my VPN.` uses signed home admission (`acknowledgmentBytes` binds the scoped source, event, operation, refs, revision and fresh challenge). No synchronous text answer counts as admission. The controller sends a fixed acknowledgment. Its matching provider ID and the keyed origin pin commit together in `ledger.sqlite`. The pin covers the account, chat, revision, cutoff, current assignment generation, all origin fields, hashed outgoing ID and five-minute expiry. No raw address, grant, content or outcome is stored there. A re-pair invalidates the mapping. `controller(...).deferred` exposes only `controllerRoute`, `proveController` and `release` to trusted code, never the operator listener. Pass `controllerRoute` to the matching receiver for the signed route commitment. The paired controller and joint fixture deny missing or mismatched commitments; standalone synthetic receiver tests without a paired controller retain their earlier proof format. Release independently challenges the home and claims a separate busy-chat ticket before provider submission. Unresolved claims block restart. A receipt means provider acceptance only.
+
+**Required authorization point:** both adapters must supply `dispatchFence(scope, start)`. It must serialize current home consent, diagnostic authority and controller authorization for the exact operation with one synchronous `start()` at receiver exchange and again at actual provider submission (including acknowledgment). Use `scope.nonce` and `scope.issued` to identify the exact admission or final proof. Protect the entire current native predicate, including both endpoints’ access, operator status, membership, freeze state, automation and conversation eligibility, not just a matching grant row. Check expiry even without policy writes. Return synchronously with no value; omit `start()` to refuse. Release the fence before awaiting I/O. Never retain the callback. A revocation committed first must win; concurrent intent is not a committed revocation. Signatures, repeated reads and connectivity are not this fence. `start()` is potentially irreversible, **not** the adapter return. A throw or Promise returned after synchronous start can leave an accepted exchange; record uncertainty and never retry. Missing authority means no activation.
+
+Missing for production: joint dispatch authority, independently provisioned trust pins, authenticated admission, proof and result RPCs, and an authorized home continuation after verified acknowledgment. The installed `bridge-v1` dispatcher remains synchronous. Synthetic gateway, IPC, proof signers and Work integration are test-only.
+
 ## Offline verification
 
 Use the [trial prerequisites](../docs/roam-results.md) and OpenSSL. Run from a short private checkout with disposable storage:
@@ -35,6 +49,8 @@ Use the [trial prerequisites](../docs/roam-results.md) and OpenSSL. Run from a s
 ```sh
 mise exec -- npm ci --include=dev --ignore-scripts
 mise exec -- npm ci --prefix bridge --ignore-scripts
+mise exec -- node --test bridge/controller-return.test.mjs test/initiative-routing/deferred.test.mjs
+mise exec -- node --import @earendil-works/pi-roam/v1/testing/register --test test/initiative-e2e/restart.test.mjs
 mise exec -- node --import @earendil-works/pi-roam/v1/testing/register assistant/personal-dm.test.mjs
 mise exec -- node --import @earendil-works/pi-roam/v1/testing/register assistant/personal-dm.test.mjs --worker-loss
 ```
