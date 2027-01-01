@@ -550,7 +550,7 @@ export function createMediaFixture(options = {}) {
     // No await occurs between the claim above and invoking the adapter.
     try {
       const result = await adapterSend(payload);
-      if (result === false) {
+      if (result !== true) {
         deliveries.set(id, 'uncertain');
         throw den();
       }
@@ -1101,7 +1101,7 @@ export async function deliverReply({ media, refs, reply, send, platform, phase }
     } else {
       result = await sendAccessibleText();
     }
-    if (result === false) throw den();
+    if (result !== true) throw den();
     meta.state.value = 'delivered';
     return result;
   } catch {

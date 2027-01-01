@@ -1,3 +1,4 @@
+import { finish } from './check-fences.mjs';
 import { checkQuestionAccess, installQuestionBarrier } from './check-question-access.mjs';
 import { tmpdir } from 'node:os';
 import { assertArtifact, cleanup, checkBroker } from '../broker/check.mjs';
@@ -53,10 +54,11 @@ const temp = await mkdtemp(join(import.meta.dirname, '../../.check/pair-'));
 // Keep Roam's Unix socket under the platform path limit on long worktrees.
 const sockets = await mkdtemp(join(tmpdir(),'kw-'));
 process.env.TMPDIR = sockets;
-let server, browser, client;
+let server, browser, client, primaryFailed = false;
 try {
   const output = join(temp, 'plugins');
   const managed = process.argv.includes('--managed');
+  process.env.MANOLO_AUDITOR_V1=managed && process.argv.includes('--audit')?'enabled':'disabled';
   const trial = managed && process.argv.includes('--broker');
   const barrier = managed && process.argv.includes('--question-barrier');
   // Never read installation policy or credentials from the environment in a test.
@@ -76,6 +78,9 @@ try {
       await writeFile(join(dir,path), Buffer.from(content,'base64'), {flag:'wx'});
     }
     await assertArtifact(component,dir);
+    if(process.argv.includes('--investigation-fault')) await (await import('./check-audit.mjs')).investigationFaults(dir);
+    if (process.argv.includes('--audit-fault')) await (await import('./check-audit.mjs')).failReceipt(dir);
+    if(process.argv.includes('--audit-barrier'))await (await import('./check-audit.mjs')).installAuditBarrier(dir,temp);
     if (barrier) await installQuestionBarrier(dir, temp);
     plugins.splice(0, 2, dir);
   }
@@ -156,7 +161,7 @@ try {
   assert.equal(await app.locator('canvas').count(), 1);
   await app.getByText(/Open grid · Personal team/).waitFor();
   assert.equal(await app.getByText(/Shared team/).count(), 0);
-  await app.locator('label select').selectOption({ label: 'Home team · Lead' });
+  await app.getByLabel(/^Send to/).selectOption({ label: 'Home team · Lead' });
   await grid.setSettings({ frozen: true }, ctx);
   await app.getByText('Frozen', {exact:true}).waitFor();
   assert.ok(await app.getByRole('button', { name: 'Send', exact: true }).isDisabled());
@@ -175,7 +180,7 @@ try {
     withAbortSignal(AbortSignal.timeout(20000), ctx),
   );
   assert.equal(grid.tasks.value[0].state, 'done');
-  assert.match(grid.tasks.value[0].result, /Three letters/);
+  assert.match((await grid.readTask({ id: grid.tasks.value[0].id }, ctx)).result, /Three letters/);
   await page.reload();
   await app.getByRole('button', { name: 'Open grid · Home team ↗' }).waitFor();
   await app.getByText(/3 agents/).waitFor();
@@ -205,6 +210,14 @@ try {
     await facts('stopped', 'aborted');
     await notice.waitFor({state:'detached'});
     await facts('failed', 'model_error');
+    // Inspect opens the worker, whose native idle report replaces injected
+    // row facts. Verify revocation and restoration before opening it.
+    await notice.getByText(/Failure probe: Model request failed/).waitFor();
+    const store = await thingsStore(server.host, ctx);
+    await store.setPrivate({ workspace, private: false }, ctx);
+    await notice.waitFor({state:'detached'});
+    await store.setPrivate({ workspace, private: true }, ctx);
+    await notice.getByText(/Failure probe: Model request failed/).waitFor();
     const today = page.url();
     await notice.getByRole('button', {name: /Inspect session/}).click();
     await page.waitForURL(url => url.href !== today);
@@ -216,31 +229,36 @@ try {
     const prompts = async () => (await feed.entries({ order: 'descending', limit: 30 }, ctx)).items
       .filter(e => e.model?.some(message => message.role === 'user')).length;
     assert.equal(await prompts(), 0);
-    await facts('failed', 'model_error');
-    await notice.waitFor();
-    const store = await thingsStore(server.host, ctx);
-    await store.setPrivate({ workspace, private: false }, ctx);
-    await notice.waitFor({state:'detached'});
-    await store.setPrivate({ workspace, private: true }, ctx);
     await grid.remove({ ids: [probe.id], archive: false }, ctx);
     await page.reload();
     await app.getByText(/3 agents/).waitFor();
     assert.equal(await notice.count(), 0);
     console.log('PASS sanitized terminal notice, inspection without prompts, recovery, stopped and lost visibility');
   }
+  if (managed && !process.argv.includes('--audit')) assert.equal(await app.getByText('Session investigations',{exact:true}).count(),0);
+  if (managed && !process.argv.includes('--audit')) assert.equal(await app.getByText('Lead metadata audits',{exact:true}).count(),0);
   if (managed) await checkBroker({page,dir:plugins[0],server,client,by,app,ctx,lead,agent:assistant,thing:second.thing,workspace,grid:personal,temp,trial});
-  if (managed && (barrier || process.argv.includes('--question-access'))) await checkQuestionAccess({
+  if (managed && process.argv.includes('--audit')) await (await import('./check-audit.mjs')).checkAudit({
+    fault: process.argv.includes('--audit-fault'), barrier:process.argv.includes('--audit-barrier')?temp:null,
+    dir:plugins[0], server, client, by, ctx, app, page, lead, analyst, thing, grid, auditor:assistant.id, source:second.thing, workspace,
+  });
+  else if (managed && (barrier || process.argv.includes('--question-access'))) await checkQuestionAccess({
     dir: plugins[0], workspace, server, client, by, app, page, ctx, analyst, thing, grid, root, temp, barrier,
   });
   else if (managed && process.argv.includes('--decisions')) await checkDecisions({
     dir: plugins[0], server, client, by, page, ctx, grid, thing, workspace, root, temp, shared,
   });
   else if (managed && !trial) await checkCoordination({dir:plugins[0],server,client,by,app,page,ctx,lead,analyst,thing,grid,root,temp,shared});
+} catch (error) {
+  primaryFailed = true;
+  throw error;
 } finally {
-  await cleanup();
-  await browser?.close();
-  await client?.close(ctx);
-  await server?.close(ctx);
-  await rm(sockets, {recursive:true,force:true});
-  await rm(temp, { recursive: true, force: true });
+  await finish(primaryFailed, {
+    broker: cleanup,
+    browser: () => browser?.close(),
+    client: () => client?.close(ctx),
+    server: () => server?.close(ctx),
+    sockets: () => rm(sockets, {recursive:true,force:true}),
+    temp: () => rm(temp, {recursive:true,force:true}),
+  });
 }

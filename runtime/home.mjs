@@ -5,8 +5,7 @@ import { mkdir } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
 import { homeProxy, roamOrigin, roamPort } from "../ops/proxy.mjs";
-import { recover } from "../updates/install.mjs";
-import { operationalMetrics, startUpdates } from "../updates/controller.mjs";
+import { operationalMetrics, prepareStartup, startUpdates } from "../updates/controller.mjs";
 import { applyOwnerName, validOwnerName } from "./owner-name.mjs";
 
 let metrics = operationalMetrics;
@@ -17,7 +16,10 @@ const ownerName = process.env.MANOLO_OWNER_NAME;
 if (ownerName !== undefined && !validOwnerName(ownerName)) throw new Error("invalid MANOLO_OWNER_NAME");
 process.umask(0o077);
 // Restore an interrupted directory swap before stock discovery can load partial state.
-await recover(home);
+const finishStartup = await prepareStartup({ home, origin: roamOrigin }).catch(() => {
+  console.error("retained capability verification failed");
+  process.exit(1);
+});
 const project = resolve(home, "manolo/project");
 await mkdir(resolve(project, "state"), { recursive: true });
 const cli = resolve(import.meta.dirname, "../node_modules/@earendil-works/pi-roam/dist/pi-roam.js");
@@ -28,6 +30,8 @@ const options = {
   env: { HOME: home, PATH: process.env.PATH, LANG: "C.UTF-8", TMPDIR: "/tmp", NODE_ENV: "production",
     MANOLO_PROJECT_DIR: project, PI_HOUSEHOLD_MEMBER_FILE: resolve(home, "manolo/household.json") },
 };
+// Opt in to the managed Auditor surface, never to a route or an audit grant.
+if (process.env.MANOLO_AUDITOR_V1 === "enabled") options.env.MANOLO_AUDITOR_V1 = "enabled";
 // The optional binding is a home-specific, operator-provisioned digest.
 const adminBinding = process.env.MANOLO_ADMIN_BINDING;
 if (adminBinding && /^[a-f0-9]{64}$/.test(adminBinding)) {
@@ -84,16 +88,21 @@ async function redeem() {
   return token;
 }
 
-// Roam 1.11's foreground server uses IPC to report readiness when supervised
+// Roam 1.12's foreground server uses IPC to report readiness when supervised
 // and skips printing an initial owner link. Never pipe CLI output to pod logs.
 const roam = spawn(process.execPath, [cli, "server", "--pi", "default", "--port", roamPort], {
   ...options, stdio: ["ignore", "ignore", "ignore", "ipc"],
 });
 let proxy;
 let stopUpdates;
-roam.on("message", (msg) => {
-  if (msg.kind !== "listening" || proxy || stop.signal.aborted) return;
+let starting = false;
+roam.on("message", async (msg) => {
+  if (msg.kind !== "listening" || starting || stop.signal.aborted) return;
   if (msg.port !== Number(roamPort)) return shutdown(1);
+  starting = true;
+  try { await finishStartup?.(); }
+  catch { return shutdown(1); }
+  if (stop.signal.aborted) return;
   if (ownerName !== undefined) {
     // Serialize the startup seed before browser session issuance, so a new
     // browser session cannot arrive ahead of the owner's display name.
