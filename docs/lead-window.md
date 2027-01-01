@@ -29,3 +29,17 @@ Compare the first **eight successful turns each** for two fresh operators with t
 Roam's `plugins/providers/contract.worker.ts` registers request code by kind, not middleware. `plugins/providers/held-provider.ts` can route a different API to another stream. The experiment requires one exclusive, fixed provider and a fresh root. Do not shadow a stock kind. Production needs an independently enforced enrollment and rollback policy and a final veto across all routes, including provider switches, custom APIs, cache refresh, typed and deferred requests. A swallowed error in another extension is not observable by this guard. No real authentication, revision binding, output-cap enforcement, redirect safety or tokenizer proof here.
 
 Block migration, forks, heads/edits, concurrent writers, interrupted commits, in-flight compaction and changing roles until tested. The cursor is not an authoritative task store. A failed hook before recording inputs can leave gaps; no automatic recovery or completeness claim. Unbounded assignment, instruction and return pins can permanently exhaust the budget. Reconciliation, bounded retention with verified retrieval, and owner-controlled recovery are required before rollout.
+
+## Disposable signed provider rehearsal
+
+**Not a staging or safety gate.** Independent review of `91d1923` found enrollment drift across restart and a delayed return after preparation failure. This narrower exercise holds enrollment fixed and does not resolve or cover either finding. Re-run it against a follow-up checkout with the same guard interface; it packages the files in that checkout, not a stored copy.
+
+After the dependency install above, run from a short checkout path:
+
+```sh
+mise exec -- node --import @earendil-works/pi-roam/v1/testing/register test/lead-window/signed.mjs
+```
+
+The [driver](../test/lead-window/signed.mjs) signs **only** a one-off `manolo.guardtrial` 0.0.1 fixture with an in-memory key and synthetic commit. Its [worker](../test/lead-window/signed-worker.ts) registers the guard on a dedicated test provider with a fixed loopback listener. The stock CLI applies this plugin in an empty home. The installer checks loaded version and bytes. A separate disposable Roam test server then loads the installed provider directory alongside the ordinary unsigned grid test dependency. Neither the production catalog nor its subscriptions participate. There is no registry, promotion, updater policy or home identity test.
+
+Expect rejection of a changed signed manifest and a substituted worker even after rehashing its file. Eight fresh synthetic turns must retire `RUN002`. The same signed enrollment fields with mode `paused` must yield zero requests on the next turn. After another restart in `rolling`, a new turn must retain `RUN001` without `RUN002`. This is a mode change, **not** release rollback. It does not test missing/old enrollment recovery, malicious replacement of local files, redirects or alternative providers. Do not remove the binding or replay a withheld prompt.
