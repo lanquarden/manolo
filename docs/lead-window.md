@@ -63,3 +63,13 @@ mise exec -- timeout 125 node --import @earendil-works/pi-roam/v1/testing/regist
 - The projection probe accumulates 300-character owner inputs under a 1,000-unit estimated input budget. Twelve fit; the thirteenth and a short follow-up overflow. These are synthetic estimates, not billed tokens. Require bounded recovery with verified retrieval, not silent removal of obligations.
 
 These are rolling-context blockers, not an upgrade acceptance test or a deployment decision. The probes do not cover every provider, real homes, interrupted writes or production recovery.
+
+## Controlled host and recovery experiments
+
+**Real use remains blocked.** Keep these results separate from the negative readiness check. That check runs checkout code, not a reconstruction of a historical build.
+
+- [Independent host witness](../test/lead-window/independent-host.md): baseline mode takes the two rolling modules from `90febb3bf2324e93d60acabb6ffe68cb72f75d24` and uses the unpatched pinned host. A successful baseline reproduces retired history on the independent loopback route. Candidate mode uses current modules and a patched host. Zero alternate sends with a provisional roster is evidence for that fixture only, not for durable enrollment. Repeat with the integrated authority and record the exact input hashes before comparing results.
+- [Controlled host proof](../test/lead-host/proof.md): the veto depends on a disposable, hash-checked copy of the specific 1.12.0 host and a separate enrollment implementation. A stock hook or signed worker alone cannot enforce it. Missing enrollment or mismatched host bytes block the proof; do not substitute a permissive roster. Even a passing run covers only the modeled routes and synthetic, single-writer authority.
+- [Recovery contract](../test/lead-window/recovery.md): retiring obligations requires scoped, current evidence. A projection test does not establish a trusted source of completion, supersession or definitive refusal. With insufficient evidence retain the pins and refuse over-budget dispatch; do not replay the input.
+
+None of these trials establishes production authority, rollback protection or coverage of dispatch outside the controlled host. They do not authorize a host modification, enrollment or release.
