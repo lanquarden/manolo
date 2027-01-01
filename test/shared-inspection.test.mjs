@@ -91,3 +91,18 @@ test('only list and detail; neither mutable results nor attempted actions affect
   assert.equal(read(operator, detail).length, 6);
   assert.throws(() => db.exec('DELETE FROM fixture_events'), /readonly/);
 });
+
+test('async proofs deny immediately and never leave unhandled rejections at either check', async t => {
+  const db = fixture(t);
+  for (const request of [list, detail]) {
+    for (const failAt of [1, 2]) {
+      let checks = 0;
+      const read = syntheticInspection(db, () => ++checks === failAt
+        ? Promise.reject(new Error('synthetic failure')) : true);
+      assert.equal(read(operator, request), null);
+      assert.equal(checks, failAt);
+    }
+  }
+  // Give Node a turn to surface any unhandled rejection to the test runner.
+  await new Promise(resolve => setImmediate(resolve));
+});

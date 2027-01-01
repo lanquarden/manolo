@@ -28,7 +28,13 @@ export function syntheticInspection(db, prove = () => false) {
       const list = operation === 'list';
       if (list ? !exact(request, ['operation', 'agent']) : operation !== 'detail' ||
           !exact(request, ['operation', 'agent', 'channel', 'conversation', 'session'])) return null;
-      const allowed = () => prove(principal, agent) === true;
+      const allowed = () => {
+        const decision = prove(principal, agent);
+        if (decision === true) return true;
+        // Never await an unsupported proof or expose its rejection reason.
+        if (decision && typeof decision.then === 'function') void Promise.resolve(decision).catch(() => {});
+        return false;
+      };
       if (!allowed()) return null;
       let result;
       if (list) {
