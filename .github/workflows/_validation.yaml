@@ -14,6 +14,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          # Personal DM and feedback upgrade exercise pinned historical fixtures.
+          fetch-depth: 0
       - name: Verify integration checkout
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Install pinned tools

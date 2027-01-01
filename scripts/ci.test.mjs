@@ -216,6 +216,14 @@ test('release selection rules do not broaden or silence the existing selectors',
   ]) assert.deepEqual(Object.keys(classify(files, allow)).filter(key => classify(files, allow)[key]), active);
 });
 
+test('host checkout retains history required by the personal DM and feedback upgrade fixtures', () => {
+  const [host, images] = validation.split(/^  images:\s*$/m);
+  assert.match(host, /- name: Check out integration\n[\s\S]*?\n          fetch-depth: 0\n      - name: Verify integration checkout/);
+  assert.match(host, /run: node --import .* assistant\/personal-dm\.test\.mjs$/m);
+  assert.match(host, /run: npm run check -- --ci$/m);
+  assert.doesNotMatch(images, /fetch-depth:/);
+});
+
 test('workflow graph and required gate preserve full, reuse, and failure paths', () => {
   const section = name => workflow.match(new RegExp(`^  ${name}:\\n((?:^(?:    .*|)\\n)+)`, 'm'))?.[1] ?? '';
   const evidence = section('evidence');
