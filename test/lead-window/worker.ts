@@ -1,3 +1,4 @@
+import { FauxModelProvider as Alternate } from './alternate.ts';
 import { leadProvider } from './lead-guard.ts';
 // Bundled only in a temporary copy of the test model plugin.
 import { appendFileSync, readFileSync } from 'node:fs';
@@ -23,31 +24,37 @@ const state = () => JSON.parse(readFileSync(base + '/switch', 'utf8'));
 const record = (event) => appendFileSync(base + '/events', JSON.stringify(event) + '\n');
 export default defineFacet((host, self) => {
   thingHarness(self, FauxModelProvider);
-  self.contribute(ModelProviderCode, [
-    leadProvider(
-      host,
-      {
-        kind: FauxModelProvider.name,
-        load: async () => {
-          const streams = openAICompletionsApi();
-          const send = (method) => (model, input, opts) => {
-            if (model.baseUrl !== TRIAL_URL || model.api !== 'openai-completions') throw Error('offline only');
-            return streams[method](model, input, opts);
-          };
-          return {
-            id: FAUX_PROVIDER,
-            name: 'Offline',
-            auth: { apiKey: { name: 'test', resolve: async () => undefined } },
-            chatApis: ['openai-completions'],
-            getModels: () => [],
-            stream: send('stream'),
-            streamSimple: send('streamSimple'),
-          };
-        },
+  thingHarness(self, Alternate);
+  const gated = leadProvider(
+    host,
+    {
+      kind: FauxModelProvider.name,
+      load: async () => {
+        const streams = openAICompletionsApi();
+        const send = (method) => (model, input, opts) => {
+          if (model.baseUrl !== TRIAL_URL || model.api !== 'openai-completions') throw Error('offline only');
+          return streams[method](model, input, opts);
+        };
+        return {
+          id: FAUX_PROVIDER,
+          name: 'Offline',
+          auth: { apiKey: { name: 'test', resolve: async () => undefined } },
+          chatApis: ['openai-completions'],
+          getModels: () => [],
+          stream: send('stream'),
+          streamSimple: send('streamSimple'),
+        };
       },
-      state().binding,
-    ),
-  ]);
+    },
+    (session) => {
+      try {
+        const roster = JSON.parse(readFileSync(base + '/enrollment', 'utf8'));
+        return Object.hasOwn(roster, session) ? roster[session] : undefined;
+      } catch { return undefined; }
+    },
+    state().binding,
+  );
+  self.contribute(ModelProviderCode, [gated(FauxModelProvider.name), gated(Alternate.name)]);
   contribute(host, fauxPlugin.id('observer'), (part) => {
     const session = part.registry(WorkerRuntime).value.session;
     part.contribute(HarnessPlugins, [
@@ -91,7 +98,7 @@ export default defineFacet((host, self) => {
                 const result = await chord(
                   async (c) =>
                     (await c.get(SearchHistory, {})).search(
-                      { query: 'RUN002', before: live.run.first, limit: 10, conversation: '1' },
+                      { query: 'PAST002', before: live.run.first, limit: 10, conversation: '1' },
                       c,
                     ),
                   ctx,
@@ -100,7 +107,7 @@ export default defineFacet((host, self) => {
                   kind: 'history',
                   found:
                     result.hits.some((h) => h.entry === state().lookup) &&
-                    JSON.stringify((await api.entry(state().lookup, ctx)).model).includes('RUN002'),
+                    JSON.stringify((await api.entry(state().lookup, ctx)).model).includes('PAST002'),
                 });
               }
             },

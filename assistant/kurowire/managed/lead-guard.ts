@@ -28,7 +28,7 @@ const cursor = defineDoc<Window>({
   scope: 'conversation',
   history: 'latest',
   fork: 'initial',
-  version: 2,
+  version: 3,
   initial: emptyWindow,
   checkpointWhen: () => true,
 });
@@ -49,57 +49,60 @@ const name = 'manolo.lead-window';
 const denied =
   'Lead request withheld. Check operator, model and history; narrow the current task or tool output. Do not replay.';
 
-// Authorship and native submission keys, never task text. These are context
-// anchors, not proof of approval or of a return's relationship to a task.
-async function anchors(api: HookApi, ctx: Context, inputs: readonly SubmissionId[], read: Tx['submission']) {
-  const marks = { owners: [] as number[], inputs: [] as number[] };
+// Treat all submissions alike, including person-authored question answers.
+async function anchors(inputs: readonly SubmissionId[], read: Tx['submission'], api: HookApi) {
+  const ids: number[] = [];
   for (const id of inputs) {
     const s = await read(id);
-    if (!s || s.conversationId !== api.conversationId) throw Error('Missing input');
-    if (s.type !== 'input' || !s.entry) throw Error('Unsupported input');
-    const author = inputAuthor(await api.entry(s.entry, ctx));
-    // Keep every non-owner submission (including gathered and late returns)
-    // and all question answers, without depending on task ID formats.
-    if (author?.kind === 'person' && !s.requestId?.startsWith('kurowire:asked:')) marks.owners.push(s.entry);
-    else marks.inputs.push(s.entry);
+    if (!s || s.conversationId !== api.conversationId || s.type !== 'input' || !s.entry)
+      throw Error('Missing input');
+    ids.push(s.entry);
   }
-  return marks;
+  return ids;
 }
 const readRun = async (api: HookApi, ctx: Context) => (await api.snapshot(LiveDoc, api.conversationId, ctx))?.run;
 
-/** One guarded worker, one dedicated provider. No binding: no extension or change to request code. */
+// Trusted immutable installation inventory, separate from mutable worker
+// settings. Unknown sessions and missing inventory are never implicit stock.
+type Enrollment = Omit<Binding, 'mode'>;
+type Inventory = (session: string) => 'stock' | Enrollment | undefined;
 export function leadProvider(
   host: Host,
   registration: { kind: KindName; load: () => Promise<Provider> },
+  inventory: Inventory,
   binding?: Binding,
 ) {
-  const guard = leadGuard(host, binding);
-  return { kind: registration.kind, load: async () => guard(await registration.load()) };
+  const guard = leadGuard(host, inventory, binding);
+  // Share the guard, never a permit, with additional synthetic routes.
+  const route = (kind: KindName) => ({
+    kind, load: async () => guard(await registration.load(), kind === registration.kind),
+  });
+  return route;
 }
 
-function leadGuard(host: Host, supplied?: Binding): (provider: Provider) => Provider {
-  if (supplied === undefined) return (provider) => provider;
-  const binding = Object.freeze({ ...supplied });
-  if (
-    !scopes.includes(binding.scope) ||
-    !['rolling', 'paused'].includes(binding.mode) ||
-    !/^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/v1$/.test(binding.endpoint) ||
-    ![binding.session, binding.workspace, binding.provider, binding.grid, binding.model].every(
-      (value) => typeof value === 'string' && value.trim(),
-    )
-  )
-    throw Error('Incomplete Lead binding');
+function leadGuard(host: Host, inventory: Inventory, supplied?: Binding): (provider: Provider, primary: boolean) => Provider {
+  const binding = supplied && Object.freeze({ ...supplied });
+  function matches(session: string) {
+    const enrolled = inventory(session);
+    return !!binding && !!enrolled && enrolled !== 'stock' && binding.mode === 'rolling' &&
+      scopes.includes(binding.scope) && binding.session === session &&
+      /^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/v1$/.test(binding.endpoint) &&
+      (['scope', 'session', 'workspace', 'provider', 'grid', 'model', 'endpoint'] as const).every(
+        (key) => typeof binding[key] === 'string' && binding[key].trim() && binding[key] === enrolled[key],
+      );
+  }
   const permits = new WeakMap<AbortSignal, { hash: string; id: string; window: number; reserve: number }>();
   let selected: boolean | undefined;
   let current = () => false;
   contribute(host, name, (part) => {
     const runtime = part.registry(WorkerRuntime).value;
-    selected = runtime.session === binding.session;
+    selected = inventory(runtime.session) !== 'stock' || binding?.session === runtime.session;
     if (!selected) return;
     const harness = part.registry(SessionHarness),
       main = part.registry(SessionSettings),
       held = part.registry(HeldThings);
     current = () => {
+      if (!binding || !matches(runtime.session)) return false;
       const config = main.value;
       if (!config?.known || config.ended || config.main !== ROOT_MAIN || !harness.value || harness.value.closing)
         return false;
@@ -135,7 +138,7 @@ function leadGuard(host: Host, supplied?: Binding): (provider: Provider) => Prov
               if (String(api.conversationId) !== ROOT_MAIN) return { messages: [] };
               const open = harness.value;
               try {
-                if (binding.mode !== 'rolling' || !open || !current() || !ctx.abortSignal) throw Error('Unavailable Lead');
+                if (!binding || !open || !current() || !ctx.abortSignal) throw Error('Unavailable Lead');
                 const run = await readRun(api, ctx);
                 const ref = (await api.agent(ctx)).model;
                 if (!run?.first || run.taskId !== api.taskId || ref?.provider !== binding.provider)
@@ -146,9 +149,10 @@ function leadGuard(host: Host, supplied?: Binding): (provider: Provider) => Prov
                   throw Error('Unsupported Lead model');
                 const view = await root.context(ctx);
                 const previous = (await api.snapshot(cursor, api.conversationId, ctx)) ?? emptyWindow();
-                const marks = await anchors(api, ctx, run.inputs, (id) =>
-                  open.durable.commit((tx) => tx.submission(id), ctx),
-                );
+                const inputs = await anchors(run.inputs, (id) =>
+                  open.durable.commit((tx) => tx.submission(id), ctx), api);
+                for (const entry of view.entries) if (inputAuthor(entry)) inputs.push(entry.id);
+                const marks = { inputs };
                 const plan = projectWindow(view, messages, run.first, previous, marks, model);
                 await root.commit(async (tx) => {
                   const doc = await tx.doc(cursor, api.conversationId);
@@ -196,7 +200,7 @@ function leadGuard(host: Host, supplied?: Binding): (provider: Provider) => Prov
       }),
     ]);
   });
-  return (provider) => {
+  return (provider, primary) => {
     if (provider.fetchDeferred || provider.cancelDeferred || provider.generateImages || provider.classify ||
         provider.chatApis?.length !== 1 || provider.chatApis[0] !== 'openai-completions' ||
         provider.getModels().some((m) => m.api !== 'openai-completions')) throw Error(denied);
@@ -212,7 +216,7 @@ function leadGuard(host: Host, supplied?: Binding): (provider: Provider) => Prov
       const permit = signal && permits.get(signal);
       if (signal) permits.delete(signal);
       if (
-        model.baseUrl !== binding.endpoint ||
+        !primary || !binding || model.baseUrl !== binding.endpoint ||
         model.api !== 'openai-completions' ||
         !signal ||
         signal.aborted ||

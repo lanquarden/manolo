@@ -5,8 +5,9 @@ import { dirname, join } from 'node:path';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { BACKGROUND_CONTEXT as ctx, Workspace, withTicks } from '@earendil-works/pi-roam/v1';
-import { AgentConversation, ROOT_MAIN } from '@earendil-works/pi-roam/v1/sessions';
+import { BACKGROUND_CONTEXT as ctx, Workspace, withTicks, callerKeyOf } from '@earendil-works/pi-roam/v1';
+import { SessionAccess } from '@earendil-works/pi-roam/v1/server';
+import { AgentConversation, ROOT_MAIN, AgentKind } from '@earendil-works/pi-roam/v1/sessions';
 import { SessionSearch } from '@earendil-works/pi-roam/v1/search';
 import {
   owner,
@@ -57,7 +58,7 @@ const loop = createServer(async (req, res) => {
   const later = payload.includes('CHECK_LATER');
   const peerTask = (payload.includes('CHECK_DELIVERY') || later) && !payload.includes('DECISION_42');
   const kind = peerTask ? 'review' : summary ? 'summary' : (scenario.responses?.shift() ?? 'answer');
-  const text = peerTask ? (later ? 'SECOND_RETURN' : 'WORKER_RETURN') : 'ANSWER';
+  const text = peerTask ? (later ? 'SECOND_RETURN' : 'WORKER_RETURN') : 'ANSWER' + (scenario.padding ? ' PAST' + scenario.mark.slice(3) + ' story'.repeat(scenario.padding) : '');
   if (peerTask) await (later ? second : review).promise;
   const tool = ['tool', 'assign', 'second', 'ask'].includes(kind);
   const action =
@@ -90,6 +91,8 @@ const loop = createServer(async (req, res) => {
     cap: body.max_tokens ?? body.max_completion_tokens,
     tools: tools?.map((t) => t.function.name),
     marks: marks(payload),
+    past: [...payload.matchAll(/PAST[0-9]{3}/g)].map((m) => Number(m[0].slice(4))),
+    restriction: payload.includes('DO NOT PUBLISH'),
     decision: payload.includes('DECISION_42'),
     secondTask: later,
     secondReturn: payload.includes('SECOND_RETURN'),
@@ -141,6 +144,16 @@ try {
       .replace('http://localhost:0', url)
       .replace('contextWindow: 128_000', 'contextWindow: id === "faux-1" ? 128000 : 65536'),
   );
+  // A distinct kind and provider thing, not merely a different model ID.
+  // Its request code is registered by the same final gate as the primary.
+  const alt = file('alternate');
+  mkdirSync(alt);
+  for (const path of ['plugin.json', 'contract.ts', 'server.ts']) {
+    writeFileSync(join(alt, path), readFileSync(join(dir, path), 'utf8')
+      .replaceAll('pi.test-model-provider', 'pi.test-alternate-provider')
+      .replace('"faux" as ProviderTypeId', '"alternate" as ProviderTypeId'));
+  }
+  cpSync(join(alt, 'contract.ts'), join(dir, 'alternate.ts'));
   writeFileSync(
     join(dir, 'worker.ts'),
     readFileSync(new URL('./worker.ts', import.meta.url), 'utf8')
@@ -204,7 +217,7 @@ try {
     writeFileSync(path, Buffer.from(f.content, 'base64'));
   }
   const { GridKind } = await import(join(gridDir, 'contract.ts'));
-  server = await testServer({ plugins: [gridDir], shipped: [dir], dataDir: file('d') }, ctx);
+  server = await testServer({ plugins: [gridDir], shipped: [dir, alt], dataDir: file('d') }, ctx);
   const by = await owner(server, ctx);
   const store = await thingsStore(server.host, ctx);
   client = await server.client(by, ctx);
@@ -215,24 +228,38 @@ try {
   );
   const project = withTicks(await client.get(Workspace, { workspace }, ctx), 'make');
   const provider = await testModelProvider(server, { workspace, by }, ctx);
+  const { thing: alternate } = await project.makeThing({
+    kind: 'pi.test-alternate-provider.faux', name: 'Alternate', input: {},
+  }, ctx);
   const { thing } = await project.makeThing({ kind: GridKind.name, name: 'Grid', input: {} }, ctx);
   const grid = withTicks(await client.get(GridKind.contract, { workspace, thing }, ctx), 'edit');
   const add = async (name) =>
     (await grid.addAgent({ name, model: { provider, model: 'faux-1', thinking: 'off' } }, ctx)).id;
   const session = await add('Lead'),
     sibling = await add('Reviewer');
-  await add('Other');
+  const other = await add('Other');
+  const oldGuard = await add('OldA');
+  const oldStock = await add('OldB');
+  const altStock = await add('AltTwin');
   const faultGuard = await add('ErrA');
   const faultStock = await add('ErrB');
   const stock = await add('Twin');
   const bigGuard = await add('BigA');
   const bigStock = await add('BigB');
-  for (const id of [stock, bigGuard, bigStock, faultGuard, faultStock]) await grid.updateAgent({ id, operator: true }, ctx);
+  for (const id of [oldGuard, oldStock, stock, bigGuard, bigStock, faultGuard, faultStock]) await grid.updateAgent({ id, operator: true }, ctx);
   await grid.updateAgent({ id: session, operator: true }, ctx);
   const binding = {
     session, grid: thing, workspace, provider,
     scope: 'MD', mode: 'rolling', endpoint: url, model: 'faux-1',
   };
+  const { mode, ...identity } = binding;
+  writeFileSync(file('enrollment'), JSON.stringify({
+    [session]: identity,
+    [oldGuard]: { ...identity, session: oldGuard }, [oldStock]: 'stock',
+    [faultGuard]: { ...identity, session: faultGuard, scope: 'Personal Brand' },
+    [bigGuard]: { ...identity, session: bigGuard, scope: 'Home Ops' },
+    [altStock]: 'stock', [other]: 'stock', [sibling]: 'stock', [stock]: 'stock', [faultStock]: 'stock', [bigStock]: 'stock',
+  }), { flag: 'wx', mode: 0o400 });
   save('switch', JSON.stringify({ binding }));
   async function restart() {
     await client.close(ctx);
@@ -242,10 +269,10 @@ try {
   async function search(id) {
     const search = await client.get(SessionSearch, {}, ctx);
     for (let i = 0; i < 100; i++) {
-      const hits = await search.search({ query: 'RUN002', limit: 100 }, ctx);
+      const hits = await search.search({ query: 'PAST002', limit: 100 }, ctx);
       if (hits.some((h) => h.session === session && h.entry === id)) {
         const row = (await (await feed()).entries({ minEntry: id, maxEntry: id, limit: 1 }, ctx)).items[0];
-        assert.ok(JSON.stringify(row.model).includes('RUN002'));
+        assert.ok(JSON.stringify(row.model).includes('PAST002'));
         return;
       }
       await delay(50);
@@ -261,13 +288,13 @@ try {
       target = options.target ?? session,
       from = calls.length,
       index = events().length;
-    scenario = { ...options, responses: options.responses?.slice() };
+    scenario = { ...options, mark, responses: options.responses?.slice() };
     save('switch', JSON.stringify({ binding, ...options }));
     const f = await feed(target);
     if (options.steer)
       scenario.steer = () => f.submit({ parts: ['STEER_SENTINEL'], requestId: 'steer', whenBusy: 'steer' }, ctx);
     await f.submit({
-      parts: [(mark === tag(1) ? 'OWNER_ORIGINAL ' : '') + mark + ' story'.repeat(n)],
+      parts: [(mark === tag(1) ? 'OWNER_ORIGINAL ' : mark === tag(2) ? 'DO NOT PUBLISH ' : '') + mark + ' story'.repeat(n)],
       requestId: mark, whenBusy: 'followUp',
     }, ctx);
     for (let i = 0; i < 300; i++) {
@@ -275,7 +302,7 @@ try {
         end = log.find((e) => e.kind === 'end' && e.session === target);
       if (end) {
         const wire = calls.slice(from).filter((w) => w.kind !== 'review' && !(options.largeStock && w.summary));
-        if (seq > 7 && target === session) assert.ok(wire.every((w) => w.marks.includes('RUN001') && !w.marks.includes('RUN002')));
+        if (seq > 7 && target === session) assert.ok(wire.every((w) => w.marks.includes('RUN001') && w.restriction && !w.past.includes(2)));
         assert.equal(end.reason, options.reason ?? 'answer');
         if (end.reason === 'model_error' && options.responses?.[0] !== 'overflow') assert.ok(end.actionable);
         assert.deepEqual(
@@ -301,23 +328,27 @@ try {
   // matched series before native stock compaction. Refusals are NOT savings.
   const control = [];
   for (let i = 1; i <= 8; i++) {
-    const { wire: [w] } = await step(5000, { target: stock, mark: tag(i) });
+    const { wire: [w] } = await step(1, { padding: 5000, target: stock, mark: tag(i) });
     assert.deepEqual(w.marks, range(1, i));
     control.push(w);
   }
   const guarded = [];
   let first;
   for (let i = 1; i <= 21; i++) {
-    const stepResult = await step(5000, { lookup: i === 21 ? first : undefined });
+    const stepResult = await step(1, { padding: 5000, lookup: i === 21 ? first : undefined });
     if (i <= control.length) {
       const w = stepResult.wire[0];
       assert.deepEqual(w.tools, control[i - 1].tools);
-      if (i < 7) assert.ok(Math.abs(w.bytes - control[i - 1].bytes) < 100);
+      if (i < 8) assert.ok(Math.abs(w.bytes - control[i - 1].bytes) < 100);
       guarded.push(w);
     }
-    if (i === 2) first = stepResult.end.first;
-    const start = 2 + 5 * Math.floor((i - 2) / 5);
-    assert.deepEqual(stepResult.wire[0].marks, i === 1 ? [tag(1)] : [tag(1), ...range(start, i)]);
+    if (i === 2) {
+      const entries = (await (await feed()).entries({ limit: 30 }, ctx)).items;
+      first = entries.find((e) => JSON.stringify(e.model ?? []).includes('PAST002')).id;
+    }
+    assert.deepEqual(stepResult.wire[0].marks, range(1, i));
+    const start = 1 + 7 * Math.floor((i - 1) / 7);
+    assert.deepEqual(stepResult.wire[0].past, Array.from({ length: i - start }, (_, j) => start + j));
     if (i === 10) await restart();
     if (i === 21) assert.ok(stepResult.log.some((e) => e.kind === 'history' && e.found));
   }
@@ -333,7 +364,7 @@ try {
     await step(1, { cancel, expected: [], reason: cancel === 'normal' ? 'aborted' : 'model_error' });
     if (cancel === 'delay') assert.ok(Date.now() - start >= 900);
     const recovery = await step(1);
-    assert.ok(!recovery.wire[0].marks.includes('RUN002'));
+    assert.ok(!recovery.wire[0].past.includes(2));
   }
   await step(1, { throwHook: true, expected: [], reason: 'model_error' });
   await step(1, { rewrite: true, expected: [], reason: 'model_error' });
@@ -344,8 +375,8 @@ try {
     ['overflow'],
   );
   const recovered = await step(1);
-  assert.ok(!recovered.wire[0].marks.includes('RUN002'));
-  await step(55000);
+  assert.ok(!recovered.wire[0].past.includes(2));
+  await step(1, { responses: ['tool'], tool: 55000, expected: ['tool', 'answer'] });
   assert.ok(events().some((e) => e.kind === 'decline' && e.reason === 'threshold'));
   await step(1);
   const follow = await step(1, { responses: ['tool'], expected: ['tool', 'answer'], patch: true, steer: true });
@@ -353,9 +384,6 @@ try {
   assert.deepEqual(follow.wire[1].ids, follow.wire[1].results);
   await step(1, { responses: ['retry'], expected: ['retry', 'answer'] });
 
-  const huge = await step(90000, { expected: [], reason: 'model_error' });
-  assert.ok(huge.log.some((e) => e.kind === 'decline' && e.reason === 'threshold'));
-  await step(1);
   const oversized = await step(1, { responses: ['tool'], tool: 90000, expected: ['tool'], reason: 'model_error' });
   assert.ok(oversized.log.some((e) => e.kind === 'decline' && e.reason === 'threshold'));
   await step(1);
@@ -389,14 +417,22 @@ try {
     assert.deepEqual(w.ids, w.results);
   };
   async function cutWhilePending() {
-    const sentinel = tag(seq + 1);
-    for (let i = 0; i < 7; i++) assertBoth((await step(5000)).wire[0]);
-    assert.ok(!calls.at(-1).marks.includes(sentinel));
+    const sentinel = seq + 1;
+    for (let i = 0; i < 9; i++) assertBoth((await step(1, { padding: 5000 })).wire[0]);
+    assert.ok(!calls.at(-1).past.includes(sentinel));
   }
   async function release(barrier) {
     const since = events().length;
+    if (barrier === second) save('switch', JSON.stringify({ binding, throwHook: true }));
+    const count = calls.length;
     barrier.resolve();
     await waitFor(() => events().slice(since).some((e) => e.kind === 'end' && e.session === session));
+    if (barrier === second) {
+      assert.ok(events().slice(since).some((e) => e.session === session && e.reason === 'model_error'));
+      assert.equal(calls.length, count + 1); // worker only; failed Lead preparation
+      assert.equal(calls.at(-1).kind, 'review');
+      await step(1);
+    }
     assertBoth(calls.at(-1));
   }
   await cutWhilePending();
@@ -410,20 +446,47 @@ try {
     if (i === 7) await restart();
     const {
       wire: [w],
-    } = await step(5000);
+    } = await step(1, { padding: 5000 });
     assertBoth(w);
     assert.ok(w.returned && w.secondReturn);
     assert.deepEqual(w.ids, w.results);
   }
-  assert.ok(!calls.at(-1).marks.includes(tag(seq - 9)));
+  assert.ok(!calls.at(-1).past.includes(seq - 9));
   await search(first);
   assert.ok(calls.every((w) => w.bytes <= 4 * 111616 && !w.summary && w.instruction));
   assert.ok(!(await (await feed()).entries({ limit: 100 }, ctx)).items.some((e) => e.head));
+  // An enrolled session stays denied even if startup loses or changes settings.
+  for (const bad of [undefined, { ...binding, session: stock }, { ...binding, scope: 'Home Ops' }]) {
+    save('switch', JSON.stringify({ binding: bad }));
+    await restart();
+    await step(1, { binding: bad, expected: [], reason: 'aborted' });
+    await step(1, { binding: bad, throwHook: true, expected: [], reason: 'model_error' });
+  }
+  save('switch', JSON.stringify({ binding }));
+  await restart();
+  async function selectFor(session, id) {
+    const agentThing = await server.host.root(async (c) => (await c.get(SessionAccess, {
+      session, callerKey: callerKeyOf({ kind: 'person', person: by.person }),
+    })).answer.value.agentThing, ctx);
+    const controller = withTicks(await client.get(AgentKind.contract, { thing: agentThing, workspace: session }, ctx), 'setModel');
+    await controller.setModel({
+      conversation: ROOT_MAIN, model: { provider: id, model: 'faux-1', thinking: 'off' },
+    }, ctx);
+  }
+  await selectFor(altStock, alternate);
+  await step(1, { target: altStock }); // positive control: alternate route really sends
+  await selectFor(altStock, provider);
+  const select = (id) => selectFor(session, id);
+  await select(alternate);
+  await step(1, { expected: [], reason: 'aborted' });
+  await step(1, { throwHook: true, expected: [], reason: 'model_error' });
+  await select(provider);
+  console.log('PASS missing/rebound settings and alternate provider with and without hook fault');
   const endpoint = binding.endpoint;
   binding.endpoint = 'http://127.0.0.1:1/v1';
   save('switch', JSON.stringify({ binding }));
   await restart();
-  await step(1, { expected: [], reason: 'model_error' });
+  await step(1, { expected: [], reason: 'aborted' });
   binding.endpoint = endpoint;
   binding.mode = 'paused';
   save('switch', JSON.stringify({ binding }));
@@ -432,7 +495,9 @@ try {
   binding.mode = 'rolling';
   save('switch', JSON.stringify({ binding }));
   await restart();
-  assertBoth((await step(1)).wire[0]);
+  const resumed = (await step(1)).wire[0];
+  assertBoth(resumed);
+  assert.ok(resumed.returned && resumed.secondReturn && resumed.restriction);
   console.log('PASS gated', calls.length);
   // Disposable negative control only: remove provider gate AND throw past the hook catch.
   const f = await feed();
@@ -446,8 +511,27 @@ try {
       .some((e) => e.kind === 'end'),
   );
   assert.equal(calls.length, before + 1);
-  assert.ok(calls.at(-1).marks.includes('RUN002'));
+  assert.ok(calls.at(-1).past.includes(2));
   console.log('PASS negative control: uncaught exception without gate exposed prefix');
+  // Re-run the previous user-heavy comparison too. No owner text is disposable.
+  binding.session = oldGuard;
+  save('switch', JSON.stringify({ binding }));
+  await restart();
+  const heavy = [];
+  for (const target of [oldStock, oldGuard]) {
+    const series = [];
+    for (let i = 1; i <= 8; i++) {
+      const { wire: [w] } = await step(5000, { target, mark: tag(i) });
+      assert.deepEqual(w.marks, range(1, i));
+      series.push(w);
+    }
+    heavy.push(series);
+  }
+  for (const key of ['bytes', 'prompt_tokens']) {
+    const [a, b] = heavy.map((series) => sum(series, key));
+    assert.ok(Math.abs(a - b) < 2000);
+    console.log('PASS owner-heavy 8', key, 'stock', a, 'guarded', b);
+  }
   // Identical fresh prompts with an uncaught beforeRequest fault on both sides.
   binding.session = faultGuard;
   binding.scope = 'Personal Brand';
