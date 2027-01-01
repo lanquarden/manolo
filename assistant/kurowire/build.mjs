@@ -16,8 +16,8 @@ export async function assemble(root) {
     JSON.stringify({
       type: 'module',
       version: JSON.parse(await readFile(join(import.meta.dirname, 'plugin.json'), 'utf8')).version,
-      devDependencies: { '@earendil-works/pi-roam': '1.11.0' },
-      peerDependencies: { '@earendil-works/pi-roam': '1.11.0' },
+      devDependencies: { '@earendil-works/pi-roam': '1.12.0' },
+      peerDependencies: { '@earendil-works/pi-roam': '1.12.0' },
     }),
   );
   await mkdir(grid);

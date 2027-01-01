@@ -19,7 +19,7 @@ const RELEASES = [
 		apiVersion: 1,
 		storageVersion: 1,
 		capabilities: ["shopping app", "owner-only server facet", "shared household service reads and writes"],
-		tests: ["artifact digest and dependency closure verified", "stock apply on disposable Roam 1.11.0 home", "running manifest version matches 1.0.0"],
+		tests: ["artifact digest and dependency closure verified", "stock apply on disposable Roam 1.12.0 home", "running manifest version matches 1.0.0"],
 		rollback: null,
 		diffFrom: null,
 		deltas: [],
@@ -32,7 +32,7 @@ const RELEASES = [
 		apiVersion: 1,
 		storageVersion: 1,
 		capabilities: ["shopping app", "owner-only server facet", "shared list state", "item count summary"],
-		tests: ["artifact digest and dependency closure verified", "stock apply on disposable Roam 1.11.0 home", "running manifest version matches 2.0.0", "open page and new session keep list state"],
+		tests: ["artifact digest and dependency closure verified", "stock apply on disposable Roam 1.12.0 home", "running manifest version matches 2.0.0", "open page and new session keep list state"],
 		rollback: "1.0.0",
 		diffFrom: "1.0.0",
 		description: "A shared shopping list with an item count summary.",
@@ -53,7 +53,7 @@ const RELEASES = [
 		apiVersion: 1,
 		storageVersion: 1,
 		capabilities: ["shopping app", "shared list state", "regression fixture"],
-		tests: ["artifact digest and dependency closure verified", "stock apply on disposable Roam 1.11.0 home", "empty-list disposable home loads 2.1.0"],
+		tests: ["artifact digest and dependency closure verified", "stock apply on disposable Roam 1.12.0 home", "empty-list disposable home loads 2.1.0"],
 		rollback: "2.0.0",
 		diffFrom: "2.0.0",
 		description: "Candidate shopping update with a runtime regression on non-empty lists.",
@@ -147,13 +147,13 @@ function applyDeltas(dir, release) {
 
 function verifyFixtureBase() {
 	if (readdirSync(fixtureDir).includes("package.json")) {
-		throw new Error("base fixture must not declare npm dependencies; the closure is the bundled files and Roam 1.11.0");
+		throw new Error("base fixture must not declare npm dependencies; the closure is the bundled files and Roam 1.12.0");
 	}
 }
 
 function closureOf(files) {
 	return [
-		{ kind: "host", name: "@earendil-works/pi-roam", version: "1.11.0", pinned: true },
+		{ kind: "host", name: "@earendil-works/pi-roam", version: "1.12.0", pinned: true },
 		...files.map((file) => ({ kind: "bundled", path: file.path, sha256: file.sha256 })),
 	];
 }
@@ -194,7 +194,7 @@ export function materializeReleases(outDir) {
 			dependencyClosure: closureOf(files),
 			apiVersion: release.apiVersion,
 			storageVersion: release.storageVersion,
-			requiresRoam: "1.11.0",
+			requiresRoam: "1.12.0",
 			capabilities: release.capabilities,
 			tests: release.tests,
 			requiredRestart: false,
@@ -204,7 +204,7 @@ export function materializeReleases(outDir) {
 	}
 	const registry = {
 		schemaVersion: 1,
-		roamVersion: "1.11.0",
+		roamVersion: "1.12.0",
 		pluginName: "manolo.household",
 		supported: { apiVersions: [1], storageVersions: [1] },
 		releases,

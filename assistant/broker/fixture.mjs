@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { tables } from './external/retained.mjs';
 import { keyPin } from './external/https.mjs';
 
-function certificate(dir, name, issuer) {
+export function certificate(dir, name, issuer) {
   function openssl(...args) {
     execFileSync('openssl', args, { cwd: dir, stdio: 'ignore' });
   }

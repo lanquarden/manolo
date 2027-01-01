@@ -169,5 +169,5 @@ test('family overview reads two disposable homes without issuing an owner sessio
   const html = await response.text();
   assert.match(html, /2 of 2 ready/);
   assert.match(html, /Garden/);
-  assert.equal(html.match(/<dd>1\.11\.0<\/dd>/g)?.length, 2);
+  assert.equal(html.match(/<dd>1\.12\.0<\/dd>/g)?.length, 2);
 });

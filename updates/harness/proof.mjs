@@ -199,7 +199,7 @@ const config = {
 	releasesDir,
 	registryPath,
 	stateDir: join(runRoot, "updater-state"),
-	roam: { node: nodeBin, cli: cliPath, version: "1.11.0" },
+	roam: { node: nodeBin, cli: cliPath, version: "1.12.0" },
 	pluginName: "manolo.household",
 	supported: registry.supported,
 	homes: {
@@ -246,7 +246,7 @@ try {
 		}
 		await waitStock(home.piDir, { state: "loaded", version: "1.0.0" });
 	}
-	console.log("PASS three disposable stock Roam 1.11.0 homes start with pinned 1.0.0 shopping source");
+	console.log("PASS three disposable stock Roam 1.12.0 homes start with pinned 1.0.0 shopping source");
 
 	browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN });
 	const canaryCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
