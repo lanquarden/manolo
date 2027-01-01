@@ -2,7 +2,7 @@
 // not evidence accepted from an agent or a format for a real authenticator.
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { isDeepStrictEqual as equal } from 'node:util';
+import { isDeepStrictEqual as equal, types } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { boundHome } from './synthetic.mjs';
 import { required } from '../workload/synthetic.mjs';
@@ -29,9 +29,24 @@ export function initializeTrial(file) {
   } finally { db.close(); }
 }
 
-// host(), identity() and decision() model separate protected observations.
-// Only the harness owns them. No browser/Today decision or tool parameter is proof.
-export function independentTrial({ file, inventory, ref, host, identity, decision, now, pause = async () => {} }) {
+// A single trusted local control record models separate host, owner and
+// decision sources. Read only data properties: no getter, proxy or user code
+// may run between the last inventory callback and the conditional transition.
+function data(object, key) {
+  check(object && typeof object === 'object' && !types.isProxy(object));
+  const field = Object.getOwnPropertyDescriptor(object, key);
+  check(field && Object.hasOwn(field, 'value'));
+  return field.value;
+}
+function matches(actual, expected) {
+  if (typeof expected !== 'object' || expected === null) return actual === expected;
+  check(actual && typeof actual === 'object' && !types.isProxy(actual) &&
+    Object.getPrototypeOf(actual) === Object.prototype);
+  const keys = Object.keys(expected);
+  return Reflect.ownKeys(actual).length === keys.length && keys.every(k => matches(data(actual, k), expected[k]));
+}
+
+export function independentTrial({ file, inventory, ref, control, pause = async () => {} }) {
   check(boundHome(inventory) === invocation.home);
   const db = new DatabaseSync(pathToFileURL(file).href + '?mode=rw');
   db.exec(`PRAGMA synchronous=FULL;
@@ -42,10 +57,10 @@ export function independentTrial({ file, inventory, ref, host, identity, decisio
   function step(from, to) { check(move.run(to, from).changes === 1); }
   let pending, start, shown = false, effects = 0;
   function caller() {
-    check(equal(host(), { scope: invocation, live: required, todayIntent: true }));
+    check(matches(data(control, 'host'), { scope: invocation, live: required, todayIntent: true }));
   }
   function owner() {
-    check(equal(identity(), { home: invocation.home, person: invocation.owner, origin: target.approvalOrigin,
+    check(matches(data(control, 'owner'), { home: invocation.home, person: invocation.owner, origin: target.approvalOrigin,
       independentSession: 'owner-1', generation: invocation.generation, live: true }));
   }
   function exact(item) {
@@ -59,15 +74,17 @@ export function independentTrial({ file, inventory, ref, host, identity, decisio
       caller();
       if (item.policy === 'Deny') {
         fence();
+        caller();
         step('ready', 'denied');
         return { status: 'denied', reason: 'Policy denies use. See Settings → Secrets.' };
       }
       check(item.policy === 'Ask' || item.policy === 'Allow');
-      const issued = now();
+      const issued = data(control, 'time');
       check(Number.isSafeInteger(issued) && issued >= 0 && Number.isSafeInteger(issued + 30000));
       start = performance.now();
       const snapshot = Object.freeze({ ...exact(item), issued, expires: issued + 30000, request: randomUUID() });
-      fence();
+      const final = fence();
+      verify(snapshot, final);
       step('ready', 'review');
       pending = snapshot;
       return { status: item.policy === 'Ask' ? 'owner-review' : 'eligible' };
@@ -77,17 +94,17 @@ export function independentTrial({ file, inventory, ref, host, identity, decisio
     caller();
     const { request, issued, expires } = snapshot;
     check(equal(snapshot, { ...exact(item), request, issued, expires }));
-    const at = now();
+    const at = data(control, 'time');
     check(Number.isSafeInteger(at) && at >= issued && at < expires && performance.now() - start < 30000);
   }
   function review(...args) {
     check(!args.length && pending?.policy === 'Ask' && state() === 'review');
     owner();
     try {
-      return inventory.ownerFence(ref, pending.revision, invocation.generation, (item, fence) => {
-        verify(pending, item);
+      return inventory.ownerFence(ref, pending.revision, invocation.generation, (_item, fence) => {
+        const final = fence();
+        verify(pending, final);
         owner();
-        fence();
         check(state() === 'review');
         shown = true;
         return pending;
@@ -103,24 +120,28 @@ export function independentTrial({ file, inventory, ref, host, identity, decisio
     const snapshot = pending;
     pending = undefined;
     function advance(from, to) {
-      return inventory.ownerFence(ref, snapshot.revision, invocation.generation, (item, fence) => {
-        verify(snapshot, item);
+      return inventory.ownerFence(ref, snapshot.revision, invocation.generation, (_item, fence) => {
+        // The rescan can change any observation. Finish it FIRST. Only
+        // synchronous data comparisons and local SQLite follow this point.
+        const final = fence();
+        let denied = false;
         if (snapshot.policy === 'Ask') {
           check(shown);
           owner();
-          const proof = decision();
-          const choice = proof?.choice;
+          const proof = data(control, 'proof');
+          const choice = data(proof, 'choice');
           check((choice === 'approve' || (choice === 'deny' && from === 'review')) &&
-            equal(proof, { choice, review: snapshot, independentSession: 'owner-1', verified: true, present: true }));
-          verify(snapshot, item);
-          owner();
-          if (choice === 'deny') { fence(); step('review', 'denied'); return false; }
+            matches(proof, { choice, review: snapshot, independentSession: 'owner-1', verified: true, present: true }));
+          denied = choice === 'deny';
         }
-        // Synchronous under the inventory write lock. Spend precedes the only
-        // simulated effect; no network, item fetch, credential or worker output.
-        fence();
+        verify(snapshot, final);
+        if (denied) { step('review', 'denied'); return false; }
         step(from, to);
-        if (to === 'dispatch') effects++;
+        if (to === 'dispatch') {
+          // Even a synchronous durable write can consume the remaining TTL.
+          verify(snapshot, final);
+          effects++;
+        }
         return true;
       });
     }

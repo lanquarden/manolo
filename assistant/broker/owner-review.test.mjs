@@ -16,7 +16,11 @@ function fixture(t, policy = 'Ask', pause, { epoch = 1, ownership = 1 } = {}) {
   initializeTrial(file);
   const access = { home: 'first', epoch, owner: true, shared: [vault], revision: 1, ownership };
   const item = { id: 'i'.repeat(26), version: 1, publicLabel: 'Office', vault: { id: vault } };
-  const inventory = inventoryTrial('first', () => access, () => ({ revision: access.revision, items: [item] }), binding);
+  const hooks = {};
+  const inventory = inventoryTrial('first', () => access, () => {
+    hooks.scan?.();
+    return { revision: access.revision, items: [item] };
+  }, binding);
   const set = value => inventory.owner.apply(inventory.owner.preview(vault, null, value));
   if (policy) set(policy);
   const ref = inventory.agent.list_secrets().items[0].ref;
@@ -30,8 +34,7 @@ function fixture(t, policy = 'Ask', pause, { epoch = 1, ownership = 1 } = {}) {
     rmSync(dir, { recursive: true, force: true });
   });
   function boot(source = inventory) {
-    const api = independentTrial({ file, inventory: source, ref, now: () => control.time, pause,
-      host: () => control.host, identity: () => control.owner, decision: () => { control.onProof?.(); return control.proof; } });
+    const api = independentTrial({ file, inventory: source, ref, control, pause });
     connections.push(api);
     return api;
   }
@@ -42,7 +45,7 @@ function fixture(t, policy = 'Ask', pause, { epoch = 1, ownership = 1 } = {}) {
     control.proof = { choice, review: { ...review }, independentSession: 'owner-1', verified: true, present: true };
     return review;
   }
-  return { api, control, boot, set, access, item, prepare, inventory };
+  return { api, control, boot, set, access, item, prepare, inventory, hooks };
 }
 
 test('no caller scope, home evidence or Today intent substitutes for a separate owner decision', async t => {
@@ -179,12 +182,52 @@ test('inventory owner withdrawal denies display, spend and dispatch even with in
   }
 });
 
-test('final inventory check follows proof observation under the same policy lock', async t => {
+test('final inventory check refuses inventory owner loss during the rescan', async t => {
   const x = fixture(t, 'Ask', phase => {
-    if (phase === 'spent') x.control.onProof = () => { x.access.owner = false; };
+    let calls = 0;
+    if (phase === 'spent') x.hooks.scan = () => { if (++calls === 2) x.access.owner = false; };
   });
   x.prepare();
   assert.equal((await x.api.finish()).status, 'unknown');
   assert.equal(x.api.effects(), 0);
   await assert.rejects(x.api.finish());
+});
+
+for (const [label, change] of [
+  ['owner loss', x => x.control.owner.live = false],
+  ['invocation revocation', x => x.control.host.live.revoked = true],
+  ['expiry', x => x.control.time += 30000],
+  ['decision withdrawal', x => x.control.proof = undefined],
+  ['changed audience', x => x.control.proof.review.audience = 'another'],
+]) {
+  test(`final dispatch rescan: ${label} prevents the effect and burns the spend`, async t => {
+    let scans = 0;
+    const x = fixture(t, 'Ask', stage => {
+      if (stage === 'spent') x.hooks.scan = () => { if (++scans === 2) change(x); };
+    });
+    x.prepare();
+    assert.deepEqual(await x.api.finish(), { status: 'unknown' });
+    assert.equal(scans, 2);
+    assert.equal(x.api.effects(), 0);
+    assert.equal(x.boot().state(), 'unknown');
+    await assert.rejects(x.api.finish());
+  });
+}
+
+test('no final proof getter or proxy can run between authority checks and dispatch', async t => {
+  for (const field of ['proof', 'host']) {
+    let called = false;
+    const x = fixture(t, 'Ask', stage => {
+      if (stage !== 'spent') return;
+      const record = x.control[field];
+      if (field === 'proof') Object.defineProperty(record, 'choice', {
+        get() { called = true; return 'approve'; },
+      });
+      else x.control.host = new Proxy(record, { ownKeys() { called = true; return Reflect.ownKeys(record); } });
+    });
+    x.prepare();
+    assert.equal((await x.api.finish()).status, 'unknown');
+    assert.equal(called, false);
+    assert.equal(x.api.effects(), 0);
+  }
 });
