@@ -103,6 +103,18 @@ This matrix separates **current repository adapters** from the **#303 offline fi
 - Raw media is never placed in task links, task notifications, provider URLs or exported helper metadata. `mediaId` is a lookup key only.
 - If isolation or consent is missing, both fixtures fail closed at construction or operation.
 
+## One synthetic turn across both fixtures
+
+The [lifecycle test](../test/initiative-media/initiative-lifecycle.test.mjs) shares one opaque scope, fake clock and consent decision between the media store and the indicator lease. It starts activity only after a claimed, validated input reaches the reply path. Listen-only, foreign-home and duplicate events generate no indicator. A foreign cancellation cannot stop the original turn.
+
+The trial caps the whole turn at the shorter of the input lifetime and the presence maximum. Cancellation, timeout or general consent withdrawal stops activity and closes the disposable store even if processing is still pending. Losing only speech permission during synthesis clears recording before an accessible text handoff. An interruption after handoff is **uncertain**, not a failed send to retry. A late acknowledgement cannot change that result. Closing the store cannot retract bytes already handed off or forcibly stop a pending callback. The terminal latch lasts one fixture instance; it is not crash recovery or a replacement for durable claims.
+
+Run without bridge dependencies, external codecs or an adapter:
+
+```sh
+mise exec -- node --test test/initiative-media/initiative-lifecycle.test.mjs test/initiative-media/initiative-presence.test.mjs
+```
+
 ## Offline verification
 
 Run only synthetic checks from the repository root:
