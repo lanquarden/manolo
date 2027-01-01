@@ -25,15 +25,49 @@ Relevant source locations in both packages (Durable paths relative to `dist/harn
 
 **Prefer a supported upstream preparation decision** with unchanged, retained-start and terminal-refusal outcomes. A maintained host adapter would have to own the same ordering, isolation and recovery guarantees, track every pinned release, and pass differential tests; wrapping a provider alone is insufficient. Neither approach is installed here. Before adoption use disposable real-harness scripted models to inspect actual received messages, test threshold-crossing jumps and concurrent compactions, interrupt/reopen at each commit boundary, check history access, demotion and forks, and compare token estimates with measured usage without logging prompts.
 
+For an opt-in witness of the retained projection on a **different, pinned fork
+worker**, see the [local RequestPolicy fixture](../test/lead-fork/README.md).
+It tests synthetic authority, not admission or dispatch in stock Roam. It does
+not change the rollout decision above.
+
 ## Offline comparison: native output caps vs. 50/10 replacement
 
-This experiment is opt-in. It does not activate trimming, change live settings,
-or depend on a live model. With the already installed locked dependencies and
-local Git objects for `de7f18a`, use Linux with a short, sticky `/dev/shm` and run:
+This is a **historical, opt-in** experiment, not a benchmark of the current
+root locks. It does not activate trimming, change live settings, or depend on a
+live model. The current root pins Roam 1.12.0 / Kurowire 0.18.0; the benchmark
+requires Roam and Durable 1.11.0 / Kurowire 0.16.1 and has not been ported. Do not downgrade or reuse dependencies in your main checkout.
+
+To reproduce, use a disposable Linux checkout, a short sticky `/dev/shm`, the
+locally available Git objects below, and a pre-provisioned `mise` toolchain and
+npm cache for the historical lock. From a trusted local Manolo repository:
 
 ```sh
+set -eu
+export GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1
+repo=$(git rev-parse --show-toplevel)
+study=74027d5ec5a27a56d41dbbbba7d6fec2d86e9d8d
+fixture=de7f18a716d248fea69dc48575ee416953c2a8a9
+git -C "$repo" cat-file -e "$study^{commit}"
+git -C "$repo" cat-file -e "$fixture^{commit}"
+trial=$(mktemp -d /tmp/lead-budget-study.XXXXXX)
+git init -q "$trial"
+git -C "$trial" -c protocol.allow=never -c protocol.file.allow=always fetch --no-tags "$repo" "$study" "$fixture"
+git -C "$trial" checkout --detach "$study"
+cd "$trial"
+test "$(git rev-parse HEAD)" = "$study"
+mise exec -- npm ci --offline --ignore-scripts --no-audit --no-fund
 mise exec -- node --test test/lead-native-budgets/*.mjs
 mise exec -- node test/lead-native-budgets/run.mjs verify
+```
+
+This copies both commits from the local repository without merging #298 or
+contacting a remote. The topic checkout supplies its own exact root lockfile
+and toolchain pins. Stop if the objects, tools or cached packages are missing.
+`verify` checks the Git objects and transformation anchors only; it does not
+load the historical runtime or run the benchmark. For an explicitly requested
+synthetic replay only, from that same checkout after the checks above:
+
+```sh
 mise exec -- node test/lead-native-budgets/run.mjs matched
 mise exec -- node test/lead-native-budgets/run.mjs stress
 ```

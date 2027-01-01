@@ -1,4 +1,4 @@
-// W1: stock Roam 1.11.0 SSH workstation, non-Git documents, phone steering/stop, offline no-fallback.
+// W1: stock Roam 1.12.0 SSH workstation, non-Git documents, phone steering/stop, offline no-fallback.
 // Run with workstation/run.sh only. The outer bubblewrap isolates loopback, /tmp and all state.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';

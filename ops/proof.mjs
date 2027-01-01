@@ -4,7 +4,7 @@
 //   node_modules/node-linux-x64/bin/node ops/proof.mjs
 //
 // It uses rootless podman to simulate two Kubernetes pods: separate non-root
-// (uid 10001) stock Roam 1.11.0 servers, each with its own disposable home,
+// (uid 10001) stock Roam 1.12.0 servers, each with its own disposable home,
 // root-owned /etc/pi/pi.json device policy, and a proxy container sharing the
 // pod network namespace. It never touches a live cluster, real accounts, or
 // public images.
@@ -387,7 +387,7 @@ try {
     waitOwnerLink(bob.roamName),
   ]);
   await Promise.all([waitReady(alicePort), waitReady(bobPort)]);
-  console.log(`PASS two isolated uid 10001 stock Roam 1.11.0 homes booted on pinned Node ${nodeVersion} with root-owned scoped policy`);
+  console.log(`PASS two isolated uid 10001 stock Roam 1.12.0 homes booted on pinned Node ${nodeVersion} with root-owned scoped policy`);
 
   assertPolicy(alice.roamName);
   assertPolicy(bob.roamName);

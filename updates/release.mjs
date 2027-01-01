@@ -12,20 +12,20 @@ export const signedBytes = manifest => Buffer.from(`manolo-release-v1\n${JSON.st
 export const artifactFields = ['name', 'kind', 'version', 'requiresRoam', 'apiVersion', 'storageVersion', 'capabilities', 'changes'];
 export const describe = artifact => Object.fromEntries(artifactFields.map(field => [field, artifact[field]]));
 
-function checkMetadata(item) {
+function checkMetadata(item, requiredHost) {
   if (typeof item?.name !== 'string' || !id.test(item.name) ||
       !['plugin', 'skill'].includes(item.kind) || (item.kind === 'plugin') !== item.name.startsWith('manolo.') ||
       typeof item.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(item.version) ||
       !validGrants(item.capabilities) || typeof item.changes !== 'string' || !item.changes.trim()) {
     throw Error('Invalid artifact metadata');
   }
-  if (item.requiresRoam !== hostVersion || item.apiVersion !== 1 || item.storageVersion !== 1) {
+  if (item.requiresRoam !== requiredHost || item.apiVersion !== 1 || item.storageVersion !== 1) {
     throw Error('Incompatible Roam, API or storage version');
   }
 }
 
 export function verifyArtifact(value, descriptor = value) {
-  checkMetadata(value);
+  checkMetadata(value, hostVersion);
   if (JSON.stringify(describe(value)) !== JSON.stringify(describe(descriptor)) ||
       !Array.isArray(value.files) || !value.files.length || value.files.length > 512) throw Error('Artifact mismatch');
   const paths = new Set();
@@ -45,6 +45,16 @@ export function verifyArtifact(value, descriptor = value) {
 }
 
 export function verifyRelease(envelope, keys, channel) {
+  return verifyForHost(envelope, keys, channel, hostVersion);
+}
+
+// Authenticated history only. Not a candidate for installation or promotion.
+export function verifyPredecessor(envelope, keys, channel) {
+  if (hostVersion !== '1.12.0' || !['canary', 'stable'].includes(channel)) throw Error('Unsupported host transition');
+  return verifyForHost(envelope, keys, channel, '1.11.0');
+}
+
+function verifyForHost(envelope, keys, channel, requiredHost) {
   const { manifest, signature } = envelope;
   if (!['canary', 'stable'].includes(manifest?.channel) ||
       (channel !== 'pinned' && manifest.channel !== channel)) throw Error('Wrong channel');
@@ -56,7 +66,7 @@ export function verifyRelease(envelope, keys, channel) {
       !manifest.artifacts.length || manifest.artifacts.length > 64) throw Error('Invalid release');
   const names = new Set();
   for (const item of manifest.artifacts) {
-    checkMetadata(item);
+    checkMetadata(item, requiredHost);
     if (names.has(item.name) || !digestPattern.test(item.digest)) throw Error('Invalid release member');
     names.add(item.name);
   }

@@ -4,6 +4,19 @@ export function connectDelegations(path, source) {
     if (source.split(marker).length !== 2) throw Error(`Review delegation hook in ${path}: ${marker}`);
     source = source.replace(marker, () => value);
   }
+  // Share the pinned page query verbatim. saidIn itself projects text and is not an audit API.
+  if (path === 'transcript.ts') {
+    const begin = source.indexOf('const { items, more } = await feed.entries(');
+    const end = source.indexOf('// By their ids', begin);
+    if (begin < 0 || end < begin) throw Error('Review transcript paging');
+    const query = source.slice(begin, end).trim();
+    replace(query, 'const { items, more } = await transcriptPage(feed, before, root);');
+    replace('const PAGE = 100;', `const PAGE = 100;
+      export async function transcriptPage(feed: {entries: (args: {order:"descending",limit:number,maxEntry?:never}, root: Root)=>Promise<{items:unknown[],more:boolean}>},before:number|undefined,root:Root){
+        ${query}
+        return {items,more};
+      }`);
+  }
   if (path === 'worker.ts') {
     source =
       `import { HarnessPlugins } from '@earendil-works/pi-roam/v1/worker/harness';\nimport { noticeLock } from './notice-lock.ts';\n` +
@@ -19,7 +32,8 @@ export function connectDelegations(path, source) {
     replace(
       'methods: {',
       `methods: {
-      proveQuestion: method(obj({ nonce:str(), main:str(), owner:str(), call:str() }),bool()),
+      proveQuestion: method(obj({ nonce:str(), main:str(), owner:str(), call:str(), launch:opt(str()), direct:opt(bool()) }),bool()),
+      auditSubmission:method(obj({conversation:str(),requests:arr(str(),{max:2})}),int()),
       context: method(obj({mark: opt(str()), report: opt(obj({ nonce:str(), call:str() }))}), obj({ verified:bool(), marked:bool(), main: str(), submission:str(), inputs: arr(str()), cursor:int(), busy:bool(), stopped:bool() })),`,
     );
     replace('alone: bool(),', 'alone: bool(), main: opt(str()), cursor: opt(int()), expires: opt(num()),');
@@ -29,11 +43,16 @@ export function connectDelegations(path, source) {
     );
   }
   if (path === 'stands.ts') {
+    // Durable appends blocking compaction summaries as user-role messages,
+    // not submissions. Never exempt authored inputs or generic user entries.
+    replace('import { AssistantEntry }', 'import { AssistantEntry, CompactionEntry }');
     replace('request: string): Promise<Stand', 'request: string, isolated = false): Promise<Stand');
     replace(
       'return answered(tx, id, input.entry, input.answer);',
       `if (isolated) {
-        const next = await firstAfter(tx, id, input.entry, entry => isInput(entry) || entry.model?.[0]?.role === 'user');
+        const next = await firstAfter(tx, id, input.entry, entry =>
+          isInput(entry) || (entry.model?.[0]?.role === 'user' &&
+            !(entry.kind === CompactionEntry.kind && entry.head !== undefined && entry.head < entry.id)));
         if (next && next.id < input.answer) return { kind: 'ended', reason: 'Mixed inputs', read: true };
       }
       const result = await answered(tx, id, input.entry, input.answer);
@@ -106,7 +125,19 @@ export function connectDelegations(path, source) {
     replace('conversationId, type InputAuthor', 'conversationKey, conversationId, type InputAuthor');
     replace(
       'withdraw: async',
-      `proveQuestion:async (proof,ctx)=>{
+      `auditSubmission:async({conversation,requests},ctx)=>{
+        const at=sure(await main(ctx));
+        if(reserved(runtime.value.dir)||at.open.closing)return 0;
+        return at.durable.commit(async tx=>{
+          const id=conversationId(conversation as never);
+          for(const request of requests){
+            const sub=await tx.submissionByRequest(id,request);
+            if(sub?.type==='input'&&sub.entry!==undefined&&sub.conversationId===id&&sub.requestId===request)return Number(sub.entry);
+          }
+          return 0;
+        },ctx);
+      },
+      proveQuestion:async (proof,ctx)=>{
           const at=sure(await main(ctx));
           if (reserved(runtime.value.dir) || conversationKey(at.id)!==proof.main) return false;
           return at.durable.commit(async tx=>{
@@ -115,6 +146,8 @@ export function connectDelegations(path, source) {
             const author=inputAuthor(await tx.entry(run.first));
             const sub=await tx.submission(run.inputs[0]!);
             const s=settings.value;
+            if(proof.direct && (!sub?.requestId?.startsWith('sessions:'+proof.owner+':') ||
+                (proof.launch!==undefined && sub.requestId!=='sessions:'+proof.owner+':'+proof.launch)))return false;
             return !!sub && sub.type==='input' && sub.entry===run.first && author?.kind==='person' && author.person===proof.owner &&
               !at.open.closing && harness.value===at.open && s?.known===true && !s.ended && conversationId(s.main)===at.id &&
               proves(proof,String(run.inputs[0]),run.first);
@@ -374,9 +407,10 @@ export function connectDelegations(path, source) {
       `await linkTasks(grid, from, given, root);
         await give(grid, me, given, root);`,
     );
+    if (source.split('report: ({ progress, ...telling }, ctx) =>').length !== 2) throw Error('Review report hook');
     replace(
       'return null;\n\t\t\t}),\n\t\tcheck:',
-      `if (state === 'blocked' || state === 'review') await signal(grid, sessionOfAgent(caller), state, '', root);
+      `if (telling.state === 'blocked' || telling.state === 'review') await signal(grid, by, telling.state, '', root);
         return null;
       }),
       check:`,

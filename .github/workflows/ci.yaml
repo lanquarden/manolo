@@ -20,6 +20,9 @@ on:
         type: choice
         options: [none, canary, stable]
         default: none
+      transitionFrom:
+        description: Exact prior channel digest (only for a reviewed Roam 1.11.0 to 1.12.0 transition)
+        type: string
       canaryDigest:
         description: Exact tested canary manifest digest (required for stable)
         type: string
@@ -28,64 +31,87 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  evidence:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 4
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      reuse: ${{ steps.proof.outcome == 'success' && steps.proof.outputs.reuse == 'true' }}
+    steps:
+      # Only load policy from the previous protected main commit, never from PR checkout.
+      - name: Check out previous main policy
+        id: policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        continue-on-error: true
+        with:
+          ref: ${{ github.event.before }}
+          persist-credentials: false
+      - name: Verify integration evidence
+        id: proof
+        if: steps.policy.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -f scripts/ci-integration.mjs && ! -L scripts/ci-integration.mjs ]]; then
+            timeout 75s node scripts/ci-integration.mjs
+          fi
+
+  validation:
+    needs: evidence
+    if: ${{ !cancelled() && !(needs.evidence.result == 'success' && needs.evidence.outputs.reuse == 'true') }}
+    uses: ./.github/workflows/_validation.yaml
+
+  check:
+    needs: [evidence, validation]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       canary: ${{ steps.changes.outputs.canary }}
       home: ${{ steps.changes.outputs.home }}
       gateway: ${{ steps.changes.outputs.gateway }}
       whatsapp: ${{ steps.changes.outputs.whatsapp }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Reject cancellation
+        if: cancelled()
+        run: exit 1
+      - name: Require complete validation
+        env:
+          EVIDENCE: ${{ needs.evidence.result }}
+          REUSE: ${{ needs.evidence.outputs.reuse }}
+          VALIDATION: ${{ needs.validation.result }}
+        run: |
+          # A verifier step miss permits full validation. A broken evidence job does not authorize release.
+          [[ "$EVIDENCE" == success || "$EVIDENCE" == skipped ]] || exit 1
+          if [[ "$EVIDENCE" == success && "$REUSE" == true ]]; then
+            [[ "$VALIDATION" == skipped ]]
+          else
+            [[ "$VALIDATION" == success ]]
+          fi
+      - name: Check out push range
+        if: github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg poppler-utils
-      - run: npm ci --prefix assistant/broker/external --ignore-scripts --no-audit --no-fund
-      - run: npm ci --prefix bridge --ignore-scripts --no-audit --no-fund && npm test --prefix bridge
-      - run: node --import @earendil-works/pi-roam/v1/testing/register bridge/discord-agent-check.mjs
-      - run: node --import @earendil-works/pi-roam/v1/testing/register assistant/kurowire/check-lifecycle.mjs
-      - run: node --import @earendil-works/pi-roam/v1/testing/register assistant/personal-dm.test.mjs
-      - run: node --import @earendil-works/pi-roam/v1/testing/register assistant/personal-dm.test.mjs --worker-loss
-      - run: npm run check -- --ci
-      - name: Check independent runtime images
-        run: |
-          docker build --target home -t manolo-home:check .
-          docker build --target gateway -t manolo-gateway:check .
-          docker build --target whatsapp -t manolo-whatsapp:check .
-          docker build --platform linux/amd64 -t localhost/manolo-status-v1:check assistant/broker/external
-          bash scripts/check-status-image.sh
-          docker build -f Dockerfile.discord -t manolo-discord:check .
-          docker run --rm --network none --read-only manolo-discord:check
-          docker run --rm --network none --read-only manolo-whatsapp:check node --input-type=module -e "import './bridge/service.mjs'; if (process.getuid() !== 10001) process.exit(1)"
-          bash scripts/check-image.sh
-          bash scripts/check-reaper.sh
-          bash scripts/check-release.sh
-      - id: changes
+      - name: Classify push for release
+        id: changes
         if: github.event_name == 'push'
         env:
           BEFORE: ${{ github.event.before }}
-        run: |
-          git diff --name-only "$BEFORE" "$GITHUB_SHA" > "$RUNNER_TEMP/changed"
-          changed() {
-            if grep -Eq "$2" "$RUNNER_TEMP/changed"; then echo "$1=true" >> "$GITHUB_OUTPUT"; fi
-          }
-          common='^(Dockerfile|\.dockerignore|package(-lock)?\.json)$'
-          changed home "$common|^(runtime/(home|owner-name)|ops/proxy|updates/(controller|install|oci|release|request))\.mjs$"
-          if grep -qFx -f scripts/gateway-files.txt "$RUNNER_TEMP/changed"; then
-            echo "gateway=true" >> "$GITHUB_OUTPUT"
-          else
-            changed gateway "$common|^scripts/gateway-files\.txt$|^bridge/wire\.mjs$"
-          fi
-          changed whatsapp "$common|^bridge/|^gateway/whatsapp-(web|pair)\.mjs$"
-          changed canary '^(bridge/(wire|transport|discord-agent)\.mjs$|home/plugin/|household/plugin/|decisions/plugin/|assistant/broker/external/(protocol|https)\.mjs$|assistant/(plugin|kurowire)/|updates/scripts/kurowire(-links|-decisions)?\.mjs$|identity/admin/|updates/skills/|updates/scripts/publish\.mjs$)'
+        run: node scripts/ci-changes.mjs "$BEFORE" "$GITHUB_SHA"
 
   publish:
     needs: check
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && (needs.check.outputs.home || needs.check.outputs.gateway || needs.check.outputs.whatsapp || inputs.publishChart || inputs.images == 'home' || inputs.images == 'gateway' || inputs.images == 'both')
+    if: >-
+      !cancelled() && needs.check.result == 'success' && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && (needs.check.outputs.home == 'true' || needs.check.outputs.gateway == 'true' || needs.check.outputs.whatsapp == 'true')) ||
+       (github.event_name == 'workflow_dispatch' && (inputs.publishChart || inputs.images == 'home' || inputs.images == 'gateway' || inputs.images == 'both')))
     permissions:
       contents: read
       packages: write
@@ -98,9 +124,9 @@ jobs:
       - name: Publish only selected images
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HOME_CHANGED: ${{ needs.check.outputs.home || inputs.images == 'home' || inputs.images == 'both' }}
-          WHATSAPP_CHANGED: ${{ needs.check.outputs.whatsapp }}
-          GATEWAY_CHANGED: ${{ needs.check.outputs.gateway || inputs.images == 'gateway' || inputs.images == 'both' }}
+          HOME_CHANGED: ${{ (github.event_name == 'push' && needs.check.outputs.home == 'true') || (github.event_name == 'workflow_dispatch' && (inputs.images == 'home' || inputs.images == 'both')) }}
+          WHATSAPP_CHANGED: ${{ github.event_name == 'push' && needs.check.outputs.whatsapp == 'true' }}
+          GATEWAY_CHANGED: ${{ (github.event_name == 'push' && needs.check.outputs.gateway == 'true') || (github.event_name == 'workflow_dispatch' && (inputs.images == 'gateway' || inputs.images == 'both')) }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           for target in home gateway whatsapp; do
@@ -112,7 +138,7 @@ jobs:
             docker inspect --format '{{index .RepoDigests 0}}' "$image" >> "$GITHUB_STEP_SUMMARY"
           done
       - name: Publish chart
-        if: inputs.publishChart
+        if: github.event_name == 'workflow_dispatch' && inputs.publishChart
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -122,7 +148,11 @@ jobs:
 
   capabilities:
     needs: check
-    if: github.ref == 'refs/heads/main' && vars.MANOLO_RELEASES_ENABLED == 'true' && ((github.event_name == 'push' && needs.check.outputs.canary) || inputs.release == 'canary' || inputs.release == 'stable')
+    if: >-
+      !cancelled() && needs.check.result == 'success' && github.ref == 'refs/heads/main' &&
+      vars.MANOLO_RELEASES_ENABLED == 'true' &&
+      ((github.event_name == 'push' && needs.check.outputs.canary == 'true') ||
+       (github.event_name == 'workflow_dispatch' && (inputs.release == 'canary' || inputs.release == 'stable')))
     environment: ${{ inputs.release == 'stable' && 'manolo-stable' || 'manolo-canary' }}
     concurrency: manolo-capabilities-${{ inputs.release == 'stable' && 'stable' || 'canary' }}
     runs-on: ubuntu-latest
@@ -139,6 +169,7 @@ jobs:
         env:
           CHANNEL: ${{ inputs.release == 'stable' && 'stable' || 'canary' }}
           MANOLO_UPDATE_REPOSITORY: ghcr.io/lanquarden/manolo-capabilities
+          TRANSITION_FROM: ${{ inputs.transitionFrom }}
           CANARY_DIGEST: ${{ inputs.canaryDigest }}
           CANARY_PUBLIC_KEY: ${{ vars.MANOLO_CANARY_PUBLIC_KEY }}
           MANOLO_SIGNING_KEY: ${{ secrets.MANOLO_SIGNING_KEY }}
