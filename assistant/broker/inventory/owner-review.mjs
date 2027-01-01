@@ -1,9 +1,8 @@
 // Offline model only. These inert facts describe one protected invocation,
 // not evidence accepted from an agent or a format for a real authenticator.
-import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual as equal, types } from 'node:util';
-import { pathToFileURL } from 'node:url';
+import { initializeRecovery, openRecovery } from './recovery-witness.mjs';
 import { boundHome } from './synthetic.mjs';
 import { required } from '../workload/synthetic.mjs';
 
@@ -20,17 +19,15 @@ const target = Object.freeze({
 });
 function check(ok) { if (!ok) throw Error('unavailable'); }
 
-// One disposable file per invocation. Opening is never initialization.
-export function initializeTrial(file) {
-  const db = new DatabaseSync(file);
-  try {
-    db.exec(`CREATE TABLE decision(id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL) STRICT;
-             INSERT INTO decision VALUES(1,'ready')`);
-  } finally { db.close(); }
-}
+// A protected dispatcher independently supplies the action facts. Neither an
+// owner proof nor the worker's invocation provides the dispatch identity.
+export const dispatchFacts = Object.freeze({ ...target, invocation: invocation.invocation,
+  actionRevision: 1, permissionRevision: invocation.permissionRevision, live: true });
+const scopeOf = ref => JSON.stringify([invocation, dispatchFacts, ref]);
+export const initializeTrial = ({ file, witness, ref }) => initializeRecovery(file, witness, scopeOf(ref));
 
-// A single trusted local control record models separate host, owner and
-// decision sources. Read only data properties: no getter, proxy or user code
+// A single trusted local control record models separate host, dispatcher,
+// owner and decision sources. Read only data properties: no getter, proxy or user code
 // may run between the last inventory callback and the conditional transition.
 function data(object, key) {
   check(object && typeof object === 'object' && !types.isProxy(object));
@@ -46,25 +43,28 @@ function matches(actual, expected) {
   return Reflect.ownKeys(actual).length === keys.length && keys.every(k => matches(data(actual, k), expected[k]));
 }
 
-export function independentTrial({ file, inventory, ref, control, pause = async () => {} }) {
+export function independentTrial({ file, recovery, inventory, ref, control, pause = async () => {} }) {
   check(boundHome(inventory) === invocation.home);
-  const db = new DatabaseSync(pathToFileURL(file).href + '?mode=rw');
-  db.exec(`PRAGMA synchronous=FULL;
-           UPDATE decision SET state=CASE WHEN state='review' THEN 'retired' ELSE 'unknown' END
-           WHERE state IN ('review','spent','dispatch')`);
-  const state = () => db.prepare('SELECT state FROM decision WHERE id=1').get()?.state;
-  const move = db.prepare('UPDATE decision SET state=? WHERE id=1 AND state=?');
-  function step(from, to) { check(move.run(to, from).changes === 1); }
+  const { state, step, confirm, close } = openRecovery(recovery, file, scopeOf(ref));
+  function retire() {
+    try {
+      const at = state();
+      if (at === 'review') step(at, 'retired');
+      if (at === 'spent' || at === 'dispatch') step(at, 'unknown');
+      return state();
+    } catch { return 'unknown'; } // stale or inconsistent stores stay quarantined
+  }
   let pending, start, shown = false, effects = 0;
   function caller() {
     check(matches(data(control, 'host'), { scope: invocation, live: required, todayIntent: true }));
+    check(matches(data(control, 'action'), dispatchFacts));
   }
   function owner() {
     check(matches(data(control, 'owner'), { home: invocation.home, person: invocation.owner, origin: target.approvalOrigin,
       independentSession: 'owner-1', generation: invocation.generation, live: true }));
   }
   function exact(item) {
-    return { ...invocation, ...target, ref, name: item.name, version: item.version,
+    return { ...invocation, ...target, actionRevision: dispatchFacts.actionRevision, ref, name: item.name, version: item.version,
       policy: item.policy, source: item.source, revision: item.revision };
   }
   function begin(...args) {
@@ -111,7 +111,7 @@ export function independentTrial({ file, inventory, ref, control, pause = async 
       });
     } catch {
       pending = undefined;
-      move.run('retired', 'review');
+      retire();
       throw Error('unavailable');
     }
   }
@@ -138,9 +138,12 @@ export function independentTrial({ file, inventory, ref, control, pause = async 
         if (denied) { step('review', 'denied'); return false; }
         step(from, to);
         if (to === 'dispatch') {
-          // Even a synchronous durable write can consume the remaining TTL.
-          verify(snapshot, final);
-          effects++;
+          // The writes can consume the remaining TTL or a new writer can
+          // take over. Hold the witness lock while counting the only effect.
+          confirm('dispatch', () => {
+            verify(snapshot, final);
+            effects++;
+          });
         }
         return true;
       });
@@ -153,11 +156,9 @@ export function independentTrial({ file, inventory, ref, control, pause = async 
       advance('dispatch', 'done');
       return { status: 'simulated' };
     } catch {
-      db.exec(`UPDATE decision SET state='retired' WHERE state='review';
-               UPDATE decision SET state='unknown' WHERE state IN ('spent','dispatch')`);
-      return { status: state() === 'unknown' ? 'unknown' : 'refused' };
+      return { status: retire() === 'unknown' ? 'unknown' : 'refused' };
     }
   }
   return { worker: Object.freeze({ begin }), owner: Object.freeze({ review }),
-    finish, state, effects: () => effects, close: () => db.close() };
+    finish, state, effects: () => effects, close };
 }
