@@ -113,7 +113,7 @@ export function projectWindow(
       previous.recoveryConversation === recovery.evidence.conversationId && previous.refusalCount !== undefined &&
       previous.refusalDigest !== undefined);
   }
-  const starts = [...previous.starts];
+  let starts = [...previous.starts];
   if (starts.some((id, i) => !Number.isSafeInteger(id) || !(id > (starts[i - 1] ?? 0) && id <= first))) throw Error('Invalid Lead cursor');
   if (starts.at(-1) !== first) starts.push(first);
   const assignments = new Set(previous.assignments);
@@ -121,6 +121,7 @@ export function projectWindow(
   const pins = new Set([...previous.inputs, ...marks.inputs]);
   const rounds = new Set<number>();
   const validInputs = new Set<number>();
+  const personal = new Set<number>();
   // Re-read the pinned view as a unit. Durable moves the system baseline and orders
   // results by call ID. Map by object identity WITHIN that view, never text or zip.
   const owners = new Map<Message, number>();
@@ -138,6 +139,12 @@ export function projectWindow(
         throw Error('Invalid pinned input');
       pins.add(id);
       validInputs.add(id);
+      // A user-role message can also be a worker return. Trust only the native
+      // harness author metadata, never a sender block or request ID in text.
+      const entry = view.entries[i]!;
+      const data = entry.data as { author?: { kind?: string; person?: string }; harness?: unknown } | undefined;
+      if (entry.kind === 'pi.harness.input' && data?.harness === undefined && data?.author?.kind === 'person' &&
+        typeof data.author.person === 'string' && data.author.person.trim() && group.length === 1) personal.add(id);
     }
     for (const message of group) {
       if (owners.has(message)) throw Error('Ambiguous contribution');
@@ -150,7 +157,7 @@ export function projectWindow(
         // If a hook missed a run, the preceding known interval is a safe
         // superset. Never guess its start from a user or assistant role.
         const start = starts.findLast((n) => n <= id);
-        if (start !== undefined) rounds.add(start);
+        if (start !== undefined && !recovery) rounds.add(start);
         else if (!assignments.has(id) && !recovery) throw Error('Untracked retired assignment');
       }
     }
@@ -176,6 +183,10 @@ export function projectWindow(
     }
     const closed = new Set(completed);
     const boundaries = [...new Set([...completed, ...starts])].sort((a, b) => a - b);
+    // Completed starts can recover boundaries missed by a prior failed hook.
+    // Use them for charging and cutting too, but never resurrect retired runs.
+    const floor = starts[0]!;
+    starts = boundaries.filter(id => id >= floor);
     const runOf = new Map<number, number>();
     let index = 0;
     for (const id of ids) {
@@ -193,7 +204,10 @@ export function projectWindow(
       requireRecovery(count !== undefined && Number.isSafeInteger(count) && count >= 0 && count <= rejected.length &&
         previous.refusalDigest === refusalHash(rejected.slice(0, count)));
     }
-    for (const id of rejected) refused.add(id);
+    for (const id of rejected) {
+      requireRecovery(personal.has(id) && closed.has(id));
+      refused.add(id);
+    }
     const resolved = new Set(settled);
     for (const id of resolved) requireRecovery(assignmentCalls.has(id) && closed.has(runOf.get(id)!));
     // Settlement of one assistant entry does not settle a second assignment

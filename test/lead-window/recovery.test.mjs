@@ -6,8 +6,9 @@ const model = { contextWindow: 1100, maxTokens: 100 };
 const user = content => ({ role: 'user', content });
 const answer = text => ({ role: 'assistant', content: [{ type: 'text', text }] });
 const scope = { session: 'synthetic-A', conversationId: 1, revision: 'r1' };
+const person = { kind: 'pi.harness.input', data: { author: { kind: 'person', person: 'owner', name: 'Owner' } } };
 function history(messages) {
-  return { entries: messages.map((_, i) => ({ id: i + 1, conversationId: 1 })),
+  return { entries: messages.map((m, i) => ({ id: i + 1, conversationId: 1, ...(m.role === 'user' ? structuredClone(person) : {}) })),
     messages, contributions: messages.map(message => [message]) };
 }
 function prepare(view, first, previous, facts = {}, limits = model) {
@@ -161,7 +162,7 @@ test('stock Durable context keeps the system baseline and the retired original r
   const store = new MemoryStorage();
   const messages = [user('original oversized request'.padEnd(5000, 'x')), { role: 'system', content: 'active' }, user('next')];
   const writes = messages.map((message, i) => ({ type: 'entry', value: {
-    conversationId: 1, id: i + 2, kind: message.role === 'system' ? 'pi.system' : 'pi.harness.input', model: [message],
+    conversationId: 1, id: i + 2, ...(message.role === 'system' ? { kind: 'pi.system' } : person), model: [message],
   } }));
   store.prepareCommit([{ type: 'conversation', value: { id: 1 } }, ...writes]).apply();
   const view = await deriveContext(store, 1, { tail: 4 });
@@ -171,4 +172,29 @@ test('stock Durable context keeps the system baseline and the retired original r
   assertRecoveryCurrent(proof.recovery);
   assert.deepEqual((await store.entry(1, 2, {})).entry.model, [messages[0]]);
   assert.equal((await store.scanEntries({ conversationId: 1 }, 10)).items.length, 3);
+});
+
+test('trusted missed boundary keeps the shortest whole-run suffix and never moves a retired cursor back', () => {
+  const view = history([answer('a'.repeat(2200)), answer('small'), user('next')]);
+  const facts = { completed: [1, 2] };
+  const cut = prepare(view, 3, { ...emptyWindow(), starts: [1] }, facts).plan();
+  assert.deepEqual(cut.state.starts, [2, 3]);
+  assert.deepEqual(cut.messages, view.messages.slice(1));
+  assert.equal(cut.after, Math.ceil(Buffer.byteLength(JSON.stringify(view.messages.slice(1))) / 4));
+  const later = prepare(view, 3, cut.state, facts, { ...model, contextWindow: 9999 }).plan();
+  assert.deepEqual(later.messages, cut.messages);
+  assert.deepEqual(later.state.starts, [2, 3]);
+});
+
+test('a trusted refusal cannot erase a worker return, drawn input or ambiguous author', () => {
+  for (const author of ['agent', 'subagent', 'conversation', 'plugin', 'unknown', undefined]) {
+    const view = history([user('return'), user('now')]);
+    view.entries[0].data.author = { kind: author, person: 'owner' };
+    assert.throws(() => prepare(view, 2, { ...emptyWindow(), starts: [1] },
+      { completed: [1], refused: [1] }).plan(), /recovery/);
+  }
+  const view = history([user('question answer'), user('now')]);
+  view.entries[0].kind = 'other.drawn';
+  assert.throws(() => prepare(view, 2, { ...emptyWindow(), starts: [1] },
+    { completed: [1], refused: [1] }).plan(), /recovery/);
 });
