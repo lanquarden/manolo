@@ -281,3 +281,28 @@ test('final recovery check binds the detached plan as well as native history', (
   plan.messages[0] = view.messages[0];
   assert.throws(() => assertRecoveryCurrent(f.recovery), /recovery/);
 });
+
+test('marks require own data fields; getters, inherited fields and proxy traps never run', () => {
+  for (const kind of ['getter', 'restore', 'proxy', 'inherited', 'inputs', 'no proof', 'nested proxy']) {
+    const view = history([user('ok')]), previous = emptyWindow();
+    const { recovery } = prepare(view, 1, previous);
+    let calls = 0;
+    function trap() { calls++; throw Error('unexpected trap'); }
+    const traps = { get: trap, getPrototypeOf: trap, getOwnPropertyDescriptor: trap, ownKeys: trap };
+    let marks = { inputs: [], recovery };
+    if (kind === 'proxy') marks = new Proxy(marks, traps);
+    else if (kind === 'nested proxy') marks.inputs = new Proxy([], traps);
+    else if (kind === 'inherited') marks = Object.create({ get recovery() { return trap(); } },
+      { inputs: { value: [], enumerable: true } });
+    else if (kind === 'inputs' || kind === 'no proof') {
+      if (kind === 'no proof') delete marks.recovery;
+      Object.defineProperty(marks, 'inputs', { get: trap });
+    } else Object.defineProperty(marks, 'recovery', { get() {
+      calls++;
+      if (kind === 'restore') Object.defineProperty(marks, 'recovery', { value: recovery });
+      return recovery;
+    } });
+    assert.throws(() => projectWindow(view, view.messages, 1, previous, marks, model), /recovery/, kind);
+    assert.equal(calls, 0, kind);
+  }
+});

@@ -144,17 +144,27 @@ export function projectWindow(
 ) {
   // Spend before inspecting even the first live field. A failed projection
   // must neither be retried after restoration nor authorize a dispatch.
-  const key = marks.recovery;
+  // Never read a capability through a getter, inherited field or proxy trap.
+  requireRecovery(marks !== null && typeof marks === 'object' && !types.isProxy(marks) &&
+    Object.getPrototypeOf(marks) === Object.prototype);
+  const field = Object.getOwnPropertyDescriptor(marks, 'recovery');
+  requireRecovery(!field || (field.enumerable && Object.hasOwn(field, 'value')));
+  const key = field?.value;
   const recovery = key === undefined ? undefined : recoveries.get(key);
   if (key !== undefined) {
     requireRecovery(recovery && recovery.phase === 'fresh');
     recovery.phase = 'spent';
     requireRecovery(recovery.view === view && recovery.previous === previous && recovery.first === first);
+  }
+  const inputs = Object.getOwnPropertyDescriptor(marks, 'inputs');
+  requireRecovery(inputs?.enumerable && Object.hasOwn(inputs, 'value'));
+  const checked = freezeSnapshot(marks);
+  requireRecovery(Array.isArray(checked.inputs));
+  if (recovery) {
     recovery.check();
     // The provider may supply an independent, equal array. Validate that too
     // before comparing it, and read other projection arguments as plain data.
     if (messages !== view.messages) freezeSnapshot(messages);
-    freezeSnapshot(marks);
     freezeSnapshot(model);
   }
   const { contextWindow, maxTokens } = model;
@@ -174,7 +184,7 @@ export function projectWindow(
   if (starts.at(-1) !== first) starts.push(first);
   const assignments = new Set(previous.assignments);
   const assignmentCalls = new Set<number>();
-  const pins = new Set([...previous.inputs, ...marks.inputs]);
+  const pins = new Set([...previous.inputs, ...checked.inputs]);
   const rounds = new Set<number>();
   const validInputs = new Set<number>();
   const personal = new Set<number>();
