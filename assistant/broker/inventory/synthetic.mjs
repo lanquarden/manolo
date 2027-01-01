@@ -61,11 +61,13 @@ export function inventoryTrial(home, authority, listItems, binding) {
 
   // Model an authoritative freshness witness outside Connect. A successful
   // list call alone does not establish this, even for an uncached broker.
-  function snapshot(requireOwner = false) {
+  function snapshot(requireOwner = false, ownerGeneration) {
     try {
-      const { home: current, shared, revision, owner, epoch: active } = access();
+      const { home: current, shared, revision, owner, ownership, epoch: active } = access();
       check(current === home && active === epoch && positive(revision));
       check(!requireOwner || owner === true);
+      if (ownerGeneration !== undefined) check(positive(ownerGeneration) &&
+        epoch === ownerGeneration && ownership === ownerGeneration);
       check(Array.isArray(shared) && shared.every(uuid) && new Set(shared).size === shared.length);
       const vaults = [...shared].sort();
       const rows = [];
@@ -86,6 +88,7 @@ export function inventoryTrial(home, authority, listItems, binding) {
       const end = access();
       check(end.home === home && end.epoch === epoch && end.revision === revision);
       check(!requireOwner || end.owner === true);
+      if (ownerGeneration !== undefined) check(end.ownership === ownerGeneration);
       check(Array.isArray(end.shared) && end.shared.every(uuid));
       check(JSON.stringify(end.shared.sort()) === JSON.stringify(vaults));
       rows.sort((a, b) => a.vault.localeCompare(b.vault, 'en') || a.id.localeCompare(b.id, 'en'));
@@ -185,8 +188,8 @@ export function inventoryTrial(home, authority, listItems, binding) {
   }
 
   // Broker input to a separate action check, never an authorization or agent RPC.
-  function recheck(ref, expected = undefined) {
-    const { rows, revision } = snapshot();
+  function recheck(ref, expected = undefined, ownerGeneration) {
+    const { rows, revision } = snapshot(ownerGeneration !== undefined, ownerGeneration);
     const row = rows.find(row => row.ref === ref);
     check(row);
     const binding = token('use', revision, ref, row.version);
@@ -199,6 +202,13 @@ export function inventoryTrial(home, authority, listItems, binding) {
     agent: { list_secrets: guarded(list_secrets) },
     owner: { targets: guarded(targets), preview: guarded(preview), apply: guarded(apply) },
     recheck: guarded(recheck),
+    // Separate protected-use path: ordinary discovery does not authenticate an owner.
+    // Repeat the full synchronous snapshot after independent evidence callbacks.
+    ownerFence: guarded((ref, expected, ownerGeneration, transition) => {
+      check(transact && positive(ownerGeneration));
+      const item = recheck(ref, expected, ownerGeneration);
+      return transition(item, () => recheck(ref, item.revision, ownerGeneration));
+    }),
     // Broker-only synchronous transition under the same policy write lock.
     fence: guarded((ref, expected, transition) => transition(recheck(ref, expected))),
   });

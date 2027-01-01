@@ -8,13 +8,13 @@ import { provisionPolicy } from './inventory/policy-store.mjs';
 import { independentTrial, initializeTrial, invocation, readiness } from './inventory/owner-review.mjs';
 import { required } from './workload/synthetic.mjs';
 
-function fixture(t, policy = 'Ask', pause) {
+function fixture(t, policy = 'Ask', pause, { epoch = 1, ownership = 1 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'independent-ask-'));
   const file = join(dir, 'decision.sqlite');
   const vault = 'v'.repeat(26);
-  const binding = provisionPolicy(join(dir, 'policy.sqlite'), 'first', 1, [vault]);
+  const binding = provisionPolicy(join(dir, 'policy.sqlite'), 'first', epoch, [vault]);
   initializeTrial(file);
-  const access = { home: 'first', epoch: 1, owner: true, shared: [vault], revision: 1, ownership: 1 };
+  const access = { home: 'first', epoch, owner: true, shared: [vault], revision: 1, ownership };
   const item = { id: 'i'.repeat(26), version: 1, publicLabel: 'Office', vault: { id: vault } };
   const inventory = inventoryTrial('first', () => access, () => ({ revision: access.revision, items: [item] }), binding);
   const set = value => inventory.owner.apply(inventory.owner.preview(vault, null, value));
@@ -31,7 +31,7 @@ function fixture(t, policy = 'Ask', pause) {
   });
   function boot(source = inventory) {
     const api = independentTrial({ file, inventory: source, ref, now: () => control.time, pause,
-      host: () => control.host, identity: () => control.owner, decision: () => control.proof });
+      host: () => control.host, identity: () => control.owner, decision: () => { control.onProof?.(); return control.proof; } });
     connections.push(api);
     return api;
   }
@@ -145,4 +145,46 @@ test('spend once across contenders; reopen retires pending and fences interrupte
       await assert.rejects(x.api.finish());
     }
   }
+});
+
+test('inventory epoch and owner generation must agree with the protected invocation at admission', t => {
+  for (const generations of [{ epoch: 2 }, { ownership: 2 }, { epoch: 2, ownership: 2 }]) {
+    const x = fixture(t, 'Ask', undefined, generations);
+    assert.throws(() => x.api.worker.begin(), /unavailable/);
+    assert.equal(x.api.effects(), 0);
+  }
+});
+
+test('inventory owner withdrawal denies display, spend and dispatch even with intact independent proof', async t => {
+  const display = fixture(t);
+  display.api.worker.begin();
+  display.access.owner = false;
+  assert.throws(() => display.api.owner.review(), /unavailable/);
+  display.access.owner = true;
+  assert.equal(display.api.state(), 'retired');
+  assert.throws(() => display.api.owner.review());
+  await assert.rejects(display.api.finish());
+  for (const stage of ['review', 'spent', 'dispatch']) {
+    for (const drift of [x => x.access.owner = false, x => x.access.ownership++, x => x.access.epoch++,
+      x => x.control.owner.generation++, x => x.control.host.scope.generation++]) {
+      const x = fixture(t, 'Ask', phase => { if (phase === stage) drift(x); });
+      x.prepare();
+      if (stage === 'review') drift(x);
+      assert.equal((await x.api.finish()).status, stage === 'review' ? 'refused' : 'unknown');
+      assert.equal(x.api.effects(), stage === 'dispatch' ? 1 : 0);
+      x.access.owner = true;
+      await assert.rejects(x.api.finish());
+      assert.throws(() => x.boot().worker.begin());
+    }
+  }
+});
+
+test('final inventory check follows proof observation under the same policy lock', async t => {
+  const x = fixture(t, 'Ask', phase => {
+    if (phase === 'spent') x.control.onProof = () => { x.access.owner = false; };
+  });
+  x.prepare();
+  assert.equal((await x.api.finish()).status, 'unknown');
+  assert.equal(x.api.effects(), 0);
+  await assert.rejects(x.api.finish());
 });

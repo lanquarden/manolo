@@ -55,9 +55,10 @@ export function independentTrial({ file, inventory, ref, host, identity, decisio
   function begin(...args) {
     check(!args.length && state() === 'ready');
     caller();
-    return inventory.fence(ref, undefined, item => {
+    return inventory.ownerFence(ref, undefined, invocation.generation, (item, fence) => {
       caller();
       if (item.policy === 'Deny') {
+        fence();
         step('ready', 'denied');
         return { status: 'denied', reason: 'Policy denies use. See Settings → Secrets.' };
       }
@@ -66,6 +67,7 @@ export function independentTrial({ file, inventory, ref, host, identity, decisio
       check(Number.isSafeInteger(issued) && issued >= 0 && Number.isSafeInteger(issued + 30000));
       start = performance.now();
       const snapshot = Object.freeze({ ...exact(item), issued, expires: issued + 30000, request: randomUUID() });
+      fence();
       step('ready', 'review');
       pending = snapshot;
       return { status: item.policy === 'Ask' ? 'owner-review' : 'eligible' };
@@ -81,20 +83,27 @@ export function independentTrial({ file, inventory, ref, host, identity, decisio
   function review(...args) {
     check(!args.length && pending?.policy === 'Ask' && state() === 'review');
     owner();
-    return inventory.fence(ref, pending.revision, item => {
-      verify(pending, item);
-      owner();
-      check(state() === 'review');
-      shown = true;
-      return pending;
-    });
+    try {
+      return inventory.ownerFence(ref, pending.revision, invocation.generation, (item, fence) => {
+        verify(pending, item);
+        owner();
+        fence();
+        check(state() === 'review');
+        shown = true;
+        return pending;
+      });
+    } catch {
+      pending = undefined;
+      move.run('retired', 'review');
+      throw Error('unavailable');
+    }
   }
   async function finish(...args) {
     check(!args.length && pending && state() === 'review');
     const snapshot = pending;
     pending = undefined;
     function advance(from, to) {
-      return inventory.fence(ref, snapshot.revision, item => {
+      return inventory.ownerFence(ref, snapshot.revision, invocation.generation, (item, fence) => {
         verify(snapshot, item);
         if (snapshot.policy === 'Ask') {
           check(shown);
@@ -105,10 +114,11 @@ export function independentTrial({ file, inventory, ref, host, identity, decisio
             equal(proof, { choice, review: snapshot, independentSession: 'owner-1', verified: true, present: true }));
           verify(snapshot, item);
           owner();
-          if (choice === 'deny') { step('review', 'denied'); return false; }
+          if (choice === 'deny') { fence(); step('review', 'denied'); return false; }
         }
         // Synchronous under the inventory write lock. Spend precedes the only
         // simulated effect; no network, item fetch, credential or worker output.
+        fence();
         step(from, to);
         if (to === 'dispatch') effects++;
         return true;
