@@ -1,6 +1,6 @@
 // Same-pod reverse proxy for one stock Roam home.
 //
-// Roam 1.11.0 listens only on 127.0.0.1. This process listens on the pod
+// Roam 1.12.0 listens only on 127.0.0.1. This process listens on the pod
 // network and forwards HTTP and WebSocket upgrades to that private loopback
 // listener. Only runtime/home.mjs supplies a session issuer and a key.
 import { timingSafeEqual } from "node:crypto";
