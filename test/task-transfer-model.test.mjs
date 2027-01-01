@@ -15,7 +15,25 @@ function fixture() {
       { id: 'progress', task: 'two', kind: 'notice', status: 'pending' }],
   };
 }
-const find = (s, id) => s.tasks.find(t => t.id === id);
+function find(s, id) {
+  const matches = s.tasks.filter(t => t.id === id);
+  assert.equal(matches.length, 1, 'missing task or duplicate task');
+  return matches[0];
+}
+
+function unique(ids, kind) {
+  assert.ok(ids.every(id => typeof id === 'string' && id.length), 'invalid ' + kind);
+  assert.equal(new Set(ids).size, ids.length, 'duplicate ' + kind);
+}
+
+function validate(s) {
+  unique(s.tasks.map(t => t.id), 'task');
+  unique(s.tasks.map(t => t.run), 'run');
+  unique(s.events.map(e => e.id), 'event');
+  unique(s.changes.map(c => c.key), 'command');
+  for (const e of s.events) find(s, e.task);
+}
+
 const move = { key: 'replace', actor: 'A', from: 'old', to: 'new', children: [['one', 0], ['two', 0]] };
 
 function ancestry(s, id, owner) {
@@ -35,9 +53,11 @@ function ancestry(s, id, owner) {
 
 // Each transition represents one serialized commit. A throw leaves the input intact.
 function transfer(state, command = move) {
+  validate(state);
   const s = reopen(state);
   const { key, actor, from, to, children } = command;
   assert.equal(actor, 'A');
+  unique([key], 'command');
   const receipt = s.changes.find(c => c.key === key);
   if (receipt) {
     assert.deepEqual(receipt, command);
@@ -47,7 +67,8 @@ function transfer(state, command = move) {
   ancestry(s, from, actor);
   const destination = ancestry(s, to, actor);
   assert.ok(!destination.has(from), 'replacement must survive retirement');
-  for (const [id, epoch] of children) {
+  unique(children.map(([id]) => id), 'child');
+  const selected = children.map(([id, epoch]) => {
     const t = find(s, id);
     assert.equal(t.owner, actor);
     assert.equal(t.parent, from);
@@ -55,6 +76,9 @@ function transfer(state, command = move) {
     assert.equal(t.state, 'running');
     assert.ok(!s.events.some(e => e.task === id && e.status === 'uncertain'));
     assert.ok(!destination.has(id));
+    return t;
+  });
+  for (const t of selected) {
     t.parent = to;
     t.epoch++;
   }
@@ -63,6 +87,7 @@ function transfer(state, command = move) {
 }
 
 function route(state, destination, revision) {
+  validate(state);
   assert.equal(state.revision, revision);
   assert.ok(['web', 'mock-dm'].includes(destination));
   assert.ok(!state.events.some(e => e.status === 'uncertain'));
@@ -70,6 +95,7 @@ function route(state, destination, revision) {
 }
 
 function finish(state, id) {
+  validate(state);
   const s = reopen(state), t = find(s, id);
   if (t.state === 'done') return s;
   assert.equal(t.state, 'running');
@@ -77,7 +103,11 @@ function finish(state, id) {
   assert.ok(!s.tasks.some(c => c.parent === id && c.state === 'running'));
   checkRetirement(s, new Set([id]));
   t.state = 'done';
-  s.events.push({ id: 'final-' + t.run, task: id, kind: 'wake', status: 'pending' });
+  if (t.parent !== null) {
+    const wake = 'final-' + t.run;
+    assert.ok(!s.events.some(e => e.id === wake), 'duplicate event');
+    s.events.push({ id: wake, task: id, kind: 'wake', status: 'pending' });
+  }
   return s;
 }
 
@@ -92,6 +122,7 @@ function checkRetirement(s, retiring) {
 }
 
 function cancel(state, id, parent, epoch) {
+  validate(state);
   const s = reopen(state), t = find(s, id);
   assert.equal(t.parent, parent);
   assert.equal(t.epoch, epoch);
@@ -113,6 +144,7 @@ function cancel(state, id, parent, epoch) {
 }
 
 function ticket(s, id) {
+  validate(s);
   const e = s.events.find(row => row.id === id), t = find(s, e.task);
   return { id, parent: t.parent, epoch: t.epoch, route: s.route, revision: s.revision };
 }
@@ -235,7 +267,7 @@ test('restart: both supervisor chains require explicit roots and unique ancestor
     for (const parent of ['missing', undefined, id, 'loop']) {
       const s = fixture();
       find(s, id).parent = parent;
-      s.tasks.push({ ...find(s, id), id: 'loop', parent: id });
+      s.tasks.push({ ...find(s, id), id: 'loop', run: 'run-loop', parent: id });
       assert.throws(() => transfer(reopen(s)), /ancestry/);
     }
   }
@@ -249,4 +281,47 @@ test('restart: grandchild wake blocks ancestor cascade, then receipt survives re
   const retired = reopen(cancel(drained, 'old', null, 0));
   assert.equal(find(retired, 'one').state, 'cancelled');
   assert.equal(retired.events.at(-1).status, 'settled');
+});
+
+test('root completion and replay emit no parent wake, including after replacement', () => {
+  for (const [s, id] of [[fixture(), 'new'], [transfer(fixture()), 'old']]) {
+    const done = reopen(finish(s, id));
+    assert.equal(find(done, id).state, 'done');
+    assert.deepEqual(done.events, s.events);
+    assert.deepEqual(finish(done, id), done);
+    assert.throws(() => cancel(done, id, null, 0));
+  }
+});
+
+test('all transitions reject duplicate task IDs even outside the selected batch', () => {
+  for (const id of ['one', 'two', 'old', 'new', 'nested', 'foreign']) {
+    const s = fixture(), claim = ticket(s, 'question');
+    s.tasks.push({ ...find(s, id), run: 'other-run' });
+    const before = reopen(s);
+    for (const attempt of [transfer, x => finish(x, 'two'), x => cancel(x, 'old', null, 0),
+      x => route(x, 'mock-dm', 0), x => consume(x, claim), x => ticket(x, 'question')]) {
+      assert.throws(() => attempt(s), /duplicate task/);
+      assert.deepEqual(s, before);
+    }
+  }
+});
+
+test('missing children, ambiguous receipts, events and run collisions fail closed', () => {
+  const missing = fixture();
+  missing.tasks = missing.tasks.filter(t => t.id !== 'two');
+  missing.events = [];
+  assert.throws(() => transfer(missing), /missing task/);
+  assert.equal(find(missing, 'one').parent, 'old');
+  const moved = reopen(transfer(fixture()));
+  moved.changes.push(reopen(move));
+  assert.throws(() => transfer(moved), /duplicate command/);
+  const s = fixture(), claim = ticket(s, 'question');
+  s.events.push(reopen(s.events[0]));
+  assert.throws(() => consume(s, claim), /duplicate event/);
+  const conflict = fixture();
+  find(conflict, 'two').run = 'run-one';
+  assert.throws(() => finish(conflict, 'two'), /duplicate run/);
+  const collision = fixture();
+  collision.events[0].id = 'final-run-two';
+  assert.throws(() => finish(collision, 'two'), /duplicate event/);
 });
