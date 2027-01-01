@@ -198,3 +198,48 @@ test('a trusted refusal cannot erase a worker return, drawn input or ambiguous a
   assert.throws(() => prepare(view, 2, { ...emptyWindow(), starts: [1] },
     { completed: [1], refused: [1] }).plan(), /recovery/);
 });
+
+test('equivalent dense arrays survive V8 layout changes at preparation and dispatch', async () => {
+  const { serialize } = await import('node:v8');
+  const view = history([user('original')]);
+  const f = prepare(view, 1, emptyWindow());
+  function relayout(array) {
+    const before = serialize(array), saved = array[0];
+    delete array[0];
+    array[0] = saved;
+    assert.notDeepEqual(serialize(array), before, 'exercise different V8 encodings');
+    assert.deepEqual(array, [saved]);
+  }
+  relayout(view.messages);
+  f.plan();
+  relayout(view.contributions[0]);
+  assertRecoveryCurrent(f.recovery);
+  view.messages[0].content = 'different';
+  assert.throws(() => assertRecoveryCurrent(f.recovery), /recovery/);
+});
+
+test('refuse non-data structures without executing accessors or proxy traps', () => {
+  let calls = 0;
+  for (const extra of [new Date(), new Map(), new Set(), new Uint8Array(2), [1,,3], NaN,
+    Object.defineProperty({}, 'hidden', { value: 1 }), { [Symbol()]: 1 },
+    { get value() { calls++; return 1; } }, new Proxy({}, { ownKeys() { calls++; return []; } })]) {
+    const view = history([user('ok')]);
+    view.entries[0].extra = extra;
+    assert.throws(() => prepare(view, 1, emptyWindow()), /recovery/);
+  }
+  assert.equal(calls, 0);
+  const view = history([user('ok')]);
+  const f = prepare(view, 1, emptyWindow());
+  f.plan();
+  Object.defineProperty(view.messages[0], 'content', { get() { calls++; return 'ok'; } });
+  assert.throws(() => assertRecoveryCurrent(f.recovery), /recovery/);
+  assert.equal(calls, 0);
+});
+
+test('a detached message with identical values breaks contribution identity at dispatch', () => {
+  const view = history([user('same')]);
+  const f = prepare(view, 1, emptyWindow());
+  f.plan();
+  view.messages[0] = structuredClone(view.messages[0]);
+  assert.throws(() => assertRecoveryCurrent(f.recovery), /recovery/);
+});

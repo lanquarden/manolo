@@ -1,7 +1,6 @@
 // Offline recovery contract and limitations: ../../../test/lead-window/recovery.md
 import { createHash } from 'node:crypto';
-import { serialize } from 'node:v8';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, types } from 'node:util';
 import type { ContextView, Message } from '@earendil-works/pi-roam/v1/worker';
 
 // A boundary is the Durable run's first entry, never a guess from a message role.
@@ -34,31 +33,78 @@ const recoveries = new WeakMap<Recovery, {
 function requireRecovery(ok: unknown): asserts ok {
   if (!ok) throw Error('Invalid or stale Lead recovery');
 }
-const digest = (value: unknown) => createHash('sha256').update(serialize(value)).digest('hex');
+// Durable shares message objects between contributions and the ordered view.
+// Compare ordinary data and its aliases, never engine-specific serialized bytes.
+// Descriptor reads reject getters before they can run. Preserve explicit undefined
+// (notably view.head), signed zero, and the difference between absent/present keys.
+function freezeSnapshot<T>(source: T): T {
+  const copies = new Map<object, object>();
+  const active = new Set<object>();
+  function copy(value: unknown): unknown {
+    if (value === null || value === undefined || typeof value === 'string' || typeof value === 'boolean' ||
+      (typeof value === 'number' && Number.isFinite(value))) return value;
+    requireRecovery(typeof value === 'object' && !types.isProxy(value) && !active.has(value));
+    if (copies.has(value)) return copies.get(value);
+    const array = Array.isArray(value);
+    requireRecovery(Object.getPrototypeOf(value) === (array ? Array.prototype : Object.prototype));
+    const keys = Reflect.ownKeys(value);
+    if (array) requireRecovery(keys.length === value.length + 1);
+    const result = array ? [] : {};
+    active.add(value);
+    copies.set(value, result);
+    for (const [i, key] of keys.entries()) {
+      if (array && key === 'length') continue;
+      requireRecovery(typeof key === 'string' && (!array || key === String(i)));
+      const field = Object.getOwnPropertyDescriptor(value, key);
+      requireRecovery(field?.enumerable && Object.hasOwn(field, 'value'));
+      Object.defineProperty(result, key, { value: copy(field.value), enumerable: true });
+    }
+    active.delete(value);
+    return Object.freeze(result);
+  }
+  return copy(source) as T;
+}
+
+// Deep equality alone cannot distinguish a detached equal message from the
+// original contribution. Require a one-to-one mapping for all shared nodes.
+function sameStructure(snapshot: unknown, current: unknown) {
+  const forward = new Map<object, object>();
+  const reverse = new Map<object, object>();
+  function matches(a: unknown, b: unknown): boolean {
+    if (!a || typeof a !== 'object') return Object.is(a, b);
+    if (!b || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+    if (forward.has(a) || reverse.has(b)) return forward.get(a) === b && reverse.get(b) === a;
+    forward.set(a, b);
+    reverse.set(b, a);
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every(k => Object.hasOwn(b, k) &&
+      matches((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+  }
+  return matches(snapshot, current);
+}
 
 export function recoveryMarks(view: ContextView, first: number, previous: Window,
   evidence: RecoveryEvidence, current: () => RecoveryScope): Recovery {
-  const { session, conversationId, revision } = evidence;
+  const snapshot = freezeSnapshot({ view, previous, evidence });
+  const { session, conversationId, revision } = snapshot.evidence;
   requireRecovery(typeof session === 'string' && session.trim() && typeof revision === 'string' && revision.trim() &&
     Number.isSafeInteger(conversationId) && conversationId > 0 && typeof current === 'function' &&
     view.entries.every(e => e.conversationId === conversationId));
   const scope = { session, conversationId, revision };
-  const snapshot = structuredClone(evidence);
-  const fingerprint = digest([view, previous]);
   let valid = true;
   const check = () => {
     requireRecovery(valid);
     // Any observed drift permanently invalidates this attempt, even on restore.
     valid = false;
     const live = current();
-    if (live instanceof Promise) void live.catch(() => {});
-    requireRecovery(isDeepStrictEqual(live, scope) && isDeepStrictEqual(snapshot, evidence) &&
-      digest([view, previous]) === fingerprint);
+    if (types.isPromise(live)) void Promise.prototype.catch.call(live, () => {});
+    requireRecovery(isDeepStrictEqual(freezeSnapshot(live), scope) &&
+      sameStructure(snapshot, freezeSnapshot({ view, previous, evidence })));
     valid = true;
   };
   check();
   const key = Object.freeze({}) as Recovery;
-  recoveries.set(key, { view, first, previous, evidence: snapshot, check, used: false });
+  recoveries.set(key, { view, first, previous, evidence: snapshot.evidence, check, used: false });
   return key;
 }
 
