@@ -1,7 +1,7 @@
 import { serveAudit } from './audit-server.ts';
 import { serveQuestionAccess } from './question-access-server.ts';
 import { admit, progress, serveNotifications } from './notifications.ts';
-import { current, noticePrefix } from './trace-links.ts';
+import { current, linkedTurn, noticePrefix } from './trace-links.ts';
 import { leadPrefix, milestoneKind, Traces } from './trace-store.ts';
 import {
   allow,
@@ -432,6 +432,7 @@ export function serveCoordination(host: PluginHost) {
         recommendQuestion: (args, ctx) =>
           runtime.value.host.root((root) => useQuestion(agent, args, 'recommend', ctx, root), ctx),
         answerQuestion: async () => ({ status: 'owner-required' as const }),
+        linkedTurn: (origin, ctx) => runAsServer(runtime.value.host, (root) => linkedTurn(agent, origin, root), ctx),
         list: (_, ctx) =>
           runAsServer(
             runtime.value.host,

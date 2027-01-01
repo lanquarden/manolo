@@ -78,6 +78,7 @@ export const Receipt = obj({
   state: str(),
   answer: str(),
   truncated: bool(),
+  reason: opt(str()),
   signals: opt(arr(obj({ event: str(), reporter: SessionId }))),
 });
 const reference = { grid: ThingId, request: Request, grant: str({ min: 36, max: 36 }) };
@@ -96,6 +97,7 @@ export const GridBridge = kurowirePlugin.remote('grid-bridge', {
     getQuestion: method(obj({ ...reference, nonce }), Disclosure),
     recommendQuestion: method(obj({ ...reference, nonce, choice: int({ min: 1, max: 6 }) }), AdviceReceipt),
     answerQuestion: method(QuestionRef, OwnerRequired),
+    linkedTurn: method(obj({ main: str(), submission: str() }), bool()),
     list: method(obj({}), Directory),
     inspect: method(Destination, Snapshot),
     delegate: method(Dispatch, Receipt),

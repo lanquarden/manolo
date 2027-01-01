@@ -21,12 +21,37 @@ export function connectDelegations(path, source) {
     source =
       `import { HarnessPlugins } from '@earendil-works/pi-roam/v1/worker/harness';\nimport { noticeLock } from './notice-lock.ts';\n` +
       source;
-    replace('serveQueue(host);', 'self.contribute(HarnessPlugins, [noticeLock]);\n  serveQueue(host);');
+    replace('serveQueue(host);', 'self.contribute(HarnessPlugins, [noticeLock(host)]);\n  serveQueue(host);');
   }
   if (path === 'tools/on-grid.ts') {
+    source = `import { conversationKey } from '@earendil-works/pi-roam/v1/harness';
+      import { LiveDoc } from '@earendil-works/pi-roam/v1/worker';
+      export async function originOf({ api, raising }: Told) {
+        const run = (await api.snapshot(LiveDoc, api.conversationId, raising))?.run;
+        return { main: conversationKey(api.conversationId), submission: run?.inputs.length === 1 ? String(run.inputs[0]) : '' };
+      }
+` + source;
     replace('export interface Told {', 'export interface Told { readonly api: Parameters<HarnessTool["execute"]>[1];');
     replace('api: { readonly taskId: unknown }', 'api: Told["api"]');
     replace('{ use, desk, ctx, call:', '{ use, desk, ctx, api, call:');
+  }
+  if (path === 'tools/shared.ts' || path === 'tools/crew.ts') {
+    replace('from "./on-grid.ts";', 'from "./on-grid.ts";\nimport { originOf } from "./on-grid.ts";');
+    if (path === 'tools/shared.ts') {
+      replace('run: ({ tasks, gather }, { use, desk, ctx, call }) =>\n\t\t\tuse.assign(',
+        'run: async ({ tasks, gather }, told) => {\n      const { use, desk, ctx, call } = told;\n      return use.assign(');
+      replace('gather: gather ?? false,', 'gather: gather ?? false, origin: await originOf(told),');
+      replace('\n\t\t\t\tctx,\n\t\t\t),\n\t}),', '\n\t\t\t\tctx,\n\t\t\t); },\n\t}),');
+      replace('as a later input, so end your turn after it.',
+        'as a later input, so end your turn after assigning. Use this for linked cross-grid work, not async stock subagents.');
+      replace('run: (args, { use, ctx }) => use.noteRun(args, ctx),',
+        'run: async (args, told) => told.use.noteRun({ ...args, origin: await originOf(told) }, told.ctx),');
+      replace('you are told when it ends; `state`', 'you are told when it ends (register on the same linked Lead input as its launch); `state`');
+    } else {
+      replace('{ use, desk, ctx, call },', 'told,');
+      replace('const { name } = who;', 'const { use, desk, ctx, call } = told; const { name } = who;');
+      replace('tasks: [first], gather: false, call', 'tasks: [first], gather: false, call, origin: await originOf(told)');
+    }
   }
   if (path === 'queue-contract.ts') {
     replace(
@@ -43,23 +68,125 @@ export function connectDelegations(path, source) {
     );
   }
   if (path === 'stands.ts') {
-    // Durable appends blocking compaction summaries as user-role messages,
-    // not submissions. Never exempt authored inputs or generic user entries.
-    replace('import { AssistantEntry }', 'import { AssistantEntry, CompactionEntry }');
+    replace('import { AssistantEntry }', 'import { AssistantEntry, CompactionEntry, ResetEntry, ToolResultEntry }');
+    replace('type ConversationId, LiveDoc, type Tx', 'type ConversationId, GenerationTask, LiveDoc, ToolTask, type Tx');
+    replace('is: (one: Entry) => boolean,', 'is: (one: Entry) => boolean, maxEntryId?: EntryId,');
+    replace('minEntryId: (from + 1) as EntryId } as const;', 'minEntryId: (from + 1) as EntryId, maxEntryId } as const;');
     replace('request: string): Promise<Stand', 'request: string, isolated = false): Promise<Stand');
     replace(
       'return answered(tx, id, input.entry, input.answer);',
       `if (isolated) {
-        const next = await firstAfter(tx, id, input.entry, entry =>
-          isInput(entry) || (entry.model?.[0]?.role === 'user' &&
-            !(entry.kind === CompactionEntry.kind && entry.head !== undefined && entry.head < entry.id)));
-        if (next && next.id < input.answer) return { kind: 'ended', reason: 'Mixed inputs', read: true };
+        const final = await tx.entry(AssistantEntry, input.answer);
+        if (input.conversationId !== id || input.requestId !== request || input.answer <= input.entry ||
+            final?.conversationId !== id || final.model?.[0]?.role !== 'assistant')
+          return { kind: 'ended', reason: 'Unverified continuation', read: true };
+        let from = input.entry;
+        while (true) {
+          const next = await firstAfter(tx, id, from, entry =>
+            isInput(entry) || entry.kind === ResetEntry.kind || (entry.model?.[0]?.role === 'user' &&
+              !(entry.kind === CompactionEntry.kind && entry.head !== undefined && entry.head < entry.id)), input.answer);
+          if (!next) break;
+          if (isInput(next) || !(await provedHandoff(tx, id, input.entry, next)))
+            return { kind: 'ended', reason: 'Mixed inputs', read: true };
+          from = next.id;
+        }
+        const stock = await stockContinuation(tx, id, input.entry, input.answer);
+        if (stock === 'pending') return { kind: 'waits' };
+        if (stock === 'unsupported') return { kind: 'ended', reason: 'Unverified continuation', read: true };
+        return { kind: 'answered', spans: [{ from: timeOf(await tx.entry(input.entry)) ?? 0, to: timeOf(final) ?? null }],
+          words: wordsOf(final), entry: input.answer };
       }
-      const result = await answered(tx, id, input.entry, input.answer);
-      if (isolated && result.kind === 'answered' && result.entry !== input.answer)
-        return { kind: 'ended', reason: 'Unverified continuation', read: true };
-      return result;`,
+      return answered(tx, id, input.entry, input.answer);`,
     );
+    replace('if (first !== undefined) {', `if (first !== undefined) {
+      if (isolated) return { kind: 'ended', reason: 'Unverified continuation', read: true };`);
+    // Pi 1.12 persists a carrier for each stock delegation. The carrier lives
+    // in the invoking conversation (spawn's anchor does too), and its input
+    // names its persisted author and whether it returns inside the call.
+    // Durable mints task and entry IDs from one ordered session namespace.
+    // The isolated turn has no other invocation between its placed input and
+    // settled answer. A later invocation cannot mint a carrier in that range,
+    // even when it uses exactly the same child. Keep native stock semantics
+    // for non-isolated reads; never look beyond this answer for a stock report.
+    replace('/** The subagents of conversation', `async function stockContinuation(tx: Tx, id: ConversationId, from: EntryId, to: EntryId) {
+      const query = { conversationId: id, kind: CARRIER, order: 'ascending' } as const;
+      let cursor: Parameters<Tx['scanTasks']>[2];
+      let pending = false;
+      let unsupported = false;
+      const state = () => pending ? 'pending' : unsupported ? 'unsupported' : undefined;
+      do {
+        const page = await tx.scanTasks(query, PAGE, cursor);
+        for (const task of page.items) {
+          if (Number(task.id) >= to) return state();
+          if (Number(task.id) <= from) continue;
+          const input = task.input;
+          const author = input && typeof input === 'object' && 'author' in input ? input.author : undefined;
+          if (task.version !== 1 || !input || typeof input !== 'object' ||
+              !author || typeof author !== 'object' || !('kind' in author) || author.kind !== 'conversation' ||
+              !('conversation' in author) || author.conversation !== conversationKey(id)) return 'unsupported';
+          const waits = 'waits' in input ? input.waits : undefined;
+          if (waits && typeof waits === 'object' && 'reply' in waits && typeof waits.reply === 'boolean' &&
+              'archive' in waits && typeof waits.archive === 'boolean' && task.state.status === 'terminal') continue;
+          unsupported = true;
+          pending ||= GOING.some(status => status === task.state.status) || task.state.status === 'completing';
+        }
+        cursor = page.next;
+      } while (cursor);
+      return state();
+    }
+
+    /** The subagents of conversation`);
+    // The pinned generation applies the last persisted handoff control in
+    // call order. A ResetEntry alone (even one with identical text) proves
+    // nothing: queued resets can be written by a generation too.
+    replace('/** The first report after', `async function provedHandoff(tx: Tx, id: ConversationId, input: EntryId, reset: Entry) {
+      const message = reset.model?.[0];
+      if (reset.kind !== ResetEntry.kind || reset.conversationId !== id || reset.head !== reset.id ||
+          reset.model?.length !== 1 || message?.role !== 'user' || !reset.byTaskId) return false;
+      const generation = await tx.task(reset.byTaskId);
+      if (generation?.kind !== GenerationTask.definition.name || generation.conversationId !== id || generation.owner !== undefined ||
+          generation.state.status !== 'terminal' || generation.state.outcome.status !== 'completed') return false;
+      const outcome = generation.state.outcome.result;
+      const round = outcome && typeof outcome === 'object' && 'entryId' in outcome ? outcome.entryId : undefined;
+      if (typeof round !== 'number' || round <= input || round >= reset.id) return false;
+      const assistant = await tx.entry(AssistantEntry, round as EntryId);
+      const model = assistant?.model?.[0];
+      if (assistant?.conversationId !== id || assistant.byTaskId !== generation.id || model?.role !== 'assistant') return false;
+      const calls = model.content.filter(c => c.type === 'toolCall');
+      if (!calls.length || new Set(calls.map(c => c.id)).size !== calls.length) return false;
+      const { items, next } = await tx.scanEntries({ conversationId: id, order: 'ascending',
+        minEntryId: (round + 1) as EntryId, maxEntryId: (reset.id - 1) as EntryId }, 512);
+      if (next) return false;
+      const controls = new Map<string, { value: unknown; ok: boolean }>();
+      const seen = new Set<string>();
+      for (const result of items) {
+        if (result.kind === ResetEntry.kind) return false;
+        if (result.kind !== ToolResultEntry.kind) continue;
+        if (!result.byTaskId) return false;
+        const task = await tx.task(result.byTaskId);
+        const args = task?.input;
+        const m = result.model?.[0];
+        if (result.conversationId !== id || task?.kind !== ToolTask.definition.name || task.conversationId !== id ||
+            task.owner !== generation.id || !args || typeof args !== 'object' || !('kind' in args) || args.kind !== 'model' ||
+            !('assistant' in args) || args.assistant !== round || !('callId' in args) || m?.role !== 'toolResult' ||
+            args.callId !== m.toolCallId || !calls.some(c => c.id === m.toolCallId && c.name === m.toolName) || seen.has(m.toolCallId) ||
+            task.state.status !== 'terminal') return false;
+        seen.add(m.toolCallId);
+        if (task.state.outcome.status !== 'completed') continue;
+        const value = task.state.outcome.result;
+        if (!value || typeof value !== 'object' || !('entryId' in value) || value.entryId !== result.id ||
+            !('kind' in value) || value.kind !== 'model') return false;
+        const control = 'control' in value ? value.control : undefined;
+        controls.set(m.toolCallId, { ok: !m.isError,
+          value: control && typeof control === 'object' && 'handoff' in control ? control.handoff : undefined });
+      }
+      const winner = calls.findLast(c => controls.get(c.id)?.value !== undefined);
+      const effective = winner && controls.get(winner.id);
+      return winner?.name === 'handoff' && effective?.ok === true && typeof effective.value === 'string' &&
+        message.content === effective.value;
+    }
+
+    /** The first report after`);
   }
   if (path === 'queue.ts') {
     source =
@@ -236,11 +363,17 @@ export function connectDelegations(path, source) {
       };`,
     );
   }
+  if (path === 'runs/shape.ts') {
+    replace('export const RunNote = obj({', 'const runNote = {');
+    replace('export type RunNote = Static<typeof RunNote>;', 'export const RunNote = obj(runNote);\n      export const InvokedRunNote = obj({ ...runNote, origin: opt(obj({ main: str(), submission: str() })) });');
+    replace('wake: opt(bool()),\n});', 'wake: opt(bool()),\n};');
+  }
   if (path === 'server/runs.ts') {
     source = `import { registerJob } from '../trace-links.ts';\n` + source;
+    replace('progress, wake, ...said', 'progress, wake, origin, ...said');
     replace(
       'const ended = state === undefined',
-      `if (await registerJob(site.grid, run, wake, state !== undefined, site.root)) wake = false;
+      `if (await registerJob(site.grid, run, wake, state !== undefined, site.root, origin)) wake = false;
       const ended = state === undefined`,
     );
   }
@@ -402,11 +535,8 @@ export function connectDelegations(path, source) {
     );
     source = `import { linkTasks, signal, rejectNotice } from '../trace-links.ts';\n` + source;
     replace('// To a cell:', 'await rejectNotice(from, root);\n        // To a cell:');
-    replace(
-      'await give(grid, me, given, root);',
-      `await linkTasks(grid, from, given, root);
-        await give(grid, me, given, root);`,
-    );
+    replace('assign: ({ tasks, gather }, ctx)', 'assign: ({ tasks, gather, origin }, ctx)');
+    replace('await linkReached(\n', 'await linkTasks(grid, from, given, root, origin);\n        await linkReached(\n');
     if (source.split('report: ({ progress, ...telling }, ctx) =>').length !== 2) throw Error('Review report hook');
     replace(
       'return null;\n\t\t\t}),\n\t\tcheck:',
@@ -430,6 +560,9 @@ export function connectDelegations(path, source) {
   // scope:main permits any top-level conversation. Capture the actual tool
   // invocation, never an identity from Matter or the currently selected tab.
   if (path === 'contract.ts') {
+    replace('Run, RunNote, RunWords', 'Run, InvokedRunNote, RunWords');
+    replace('noteRun: method(RunNote,', 'noteRun: method(InvokedRunNote,');
+    replace('gather: bool(),', 'gather: bool(), origin: opt(obj({ main: str(), submission: str() })),');
     replace('ask: method(obj({ id: AskedId, at: EpochMs,',
       'ask: method(obj({ origin: obj({ main: str(), submission: str() }), id: AskedId, at: EpochMs,');
   }

@@ -26,6 +26,25 @@ export async function activeFor(session: SessionId, root: Root) {
 }
 // Never accept a model-supplied parent or infer one from a name or wall clock.
 type Invocation = { main: string; submission: string };
+// Read-only gate. A mismatched/ambiguous invocation never gains parentage.
+// A mixed linked turn also must not start a fresh unlinked wait.
+export async function linkedTurn(session: SessionId, origin: Invocation, root: Root) {
+  const candidates = await activeFor(session, root);
+  if (!candidates.length) return false;
+  const live = await (await root.get(Queue, { session })).context({}, root);
+  return live.main === origin.main && (live.submission === origin.submission || !live.submission) &&
+    candidates.some(trace => live.inputs.some(input => owns(trace, session, input)));
+}
+
+async function linkedOperation(session: SessionId, grid: ThingId, origin: Invocation | undefined, root: Root) {
+  const at = await current(session, root);
+  if (!at) return;
+  const live = await (await root.get(Queue, { session })).context({}, root);
+  if (!origin?.submission || live.main !== origin.main || live.submission !== origin.submission ||
+      live.inputs.length !== 1 || live.inputs[0] !== at.parent || at.trace.target !== grid)
+    throw forbidden('Cannot link this continuation. Use the same isolated managed grid turn.');
+  return at;
+}
 export async function current(
   session: SessionId,
   root: Root,
@@ -56,10 +75,10 @@ export async function rejectNotice(session: SessionId, root: Root) {
   const { inputs } = await (await root.get(Queue, { session })).context({}, root);
   if (inputs.some((input) => input.startsWith(noticePrefix))) throw forbidden('Status only');
 }
-export async function linkTasks(grid: ThingId, session: SessionId, tasks: Task[], root: Root) {
+export async function linkTasks(grid: ThingId, session: SessionId, tasks: Task[], root: Root, origin?: Invocation) {
   await rejectNotice(session, root);
-  const at = await current(session, root);
-  if (!at || at.trace.target !== grid) return;
+  const at = await linkedOperation(session, grid, origin, root);
+  if (!at) return;
   const links = tasks.flatMap((task) => {
     const { task: input, back } = requestsOf(task);
     return [
@@ -107,12 +126,13 @@ export async function registerJob(
   wake: boolean | undefined,
   ending: boolean,
   root: Root,
+  origin?: Invocation,
 ) {
   const { id, session } = run;
   const traces = await root.get(Traces, {});
   const linked = await traces.job({ id }, root);
   if (!linked && (!wake || ending)) return false;
-  const at = await current(session, root);
+  const at = await linkedOperation(session, grid, origin, root);
   if (linked) {
     // Only the launch input may retry a registration or update metadata.
     // Native process observation, never a caller's state, triggers the return.
@@ -127,7 +147,9 @@ export async function registerJob(
       return true;
     throw forbidden('Job already assigned');
   }
-  if (!at || at.trace.operator !== session || at.trace.target !== grid) return false;
+  if (!at) return false;
+  if (at.trace.operator !== session)
+    throw forbidden('Only the linked Lead can register a managed background return. Finish this assignment on its linked turn.');
   if (run.state !== 'running') throw forbidden('Job no longer running');
   const queue = await root.get(Queue, { session });
   const live = await queue.context({ mark: id.split('.').slice(0, 2).join('.') }, root);
