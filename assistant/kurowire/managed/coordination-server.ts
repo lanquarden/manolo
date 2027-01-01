@@ -2,7 +2,7 @@ import { serveLeadNotices } from './lead-notice-server.ts';
 import { serveAudit } from './audit-server.ts';
 import { serveQuestionAccess } from './question-access-server.ts';
 import { admit, progress, serveNotifications } from './notifications.ts';
-import { current, linkedTurn, noticePrefix } from './trace-links.ts';
+import { current, linkedTurn, isNoticeInput } from './trace-links.ts';
 import { leadPrefix, milestoneKind, Traces } from './trace-store.ts';
 import {
   allow,
@@ -214,7 +214,7 @@ async function transact(
   const existing = await traces.find({ request }, root);
   if (existing && (existing.origin !== source.main || existing.operator !== binding.operator)) throw denied();
   if (cancel) {
-    if (source.inputs.some((input) => input.startsWith(noticePrefix)) || (await current(binding.agent, root)))
+    if (source.inputs.some(isNoticeInput) || (await current(binding.agent, root)))
       throw denied();
     // A frozen target may still lose a pending prompt. No target queue
     // access or receipt reads under this exception.
@@ -226,7 +226,7 @@ async function transact(
   const queue = await root.get(Queue, { session: binding.operator });
   if (task !== undefined && !existing) {
     if ((await permitted(binding, root)).capped) throw denied();
-    if (source.inputs.some((input) => input.startsWith(noticePrefix)) || (await current(binding.agent, root)))
+    if (source.inputs.some(isNoticeInput) || (await current(binding.agent, root)))
       throw denied();
     const destination = (await queue.context({}, root)).main;
     // Never attach a 0.3 graph or a new source pin to a legacy 0.2 input.

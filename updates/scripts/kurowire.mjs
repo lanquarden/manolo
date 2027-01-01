@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { hostVersion, sha256, verifyArtifact } from '../release.mjs';
 
 const name = 'manolo.kurowire';
-const version = '0.16.3';
+const version = '0.16.4';
 const upstream = 'pasevin.kurowire';
 
 export async function kurowireArtifact(root, { foldDialogs = true } = {}) {

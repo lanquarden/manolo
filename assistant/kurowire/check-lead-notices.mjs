@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -20,7 +21,15 @@ const component = await kurowireArtifact(base);
 const dir = join(temp, component.name), fake = join(temp, 'fake');
 let server;
 const turnWork = new Set();
-const proof = 'Lead inbox status';
+const prefix = 'manolo:notice:lead-inbox:';
+const legacyPrefix = 'manolo:lead-inbox:';
+const assignedTaskStatus = 'manolo:notice:manolo:grid:wake-v1.fixture:lead-inbox:lead-v1-complete:1';
+const isProactiveKey = key => key.startsWith(prefix) || key.startsWith(legacyPrefix);
+assert.equal(isProactiveKey(assignedTaskStatus), false);
+const wakeProbe = callAnswer('bash', { command:'printf wake-fence-probe' });
+const wakeHold = join(temp, 'hold-wake-generation');
+const useLegacy = join(temp, 'fixture-legacy-key');
+const parked = join(temp, 'parked-wake-tool');
 const code = (tool, args) => callAnswer('codemode', { code: `return await tools.manolo__kurowire__grid__${tool}(${JSON.stringify(args)})` });
 const send = item => code('send_lead_notice', item);
 const read = code('read_lead_inbox', {});
@@ -55,11 +64,14 @@ try {
   const end = '    });\n\t\t\t\t},\n\t\t\t\tstands:';
   assert.equal(queueSource.split(start).length, 2);
   assert.equal(queueSource.split(end).length, 2);
-  queueSource = queueSource.replace(start, () => `const notice = asked.request.startsWith('manolo:lead-inbox:');
+  queueSource = queueSource.replace(start, () => `const notice = asked.request.startsWith(${JSON.stringify(prefix)});
+    if (notice && existsSync(${JSON.stringify(useLegacy)})) asked = { ...asked,
+      author: { ...asked.author, name: 'Lead inbox status' },
+      request: ${JSON.stringify(legacyPrefix)} + asked.request.slice(${prefix.length}) };
     if (notice && !existsSync(${JSON.stringify(spoolGate)})) return 'busy';
     const result = await sayIn(at.durable, at.id, asked, ctx, runtime.value.dir, () => {`)
     .replace(end, () => `    });
-    if (notice && result === 'said' && !existsSync(${JSON.stringify(lostReply)})) {
+    if (notice && result === 'said' && (!existsSync(${JSON.stringify(lostReply)}) || existsSync(${JSON.stringify(useLegacy)}))) {
       appendFileSync(${JSON.stringify(lostReply)}, asked.request);
       throw Error('Fixture: lost wake admission reply');
     }
@@ -93,8 +105,18 @@ try {
   const workerPath = join(dir, 'worker.ts');
   const worker = await readFile(workerPath, 'utf8');
   assert.equal(worker.split('[noticeLock(host)]').length, 2);
-  await writeFile(workerPath, "import { alternateMain } from './fixture-alternate.ts';\n" +
-    worker.replace('[noticeLock(host)]', '[noticeLock(host), alternateMain(host)]'));
+  await writeFile(workerPath, `import { alternateMain } from './fixture-alternate.ts';
+    import { defineExtension, hook, ToolTask } from '@earendil-works/pi-roam/v1/worker';
+    import { existsSync, writeFileSync } from 'node:fs';
+    const parkWakeTool = defineExtension({name:'manolo.kurowire.fixture-park',hooks:[hook(ToolTask,{
+      beforeTool(call, api) {
+        if (call.name !== 'bash' || call.arguments.command !== 'printf wake-fence-probe' ||
+            !existsSync(${JSON.stringify(wakeHold)})) return;
+        writeFileSync(${JSON.stringify(parked)}, 'parked');
+        return { sleep: { until: api.now() + 3500 } };
+      },
+    })]});
+` + worker.replace('[noticeLock(host)]', '[parkWakeTool, noticeLock(host), alternateMain(host)]'));
   await writeFile(join(dir, 'fixture-alternate.ts'), `
     import { contribute } from '@earendil-works/pi-roam/v1';
     import { conversationKey } from '@earendil-works/pi-roam/v1/harness';
@@ -122,7 +144,7 @@ try {
     const done = context.messages.at(-1)?.role === 'toolResult';
     let action;
     if (text.includes('Fixture make alternate')) action = ${JSON.stringify(newMain)};
-    else if (text.includes('Lead inbox status only.')) action = script[1];
+    else if (text.includes('Fixture ordinary tool') || text.includes('Lead inbox status only.')) action = ${JSON.stringify(wakeProbe)};
     else if (text.includes('Fixture publish')) action = text.includes('conflict') ? script[1] : script[0];
     else if (text.includes('Fixture read')) action = script[0];
     else if (text.includes('Fixture ack')) {
@@ -258,7 +280,10 @@ try {
   const consent = async (route, mode) => (await settings()).configure({ ...await pair(route), mode }, ctx);
   const ledger = fn => server.host.root(async root => fn(await root.get(GrantStore, {}), root), ctx);
   const rows = () => ledger((store, root) => store.pairs({}, root));
-  const wakeEntries = async () => (await entries(coordinator)).filter(e => inputAuthor(e)?.name === proof);
+  const audit = requests => server.host.root(async root => (await (await root.get(Queue, {session:coordinator}))
+    .auditSubmission({ conversation: ROOT_MAIN, requests }, root)), ctx);
+  const wakeEntries = async () => (await entries(coordinator)).filter(e => inputAuthor(e)?.kind === 'plugin' &&
+    JSON.stringify(e.model).includes('Lead inbox status only.'));
   const restart = async () => { server = await server.restart(ctx); person = await server.client(by, ctx); };
   assert.equal((await pair(m)).mode, 'off');
   assert.match(await turn(m.operator, 'Fixture publish off'), /Lead notice access unavailable/);
@@ -323,12 +348,50 @@ try {
     permission:mPair.permission }, root));
   assert.deepEqual(duringDowntime.map(r => [r.id, r.phase]), [[mPending[0].id, 'pending']]);
   assert.equal((await wakeEntries()).length, 0);
+  await writeFile(wakeHold, 'hold');
   await writeFile(spoolGate, 'available');
   await rm(workerUnavailable);
   await until('one metadata-only wake', async () => (await wakeEntries()).length === 1);
-  assert.match(await readFile(lostReply, 'utf8'), /manolo:lead-inbox:/);
-  await until('status tool blocked', async () => (await entries(coordinator)).some(e => /Status-only wakeup/.test(JSON.stringify(e.model))));
-  assert.doesNotMatch(JSON.stringify(await wakeEntries()), /Synthetic|fixture-event/);
+  const exactWake = `${prefix}${mPending[0].id}`;
+  assert.equal(await readFile(lostReply, 'utf8'), exactWake);
+  const [wake] = await wakeEntries();
+  assert.equal(await audit([exactWake]), wake.id);
+  assert.equal(await audit([`${legacyPrefix}${mPending[0].id}`]), 0);
+  assert.equal(inputAuthor(wake)?.name, 'Cross-grid status');
+  assert.doesNotMatch(JSON.stringify(wake), /Synthetic|fixture-event/);
+  await until('retained status tool parked', () => readFile(parked).catch(() => undefined));
+  const afterWake = (await entries(coordinator)).filter(e => e.id > wake.id);
+  assert.ok(afterWake.some(e => e.model?.some(m => m.role === 'assistant' && m.content.some(c => c.type === 'toolCall'))));
+  assert.ok(!afterWake.some(e => e.model?.some(m => m.role === 'toolResult')));
+  const lockPath = join(dir, 'notice-lock.ts');
+  const currentLock = await readFile(lockPath, 'utf8');
+  // Exact prior hook bytes; only adapt the export shape in the worker caller.
+  const oldLock = await readFile(new URL('./fixtures/canary-667-notice-lock.ts', import.meta.url));
+  assert.equal(createHash('sha256').update(oldLock).digest('hex'), 'dc26816a74ff5609fb4a45ad9d315143f53560f0ec0470403984c305a140ec41');
+  const currentWorker = await readFile(workerPath, 'utf8');
+  const fixtureHooks = '[parkWakeTool, noticeLock(host), alternateMain(host)]';
+  assert.equal(currentWorker.split(fixtureHooks).length, 2);
+  await server.stop(ctx);
+  await writeFile(lockPath, oldLock);
+  await writeFile(workerPath, currentWorker.replace(fixtureHooks, '[noticeLock]'));
+  await rm(wakeHold);
+  await restart();
+  // Wake the worker without adding an input. An independent owner submit could
+  // mask a failure to resume the retained turn.
+  await audit([exactWake]);
+  const blocked = await until('667 retained status tool blocked', async () =>
+    (await entries(coordinator)).find(e => e.id > wake.id && /Status-only wakeup/.test(JSON.stringify(e.model))));
+  assert.ok(blocked.model.some(m => m.role === 'toolResult' && m.toolName === 'bash'));
+  await until('retained status settled', async () =>
+    (await entries(coordinator)).some(e => e.id > blocked.id && /Fixture done/.test(JSON.stringify(e.model))));
+  const ordinary = JSON.parse(await turn(coordinator, 'Fixture ordinary tool'));
+  assert.ok(ordinary.some(e => e.model?.some(m => m.role === 'toolResult' &&
+    m.toolName === 'bash' && !m.isError && /wake-fence-probe/.test(JSON.stringify(m.content)))));
+  assert.deepEqual((await wakeEntries()).map(e => e.id), [wake.id]);
+  console.log('PASS retained proactive input: exact 667 hook blocked pending bash; next ordinary owner bash succeeded');
+  await server.stop(ctx);
+  await writeFile(lockPath, currentLock);
+  await writeFile(workerPath, currentWorker);
   await restart();
   const inbox = await turn(coordinator, 'Fixture read inbox');
   for (const event of [md, homeOps, brand]) assert.ok(inbox.includes(event.text), event.text);
@@ -446,6 +509,42 @@ try {
   await (await grants()).setGrant({...b.grant, remove:true}, ctx);
   const before = await server.host.root(async root => (await root.get(Traces, {})).pending.all.page({}, 64, root), ctx);
   assert.equal(before.items.length, 0);
+  // Recreate pre-correction admission in this synthetic workspace only. The
+  // runtime must recover that exact old key, never issue the replacement key,
+  // and still block the original author label under the corrected hook.
+  const mdPin = { generation:mPair.generation, permission:mPair.permission };
+  const persistMD = key => ledger((store, root) => store.persist({ ...mdPin, item: { ...md, key } }, root));
+  const phaseOf = async id => (await ledger((store, root) => store.read({ ...mdPin, limit:8 }, root)))
+    .find(row => row.id === id)?.phase;
+  await writeFile(useLegacy, 'legacy');
+  const prior = await persistMD('legacy-admitted');
+  const oldKey = `${legacyPrefix}${prior.id}`;
+  await until('legacy wake positively recovered', async () => await phaseOf(prior.id) === 'admitted');
+  assert.equal(await readFile(lostReply, 'utf8'), exactWake + oldKey);
+  await rm(useLegacy);
+  const legacyEntry = await audit([oldKey]);
+  assert.ok(legacyEntry > 0);
+  assert.equal(await audit([`${prefix}${prior.id}`]), 0);
+  assert.equal(inputAuthor((await entries(coordinator)).find(e => e.id === legacyEntry))?.name, 'Lead inbox status');
+  await until('legacy status tool blocked by current hook', async () => (await entries(coordinator))
+    .some(e => e.id > legacyEntry && /Status-only wakeup/.test(JSON.stringify(e.model))));
+  await until('legacy status settled', async () => (await entries(coordinator))
+    .some(e => e.id > legacyEntry && /Fixture done/.test(JSON.stringify(e.model))));
+
+  // A historical claim without a corresponding queue input stays manual.
+  // First gate the receiver, then persist and claim without a submission.
+  await writeFile(workerUnavailable, coordinator);
+  const missing = await persistMD('legacy-unproven');
+  assert.equal((await ledger((store, root) => store.phase({ ...mdPin, id:missing.id, op:'claim' }, root)))?.phase, 'claiming');
+  await restart();
+  await rm(workerUnavailable);
+  await until('unproven claim retired from wake retries', async () => await phaseOf(missing.id) === 'uncertain');
+  assert.equal(await audit([`${prefix}${missing.id}`, `${legacyPrefix}${missing.id}`]), 0);
+  await restart();
+  assert.deepEqual((await wakeEntries()).map(e => e.id), [wake.id, legacyEntry]);
+  assert.equal(await audit([`${prefix}${prior.id}`]), 0);
+  assert.equal(await phaseOf(missing.id), 'uncertain');
+  console.log('PASS legacy author and exact key recovery, no replay of admitted or unproven claims');
   await consent(m, 'off');
   assert.deepEqual(await activeRows(), []);
   assert.equal((await rows()).length, 2);
@@ -471,7 +570,7 @@ try {
   assert.deepEqual(await activeRows(), []);
   await assert.rejects(save(neverConfiguredHome, 'wake'), refuse);
   assert.match(await turn(m.operator, 'Fixture publish after rollback'), /Lead notice access unavailable/);
-  assert.equal((await wakeEntries()).length, 1);
+  assert.equal((await wakeEntries()).length, 2);
   console.log('PASS stale settings CAS, revoke during read, both endpoint demotions with healthy restoration, and unavailable worker refusals. MD: default off, exact dedup, offline wake, lost reply recovery, exact explicit ack; Home Ops: manual, no wake, explicit revoke; Personal Brand: manual, no wake, route removal; no task trace; no revoked access after capability return');
 } finally {
   await Promise.allSettled([...turnWork]);

@@ -9,6 +9,8 @@ import { wakes, wakesQuestions } from './coordination-store.ts';
 import { leadPrefix, MAX_ACTIVE, Traces, type Trace } from './trace-store.ts';
 
 export const noticePrefix = 'manolo:notice:';
+export const legacyLeadNoticePrefix = 'manolo:lead-inbox:';
+export const isNoticeInput = (input: string) => input.startsWith(noticePrefix) || input.startsWith(legacyLeadNoticePrefix);
 export function owns(trace: Trace, session: SessionId, input: string) {
   return trace.graph.links.some(
     (l) =>
@@ -73,7 +75,7 @@ export async function current(
 }
 export async function rejectNotice(session: SessionId, root: Root) {
   const { inputs } = await (await root.get(Queue, { session })).context({}, root);
-  if (inputs.some((input) => input.startsWith(noticePrefix))) throw forbidden('Status only');
+  if (inputs.some(isNoticeInput)) throw forbidden('Status only');
 }
 export async function linkTasks(grid: ThingId, session: SessionId, tasks: Task[], root: Root, origin?: Invocation) {
   await rejectNotice(session, root);

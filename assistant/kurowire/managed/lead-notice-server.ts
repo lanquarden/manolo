@@ -3,13 +3,14 @@ import { admitOwner, OwnerAccess, ServerRuntime } from '@earendil-works/pi-roam/
 import { runAsServer } from './as-server.ts';
 import { type Binding, GrantStore, MAX_GRANTS, serializeLeadNotice } from './coordination-store.ts';
 import { kurowireAuthor } from './deliver.ts';
-import { LeadNoticeOwner, LeadNoticeWorker, noticeCall, proactiveAuthor, type Compose } from './lead-notices.ts';
+import { LeadNoticeOwner, LeadNoticeWorker, noticeCall, type Compose } from './lead-notices.ts';
 import { live, newPermission, receipt, serializeNoticeBoards, unavailable, type Item, type Permission } from './lead-notice-store.ts';
 import { heldForNative } from './notifications.ts';
 import { kurowirePlugin } from './plugin.ts';
 import { Queue } from './queue-contract.ts';
 import type { PluginHost, Root } from './root.ts';
 import { KurowireStore } from './store.ts';
+import { legacyLeadNoticePrefix, noticePrefix } from './trace-links.ts';
 
 const exact = (a: Binding, b: Permission) => a.generation === b.generation && a.owner === b.owner &&
   a.source === b.source && a.agent === b.agent && a.target === b.target && a.operator === b.operator &&
@@ -77,12 +78,13 @@ export function serveLeadNotices(host: PluginHost, route: (binding: Binding, roo
       await serializeLeadNotice(p.generation, async () => {
         const store = await root.get(GrantStore, {});
         const key = { ...pin(p), id: row.id };
-        const request = `manolo:lead-inbox:${row.id}`;
+        const request = `${noticePrefix}lead-inbox:${row.id}`;
         if (row.phase === 'claiming') {
           // A crash before or after send is indistinguishable without a positive
-          // receipt. Never resend an uncertain admission, even across a reset.
+          // receipt. Check both exact keys, but never resend an uncertain
+          // admission, even across a reset.
           const { coordinator } = await current(p, root);
-          const entry = await coordinator.auditSubmission({ conversation: p.origin, requests: [request] }, root);
+          const entry = await coordinator.auditSubmission({ conversation: p.origin, requests: [request, `${legacyLeadNoticePrefix}${row.id}`] }, root);
           await store.phase({ ...key, op: entry > 0 ? 'admitted' : 'uncertain' }, root);
           return;
         }
@@ -94,7 +96,7 @@ export function serveLeadNotices(host: PluginHost, route: (binding: Binding, roo
           // are checked in the worker's admission commit as well.
           await current(p, root);
           const state = await coordinator.say({ main: p.origin, cursor: a.cursor, request,
-            author: kurowireAuthor(proactiveAuthor), alone: true, since: null, wakes: false,
+            author: kurowireAuthor('Cross-grid status'), alone: true, since: null, wakes: false,
             expires: Math.min(row.until, p.expires),
             text: 'Lead inbox status only. An unread Lead notice is stored. Nothing was acknowledged. No tools this turn; use the Lead inbox on a later ordinary owner turn.' }, root);
           await store.phase({ ...key, op: state === 'said' ? 'admitted' : state === 'lost' ? 'uncertain' : 'retry' }, root);
