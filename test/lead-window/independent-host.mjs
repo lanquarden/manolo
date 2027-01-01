@@ -29,6 +29,8 @@ if (import.meta.main && process.argv.length > 2) {
       inputs.gate = sha(join(temp, 'node_modules/@earendil-works/pi-roam/dist/gate.mjs'));
       cpSync(new URL('../lead-host/authority.mjs', import.meta.url), join(temp, 'authority.mjs'));
       inputs.authority = sha(join(temp, 'authority.mjs'));
+      inputs.evidence = sha(join(temp, 'evidence.mjs'));
+      inputs.enrollment = sha(join(temp, 'lead-enrollment.ts'));
     }
     const { kurowireArtifact } = await import('../../updates/scripts/kurowire.mjs');
     const grid = await kurowireArtifact(root);
@@ -57,5 +59,14 @@ if (import.meta.main && process.argv.length > 2) {
     });
     if (child.error) throw child.error;
     assert.equal(child.status, 0);
+    if (mode === 'candidate') {
+      // A concurrent edit must not let us attribute observations to newer code.
+      for (const [key, hash] of Object.entries(inputs)) {
+        const path = key === 'enrollment' || key.endsWith('.ts')
+          ? join(root, 'assistant/kurowire/managed', key === 'enrollment' ? 'lead-enrollment.ts' : key)
+          : join(root, 'test/lead-host', key + '.mjs');
+        assert.equal(sha(path), hash, `${key} changed during trial; rerun`);
+      }
+    }
   } finally { rmSync(temp, { recursive: true, force: true }); }
 }

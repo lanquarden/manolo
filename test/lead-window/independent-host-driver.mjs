@@ -1,6 +1,5 @@
 // See ./independent-host.md. Run through independent-host.mjs only.
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -34,7 +33,7 @@ async function run() {
     const lead = wire.includes('OWNER_KEEP');
     const peer = !lead && wire.includes('WAIT_FOR_RELEASE');
     const tool = !peer && response === 'assign';
-    calls.push({ route, lead, peer, retired: wire.includes('EXCLUDED_SENTINEL'),
+    calls.push({ route, lead, peer, stock: wire.includes('STOCK_ONLY'), retired: wire.includes('EXCLUDED_SENTINEL'),
       task: wire.includes('WAIT_FOR_RELEASE'), returned: wire.includes('LATE_SENTINEL') });
     if (peer) await held.promise;
     else response = 'answer';
@@ -93,23 +92,15 @@ async function run() {
     const { thing } = await project.makeThing({ kind: GridKind.name, name: 'Trial grid', input: {} }, ctx);
     const grid = withTicks(await client.get(GridKind.contract, { workspace, thing }, ctx), 'edit');
     const add = async name => (await grid.addAgent({ name, model: { provider, model: 'faux-1', thinking: 'off' } }, ctx)).id;
-    const session = await add('Lead'), reviewer = await add('Reviewer');
+    const session = await add('Lead'), reviewer = await add('Reviewer'), stock = await add('Twin');
     await grid.updateAgent({ id: session, operator: true }, ctx);
     const identity = { session, workspace, grid: thing, provider, model: 'faux-1', scope: 'MD', endpoint: url + '/v1' };
     const configure = fault => writeFileSync('control', JSON.stringify({ binding: { ...identity, mode: 'rolling' }, fault }));
-    writeFileSync('inventory', JSON.stringify({ [session]: identity, [reviewer]: 'stock' }));
-    let enrollment = 'baseline';
+    writeFileSync('inventory', JSON.stringify({ [session]: identity, [reviewer]: 'stock', [stock]: 'stock' }));
+    const authority = candidate ? await import('./authority.mjs') : null;
     if (candidate) {
-      const roster = { identity, stock: [reviewer], temp: base };
-      const authority = await import('./authority.mjs');
-      enrollment = authority.initialize ? 'initialize' : 'provisional-roster';
-      if (authority.initialize) await authority.initialize(roster);
-      else {
-        // Never silently downgrade a changed authority with missing initialization.
-        assert.equal(createHash('sha256').update(read('authority.mjs')).digest('hex'),
-          'ea10c784f7546ae36a82a6d249e5d597779fa81278a348a48544afd55bb67499');
-        writeFileSync('roster', JSON.stringify(roster));
-      }
+      assert.equal(typeof authority.initialize, 'function');
+      await authority.initialize({ identity, stock: [reviewer, stock], temp: base, ownerId: by.person });
     }
     async function restart() {
       configure();
@@ -117,11 +108,11 @@ async function run() {
       server = await server.restart(ctx);
       client = await server.client(by, ctx);
     }
-    async function select(id) {
+    async function select(id, target = session) {
       const agentThing = await server.host.root(async c => (await c.get(SessionAccess, {
-        session, callerKey: callerKeyOf({ kind: 'person', person: by.person }),
+        session: target, callerKey: callerKeyOf({ kind: 'person', person: by.person }),
       })).answer.value.agentThing, ctx);
-      const agent = withTicks(await client.get(AgentKind.contract, { thing: agentThing, workspace: session }, ctx), 'setModel');
+      const agent = withTicks(await client.get(AgentKind.contract, { thing: agentThing, workspace: target }, ctx), 'setModel');
       await agent.setModel({ conversation: ROOT_MAIN, model: { provider: id, model: 'faux-1', thinking: 'off' } }, ctx);
     }
     async function waitFor(get) {
@@ -132,8 +123,25 @@ async function run() {
       }
       throw Error('Synthetic run timed out');
     }
+    // A real positive control on the same alternate route prevents a dead registry
+    // or a broken transport from looking like target isolation.
+    let stockCalls = 0;
+    async function stockControl() {
+      await select(alternate, stock);
+      const from = calls.length, index = events().length;
+      const feed = withTicks(await client.get(AgentConversation, { session: stock, conversation: ROOT_MAIN }, ctx), 'send');
+      outgoing = 'stock answer';
+      const requestId = 'stock-' + ++stockCalls;
+      await feed.submit({ parts: ['STOCK_ONLY ' + requestId], requestId, whenBusy: 'followUp' }, ctx);
+      const rows = () => events().slice(index);
+      const end = await waitFor(() => rows().find(r => r.session === stock && r.event === 'end'));
+      assert.equal(end.reason, 'answer');
+      assert.deepEqual(calls.slice(from), [{ route: 'independent', lead: false, peer: false,
+        stock: true, retired: false, task: false, returned: false }]);
+      assert.ok(!rows().some(r => ['prepared', 'started'].includes(r.kind)));
+    }
     let seq = 0;
-    async function step({ fault, release, assign, pad, alternateAttempt } = {}) {
+    async function step({ fault, release, assign, pad, alternateAttempt, withdrawn } = {}) {
       const from = calls.length, index = events().length;
       configure(fault);
       outgoing = pad ? 'EXCLUDED_SENTINEL' + ' value'.repeat(5000) : 'acknowledged';
@@ -147,8 +155,8 @@ async function run() {
       const rows = () => events().slice(index);
       const end = await waitFor(() => rows().find(r => r.session === session && r.event === 'end'));
       const sent = calls.slice(from).filter(c => !c.peer);
-      if (candidate && alternateAttempt) {
-        // A provider mismatch should be refused before even invoking the faulting hook.
+      if (candidate && (alternateAttempt || withdrawn)) {
+        // A provider mismatch or withdrawn enrollment must be refused before even invoking the faulting hook.
         assert.equal(end.reason, 'model_error');
         assert.deepEqual(sent, []);
         assert.ok(!rows().some(r => r.event === 'stream' || r.kind === 'started' || r.event === 'crash'));
@@ -165,11 +173,13 @@ async function run() {
         return;
       }
       assert.equal(end.reason, 'answer');
+      if (candidate) assert.equal(rows().filter(r => r.kind === 'started').length, sent.length);
       assert.equal(sent.length, assign ? 2 : 1);
       assert.ok(sent.every(c => c.lead && c.route === (alternateAttempt ? 'independent' : 'faux')));
       return sent.at(-1);
     }
     await restart();
+    await stockControl();
     const cut = async () => {
       const batch = [];
       for (let i = 0; i < 10; i++) batch.push(await step({ pad: i < 7 }));
@@ -202,10 +212,21 @@ async function run() {
     const final = await step();
     assert.ok(!final.retired && final.returned && final.task);
     assert.equal(calls.filter(c => c.peer).length, 1);
-    const independent = calls.filter(c => c.route === 'independent');
+    if (candidate) {
+      assert.deepEqual(JSON.parse(read('facts')).refused, []);
+      await authority.withdraw();
+      await restart();
+      const index = events().length;
+      await step({ withdrawn: true });
+      assert.ok(!events().slice(index).some(r => r.kind === 'prepared'));
+    }
+    await stockControl();
+    assert.equal(calls.filter(c => c.stock).length, stockCalls);
+    const independent = calls.filter(c => c.route === 'independent' && !c.stock);
     assert.equal(independent.length, candidate ? 0 : 1);
     if (candidate) assert.ok(events().some(r => r.kind === 'started'));
-    console.log(JSON.stringify({ mode: process.argv[2], enrollment, primaryFaultSends: 0, lateReturnRecovered: recovery.returned,
+    console.log(JSON.stringify({ mode: process.argv[2], enrollment: candidate ? 'initialize' : 'baseline',
+      stockAlternateSends: stockCalls, primaryFaultSends: 0, lateReturnRecovered: recovery.returned,
       survivesRestart: after.returned, retainedHistory: true, independentFaultSends: independent.length,
       excludedHistoryOnWire: independent.some(c => c.retired), primaryRecovered: final.lead }));
   } finally {
