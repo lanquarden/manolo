@@ -12,7 +12,7 @@ const other = refsFor('other');
 
 // Keep this coordinator private to the trial. A single terminal latch fences
 // late continuations, including an acknowledgement after interruption.
-function trial({ voice = false, ttl = PRESENCE_MAX_MS, duplicate = false } = {}) {
+function trial({ voice = false, synthesisFails = false, ttl = PRESENCE_MAX_MS, duplicate = false } = {}) {
   const clock = createFakeClock();
   const events = [], sent = [];
   const pending = Promise.withResolvers(), entered = Promise.withResolvers();
@@ -26,7 +26,10 @@ function trial({ voice = false, ttl = PRESENCE_MAX_MS, duplicate = false } = {})
   const media = createMediaFixture({ ...gates, now: clock.now });
   const platform = 'whatsapp'; // indicator vocabulary only
   const transport = createPresenceTransport({ platform, send(event) { events.push(event); return true; } });
-  const presence = createPresence({ ...gates, transport, clock });
+  const presence = createPresence({
+    ...gates, transport, clock,
+    consent: context => gates.consent(context) && (context.kind !== 'recording' || speech),
+  });
   function stop(reason, refs = origin) {
     if (!sameRefs(refs, origin) || terminal) return false;
     terminal = attempted && reason !== 'delivered' ? 'uncertain' : reason;
@@ -56,6 +59,7 @@ function trial({ voice = false, ttl = PRESENCE_MAX_MS, duplicate = false } = {})
             presence.start({ refs: origin, kind: 'recording' });
             entered.resolve();
             await pending.promise;
+            if (synthesisFails) throw Error('Synthetic conversion failure');
             return { voice: syntheticOggOpus().toString('base64') };
           },
         },
@@ -71,11 +75,11 @@ function trial({ voice = false, ttl = PRESENCE_MAX_MS, duplicate = false } = {})
       });
       if (turn.status === 'duplicate') stop('duplicate');
       else {
-        if (voice && turn.reply.kind === 'text') presence.cancel(origin);
         await deliverReply({ media, refs: origin, platform, reply: turn.reply, send(payload) {
+          if (voice && payload.kind === 'text') presence.cancel(origin);
           attempted = true;
           sent.push(payload);
-          handed.resolve();
+          handed.resolve(presence.status(origin));
           return ack.promise;
         } });
         stop('delivered');
@@ -91,7 +95,10 @@ function trial({ voice = false, ttl = PRESENCE_MAX_MS, duplicate = false } = {})
     run, events, sent, clock, entered: entered.promise, handed: handed.promise,
     resume: pending.resolve, acknowledge: ack.resolve, interrupt: () => stop('interrupted'),
     cancel: refs => stop('cancelled', refs), revoke() { consent = false; stop('revoked'); },
-    withdrawVoice() { speech = false; },
+    withdrawVoice() {
+      speech = false;
+      if (presence.status(origin).kind === 'recording') presence.cancel(origin);
+    },
     clean() {
       assert.equal(media.stats().retainedBytes, 0);
       assert.equal(presence.activeCount(), 0);
@@ -152,6 +159,10 @@ test('speech-only withdrawal clears recording before accessible text handoff', a
   const done = t.run();
   await t.entered;
   t.withdrawVoice();
+  assert.deepEqual(indicators(t), ['recording','paused']);
+  t.clock.advance(2 * PRESENCE_REFRESH_MS);
+  assert.deepEqual(indicators(t), ['recording','paused']);
+  assert.deepEqual(t.sent, []);
   t.resume();
   await t.handed;
   assert.deepEqual(indicators(t), ['recording','paused']);
@@ -194,5 +205,33 @@ test('lost acknowledgement at the turn ceiling stops refreshes and quarantines t
   assert.equal(await done, 'uncertain');
   assert.equal(t.events.length, count);
   assert.equal(t.sent.length, 1);
+  t.clean();
+});
+
+test('missing acknowledgement after text fallback is uncertain, not delivered or retried', async () => {
+  const t = trial({ voice: true });
+  const done = t.run();
+  await t.entered;
+  t.withdrawVoice();
+  t.resume();
+  await t.handed;
+  t.acknowledge(undefined);
+  assert.equal(await done, 'uncertain');
+  assert.equal(await t.run(), 'ignored');
+  assert.equal(t.sent.length, 1);
+  t.clean();
+});
+
+test('synthesis failure clears recording before the text sink receives the fallback', async () => {
+  const t = trial({ voice: true, synthesisFails: true });
+  const done = t.run();
+  await t.entered;
+  t.resume();
+  assert.deepEqual(await t.handed, { active: false });
+  assert.deepEqual(t.sent, [{ kind: 'text', text: 'Accessible answer' }]);
+  t.clock.advance(2 * PRESENCE_REFRESH_MS);
+  assert.deepEqual(indicators(t), ['recording','paused']);
+  t.acknowledge(true);
+  assert.equal(await done, 'delivered');
   t.clean();
 });
