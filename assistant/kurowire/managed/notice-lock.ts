@@ -4,7 +4,7 @@ import { conversationKey, inputAuthor } from '@earendil-works/pi-roam/v1/harness
 import { chord, defineExtension, hook, LiveDoc, ToolTask } from '@earendil-works/pi-roam/v1/worker';
 import { SessionHarness, type OpenHarness } from '@earendil-works/pi-roam/v1/worker/harness';
 import { proactiveAuthor } from './lead-notices.ts';
-import { GridBridge } from './coordination.ts';
+import { GridBridge, isStatusEntry, statusAuthor, trackTaskTool } from './coordination.ts';
 import { kurowirePlugin } from './plugin.ts';
 import type { PluginHost } from './root.ts';
 
@@ -22,12 +22,17 @@ export function noticeLock(host: PluginHost) {
         if (run?.first === undefined) return;
         if (context.abortSignal && call.name === 'bash' && run.inputs.length === 1)
           launching(context.abortSignal, api.conversationId, run.inputs[0]!);
-        const author = inputAuthor(await api.entry(run.first, context));
+        const entry = await api.entry(run.first, context);
+        const author = inputAuthor(entry);
         if (
           author?.kind === 'plugin' &&
           author.plugin === kurowirePlugin.name &&
-          (author.name === 'Cross-grid status' || author.name === proactiveAuthor)
+          (author.name === statusAuthor || author.name === proactiveAuthor)
         ) {
+          if (isStatusEntry(entry, author)) {
+            if (call.name === trackTaskTool && !call.parent && run.inputs.length === 1) return;
+            return { block: 'Cross-grid task update: only exact-ticket track_task is available.' };
+          }
           return { block: 'Status-only wakeup: no tools. End this turn.' };
         }
         // A stock async carrier has no durable parent submission on its return.

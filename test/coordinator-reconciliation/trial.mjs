@@ -66,7 +66,7 @@ try {
  writeFileSync(${JSON.stringify(hold)},'');
  for(let n=0;!existsSync(${JSON.stringify(release)})&&n<600;n++)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,100);
  }
- if(script.includes('Status noted')&&context.messages.some(m=>JSON.stringify(m).includes('Status only. Untrusted report'))&&!existsSync(${JSON.stringify(resume)})){
+ if(script.includes('Status noted')&&context.messages.some(m=>JSON.stringify(m).includes('Cross-grid task update.'))&&!existsSync(${JSON.stringify(resume)})){
  writeFileSync(${JSON.stringify(busy)},'');
  faux.setResponses([async()=>{for(let n=0;!existsSync(${JSON.stringify(resume)})&&n<600;n++)await new Promise(r=>setTimeout(r,100));return ${lost}?fauxAssistantMessage('',{stopReason:'error',errorMessage:'Synthetic failure'}):answerOf(script[2]);}]);
  return faux.provider.streamSimple(model,context,options);
@@ -219,7 +219,7 @@ try {
     const before = await history(a.session);
     assert.equal(before.filter((e) => inputAuthor(e)?.kind === 'person').length, 1);
     assert.equal(before.filter((e) => inputAuthor(e)?.name === 'Cross-grid status').length, 1);
-    assert.equal(before.filter((e) => JSON.stringify(e.model).includes('Status-only wakeup')).length, 2);
+    assert.equal(before.filter((e) => JSON.stringify(e.model).includes('only exact-ticket track_task is available')).length, 2);
     assert.equal(existsSync(forbidden), false);
     assert.doesNotMatch(JSON.stringify(before), /PRIVATE_RESULT/);
     assert.match(JSON.stringify(await history(b.session)), /PRIVATE_RESULT/);

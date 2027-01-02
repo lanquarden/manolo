@@ -440,7 +440,7 @@ export async function checkCoordination({
     );
     return (await feed.entries({ order: 'descending', limit: 100 }, ctx)).items
       .map((e) => JSON.stringify(e.model ?? []))
-      .filter((text) => text.includes('Status only. Untrusted report'));
+      .filter((text) => text.includes('Status only. Untrusted report') || text.includes('Cross-grid task update.'));
   };
   async function waitFor(test) {
     for (let n = 0; n < 200; n++) {
@@ -470,7 +470,7 @@ export async function checkCoordination({
   await waitFor(
     async () =>
       (await originFeed.entries({ order: 'descending', limit: 20 }, ctx)).items.filter((e) =>
-        JSON.stringify(e.model ?? []).includes('Status-only wakeup'),
+        /Status-only wakeup|only exact-ticket track_task is available/.test(JSON.stringify(e.model ?? [])),
       ).length === 2,
   );
   assert.equal(existsSync(join(temp, 'forbidden')), false);

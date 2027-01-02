@@ -57,11 +57,12 @@ export function connectDelegations(path, source) {
     replace(
       'methods: {',
       `methods: {
+      proveStatus: method(obj({ nonce:str(), main:str(), call:str(), prefix:str() }), str()),
       proveQuestion: method(obj({ nonce:str(), main:str(), owner:str(), call:str(), launch:opt(str()), direct:opt(bool()) }),bool()),
       auditSubmission:method(obj({conversation:str(),requests:arr(str(),{max:2})}),int()),
       context: method(obj({mark: opt(str()), report: opt(obj({ nonce:str(), call:str() }))}), obj({ verified:bool(), marked:bool(), main: str(), submission:str(), inputs: arr(str()), cursor:int(), busy:bool(), stopped:bool() })),`,
     );
-    replace('alone: bool(),', 'alone: bool(), main: opt(str()), cursor: opt(int()), expires: opt(num()),');
+    replace('alone: bool(),', 'alone: bool(), main: opt(str()), cursor: opt(int()), expires: opt(num()), taskStatus: opt(bool()),');
     replace(
       'stands: method(obj({ requests: arr(str()) })',
       'stands: method(obj({ requests: arr(str()), main: opt(str()), strict: opt(bool()) })',
@@ -190,7 +191,7 @@ export function connectDelegations(path, source) {
   }
   if (path === 'queue.ts') {
     source =
-      `import { forbidden } from '@earendil-works/pi-roam/v1';\nimport { proves, provesReport } from './question-invocation.ts';\nimport { markedBy } from './runs/marks.ts';\nimport { reserved } from './dm-worker.ts';\n` + source;
+      `import { forbidden } from '@earendil-works/pi-roam/v1';\nimport { proves, provesReport } from './question-invocation.ts';\nimport { markedBy } from './runs/marks.ts';\nimport { reserved } from './dm-worker.ts';\nimport { isStatusEntry, statusEntry } from './coordination.ts';\n` + source;
     replace(
       'sayIn(at.durable, at.id, asked, ctx)',
       `sayIn(at.durable, at.id, asked, ctx, runtime.value.dir, () => {
@@ -200,7 +201,7 @@ export function connectDelegations(path, source) {
     );
     replace(
       'words: Words, ctx: Context)',
-      'words: Words & { cursor?: number; expires?:number }, ctx: Context, dir?: string, current?: () => boolean)',
+      'words: Words & { cursor?: number; expires?:number; taskStatus?:boolean }, ctx: Context, dir?: string, current?: () => boolean)',
     );
     replace(
       'const said = await durable.commit(async (tx) => {',
@@ -248,6 +249,7 @@ export function connectDelegations(path, source) {
           if (live.run?.inputs.length !== 1 || live.run.inputs[0] !== admitted) throw Error('Mixed admission');
         }`,
     );
+    replace('...inputDraft(author, text, []),', '...inputDraft(author, text, [], words.taskStatus ? statusEntry : undefined),');
     replace('await standOf(tx, id, request);', 'await standOf(tx, id, request, expected !== undefined);');
     replace('conversationId, type InputAuthor', 'conversationKey, conversationId, type InputAuthor');
     replace(
@@ -262,6 +264,24 @@ export function connectDelegations(path, source) {
             if(sub?.type==='input'&&sub.entry!==undefined&&sub.conversationId===id&&sub.requestId===request)return Number(sub.entry);
           }
           return 0;
+        },ctx);
+      },
+      proveStatus:async ({main:pin,prefix,...proof},ctx)=>{
+        const at=await main(ctx);
+        if(!at || conversationKey(at.id)!==pin || reserved(runtime.value.dir)) return '';
+        return at.durable.commit(async tx=>{
+          const run=(await tx.doc(LiveDoc,at.id)).run;
+          if(!run || run.first===undefined || run.inputs.length!==1) return '';
+          const sub=await tx.submission(run.inputs[0]!);
+          const entry=await tx.entry(run.first);
+          if(sub?.type!=='input' || sub.conversationId!==at.id || sub.entry!==run.first ||
+            !sub.requestId?.startsWith(prefix) || entry?.conversationId!==at.id ||
+            !isStatusEntry(entry,inputAuthor(entry))) return '';
+          const byKey=await tx.submissionByRequest(at.id,sub.requestId);
+          const s=settings.value;
+          return byKey?.id===sub.id && !at.open.closing && harness.value===at.open &&
+            s?.known===true && !s.ended && conversationId(s.main)===at.id &&
+            provesReport(proof,pin,String(sub.id)) ? sub.requestId.slice(prefix.length) : '';
         },ctx);
       },
       proveQuestion:async (proof,ctx)=>{
