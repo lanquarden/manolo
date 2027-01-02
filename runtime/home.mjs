@@ -16,7 +16,7 @@ const ownerName = process.env.MANOLO_OWNER_NAME;
 if (ownerName !== undefined && !validOwnerName(ownerName)) throw new Error("invalid MANOLO_OWNER_NAME");
 process.umask(0o077);
 // Restore an interrupted directory swap before stock discovery can load partial state.
-const finishStartup = await prepareStartup({ home, origin: roamOrigin }).catch(() => {
+const finishStartup = await prepareStartup({ home, origin: roamOrigin, usageProtocol: 1 }).catch(() => {
   console.error("retained capability verification failed");
   process.exit(1);
 });
@@ -28,6 +28,8 @@ const cli = resolve(import.meta.dirname, "../node_modules/@earendil-works/pi-roa
 const options = {
   cwd: home,
   env: { HOME: home, PATH: process.env.PATH, LANG: "C.UTF-8", TMPDIR: "/tmp", NODE_ENV: "production",
+    // Protocol support only. No plugin selection, caller rights or grant.
+    MANOLO_USAGE_CONTROLLER: "1",
     MANOLO_PROJECT_DIR: project, PI_HOUSEHOLD_MEMBER_FILE: resolve(home, "manolo/household.json") },
 };
 // Opt in to the managed Auditor surface, never to a route or an audit grant.

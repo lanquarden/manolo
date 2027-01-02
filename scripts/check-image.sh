@@ -87,7 +87,7 @@ try {
   assert.equal(error.status, 2);
   usage = error.stderr;
 }
-assert.match(usage, /Usage: manolo-update status\|check\|apply\|rollback/);
+assert.equal(usage, 'Usage: manolo-update status|check|usage-check|apply|rollback\n');
 console.log('PASS home image');
 JS
 }
