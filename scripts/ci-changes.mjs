@@ -6,7 +6,7 @@ const common = /^(Dockerfile|\.dockerignore|package(-lock)?\.json)$/;
 const home = /^(runtime\/(home|owner-name)|ops\/proxy|updates\/(controller|install|oci|release|request))\.mjs$/;
 const gateway = /^(scripts\/gateway-files\.txt|bridge\/wire\.mjs)$/;
 const whatsapp = /^(bridge\/|gateway\/whatsapp-(web|pair)\.mjs$)/;
-const canary = /^(bridge\/(wire|transport|discord-agent)\.mjs$|home\/plugin\/|household\/plugin\/|decisions\/plugin\/|assistant\/broker\/external\/(protocol|https)\.mjs$|assistant\/(plugin|kurowire)\/|updates\/scripts\/kurowire(-links|-decisions)?\.mjs$|identity\/admin\/|updates\/skills\/|updates\/scripts\/publish\.mjs$)/;
+const canary = /^(bridge\/(wire|transport|discord-agent)\.mjs$|home\/plugin\/|household\/plugin\/|decisions\/plugin\/|assistant\/broker\/external\/(protocol|https)\.mjs$|assistant\/(plugin|kurowire|usage-proof)\/|updates\/scripts\/kurowire(-links|-decisions)?\.mjs$|identity\/admin\/|updates\/skills\/|updates\/scripts\/publish\.mjs$)/;
 export function classify(paths, gatewayFiles) {
   const result = { home: false, gateway: false, whatsapp: false, canary: false };
   for (const path of paths) {
