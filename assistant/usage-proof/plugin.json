@@ -1,6 +1,6 @@
 {
   "name": "manolo.usage",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "title": "Usage",
   "description": "Read-only owner usage and seven-day aggregate report",
   "requires": ["pi.coding", "pi.sessions", "pi.sign-in"]

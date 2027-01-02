@@ -13,8 +13,9 @@ import {
 import { Project } from "@earendil-works/pi-roam/v1/coding";
 import { callerKey, Gives, OwnerAccess, SessionAccess } from "@earendil-works/pi-roam/v1/server";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import type { UsageDocument, UsageFailure } from "./contract.ts";
 import { usageSelection } from "./usage-directory.ts";
-import { MAX_DIRECTORY, type usageReport, withUsageReportReader } from "./usage-server.ts";
+import { MAX_DIRECTORY, readerBusy, scanBudget, type usageReport, type UsageReportScan, withUsageReportReader } from "./usage-server.ts";
 import { buildSevenDayReport, renderReportHtml } from "./usage-report.ts";
 
 function check(ok: unknown): asserts ok {
@@ -38,25 +39,42 @@ type AuthorizedScan<Result> = (
 	signal?: AbortSignal,
 ) => Promise<Result>;
 
-async function withinDeadline<T>(
+type Complete<Raw, Result> = (raw: Raw) => Result | Promise<Result>;
+type Diagnose<Result> = (code: UsageFailure) => Result;
+
+async function withinDeadline<Raw, Result>(
 	ctx: Ctx<PiRoamPrincipal>,
 	admitted: PiRoamPrincipal,
 	dir: string,
-	scan: AuthorizedScan<T>,
+	scan: AuthorizedScan<Raw>,
+	complete: Complete<Raw, Result>,
+	diagnose?: Diagnose<Result>,
 ) {
 	const limit = new AbortController();
 	const signal = ctx.abortSignal ? AbortSignal.any([ctx.abortSignal, limit.signal]) : limit.signal;
 	const until = performance.now() + 15_000;
 	const timer = setTimeout(() => limit.abort(), 15_000);
 	try {
-		return await discover(ctx, admitted, dir, scan, signal, until);
+		return await discover(ctx, admitted, dir, scan, signal, until, complete, diagnose);
 	} finally {
 		clearTimeout(timer);
 	}
 }
 
-// Keep the signed caller's cumulative Selection followed through the scan.
-// SessionAccess consults the server's agent index, never a worker or history.
+function signedCaller(ctx: Ctx<PiRoamPrincipal>, admitted: PiRoamPrincipal) {
+	// Chord can share admission across sign-ins. Pin this call's sign-in.
+	const by = ctx.principal;
+	check(by?.kind === "person" && by.signIn && admitted.kind === "person" && admitted.person === by.person);
+	const { person, signIn } = by;
+	return {
+		person,
+		caller: callerKey(by),
+		current: () =>
+			ctx.principal?.kind === "person" && ctx.principal.person === person && ctx.principal.signIn === signIn &&
+			!ctx.abortSignal?.aborted,
+	};
+}
+
 /** Run the bounded accounting-only reader under the live signed-owner discovery and held guards. */
 export async function authorizedUsageReport(
 	ctx: Ctx<PiRoamPrincipal>,
@@ -64,69 +82,79 @@ export async function authorizedUsageReport(
 	dir: string,
 	scan?: typeof usageReport,
 ) {
-	return withUsageReportReader((reader) => withinDeadline(ctx, admitted, dir, scan ?? reader));
+	return withUsageReportReader((reader) => withinDeadline(ctx, admitted, dir, scan ?? reader, (raw) => raw));
 }
 
-/** Issue the aggregate-only seven-day view for the same live signed-owner scope. */
+/** Return only an aggregate or a fixed diagnosis under live signed-owner authority. */
 export async function authorizedUsageReportDocument(
 	ctx: Ctx<PiRoamPrincipal>,
 	admitted: PiRoamPrincipal,
 	dir: string,
-) {
-	const raw = await authorizedUsageReport(ctx, admitted, dir);
-	// Raw accounting metadata stays in this server scope; only aggregate strings leave.
-	const report = await buildSevenDayReport({
-		host: {
-			readAuthorizedUsageMetadata: async () => ({ records: raw.records, coverage: raw.coverage }),
-		},
-		now: raw.now,
-	});
-	return { json: JSON.stringify(report), html: renderReportHtml(report) };
+): Promise<UsageDocument> {
+	try {
+		try {
+			return await withUsageReportReader((reader) => withinDeadline<UsageReportScan, UsageDocument>(
+				ctx, admitted, dir, reader, async (raw) => {
+					const report = await buildSevenDayReport({
+						host: { readAuthorizedUsageMetadata: async () => ({ records: raw.records, coverage: raw.coverage }) },
+						now: raw.now,
+					});
+					return { json: JSON.stringify(report), html: renderReportHtml(report) };
+				}, (failure) => ({ failure }),
+			));
+		} catch (error) {
+			if (error !== readerBusy) throw error;
+			// Busy is decided before discovery. Recheck only this call's live
+			// owner grant; never queue or start a parallel scan/discovery.
+			const { caller, current } = signedCaller(ctx, admitted);
+			check(current());
+			const deadline = AbortSignal.timeout(15_000);
+			const signal = ctx.abortSignal ? AbortSignal.any([ctx.abortSignal, deadline]) : deadline;
+			const owner = await waitForUsage(ctx.get(OwnerAccess, { callerKey: caller }), signal);
+			check(current() && !signal.aborted && owner.state.value.kind === "live" && owner.owner.value);
+			return { failure: "busy" };
+		}
+	} catch {
+		// No classification (or underlying error) on denial or uncertain access.
+		throw forbidden("Usage unavailable");
+	}
 }
 
-async function discover<T>(
+// Settling the handler releases Chord's pending gets. Stop a late watch explicitly.
+async function waitForUsage<T>(operation: Promise<T>, signal: AbortSignal, late?: (value: T) => void) {
+	let cancel!: () => void;
+	const ended = new Promise<never>((_, reject) => {
+		cancel = () => reject(forbidden("Usage unavailable"));
+		signal.addEventListener("abort", cancel, { once: true });
+		if (signal.aborted) cancel();
+	});
+	try {
+		return await Promise.race([operation, ended]);
+	} catch (error) {
+		if (late) void operation.then(late, () => {});
+		throw error;
+	} finally {
+		signal.removeEventListener("abort", cancel);
+	}
+}
+
+async function discover<Raw, Result>(
 	ctx: Ctx<PiRoamPrincipal>,
 	admitted: PiRoamPrincipal,
 	dir: string,
-	scan: AuthorizedScan<T>,
+	scan: AuthorizedScan<Raw>,
 	signal: AbortSignal,
 	until: number,
-): Promise<T> {
-	// Await each acquisition, not an orphaned discovery loop. Settling the
-	// handler releases Chord's pending gets. Stop a late watch explicitly.
+	complete: Complete<Raw, Result>,
+	diagnose?: Diagnose<Result>,
+): Promise<Result> {
 	const inTime = () => !signal.aborted && performance.now() < until;
-	async function wait<T>(operation: Promise<T>, late?: (value: T) => void) {
-		let cancel!: () => void;
-		const ended = new Promise<never>((_, reject) => {
-			cancel = () => reject(forbidden("Usage unavailable"));
-			signal.addEventListener("abort", cancel, { once: true });
-			if (signal.aborted) cancel();
-		});
-		try {
-			return await Promise.race([operation, ended]);
-		} catch (error) {
-			if (late) void operation.then(late, () => {});
-			throw error;
-		} finally {
-			signal.removeEventListener("abort", cancel);
-		}
-	}
+	const wait = <T>(operation: Promise<T>, late?: (value: T) => void) => waitForUsage(operation, signal, late);
 	check(inTime());
-	// Chord can share admission across two sign-ins of one person. Pin the
-	// actual call's sign-in; the admission identifies only the person.
-	const by = ctx.principal;
-	check(by?.kind === "person" && by.signIn && admitted.kind === "person" && admitted.person === by.person);
-	const { person, signIn } = by;
-	const caller = callerKey(by);
+	const { person, caller, current } = signedCaller(ctx, admitted);
 	const owner = await wait(ctx.get(OwnerAccess, { callerKey: caller }));
-	const signed = () =>
-		inTime() &&
-		ctx.principal?.kind === "person" &&
-		ctx.principal.person === person &&
-		ctx.principal.signIn === signIn &&
-		!ctx.abortSignal?.aborted &&
-		owner.state.value.kind === "live" &&
-		owner.owner.value;
+	const stillOwner = () => current() && owner.state.value.kind === "live" && owner.owner.value;
+	const signed = () => inTime() && stillOwner();
 	check(signed());
 	const selection = await wait(ctx.get(SelectionList, {
 		...usageSelection,
@@ -146,14 +174,13 @@ async function discover<T>(
 		throw forbidden("Usage unavailable");
 	});
 	let pinned: string | undefined;
+	let exceeded = false;
 	followed.start(async (event) => {
-		if (
-			event.kind === "failed" ||
-			event.retired ||
-			event.value.rows.length > MAX_DIRECTORY ||
-			(pinned !== undefined && (event.value.moreAfter || directory(event.value.rows) !== pinned))
-		)
-			denied = true;
+		if (event.kind === "failed" || event.retired) denied = true;
+		else {
+			if (event.value.rows.length > MAX_DIRECTORY) exceeded = true;
+			if (pinned !== undefined && (event.value.moreAfter || directory(event.value.rows) !== pinned)) denied = true;
+		}
 	});
 	void followed.closed.then(() => {
 		denied = true;
@@ -163,9 +190,13 @@ async function discover<T>(
 		for (;;) {
 			check(!denied && signed() && selection.state.value.kind === "live");
 			const { rows, moreAfter } = selection.list.value;
-			check(rows.length <= MAX_DIRECTORY && rows.length > previous);
+			if (rows.length > MAX_DIRECTORY || (rows.length === MAX_DIRECTORY && moreAfter)) {
+				if (diagnose && !denied && signed() && selection.state.value.kind === "live")
+					return diagnose("directory_limit");
+				check(false);
+			}
+			check(!exceeded && rows.length > previous);
 			if (!moreAfter) break;
-			check(rows.length < MAX_DIRECTORY);
 			previous = rows.length;
 			await wait(selection.more(ctx));
 		}
@@ -176,12 +207,12 @@ async function discover<T>(
 		const sessions = new Map<string, () => boolean>();
 		const scope = { grids: new Map<string, string>(), sessions: new Set<string>() };
 		for (const row of rows) {
-			check(!denied && signed());
+			check(!denied && !exceeded && signed());
 			if (row.kind !== Project.name && row.kind !== SessionWorkspace.name) continue;
 			const workspace = row.row as WorkspaceId;
 			const place = withTicks(await wait(ctx.get(Workspace, { workspace })), "present");
 			check(place && place.info.value.present);
-			check(!denied && signed());
+			check(!denied && !exceeded && signed());
 			const info = place.info.value;
 			const present = () =>
 				place.state.value.kind === "live" &&
@@ -225,12 +256,13 @@ async function discover<T>(
 		}
 		// Owner-specific Today tasks need no grid. Kurowire also checks grid and project identity.
 		for (const row of rows) if (!privateProjects.has(row.parent)) scope.sessions.delete(row.row);
-		function guard(session?: string) {
+		function guard(session?: string, requireTime = true) {
 			// The scanner treats individual store errors as missing. Latch any
 			// denial so it can never turn into a partial or empty success.
-			check(!denied);
+			check(!requireTime || inTime());
+			check(!denied && !exceeded);
 			denied = true;
-			check(signed() && selection.state.value.kind === "live");
+			check(stillOwner() && selection.state.value.kind === "live");
 			const current = selection.list.value;
 			check(current.rows.length <= MAX_DIRECTORY && !current.moreAfter && (current.rows === rows || directory(current.rows) === pinned));
 			if (session !== undefined) check(sessions.get(session)?.());
@@ -241,9 +273,19 @@ async function discover<T>(
 			denied = false;
 		}
 		guard();
-		const result = await wait(scan(dir, person, rows, Date.now(), guard, scope, undefined, signal));
-		guard();
-		return result;
+		try {
+			const raw = await wait(scan(dir, person, rows, Date.now(), guard, scope, undefined, signal));
+			guard();
+			const result = await wait(Promise.resolve(complete(raw)));
+			guard();
+			return result;
+		} catch (error) {
+			if (!diagnose) throw error;
+			// Ignore the report's own deadline here, not caller cancellation or
+			// any lost/changed authorization. Never issue a diagnosis on stale holds.
+			guard(undefined, false);
+			return diagnose(!inTime() ? "deadline" : error === scanBudget ? "scan_budget" : "other");
+		}
 	} finally {
 		void followed.stop();
 		void authority.stop();
