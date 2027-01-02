@@ -1,0 +1,16 @@
+{
+  "name": "@manolo/lead-context-reminder",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "peerDependencies": {
+    "@earendil-works/pi-roam": "1.12.0"
+  },
+  "description": "An opt-in request-only continuity reminder for a designated main Lead.",
+  "keywords": [
+    "pi-roam-plugin"
+  ],
+  "devDependencies": {
+    "@earendil-works/pi-roam": "1.12.0"
+  }
+}

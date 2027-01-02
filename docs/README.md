@@ -18,6 +18,7 @@
 - [Fresh topic workers](fresh-topic.md) — isolated native comparison, pending reports and input measurements.
 - [Server-only receipt checklist](../test/coordinator-reconciliation/README.md) — offline direct-Lead proof and limits on ordinary coordinator turns.
 - [Lead context contract](lead-context-contract.md) — offline watermark simulation and the missing host boundary.
+- [Lead context reminder](lead-context-reminder.md) — disabled request-only continuity pilot, separate from context trimming.
 - [Shared-agent inspection fixture](shared-inspection.md) — synthetic read boundaries only, not a shared login or operator surface.
 - [On-demand scoped report](scoped-request.md) — request, metadata-only evidence links and bounded owner access history in a disposable fixture.
 - [Lead native output budgets](lead-native-budgets.md) — stock limits, script overrides and a proposed session-only trial.
