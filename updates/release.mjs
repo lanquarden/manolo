@@ -78,6 +78,15 @@ export function checkPolicy(policy) {
       (policy.channel === 'pinned' ? !digestPattern.test(policy.digest) : policy.digest !== undefined) ||
       !policy.grants || Array.isArray(policy.grants) || typeof policy.grants !== 'object' ||
       !Object.entries(policy.grants).every(([name, list]) => id.test(name) && validGrants(list))) throw Error('Invalid home policy');
+  // An old generic selector must see an unsatisfied scope, not a valid
+  // subset grant. Only this controller translates the versioned opt-in.
+  const usage = policy.grants['manolo.usage'];
+  if (usage) {
+    if (usage.length !== 1 || usage[0] !== 'usage-read-v1' || Object.hasOwn(policy.grants, 'manolo.assistant')) {
+      throw Error('Invalid Usage policy');
+    }
+    return { ...policy, grants:{ ...policy.grants, 'manolo.usage':['usage-read'] } };
+  }
   return policy;
 }
 
@@ -85,6 +94,15 @@ export function select(manifest, grants) {
   // A new component is opt-in. A new permission on an enabled component blocks the entire update.
   const selected = manifest.artifacts.filter(item => Object.hasOwn(grants, item.name));
   if (selected.length !== Object.keys(grants).length) throw Error('Configured component missing from release');
+  // Only constrain the new component. Existing signed selections are unchanged.
+  const usage = selected.find(item => item.name === 'manolo.usage');
+  if (usage) {
+    if (Object.hasOwn(grants, 'manolo.assistant')) throw Error('Usage cannot accompany the assistant dashboard');
+    if (usage.capabilities.length !== 1 || usage.capabilities[0] !== 'usage-read' ||
+        !Array.isArray(grants[usage.name]) || grants[usage.name].length !== 1) {
+      throw Error('Usage requires exactly usage-read');
+    }
+  }
   for (const item of selected) {
     if (!item.capabilities.every(scope => grants[item.name].includes(scope))) throw Error('Additional capability approval required');
   }
