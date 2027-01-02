@@ -11,6 +11,24 @@ const DAY = 86_400_000;
 const dayOf = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 const FINAL = new Set(["stop", "length", "toolUse"]);
+class Overflow extends Error {}
+class MissingStore extends Error {}
+class UnreadableStore extends Error {}
+
+function failureClass(error: unknown): "missing" | "incompatible" | "unreadable" {
+	if (error instanceof MissingStore) return "missing";
+	if (error instanceof UnreadableStore) return "unreadable";
+	const err = error as { errcode?: unknown; code?: unknown; message?: unknown; errstr?: unknown };
+	const primary = typeof err.errcode === "number" ? err.errcode & 0xff : undefined;
+	// SQLite NOTADB/CORRUPT and missing/unsupported table or malformed JSON are incompatible stores.
+	if (primary === 26 || primary === 11) return "incompatible";
+	if (primary === 1) {
+		const text = `${typeof err.message === "string" ? err.message : ""} ${typeof err.errstr === "string" ? err.errstr : ""}`;
+		if (/no such table|no such column|malformed|not a database|unsupported/i.test(text)) return "incompatible";
+	}
+	if (err.code === "ENOENT") return "missing";
+	return "unreadable";
+}
 
 // Only selected accounting fields leave SQLite. No content, tool arguments or
 // transcript rows are selected or returned.
@@ -153,7 +171,6 @@ function scan(
 }
 
 const port = parentPort!;
-class Overflow extends Error {}
 
 async function authorize(session?: string) {
 	await new Promise<void>((resolve) => {
@@ -166,6 +183,8 @@ async function snapshot({ dir, owner, projects, sessions, now, scope }: ScanInpu
 	const records: RawRecord[] = [];
 	let read = 0;
 	let missing = 0;
+	let incompatible = 0;
+	let unreadable = 0;
 	const budget = { entries: 100_000, bytes: 128 * 1024 * 1024 };
 	await authorize();
 	let attribution: ReturnType<typeof usageAttribution> = () => ({});
@@ -174,17 +193,36 @@ async function snapshot({ dir, owner, projects, sessions, now, scope }: ScanInpu
 	} catch {}
 	const mailbox = general(dir, owner);
 	const workers = join(dir, "workers");
-	const local = await lstat(workers).then(
-		(s) => s.isDirectory(),
-		() => false,
-	);
+	let workersState: "missing" | "unreadable" | "directory" = "missing";
+	try {
+		const stat = await lstat(workers);
+		workersState = stat.isDirectory() && !stat.isSymbolicLink() ? "directory" : "unreadable";
+	} catch (error) {
+		if ((error as { code?: unknown })?.code !== "ENOENT") workersState = "unreadable";
+	}
 	for (const [session, parent] of sessions) {
 		const sessionRecords: RawRecord[] = [];
 		try {
-			if (!local || !/^[a-zA-Z0-9_-]+$/.test(session)) throw Error();
+			if (workersState === "missing") throw new MissingStore();
+			if (workersState === "unreadable" || !/^[a-zA-Z0-9_-]+$/.test(session)) throw new UnreadableStore();
 			const folder = join(workers, session);
 			const path = join(folder, "store.sqlite");
-			if (!(await lstat(folder)).isDirectory() || !(await lstat(path)).isFile()) throw Error();
+			let folderStat;
+			try {
+				folderStat = await lstat(folder);
+			} catch (error) {
+				if ((error as { code?: unknown })?.code === "ENOENT") throw new MissingStore();
+				throw error;
+			}
+			if (!folderStat.isDirectory() || folderStat.isSymbolicLink()) throw new UnreadableStore();
+			let storeStat;
+			try {
+				storeStat = await lstat(path);
+			} catch (error) {
+				if ((error as { code?: unknown })?.code === "ENOENT") throw new MissingStore();
+				throw error;
+			}
+			if (!storeStat.isFile() || storeStat.isSymbolicLink()) throw new UnreadableStore();
 			const workspace = projects.has(parent) ? parent : "";
 			const project = !workspace ? "Unattributed" : workspace === mailbox ? "Manolo" : (projects.get(parent) ?? "Unknown");
 			await authorize(session);
@@ -203,8 +241,12 @@ async function snapshot({ dir, owner, projects, sessions, now, scope }: ScanInpu
 			records.push(...sessionRecords);
 			read++;
 		} catch (error) {
+			// Authorization and whole-snapshot limits refuse the entire report, never a partial coverage result.
 			if (error instanceof Overflow || (error as { errcode?: number })?.errcode === 18) throw error;
-			missing++;
+			const kind = failureClass(error);
+			if (kind === "missing") missing++;
+			else if (kind === "incompatible") incompatible++;
+			else unreadable++;
 		}
 	}
 	return {
@@ -213,8 +255,8 @@ async function snapshot({ dir, owner, projects, sessions, now, scope }: ScanInpu
 			visibleSessions: sessions.size,
 			readSessions: read,
 			missingSessions: missing,
-			incompatibleSessions: 0,
-			unreadableSessions: 0,
+			incompatibleSessions: incompatible,
+			unreadableSessions: unreadable,
 		},
 		now,
 	};

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -51,6 +51,25 @@ async function fixtureSession(client, server, name) {
 	const project = withTicks(await client.get(Workspace, { workspace }, ctx), 'make', 'move');
 	const made = await project.makeWorkspace({ kind: 'pi.sessions.session', name: 'Private fixture', input: { shared: false } }, ctx);
 	return { project: workspace, session: made.workspace };
+}
+
+async function fixtureSessions(client, server, name, count) {
+	const pi = withTicks(await client.get(Workspace, { workspace: PI_WORKSPACE }, ctx), 'make');
+	const { workspace } = await pi.makeWorkspace({
+		kind: 'pi.coding.project',
+		name,
+		input: { folder: mkdtempSync(join(server.dataDir, 'fixture-')), private: true },
+	}, ctx);
+	const project = withTicks(await client.get(Workspace, { workspace }, ctx), 'make', 'move');
+	const sessions = [];
+	for (let i = 0; i < count; i++) {
+		const made = await project.makeWorkspace(
+			{ kind: 'pi.sessions.session', name: `Private fixture ${i}`, input: { shared: false } },
+			ctx,
+		);
+		sessions.push(made.workspace);
+	}
+	return { project: workspace, sessions };
 }
 
 function store(dir, session, entries) {
@@ -168,6 +187,125 @@ test('Report RPC refuses when the compatible controller marker is absent', async
 		await exporter.report(ctx);
 	}, /forbidden|Usage unavailable/i);
 	assert.equal(Object.keys(await server.workers(ctx)).length, 0);
+});
+
+test('owner Report RPC distinguishes missing, incompatible and unreadable session stores', async (t) => {
+	const { server } = await isolated(t);
+	const by = await owner(server, ctx);
+	const client = await server.client(by, ctx);
+	const { sessions } = await fixtureSessions(client, server, 'Coverage fixture', 5);
+	const [good, missing, invalid, malformedSchema, unreadable] = sessions;
+	const now = Date.now();
+	store(server.dataDir, good, [{
+		kind: 'pi.assistant',
+		model: [{
+			timestamp: now - 1000, provider: 'local', model: 'fixture', responseModel: 'fixture', responseId: 'r1',
+			stopReason: 'stop', usage: { input: 10, output: 2 },
+		}],
+	}]);
+	// missing has no worker directory at all.
+	mkdirSync(join(server.dataDir, 'workers', invalid), { recursive: true });
+	writeFileSync(join(server.dataDir, 'workers', invalid, 'store.sqlite'), 'this is not a sqlite database');
+	mkdirSync(join(server.dataDir, 'workers', malformedSchema), { recursive: true });
+	const empty = new DatabaseSync(join(server.dataDir, 'workers', malformedSchema, 'store.sqlite'));
+	empty.close();
+	mkdirSync(join(server.dataDir, 'workers', unreadable, 'store.sqlite'), { recursive: true });
+	const result = JSON.parse((await (await client.get(Report, {}, ctx)).report(ctx)).json);
+	assert.equal(result.totals.requests, 1);
+	assert.equal(result.totals.tokens, 12);
+	assert.equal(result.coverage.visibleSessions, 5);
+	assert.equal(result.coverage.readSessions, 1);
+	assert.equal(result.coverage.missingSessions, 1);
+	assert.equal(result.coverage.incompatibleSessions, 2);
+	assert.equal(result.coverage.unreadableSessions, 1);
+	assert.equal(Object.keys(await server.workers(ctx)).length, 0);
+});
+
+test('report labels keep literal Project 1/Agent 1 and Unknown/Unattributed distinct from ordinal aliases in both orders', async () => {
+	const now = Date.parse('2026-03-15T12:00:00.000Z');
+	const rawProject = 'Kurowire:grid:11111111-1111-4111-8111-111111111111';
+	const rawAgent = 'Kurowire:agent:22222222-2222-4222-8222-222222222222';
+	for (const literalFirst of [false, true]) {
+		const literal = {
+			sessionKey: 'private', entry: literalFirst ? 4 : 2, timestamp: now, stopReason: 'stop',
+			provider: 'provider-a', model: 'model-a', project: 'Project 1', agent: 'Agent 1',
+			input: 20, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
+		};
+		const raw = {
+			sessionKey: 'private', entry: literalFirst ? 2 : 4, timestamp: now, stopReason: 'stop',
+			provider: 'provider-a', model: 'model-a', project: rawProject, agent: rawAgent,
+			input: 10, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10,
+		};
+		const reservedLabel = {
+			sessionKey: 'private', entry: 3, timestamp: now, stopReason: 'stop',
+			provider: 'provider-a', model: 'model-a', project: 'Unknown', agent: 'Unknown',
+			input: 5, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 5,
+		};
+		const missing = {
+			sessionKey: 'private', entry: 1, timestamp: now, stopReason: 'stop',
+			provider: 'provider-a', model: 'model-a', project: null, agent: null,
+			input: 1, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1,
+		};
+		const report = await buildSevenDayReport({
+			host: { readAuthorizedUsageMetadata: async () => ({ records: [literal, raw, reservedLabel, missing], coverage: coverage() }) },
+			now,
+		});
+		const projects = Object.fromEntries(report.byProject.map((group) => [group.label, group.tokens]));
+		const agents = Object.fromEntries(report.byAgent.map((group) => [group.label, group.tokens]));
+		assert.deepEqual(projects, {
+			'Project 1': 20,
+			'Project 2': 10,
+			'Unknown (label)': 5,
+			Unattributed: 1,
+		});
+		assert.deepEqual(agents, {
+			'Agent 1': 20,
+			'Agent 2': 10,
+			'Unknown (label)': 5,
+			Unknown: 1,
+		});
+		const text = JSON.stringify(report);
+		for (const marker of [rawProject, rawAgent, '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222']) {
+			assert.equal(text.includes(marker), false, marker);
+		}
+	}
+});
+
+test('owner Report RPC refuses the whole report on a bounded-reader overflow', async (t) => {
+	const { server } = await isolated(t);
+	const by = await owner(server, ctx);
+	const client = await server.client(by, ctx);
+	const { session } = await fixtureSession(client, server, 'Oversize fixture');
+	const folder = join(server.dataDir, 'workers', session);
+	mkdirSync(folder, { recursive: true });
+	const db = new DatabaseSync(join(folder, 'store.sqlite'));
+	db.exec('CREATE TABLE "pi.harness.durable:entries" (id INTEGER PRIMARY KEY AUTOINCREMENT, record TEXT)');
+	db.prepare('INSERT INTO "pi.harness.durable:entries"(record) VALUES (?)')
+		.run(JSON.stringify({ kind: 'pi.other', oversized: 'x'.repeat(4 * 1024 * 1024 + 1024) }));
+	db.close();
+	await assert.rejects(async () => (await client.get(Report, {}, ctx)).report(ctx), /Usage unavailable/);
+});
+
+test('owner Report RPC keeps literal Project 1 distinct from a raw-project ordinal alias', async (t) => {
+	const { server } = await isolated(t);
+	const by = await owner(server, ctx);
+	const client = await server.client(by, ctx);
+	const rawProjectName = '11111111-1111-4111-8111-111111111111';
+	const literal = await fixtureSession(client, server, 'Project 1');
+	const raw = await fixtureSession(client, server, rawProjectName);
+	const now = Date.now();
+	for (const [session, tokens, responseId] of [[literal.session, 20, 'literal'], [raw.session, 10, 'raw']]) {
+		store(server.dataDir, session, [{
+			kind: 'pi.assistant',
+			model: [{ timestamp: now - 1000, provider: 'local', model: 'fixture', responseId, stopReason: 'stop', usage: { input: tokens, output: 0 } }],
+		}]);
+	}
+	const report = JSON.parse((await (await client.get(Report, {}, ctx)).report(ctx)).json);
+	const projects = Object.fromEntries(report.byProject.map((group) => [group.label, group.tokens]));
+	assert.deepEqual(projects, { 'Project 1': 20, 'Project 2': 10 });
+	const text = JSON.stringify(report);
+	assert.equal(text.includes(rawProjectName), false);
+	assert.equal(text.includes('11111111-1111-4111-8111-111111111111'), false);
 });
 
 test('report labels use distinct report-local ordinals for raw IDs and keep missing Unknown', async () => {

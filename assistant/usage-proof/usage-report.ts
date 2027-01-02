@@ -61,13 +61,42 @@ function labelKind(value) {
 	return { kind: "safe", text };
 }
 
-function ordinalLabel(ordinals, raw, prefix) {
-	let label = ordinals.get(raw);
-	if (label === undefined) {
-		label = `${prefix} ${ordinals.size + 1}`;
-		ordinals.set(raw, label);
+/** Allocate display labels for one dimension by internal kind, reserving literal safe and special labels. */
+function makeLabeler(records, field, prefix, reserved) {
+	const used = new Set(reserved);
+	const safe = new Map();
+	const texts = new Set();
+	for (const record of records) {
+		const kind = labelKind(record[field]);
+		if (kind.kind === "safe") texts.add(kind.text);
 	}
-	return label;
+	// Keep every literal safe label as recorded unless it collides with a reserved special label.
+	for (const text of texts) {
+		let display = text;
+		if (used.has(display)) {
+			let n = 1;
+			display = `${text} (label)`;
+			while (used.has(display)) display = `${text} (label ${++n})`;
+		}
+		used.add(display);
+		safe.set(text, display);
+	}
+	const ids = new Map();
+	let ordinal = 1;
+	return (value) => {
+		const kind = labelKind(value);
+		if (kind.kind === "safe") return safe.get(kind.text);
+		if (kind.kind !== "id") return undefined;
+		let display = ids.get(kind.raw);
+		if (display === undefined) {
+			do {
+				display = `${prefix} ${ordinal++}`;
+			} while (used.has(display));
+			ids.set(kind.raw, display);
+			used.add(display);
+		}
+		return display;
+	};
 }
 
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -187,19 +216,19 @@ function rankGroups(map) {
 	return groups;
 }
 
-function labelProject(value, ordinals) {
+function labelProject(value, display) {
 	if (value === undefined || value === null) return "Unattributed";
 	if (typeof value === "string" && value.trim() === "") return "Unattributed";
 	const kind = labelKind(value);
-	if (kind.kind === "id") return ordinalLabel(ordinals, kind.raw, "Project");
-	return kind.kind === "safe" ? kind.text : "Unknown";
+	if (kind.kind === "unsafe") return "Unknown";
+	return display(value) ?? "Unknown";
 }
 
-function labelAgent(value, ordinals) {
+function labelAgent(value, display) {
 	if (typeof value !== "string" || value.trim() === "") return "Unknown";
 	const kind = labelKind(value);
-	if (kind.kind === "id") return ordinalLabel(ordinals, kind.raw, "Agent");
-	return kind.kind === "safe" ? kind.text : "Unknown";
+	if (kind.kind === "unsafe") return "Unknown";
+	return display(value) ?? "Unknown";
 }
 
 function modelLabel(record) {
@@ -310,8 +339,6 @@ function summarize(records, coverage, window) {
 	for (let i = 0; i < window.days; i++) days.set(dayOf(window.startMs + i * DAY_MS), blank());
 	const seenResponses = new Set();
 	const acceptedSessions = new Set();
-	const projectOrdinals = new Map();
-	const agentOrdinals = new Map();
 	const excluded = {
 		outsideWindow: 0,
 		invalidOrFutureTimestamp: 0,
@@ -349,7 +376,7 @@ function summarize(records, coverage, window) {
 	}
 	// Mirror the accounting reader's newest-entry-first pass within each session.
 	candidates.sort((a, b) => b.record.entry - a.record.entry || a.index - b.index);
-
+	const accepted = [];
 	for (const { record } of candidates) {
 		const timestamp = record.timestamp;
 		if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || timestamp > window.now) {
@@ -376,9 +403,15 @@ function summarize(records, coverage, window) {
 			}
 			seenResponses.add(replay);
 		}
+		accepted.push(record);
+	}
+	const projectDisplay = makeLabeler(accepted, "project", "Project", ["Unattributed", "Unknown"]);
+	const agentDisplay = makeLabeler(accepted, "agent", "Agent", ["Unknown"]);
+	for (const record of accepted) {
+		const timestamp = record.timestamp;
 		const model = modelLabel(record);
-		const project = labelProject(record.project, projectOrdinals);
-		const agent = labelAgent(record.agent, agentOrdinals);
+		const project = labelProject(record.project, projectDisplay);
+		const agent = labelAgent(record.agent, agentDisplay);
 		const day = dayOf(timestamp);
 		const item = { ...measurement(record), servedModel: model.served !== undefined };
 		acceptedCalls++;
