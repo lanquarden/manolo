@@ -4,7 +4,7 @@ The Manolo app for stock Pi Roam 1.12.0, shipped as the signed `manolo.assistant
 
 ## Usage
 
-[Explore local usage by project, model and session](usage.md) in the Usage tab.
+[Explore local usage by project, model and session](usage.md) in the Usage tab. The [optional Usage component](usage-proof.md) is a separate, default-off trial for homes without this assistant.
 
 ## One prompt (0.6.0)
 

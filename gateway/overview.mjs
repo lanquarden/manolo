@@ -29,7 +29,7 @@ function probe(home, metrics) {
 
 const missing = '<span>Unavailable</span>';
 const version = value => typeof value === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(value) ? value : null;
-const catalog = ['manolo.assistant', 'manolo.home', 'manolo.household', 'manolo.decisions', 'manolo.admin', 'manolo-updates'];
+const catalog = ['manolo.assistant', 'manolo.home', 'manolo.household', 'manolo.decisions', 'manolo.admin', 'manolo-updates', 'manolo.kurowire', 'manolo.usage'];
 function capabilities(versions) {
   if (!versions || typeof versions !== 'object' || Array.isArray(versions)) return missing;
   if (!Object.keys(versions).length) return 'None recorded';

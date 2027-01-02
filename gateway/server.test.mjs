@@ -34,7 +34,7 @@ async function fixture(t, adminSubject, adminId, whatsappFixtures, whatsappSubje
       if (req.url === '/__manolo/metrics') {
         if (subject === 'two') return res.writeHead(302, { location: '/__manolo/session' }).end('private');
         return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-          roam: '1.11.0', versions: { 'manolo.home': '2.0.1', 'manolo.assistant': '<script>private', private: '1.0.0' },
+          roam: '1.11.0', versions: { 'manolo.home': '2.0.1', 'manolo.usage': '0.1.2', 'manolo.kurowire': '0.16.1', 'manolo.assistant': '<script>private', private: '1.0.0' },
           lastOK: false, reason: 'private', secret: 'private',
         }));
       }
@@ -215,7 +215,7 @@ test('only the verified configured subject can read the fixed, filtered family s
   assert.equal(status, 200);
   assert.equal(headers['cache-control'], 'no-store');
   assert.equal(headers['set-cookie'], undefined);
-  for (const value of ['1 of 2 ready', 'Not ready', '1.11.0', 'manolo.home 2.0.1', 'Failed', 'Unavailable', 'HTTP 5xx errors</dt><dd>1']) assert.ok(body.includes(value), value);
+  for (const value of ['1 of 2 ready', 'Not ready', '1.11.0', 'manolo.home 2.0.1', 'manolo.usage 0.1.2', 'manolo.kurowire 0.16.1', 'Failed', 'Unavailable', 'HTTP 5xx errors</dt><dd>1']) assert.ok(body.includes(value), value);
   for (const value of ['private', token, cookie, ...homes.flatMap(h => [h.secret, h.upstream])]) assert.ok(!body.includes(value));
   assert.equal(requests.length, 4);
   for (const req of requests) {

@@ -81,6 +81,9 @@ async function publish(registry, manifest, pem, transitionFrom, artifacts = []) 
   if (prior) {
     const verifyHead = transitionFrom ? verifyPredecessor : verifyRelease;
     const last = verifyHead(prior.value, { [manifest.channel]: key }, manifest.channel);
+    if (last.artifacts.some(a => a.name === 'manolo.usage') && !manifest.artifacts.some(a => a.name === 'manolo.usage')) {
+      throw Error('Refusing to drop Usage from an active catalog');
+    }
     retry = JSON.stringify(last) === JSON.stringify(manifest);
     if (!retry && last.sequence >= manifest.sequence) throw Error('Refusing to rewind a channel');
   }
