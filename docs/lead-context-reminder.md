@@ -1,0 +1,25 @@
+# Lead context reminder (disabled pilot)
+
+This standalone [worker plugin](../pilots/lead-context-reminder/plugin/README.md) is not in the home image or signed capability catalog. This change does not install it or turn it on anywhere. It does not change automatic compaction, trim history, reset context, add a tool, or call a model. It is not the [50/10 context contract](lead-context-contract.md).
+
+## When it runs
+
+A private, operator-reviewed host binding is required. `MANOLO_LEAD_CONTEXT_REMINDER` is a JSON array of one to three exact bindings in that home process. Each binding has `lead` (`Manolo`, `MD`, or `HO`), the exact Roam `session`, that session's exact `main` conversation key, and the exact local Roam `owner` person ID. Optional `threshold` is a number strictly between 0 and 1 (default `0.5`). Unset, invalid or duplicate slot/session bindings mean off. Labels are roster slots, not a way to discover or authorize sessions. Keep IDs out of Git and logs; the operator must privately verify each binding against the designated home and Lead, and disable it before a role change or reassignment, then revalidate before re-enabling. The plugin cannot detect a stale role for an otherwise valid tuple. Prompt text, names, browser inputs and worker reports cannot opt in.
+
+The facet contributes only in the bound worker. At request time, Roam must still report that exact main conversation; the Durable conversation must be ownerless and not a fork. The requesting run must contain only ordinary input from the bound person, using committed Roam author metadata. Plugin and agent notices, continuations without a placed person input, mixed runs, and explicit status or terse/format-only cues are skipped. The text exclusion is conservative and not a semantic classifier: it can miss paraphrases or other languages. The reminder itself instructs the model to skip it on any status-only or unsuitable turn and to respect the requested format. Pilot review must check this limit before activation.
+
+## Measurement and delivery
+
+The supported Durable `GenerationTask.beforeRequest` hook returns a replacement message array for **that request only**, after normal request preparation. The committed request checkpoint supplies its cutoff and pinned model reference. The hook checks the actual messages against the committed cutoff view. It takes the latest assistant's measured token usage (including cached tokens and prior output) only if it belongs to the same model and to the current native context head. It then estimates trailing text and system/tool deltas at 3.5 serialized UTF-8 bytes per token, and compares the sum with the model's declared `contextWindow`. This is a rough occupancy estimate, not a tokenizer, an enforceable limit, or the model's usable budget after an output reserve. No applicable usage, unknown model/window, trailing media, or inconsistent evidence means no hint. A model change needs fresh usage; it does not rearm the cycle by itself.
+
+The reminder is a short appended system message, not a user message or persistent prompt section. It asks for a brief continuity checkpoint and offers native handoff to the person only at a suitable opportunity. It does not grant authority to hand off; Roam's native handoff remains an explicit person decision. A serialized Durable document stores only the latest claimed native head entry ID (0 before the first head). The claim survives new runs, retries and worker restarts. A native compaction, reset or handoff places a new head and rearms the reminder once fresh usage qualifies. The claim is made before dispatch: an interruption can lose the hint, but the extension does not replay it. No hint text is written to the transcript by the hook; the model's ordinary reply still can contain a checkpoint. The provider receives the hint on that one request.
+
+## Before any pilot
+
+1. Run the synthetic test below on the reviewed revision. It uses disposable sessions and a scripted provider; no live account, model, or roster.
+2. Separately approve the artifact and each exact owner/session/main binding. Keep every other home and agent off; verify with synthetic worker, sibling, status and restart probes before considering one of the designated Leads. Compare with the same workflow with the option unset.
+3. For an approved pilot, tally only aggregate counts: eligible over-mark opportunities, delivered hints, missed or duplicate hints, any status-only interruptions, owner-accepted handoff offers, and generation requests per turn. Compare sampled estimated bands to measured usage on the next completed request, without collecting prompt text, roster IDs or transcript excerpts. Check for additional provider traffic and changes in cache behavior. Stop on any wrong-recipient hint, unsolicited handoff, status interruption or extra request. Remove the opt-in and verify workers no longer install the hook. Do not clear the transcript or change compaction to roll back.
+
+```sh
+mise exec -- node --import @earendil-works/pi-roam/v1/testing/register --test test/lead-context-reminder.test.mjs
+```

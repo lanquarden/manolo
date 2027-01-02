@@ -1,0 +1,7 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "manolo.leadreminder",
+  "version": "0.1.0",
+  "title": "Lead context reminder",
+  "description": "An opt-in request-only continuity reminder for a designated main Lead."
+}
