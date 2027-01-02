@@ -1,6 +1,6 @@
 // Real disposable Roam workers with the built-in scripted provider. No network model or production roster.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import test from 'node:test';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -13,7 +13,7 @@ import { readBindings, REMINDER } from '../pilots/lead-context-reminder/plugin/r
 const plugin = new URL('../pilots/lead-context-reminder/plugin/', import.meta.url).pathname;
 const env = 'MANOLO_LEAD_CONTEXT_REMINDER';
 const normal = 'Please continue the synthetic continuity exercise.';
-const high = 'ordinary synthetic work '.repeat(450);
+const high = 'Please implement the synthetic exercise. ' + 'ordinary synthetic work '.repeat(450);
 const hint = messages => messages.filter(message => message.role === 'system' && message.content === REMINDER);
 
 function binding(session = 'synthetic-lead', owner = 'synthetic-person', overrides = {}) {
@@ -51,8 +51,26 @@ test('request-only hint follows fresh usage and an ordinary owner turn, then ded
       rmSync(dir, { recursive: true, force: true });
     }
   });
-  server = await testServer({ plugins: [plugin, TEST_MODEL_PROVIDER] }, ctx);
-  active = await testHarness(server, { plugins: [plugin] }, ctx);
+  const continuation = join(dir, 'continuation');
+  mkdirSync(continuation);
+  writeFileSync(join(continuation, 'plugin.json'), JSON.stringify({
+    name: 'fixture.continuation', title: 'Synthetic onYield continuation', description: 'Disposable test fixture.', version: '0.1.0',
+  }));
+  writeFileSync(join(continuation, 'worker.ts'), `
+    import { defineFacet } from '@earendil-works/pi-roam/v1';
+    import { defineExtension, GenerationTask, hook } from '@earendil-works/pi-roam/v1/worker';
+    import { HarnessPlugins } from '@earendil-works/pi-roam/v1/worker/harness';
+    export default defineFacet((_host, self) => self.contribute(HarnessPlugins, [defineExtension({
+      name: 'fixture.continuation', hooks: [hook(GenerationTask, {
+        onYield(answer) {
+          if (answer.content.some(part => part.type === 'text' && part.text === 'Continue this fixture'))
+            return { kind: 'continue', continue: ${JSON.stringify(high)} };
+        },
+      })],
+    })]));
+  `);
+  server = await testServer({ plugins: [plugin, continuation, TEST_MODEL_PROVIDER] }, ctx);
+  active = await testHarness(server, { plugins: [plugin, continuation] }, ctx);
   const by = await owner(server, ctx);
   assert.equal(by.kind, 'person');
   const seen = new Map();
@@ -60,7 +78,7 @@ test('request-only hint follows fresh usage and an ordinary owner turn, then ded
   const step = (key, options) => ({ messages }, _opts, state) => {
     seen.set(key, messages);
     counts.set(key, state.callCount);
-    return fauxAssistantMessage('Synthetic answer', options);
+    return fauxAssistantMessage(options?.fixtureYield ? 'Continue this fixture' : 'Synthetic answer', options);
   };
   const ask = async (target, key, text, count = 0) => {
     target.respond([step(key)]);
@@ -97,6 +115,10 @@ test('request-only hint follows fresh usage and an ordinary owner turn, then ded
   await typed(conversation, { ...person, person: 'another-person' }, 'other-person', normal);
   await ask(active, 'person-status', 'Status only: what is happening?');
   await ask(active, 'person-terse', 'Reply in one sentence with what happened.');
+  const uncertain = ['Where do things stand right now?', 'Return a table with columns A and B.',
+    'Can you tell me what is happening?', 'Please continue, but use a table.',
+    'Please check where things stand right now.', 'Thanks for looking into that.'];
+  for (const [index, text] of uncertain.entries()) await ask(active, `uncertain-${index}`, text);
 
   // A normal request gets the hint. The same turn's actual Durable retry doesn't, nor does the next run.
   active.respond([step('first-hint', { stopReason: 'error', errorMessage: '503 Service Unavailable' }), step('retry')]);
@@ -120,6 +142,16 @@ test('request-only hint follows fresh usage and an ordinary owner turn, then ded
   await ask(active, 'trailing-threshold', high, 1);
   await ask(active, 'after-second-head-claim', normal);
   assert.equal(hint((await restarted.context(ctx)).messages).length, 0);
+
+  // First threshold crossing in this cycle is on an onYield UserEntry, not the owner input still held by the run.
+  await restarted.reset(undefined, ctx);
+  active.respond([step('before-yield', { fixtureYield: true }), step('on-yield-continuation')]);
+  assert.equal((await active.ask(normal, ctx)).status, 'done');
+  assert.equal(hint(seen.get('before-yield')).length, 0);
+  assert.equal(seen.get('on-yield-continuation').findLast(message => message.role !== 'system').content, high);
+  assert.equal(hint(seen.get('on-yield-continuation')).length, 0, 'synthetic continuation must not claim');
+  await ask(active, 'owner-after-yield', normal, 1);
+  assert.equal(counts.get('owner-after-yield'), counts.get('before-yield') + 2);
   assert.deepEqual(active.errors, []);
   assert.deepEqual(unrelated.errors, []);
 });

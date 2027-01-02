@@ -37,7 +37,9 @@ const Claim = defineDoc<{ head: number }>({
   initial: () => ({ head: -1 }), checkpointWhen: () => true,
 });
 
-// Metadata decides who spoke. These are conservative text exclusions, not an intent classifier.
+// Metadata decides who spoke. Require a direct work request as well; this is not an intent classifier.
+const workRequest = /^(?:please\s+)?(?:apply|build|continue|debug|draft|fix|implement|investigate|review|run|test|update|verify)\s+\S/i;
+const constrained = /\b(status|progress|brief|briefly|terse|short|concise|compact|just|only|exactly|format|json|yaml|csv|bullets?|table|columns?|(?:one|single)[- ](?:line|word|sentence)|no (?:extras|tools|handoff))\b|\b(?:where (?:do things|does (?:it|this|the work)) stand|how (?:things|it|the work) (?:are|is) going|what(?:’s|'s| is) (?:next|happening))\b/i;
 function ordinaryOwnerInput(entry: EntryRecord | undefined, owner: string): boolean {
   if (entry?.kind !== INPUT_ENTRY) return false;
   const author = inputAuthor(entry);
@@ -47,8 +49,7 @@ function ordinaryOwnerInput(entry: EntryRecord | undefined, owner: string): bool
   const parts = saidParts(message.content, entry);
   if (parts.length !== 1 || parts[0]?.type !== 'text') return false;
   const text = parts[0].text.normalize('NFKC').trim();
-  return text.length >= 16 && !/^\//.test(text) &&
-    !/\b(status|progress|brief|briefly|terse|short|concise|compact|just|only|exactly|format|json|yaml|csv|bullets?|one[- ](?:line|word|sentence)|no (?:extras|tools|handoff))\b/i.test(text);
+  return text.length >= 16 && workRequest.test(text) && !constrained.test(text);
 }
 
 function occupancy(messages: readonly Message[], measured: number): number | undefined {
@@ -97,6 +98,12 @@ export function reminder(binding: Binding, open: (key: string) => Harness | unde
         const head = view.head?.id ?? 0;
         const saved = await api.snapshot(Claim, conversationId, context);
         if (saved && saved.head >= head) return;
+        // A tool round or hook-created continuation is not the person's answering input, even while their submission is placed.
+        const answering = view.messages.findLast(message => message.role !== 'system');
+        if (answering?.role !== 'user') return;
+        const answeringEntry = view.entries.find((entry, index) => entry.kind === INPUT_ENTRY &&
+          entry.model?.[0] === answering && view.contributions[index]?.includes(answering));
+        if (!answeringEntry) return;
         // Don't reuse measurements from before the head. Wait for fresh usage.
         const current = view.messages[measured];
         if (!current || !view.entries.some((entry, index) => entry.id > head && AssistantEntry.is(entry) && entry.model?.includes(current) &&
@@ -110,13 +117,15 @@ export function reminder(binding: Binding, open: (key: string) => Harness | unde
           if (!record || record.parent || record.owner || (await tx.latestHeadMarker(conversationId))?.id !== view.head?.id) return false;
           const { run } = await tx.doc(LiveDoc, conversationId);
           if (!run || run.taskId !== api.taskId || !run.inputs.length || run.inputs.length > 8) return false;
+          let answeringIsPlaced = false;
           for (const id of run.inputs) {
             const input = await tx.submission(id);
             if (input?.type !== 'input' || input.status !== 'placed' || input.conversationId !== conversationId ||
                 input.entry > request.cutoff || input.entry <= head ||
                 !ordinaryOwnerInput(await tx.entry(input.entry), binding.owner)) return false;
+            if (input.entry === answeringEntry.id) answeringIsPlaced = true;
           }
-          if (open(key) !== harness || context.abortSignal?.aborted) return false;
+          if (!answeringIsPlaced || open(key) !== harness || context.abortSignal?.aborted) return false;
           const claim = await tx.doc(Claim, conversationId);
           if (!Number.isSafeInteger(claim.head) || claim.head >= head) return false;
           claim.head = head;
