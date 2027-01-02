@@ -1,7 +1,16 @@
 import { useAction, useHeld, useMe, PageConnection, useRegistry } from "@earendil-works/pi-roam/v1/web";
 import { useLayoutEffect, useEffectEvent, useState, useRef } from "react";
-import { Report as ReportRpc } from "./contract.ts";
+import { Report as ReportRpc, type UsageFailure } from "./contract.ts";
 import s from "./usage.module.css";
+
+const unavailable = "Usage unavailable. Try again.";
+const failureText: Record<UsageFailure, string> = {
+	directory_limit: "Usage unavailable: the visible workspace list exceeds the report limit.",
+	scan_budget: "Usage unavailable: local accounting data exceeds the report scan limit.",
+	busy: "Usage unavailable: another report is still running or finishing. Try again shortly.",
+	deadline: "Usage unavailable: the report did not finish in time. Try again.",
+	other: "Usage unavailable: the report could not be completed. Try again.",
+};
 
 const noRead = [] as const;
 const fmt = (n: number) => n.toLocaleString("en-US");
@@ -104,7 +113,7 @@ export function Usage() {
 		owner: typeof owner;
 		held: typeof held;
 		report?: SevenDayReport;
-		failed?: boolean;
+		failure?: string;
 	}>();
 	// The previous view must disappear in the render that loses access. A
 	// pending action may still settle after this visit or after a newer read.
@@ -116,8 +125,10 @@ export function Usage() {
 		set(undefined);
 		const result = await read.overlap((ctx) => held.plain.report(ctx));
 		if (serial.current !== id) return;
-		const parsed = result.kind === "done" ? parseReport(result.value) : undefined;
-		set({ owner, held, report: parsed, failed: parsed === undefined });
+		const value = result.kind === "done" ? result.value : undefined;
+		const parsed = value && "json" in value ? parseReport(value) : undefined;
+		const failure = value && "failure" in value ? failureText[value.failure] : undefined;
+		set({ owner, held, report: parsed, failure: parsed ? undefined : (failure ?? unavailable) });
 	}
 	const load = useEffectEvent(refresh);
 	useLayoutEffect(() => {
@@ -131,7 +142,7 @@ export function Usage() {
 		(me?.kind === "person" && !me.owner) ||
 		hold.kind === "failed" ||
 		hold.kind === "unavailable" ||
-		!!current?.failed;
+		current?.failure !== undefined;
 	return (
 		<div className={s.usage} data-usage="">
 			<div className={s.line}>
@@ -143,7 +154,7 @@ export function Usage() {
 					Refresh
 				</button>
 			</div>
-			{failed && <p role="alert">Usage unavailable. Check owner access and try again.</p>}
+			{failed && <p role="alert">{current?.failure ?? unavailable}</p>}
 			{!failed && (!report || read.pending) && <p role="status">Reading local accounting metadata…</p>}
 			{report && <SevenDayReportView report={report} />}
 		</div>

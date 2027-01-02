@@ -15,6 +15,10 @@ class Overflow extends Error {}
 class MissingStore extends Error {}
 class UnreadableStore extends Error {}
 
+function overBudget(error: unknown) {
+	return error instanceof Overflow || (error as { errcode?: number })?.errcode === 18;
+}
+
 function failureClass(error: unknown): "missing" | "incompatible" | "unreadable" {
 	if (error instanceof MissingStore) return "missing";
 	if (error instanceof UnreadableStore) return "unreadable";
@@ -242,7 +246,7 @@ async function snapshot({ dir, owner, projects, sessions, now, scope }: ScanInpu
 			read++;
 		} catch (error) {
 			// Authorization and whole-snapshot limits refuse the entire report, never a partial coverage result.
-			if (error instanceof Overflow || (error as { errcode?: number })?.errcode === 18) throw error;
+			if (overBudget(error)) throw error;
 			const kind = failureClass(error);
 			if (kind === "missing") missing++;
 			else if (kind === "incompatible") incompatible++;
@@ -264,5 +268,5 @@ async function snapshot({ dir, owner, projects, sessions, now, scope }: ScanInpu
 
 void snapshot(workerData).then(
 	(result) => port.postMessage({ kind: "result", result }),
-	() => port.postMessage({ kind: "failed" }),
+	(error) => port.postMessage({ kind: overBudget(error) ? "budget" : "failed" }),
 );

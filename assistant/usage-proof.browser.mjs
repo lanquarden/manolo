@@ -4,11 +4,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
 import test from 'node:test';
 import { chromium } from 'playwright-core';
 import { BACKGROUND_CONTEXT as ctx, PI_WORKSPACE, SIGN_IN_STORAGE, withTicks, Workspace } from '@earendil-works/pi-roam/v1';
 import { SignIns } from '@earendil-works/pi-roam/v1/server/sign-in';
-import { owner, person, testServer } from '@earendil-works/pi-roam/v1/testing';
+import { owner, person, testServer, thingsStore } from '@earendil-works/pi-roam/v1/testing';
 import { describe, select } from '../updates/release.mjs';
 import { build } from '../updates/scripts/publish.mjs';
 import { healthCheck } from '../updates/controller.mjs';
@@ -19,7 +20,7 @@ test('standalone Usage has an independent, default-off read permission', async (
   const usage = built.filter((item) => item.name === 'manolo.usage');
   assert.equal(usage.length, 1);
   const artifact = usage[0];
-  assert.equal(artifact.version, '0.1.4');
+  assert.equal(artifact.version, '0.1.5');
   assert.equal(artifact.files.length, 13);
   for (const removed of ['usage-query.ts', 'usage-schema.ts', 'usage-attempts.ts', 'usage-tasks.ts', 'usage.ts', 'usage-collector.ts']) {
     assert.equal(artifact.files.some((file) => file.path === removed), false, removed);
@@ -31,11 +32,11 @@ test('standalone Usage has an independent, default-off read permission', async (
   }
   assert.deepEqual(select(manifest, { 'manolo.usage': ['usage-read'] }).map((item) => item.name), ['manolo.usage']);
   const direct = await usageArtifact();
-  assert.equal(direct.version, '0.1.4');
+  assert.equal(direct.version, '0.1.5');
   assert.deepEqual(artifact.files.map((file) => [file.path, file.sha256]), direct.files.map((file) => [file.path, file.sha256]));
 });
 
-test('packaged Home, Kurowire and Usage: scoped owner report, guest/worker denial and sign-out clearing', {timeout: 60000}, async t => {
+test('packaged Usage: owner diagnoses, both limits and recovery, guest/worker denial and in-flight revocation', {timeout: 60000}, async t => {
   const dir = mkdtempSync(join(import.meta.dirname,'.up-'));
   t.after(() => rmSync(dir, {recursive:true,force:true}));
   const ordinary = await build();
@@ -74,7 +75,7 @@ test('packaged Home, Kurowire and Usage: scoped owner report, guest/worker denia
   const pi = withTicks(await client.get(Workspace,{workspace:PI_WORKSPACE},ctx),'make');
   const folder = mkdtempSync(join(dir,'project-'));
   const { workspace } = await pi.makeWorkspace({kind:'pi.coding.project',name:'Synthetic',input:{folder,private:true}},ctx);
-  const project = withTicks(await client.get(Workspace,{workspace},ctx),'make');
+  const project = withTicks(await client.get(Workspace,{workspace},ctx),'make','move');
   const { workspace:session } = await project.makeWorkspace({kind:'pi.sessions.session',name:'Private',input:{shared:false}},ctx);
   const store = join(server.dataDir,'workers',session);
   mkdirSync(store,{recursive:true});
@@ -96,14 +97,18 @@ test('packaged Home, Kurowire and Usage: scoped owner report, guest/worker denia
   }]}));
   hiddenDb.close();
   const guest = await person(server,{name:'Guest',in:[workspace],role:'admin'},ctx);
-  for (const principal of [guest,{kind:'worker',session}]) {
-    await assert.rejects(async () => {
-      const other = await server.client(principal,ctx);
-      const called = await other.get(Report,{},ctx);
-      await called.report(ctx);
-    }, /forbidden|owner|Usage unavailable/i);
+  async function assertDenied() {
+    for (const principal of [guest,{kind:'worker',session}]) {
+      await assert.rejects(async () => {
+        const other = await server.client(principal,ctx);
+        const called = await other.get(Report,{},ctx);
+        await called.report(ctx);
+      }, /forbidden|owner|Usage unavailable/i);
+    }
   }
-  const result = await (await client.get(Report,{},ctx)).report(ctx);
+  await assertDenied();
+  const rpc = await client.get(Report,{},ctx);
+  const result = await rpc.report(ctx);
   const aggregate = JSON.parse(result.json);
   assert.equal(aggregate.totals.requests,1);
   assert.equal(aggregate.totals.tokens,123);
@@ -150,7 +155,112 @@ test('packaged Home, Kurowire and Usage: scoped owner report, guest/worker denia
   await usage.getByRole('button',{name:'Refresh'}).click();
   await usage.locator('strong').filter({hasText:/^138$/}).waitFor();
   assert.doesNotMatch(await usage.innerText(),/DO NOT DISPLAY|hidden-marker/);
-  assert.equal(await server.host.root(async root => (await root.get(SignIns,{})).revoke({person:by.person,signIn:signIn.signIn},root),ctx),true);
-  await usage.waitFor({state:'detached'});
+  const refresh = usage.getByRole('button',{name:'Refresh'});
+  const alert = usage.getByRole('alert');
+  async function expectFailure(code, text) {
+    assert.deepEqual(await rpc.report(ctx), { failure: code });
+    await refresh.click();
+    await alert.waitFor();
+    assert.equal(await alert.innerText(), text);
+    assert.equal(await usage.locator('[data-usage-report]').count(), 0);
+  }
+  const addOverflow = () => {
+    const db = new DatabaseSync(join(store,'store.sqlite'));
+    try {
+      db.exec(`WITH RECURSIVE n(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM n WHERE i<100001)
+        INSERT INTO "pi.harness.durable:entries" SELECT i,'{"kind":"fixture"}' FROM n`);
+    } finally { db.close(); }
+  };
+  addOverflow();
+  await assertDenied();
+  await expectFailure('scan_budget', 'Usage unavailable: local accounting data exceeds the report scan limit.');
+  const remove = new DatabaseSync(join(store,'store.sqlite'));
+  remove.exec('DELETE FROM "pi.harness.durable:entries" WHERE id>2');
+  remove.close();
+  await refresh.click();
+  await usage.locator('strong').filter({hasText:/^138$/}).waitFor();
+  for (let i=0; i<254; i++) await project.makeWorkspace({kind:'pi.sessions.session',name:`Synthetic ${i}`,input:{shared:false}},ctx);
+  assert.equal(JSON.parse((await rpc.report(ctx)).json).coverage.visibleSessions, 255);
+  const extra = await project.makeWorkspace({kind:'pi.sessions.session',name:'Synthetic over cap',input:{shared:false}},ctx);
+  await assertDenied();
+  await expectFailure('directory_limit', 'Usage unavailable: the visible workspace list exceeds the report limit.');
+  await project.archiveWorkspace({workspace:extra.workspace,archived:true},ctx);
+  await refresh.click();
+  await usage.locator('strong').filter({hasText:/^138$/}).waitFor();
+
+  // Inject faults at the parent/reader handshake without changing shipped bytes.
+  const postMessage = Worker.prototype.postMessage;
+  for (const [failure, fault] of [
+    ['other', () => { throw Error('SYNTHETIC RAW ERROR'); }],
+    ['deadline', () => {}],
+  ]) {
+    const injected = t.mock.method(Worker.prototype, 'postMessage', function (value, ...args) {
+      if (value === true) return fault();
+      return postMessage.call(this, value, ...args);
+    });
+    try {
+      assert.deepEqual(await rpc.report(ctx), { failure });
+      assert.ok(injected.mock.callCount() > 0);
+    } finally { injected.mock.restore(); }
+  }
+  assert.equal(JSON.parse((await rpc.report(ctx)).json).totals.tokens,138);
+
+  // Stop the real packaged worker's termination after its budget failure, then
+  // revoke the browser's sign-in before the server can send the diagnosis.
+  addOverflow();
+  const failing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const terminate = Worker.prototype.terminate;
+  const paused = t.mock.method(Worker.prototype, 'terminate', async function () {
+    failing.resolve();
+    await release.promise;
+    return terminate.call(this);
+  });
+  try {
+    await refresh.click();
+    await Promise.race([failing.promise, new Promise((_,reject) => {
+      const timer = setTimeout(() => reject(Error('Usage worker did not fail')), 8000);
+      timer.unref();
+    })]);
+    assert.deepEqual(await rpc.report(ctx), { failure: 'busy' });
+    await assertDenied();
+    assert.equal(await server.host.root(async root => (await root.get(SignIns,{})).revoke({person:by.person,signIn:signIn.signIn},root),ctx),true);
+    await usage.waitFor({state:'detached'});
+  } finally {
+    release.resolve();
+    await Promise.all(paused.mock.calls.map(call => call.result));
+    paused.mock.restore();
+  }
+  assert.equal(await alert.count(),0);
+
+  // Independently assert on a held RPC result, not just page detachment.
+  const things = await thingsStore(server.host,ctx);
+  const secondOwner = await person(server,{name:'Second synthetic owner'},ctx);
+  await things.setOwner({person:secondOwner.person,owner:true},ctx);
+  const secondClient = await server.client(secondOwner,ctx);
+  const secondRpc = await secondClient.get(Report,{},ctx);
+  assert.deepEqual(await secondRpc.report(ctx), { failure:'scan_budget' });
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const pauseRpc = t.mock.method(Worker.prototype, 'terminate', async function () {
+    entered.resolve();
+    await resume.promise;
+    return terminate.call(this);
+  });
+  try {
+    const result = secondRpc.report(ctx);
+    const denied = assert.rejects(result, error => {
+      assert.doesNotMatch(error.message, /scan_budget|directory_limit|deadline/);
+      return true;
+    });
+    await entered.promise;
+    await things.setOwner({person:secondOwner.person,owner:false},ctx);
+    resume.resolve();
+    await denied;
+  } finally {
+    resume.resolve();
+    await Promise.all(pauseRpc.mock.calls.map(call => call.result));
+    pauseRpc.mock.restore();
+  }
   assert.deepEqual(Object.keys(await server.workers(ctx)),[]);
 });

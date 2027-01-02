@@ -30,9 +30,11 @@ export const MAX_DIRECTORY = 256;
 let busy = false;
 let draining = false;
 const unavailable = () => new Error("Usage unavailable");
+export const readerBusy = unavailable();
+export const scanBudget = unavailable();
 
 async function exclusive<T>(run: () => Promise<T>) {
-	if (busy || draining) throw unavailable();
+	if (busy || draining) throw readerBusy;
 	busy = true;
 	try {
 		return await run();
@@ -100,6 +102,7 @@ async function runWorker(
 			worker.once("exit", () => reject(unavailable()));
 			worker.on("message", (message) => {
 				if (message.kind === "result") return resolve(message.result);
+				if (message.kind === "budget") return reject(scanBudget);
 				if (message.kind !== "check") return reject(unavailable());
 				try {
 					beforeScan?.(message.session);

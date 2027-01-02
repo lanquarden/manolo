@@ -1,4 +1,4 @@
-// Disposable real-runtime integration for the actual signed manolo.usage 0.1.4 artifact.
+// Disposable real-runtime integration for the actual signed manolo.usage 0.1.5 artifact.
 // No live data, external registry, production keys or real host are used.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -189,14 +189,14 @@ async function assertOwnerUsagePage(t, runtime) {
 	await browser.close();
 }
 
-test('actual 0.1.4 Usage: stock CLI lacks marker; real runtime passes and owner opens aggregate UI', { timeout: 120000 }, async t => {
+test('actual 0.1.5 Usage: stock CLI lacks marker; real runtime passes and owner opens aggregate UI', { timeout: 120000 }, async t => {
 	const catalog = await build(ROOT);
 	const names = ['manolo.home', 'manolo.kurowire', 'manolo.usage'];
 	const selected = catalog.filter((item) => names.includes(item.name));
 	assert.deepEqual(selected.map((item) => [item.name, item.version]), [
 		['manolo.home', '1.0.2'],
 		['manolo.kurowire', '0.16.4'],
-		['manolo.usage', '0.1.4'],
+		['manolo.usage', '0.1.5'],
 	]);
 
 	const stockHome = await mkdtemp(join(process.env.TMPDIR, 'usage-stock-'));
@@ -236,7 +236,7 @@ test('actual 0.1.4 Usage: stock CLI lacks marker; real runtime passes and owner 
 test('actual signed catalog: no-selector baseline, pinned preflight, real-runtime add, browser, hot-removal refusal and cold pinned removal', { timeout: 180000 }, async t => {
 	const catalog = await build(ROOT);
 	const usage = catalog.find((item) => item.name === 'manolo.usage');
-	assert.equal(usage.version, '0.1.4');
+	assert.equal(usage.version, '0.1.5');
 	assert.deepEqual(usage.capabilities, ['usage-read']);
 	const source = await feed(t, catalog);
 	const home = await mkdtemp(join(process.env.TMPDIR, 'usage-signed-'));
@@ -272,12 +272,12 @@ test('actual signed catalog: no-selector baseline, pinned preflight, real-runtim
 	assert.equal(applied.ok, true);
 	assert.equal(applied.active.digest, source.digest);
 	assert.equal(applied.active.versions['manolo.kurowire'], '0.16.4');
-	assert.equal(applied.active.versions['manolo.usage'], '0.1.4');
+	assert.equal(applied.active.versions['manolo.usage'], '0.1.5');
 	const active = await readReceipt(home);
 	assert.deepEqual(active.active.artifacts.map((item) => item.name).sort(), ['manolo.home', 'manolo.kurowire', 'manolo.usage']);
 	assert.equal(manifestDigest('artifact', active.active.artifacts.find((item) => item.name === 'manolo.kurowire')), kurowireDigest);
 	assert.equal(await verifyInstalled({ home, artifacts: active.active.artifacts }), true);
-	assert.equal(JSON.parse(await readFile(join(usageRoot, 'plugin.json'), 'utf8')).version, '0.1.4');
+	assert.equal(JSON.parse(await readFile(join(usageRoot, 'plugin.json'), 'utf8')).version, '0.1.5');
 	await access(join(usageRoot, 'server.ts'));
 	assert.deepEqual(await health(runtime.roamOrigin, 'manolo.usage'), { ok: true });
 	await healthCheck(runtime.roamOrigin, active.active.artifacts);

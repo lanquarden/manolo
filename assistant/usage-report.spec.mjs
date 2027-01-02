@@ -82,12 +82,12 @@ function store(dir, session, entries) {
 	db.close();
 }
 
-test('0.1.4 artifact is packaged in the production catalog, opt-in, and excludes unattended collection', async () => {
+test('0.1.5 artifact is packaged in the production catalog, opt-in, and excludes unattended collection', async () => {
 	const built = await build();
 	const found = built.filter((item) => item.name === 'manolo.usage');
 	assert.equal(found.length, 1);
 	const artifact = found[0];
-	assert.equal(artifact.version, '0.1.4');
+	assert.equal(artifact.version, '0.1.5');
 	assert.deepEqual(artifact.capabilities, ['usage-read']);
 	assert.equal(artifact.files.length, 13);
 	assert.ok(artifact.files.some((file) => file.path === 'usage-report.ts'));
@@ -98,7 +98,7 @@ test('0.1.4 artifact is packaged in the production catalog, opt-in, and excludes
 	assert.equal('Dashboard' in contract, false);
 	assert.deepEqual(Object.keys(contract).sort(), ['Report', 'reports']);
 	const direct = await usageArtifact();
-	assert.equal(direct.version, '0.1.4');
+	assert.equal(direct.version, '0.1.5');
 	assert.deepEqual(artifact.files.map((file) => [file.path, file.sha256]), direct.files.map((file) => [file.path, file.sha256]));
 	const manifest = { artifacts: built.map(describe) };
 	assert.deepEqual(select(manifest, {}), []);
@@ -283,7 +283,7 @@ test('owner Report RPC refuses the whole report on a bounded-reader overflow', a
 	db.prepare('INSERT INTO "pi.harness.durable:entries"(record) VALUES (?)')
 		.run(JSON.stringify({ kind: 'pi.other', oversized: 'x'.repeat(4 * 1024 * 1024 + 1024) }));
 	db.close();
-	await assert.rejects(async () => (await client.get(Report, {}, ctx)).report(ctx), /Usage unavailable/);
+	assert.deepEqual(await (await client.get(Report, {}, ctx)).report(ctx), { failure: 'scan_budget' });
 });
 
 test('owner Report RPC keeps literal Project 1 distinct from a raw-project ordinal alias', async (t) => {

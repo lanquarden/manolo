@@ -15,7 +15,7 @@ export async function usageArtifact(root = new URL('./', import.meta.url)) {
     'usage-access.ts', 'usage-server.ts', 'usage-scan.ts', 'usage-db.ts', 'usage-attribution.ts',
     'usage-report.ts', 'usage-web.tsx', 'usage.module.css']) await add(path);
   files.sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-  return verifyArtifact({ name: 'manolo.usage', kind: 'plugin', version: '0.1.4', requiresRoam: hostVersion,
+  return verifyArtifact({ name: 'manolo.usage', kind: 'plugin', version: '0.1.5', requiresRoam: hostVersion,
     apiVersion: 1, storageVersion: 1, capabilities: ['usage-read'], files,
-    changes: 'Aggregate-only owner Usage view and interactive seven-UTC-day report; no legacy rows or unattended collection.' });
+    changes: 'Aggregate-only owner Usage report with fixed, access-revalidated failure categories.' });
 }
