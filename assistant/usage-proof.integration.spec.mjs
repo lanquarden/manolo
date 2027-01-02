@@ -195,7 +195,7 @@ test('actual 0.1.5 Usage: stock CLI lacks marker; real runtime passes and owner 
 	const selected = catalog.filter((item) => names.includes(item.name));
 	assert.deepEqual(selected.map((item) => [item.name, item.version]), [
 		['manolo.home', '1.0.2'],
-		['manolo.kurowire', '0.16.4'],
+		['manolo.kurowire', '0.16.5'],
 		['manolo.usage', '0.1.5'],
 	]);
 
@@ -250,7 +250,7 @@ test('actual signed catalog: no-selector baseline, pinned preflight, real-runtim
 	const baseline = await readReceipt(home);
 	assert.deepEqual(
 		baseline.active.artifacts.map((item) => [item.name, item.version]).sort(),
-		[['manolo.home', '1.0.2'], ['manolo.kurowire', '0.16.4']],
+		[['manolo.home', '1.0.2'], ['manolo.kurowire', '0.16.5']],
 	);
 	const kurowireDigest = manifestDigest('artifact', baseline.active.artifacts.find((item) => item.name === 'manolo.kurowire'));
 	assert.equal(kurowireDigest, manifestDigest('artifact', catalog.find((item) => item.name === 'manolo.kurowire')));
@@ -271,7 +271,7 @@ test('actual signed catalog: no-selector baseline, pinned preflight, real-runtim
 	const applied = await request(home, 'apply');
 	assert.equal(applied.ok, true);
 	assert.equal(applied.active.digest, source.digest);
-	assert.equal(applied.active.versions['manolo.kurowire'], '0.16.4');
+	assert.equal(applied.active.versions['manolo.kurowire'], '0.16.5');
 	assert.equal(applied.active.versions['manolo.usage'], '0.1.5');
 	const active = await readReceipt(home);
 	assert.deepEqual(active.active.artifacts.map((item) => item.name).sort(), ['manolo.home', 'manolo.kurowire', 'manolo.usage']);
@@ -299,7 +299,7 @@ test('actual signed catalog: no-selector baseline, pinned preflight, real-runtim
 	const after = await readReceipt(home);
 	assert.deepEqual(after.active.artifacts.map((item) => [item.name, item.version]).sort(), [
 		['manolo.home', '1.0.2'],
-		['manolo.kurowire', '0.16.4'],
+		['manolo.kurowire', '0.16.5'],
 	]);
 	assert.equal(after.active.digest, source.digest);
 	assert.equal(manifestDigest('artifact', after.active.artifacts.find((item) => item.name === 'manolo.kurowire')), kurowireDigest);
