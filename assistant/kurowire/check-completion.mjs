@@ -482,9 +482,12 @@ try {
     await control.send({author:{kind:'person', person:by.person, name:by.name},text:'Fixture mixed source steer',requestId:'fixture-mixed-status',whenBusy:'steer'}, c);
   },ctx);
   await writeFile(trackGate + 'mixed-wake','');
-  const [mixedWake] = await notices('mixed-wake');
-  await until('mixed turn safe denial', async () => (await entries(sourceId)).some(e => e.id > mixedWake.id && e.model?.some(m =>
-    m.role === 'toolResult' && m.toolName === trackTool && m.isError)));
+  // The pending steer must block the parked probe, not just later probes
+  // after Durable moves the steer into the live run's inputs.
+  const mixedProbes = (await sourceResults('mixed-wake')).filter(m => m.toolName === trackTool);
+  assert.equal(mixedProbes[0]?.isError, true, 'first parked probe must deny with a pending steer');
+  assert.match(JSON.stringify(mixedProbes[0]), /Cross-grid access unavailable/);
+  assert.equal(mixedProbes.filter(m => !m.isError).length, 0, 'no mixed-turn probe may succeed');
   await until('source idle after steer', () => server.host.root(async c => !(await (await c.get(Queue,{session:sourceId})).context({},c)).busy,ctx));
 
   await send(security,'revoked-wake');

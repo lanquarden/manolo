@@ -271,7 +271,8 @@ export function connectDelegations(path, source) {
         if(!at || conversationKey(at.id)!==pin || reserved(runtime.value.dir)) return '';
         return at.durable.commit(async tx=>{
           const run=(await tx.doc(LiveDoc,at.id)).run;
-          if(!run || run.first===undefined || run.inputs.length!==1) return '';
+          // A parked tool can resume before Durable folds pending steers into the run.
+          if(!run || run.first===undefined || run.inputs.length!==1 || (await tx.doc(InboxDoc,at.id)).items.length) return '';
           const sub=await tx.submission(run.inputs[0]!);
           const entry=await tx.entry(run.first);
           if(sub?.type!=='input' || sub.conversationId!==at.id || sub.entry!==run.first ||
