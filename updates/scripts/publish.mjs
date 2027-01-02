@@ -7,6 +7,7 @@ import { createRegistry, manifestDigest } from '../oci.mjs';
 import { describe, digestPattern, hostVersion, sha256, signedBytes, verifyArtifact, verifyPredecessor, verifyRelease } from '../release.mjs';
 
 import { kurowireArtifact } from './kurowire.mjs';
+import { usageArtifact } from '../../assistant/usage-proof/artifact.mjs';
 
 const catalog = [
   { dir: 'home/plugin', capabilities: ['checkpoints'], changes: 'Personal work and checkpoint decisions.' },
@@ -36,7 +37,7 @@ export async function build(root = fileURLToPath(new URL('../../', import.meta.u
     return verifyArtifact({ name, kind, version, files, capabilities: entry.capabilities, changes: entry.changes,
       requiresRoam: hostVersion, apiVersion: 1, storageVersion: 1 });
   }));
-  return [...artifacts, await kurowireArtifact(root)];
+  return [...artifacts, await kurowireArtifact(root), await usageArtifact(join(root, 'assistant', 'usage-proof'))];
 }
 
 async function store(registry, artifact) {
@@ -81,6 +82,9 @@ async function publish(registry, manifest, pem, transitionFrom, artifacts = []) 
   if (prior) {
     const verifyHead = transitionFrom ? verifyPredecessor : verifyRelease;
     const last = verifyHead(prior.value, { [manifest.channel]: key }, manifest.channel);
+    if (last.artifacts.some(a => a.name === 'manolo.usage') && !manifest.artifacts.some(a => a.name === 'manolo.usage')) {
+      throw Error('Refusing to drop Usage from an active catalog');
+    }
     retry = JSON.stringify(last) === JSON.stringify(manifest);
     if (!retry && last.sequence >= manifest.sequence) throw Error('Refusing to rewind a channel');
   }

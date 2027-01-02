@@ -179,7 +179,8 @@ test('real home pulls signed OCI, reloads without restart, gates grants, pins an
   await mkdir(join(home, 'manolo'), { recursive: true });
   await writeFile(member, JSON.stringify({ url: service.url, token }));
   for (const [channel, pem] of Object.entries(keys)) await writeFile(join(dir, `${channel}.pem`), pem);
-  const grants = Object.fromEntries(artifacts.filter(item => item.name !== 'manolo.kurowire').map(item => [item.name, item.capabilities]));
+  // Kurowire replaces the assistant; Usage is an explicit versioned opt-in and must not be selected by this baseline.
+  const grants = Object.fromEntries(artifacts.filter(item => !['manolo.kurowire', 'manolo.usage'].includes(item.name)).map(item => [item.name, item.capabilities]));
   const configure = (channel, digest, scopes = grants) => writeFile(policy, JSON.stringify({ channel, digest, grants: scopes }));
   await configure('stable');
   const env = { HOME: home, PATH: process.env.PATH, MANOLO_UPDATE_REPOSITORY: repository,
@@ -205,6 +206,7 @@ test('real home pulls signed OCI, reloads without restart, gates grants, pins an
     env: { HOME: home }, timeout: 60000,
   })).stdout);
   assert.equal((await cli('status')).active.versions['manolo.household'], artifacts.find(a => a.name === 'manolo.household').version);
+  assert.equal((await cli('status')).active.versions['manolo.usage'], undefined, 'Usage stays opt-in without its selector');
   // Change only the grant on the same signed digest, then restore the previous
   // choice. Never register the two orchestration systems in one running home.
   const { 'manolo.assistant': _legacy, ...other } = grants;
