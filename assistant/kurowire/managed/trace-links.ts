@@ -5,10 +5,16 @@ import { Queue } from './queue-contract.ts';
 import type { Root } from './root.ts';
 import type { Run } from './runs/shape.ts';
 import type { Task } from './shapes.ts';
+import { isStatusEvent } from './coordination.ts';
 import { wakes, wakesQuestions } from './coordination-store.ts';
 import { leadPrefix, MAX_ACTIVE, Traces, type Trace } from './trace-store.ts';
 
 export const noticePrefix = 'manolo:notice:';
+export const noticeInput = (request: string, event: string) => `${noticePrefix}${request}:${event}`;
+export function statusEvent(key: string) {
+  const match = /^lead-v1-([a-z]+):(?:0|[1-9]\d{0,2})$/.exec(key);
+  return match && isStatusEvent(match[1]!) ? match[1]! : undefined;
+}
 export const legacyLeadNoticePrefix = 'manolo:lead-inbox:';
 export const isNoticeInput = (input: string) => input.startsWith(noticePrefix) || input.startsWith(legacyLeadNoticePrefix);
 export function owns(trace: Trace, session: SessionId, input: string) {

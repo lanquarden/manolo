@@ -13,7 +13,7 @@ import { kurowireArtifact } from '../../updates/scripts/kurowire.mjs';
 const base = resolve(import.meta.dirname, '../..');
 await mkdir(join(base, '.check'), { recursive: true });
 const temp = await mkdtemp(join(base, '.check/lead-inbox-'));
-const socket = await mkdtemp('/tmp/kwn-');
+const socket = await mkdtemp(join(process.env.TMPDIR ?? '/tmp', 'kwn-'));
 process.env.TMPDIR = process.env.XDG_RUNTIME_DIR = socket;
 process.env.MANOLO_DM_DIR = process.env.MANOLO_DISCORD_DIR = process.env.MANOLO_STATUS_DIR = join(socket, 'off');
 process.env.MANOLO_STATUS_V1 = process.env.MANOLO_AUDITOR_V1 = 'disabled';

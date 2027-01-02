@@ -52,6 +52,7 @@ await mkdir(join(import.meta.dirname, '../../.check'), { recursive: true });
 process.umask(0o077);
 const temp = await mkdtemp(join(import.meta.dirname, '../../.check/pair-'));
 // Keep Roam's Unix socket under the platform path limit on long worktrees.
+const originalTmp = process.env.TMPDIR;
 const sockets = await mkdtemp(join(tmpdir(),'kw-'));
 process.env.TMPDIR = sockets;
 let server, browser, client, primaryFailed = false;
@@ -258,7 +259,13 @@ try {
     browser: () => browser?.close(),
     client: () => client?.close(ctx),
     server: () => server?.close(ctx),
-    sockets: () => rm(sockets, {recursive:true,force:true}),
+    sockets: async () => {
+      try { await rm(sockets, {recursive:true,force:true}); }
+      finally {
+        if (originalTmp === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = originalTmp;
+      }
+    },
     temp: () => rm(temp, {recursive:true,force:true}),
   });
 }

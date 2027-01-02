@@ -9,6 +9,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { BACKGROUND_CONTEXT as ctx, Workspace, withTicks } from '@earendil-works/pi-roam/v1';
+import { inputAuthor } from '@earendil-works/pi-roam/v1/harness';
 import { DocumentKind } from '@earendil-works/pi-roam/v1/markdown-documents';
 import { AgentConversation, ROOT_MAIN, SessionControl } from '@earendil-works/pi-roam/v1/sessions';
 import {
@@ -251,7 +252,7 @@ try {
   await grid.link({ a: extra, b: channel }, ctx);
   await assert.rejects(review());
   await grid.unlink({ a: extra, b: channel }, ctx);
-  const { Coordination, GridBridge } = await import(join(dir, 'coordination.ts'));
+  const { Coordination, GridBridge, isStatusEntry } = await import(join(dir, 'coordination.ts'));
   const { Queue } = await import(join(dir, 'queue-contract.ts'));
   const { GrantStore } = await import(join(dir, 'coordination-store.ts'));
   const { Traces } = await import(join(dir, 'trace-store.ts'));
@@ -677,12 +678,30 @@ try {
     assert.equal((await bridge.delegate({ ...ticket, task: 'Remote count' }, ctx)).state, 'accepted');
     const signal = AbortSignal.timeout(30000);
     while ((await bridge.track(ticket, ctx)).answer !== 'Remote result') await wait(100, undefined, { signal });
-    while (!(await history(primary)).some((e) => JSON.stringify(e.model ?? []).includes('Status noted')))
-      await wait(100, undefined, { signal });
-    assert.equal(
-      (await history(primary)).filter((e) => JSON.stringify(e).includes('Status-only wakeup')).length,
-      2,
+    const noted = (entry) => entry.model?.some((m) =>
+      m.role === 'assistant' && m.content?.some((part) => part.type === 'text' && part.text === 'Status noted'),
     );
+    while (!(await history(primary)).some(noted)) await wait(100, undefined, { signal });
+    const rows = (await history(primary)).toSorted((a, b) => a.id - b.id);
+    const wakes = rows.filter((entry) => isStatusEntry(entry, inputAuthor(entry)));
+    assert.equal(wakes.length, 1);
+    const [wake] = wakes;
+    const update = wake.model?.find((m) => m.role === 'user')?.content?.find((part) =>
+      part.type === 'text' && part.text.startsWith('Cross-grid task update.'),
+    );
+    assert.ok(update);
+    const { grid: wakeGrid, request, event } = JSON.parse(update.text.split('\n').at(-1));
+    assert.deepEqual({ grid: wakeGrid, request, event }, { ...ticket, event: 'complete' });
+    const finish = rows.find((entry) => entry.id > wake.id && noted(entry));
+    assert.ok(finish);
+    const wakeTurn = rows.filter((entry) => entry.id > wake.id && entry.id <= finish.id);
+    assert.ok(wakeTurn.every((entry) => inputAuthor(entry) === undefined));
+    const results = wakeTurn.flatMap((entry) => entry.model ?? []).filter((m) => m.role === 'toolResult');
+    assert.deepEqual(results.map(({ toolName, isError }) => [toolName, isError]), [['write', true], ['codemode', true]]);
+    for (const result of results) {
+      assert.ok(result.content.some((part) => part.type === 'text' &&
+        part.text.includes('Cross-grid task update: only exact-ticket track_task is available.')));
+    }
     assert.equal(existsSync(join(temp, 'forbidden')), false);
     // Reverse the direction on ordinary endpoints. A delegated operator
     // must not be able to use its implicit reach to extract the DM answer.
@@ -711,7 +730,7 @@ try {
     assert.equal(grid.traffic.value.length, 0);
     assert.equal(sent.length, 2);
     console.log(
-      'PASS sealed channel rejects grants, operator access and stale queue after revoke/restart; ordinary primary delegation and tool-free notices still work',
+      'PASS sealed channel rejects grants, operator access and stale queue after revoke/restart; ordinary primary delegation works and the completion wake denies writes and Code Mode',
     );
   }
   await api.confirm({ digest: (await review()).digest }, ctx);

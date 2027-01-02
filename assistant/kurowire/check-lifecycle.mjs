@@ -43,7 +43,7 @@ try {
     );
   }
   const component = await kurowireArtifact(base);
-  assert.equal(component.version, '0.16.4');
+  assert.equal(component.version, '0.16.5');
   const dir = join(temp, component.name);
   for (const { path, content } of component.files) {
     await mkdir(dirname(join(dir, path)), { recursive: true });

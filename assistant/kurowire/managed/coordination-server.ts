@@ -1,8 +1,8 @@
 import { serveLeadNotices } from './lead-notice-server.ts';
 import { serveAudit } from './audit-server.ts';
 import { serveQuestionAccess } from './question-access-server.ts';
-import { admit, progress, serveNotifications } from './notifications.ts';
-import { current, linkedTurn, isNoticeInput } from './trace-links.ts';
+import { admit, currentDecision, progress, serveNotifications } from './notifications.ts';
+import { current, linkedTurn, isNoticeInput, noticeInput, statusEvent } from './trace-links.ts';
 import { leadPrefix, milestoneKind, Traces } from './trace-store.ts';
 import {
   allow,
@@ -22,7 +22,7 @@ import { SessionWorkspace } from '@earendil-works/pi-roam/v1/sessions';
 import { runAsServer } from './as-server.ts';
 import { agentOf, type Board } from './board.ts';
 import { GridKind } from './contract.ts';
-import { Coordination, type Grant, type Milestone, GridBridge, reportCall } from './coordination.ts';
+import { Coordination, type Grant, type Milestone, GridBridge, reportCall, statusTrackCall } from './coordination.ts';
 import {
   type Binding,
   GrantStore,
@@ -35,6 +35,7 @@ import {
   wakesQuestions,
   wakesMilestones,
 } from './coordination-store.ts';
+import { serializeNoticeBoards } from './lead-notice-store.ts';
 import { Queue } from './queue-contract.ts';
 import { AskedStore } from './questions/store.ts';
 import type { PluginHost, Root } from './root.ts';
@@ -290,6 +291,43 @@ async function transact(
   return { ...empty, state: 'unknown' };
 }
 
+// A status read uses the original trace and a fresh worker proof, never the
+// rendered update. Its result exposes no report, form, or action capability.
+async function trackStatus(binding: Binding, slug: string, nonce: string, root: Root) {
+  if (!binding.delegate || !wakes(binding.generation) || !/^[a-zA-Z0-9_-]+$/.test(slug)) throw denied();
+  return serializeLeadNotice(binding.generation, () => serializeNoticeBoards([binding.source, binding.target], root, async () => {
+    const request = `manolo:grid:${binding.generation}:${slug}`;
+    const key = { request };
+    const traces = await root.get(Traces, {});
+    const trace = await traces.find(key, root);
+    if (!trace || trace.agent !== binding.agent || trace.generation !== binding.generation ||
+        trace.target !== binding.target || trace.operator !== binding.operator ||
+        (await traces.status(key, root))?.phase !== 'accepted') throw denied();
+    const source = await root.get(Queue, { session: trace.agent });
+    const destination = await root.get(Queue, { session: trace.operator });
+    const prove = () => source.proveStatus({
+      main: trace.origin, nonce, prefix: noticeInput(request, ''),
+      call: statusTrackCall({ grid: binding.target, request: slug }),
+    }, root);
+    const check = async () => {
+      if ((await permitted(binding, root)).capped || (await destination.context({}, root)).main !== trace.destination)
+        throw denied();
+    };
+    await check();
+    const eventKey = await prove();
+    const event = statusEvent(eventKey);
+    if (!event) throw denied();
+    const { events, receipt } = await progress(trace, root);
+    if (events.get(eventKey) !== trace.operator || !['answered', 'waits'].includes(receipt.state)) throw denied();
+    await check();
+    // Acknowledgement can advance revision without changing lineage. Check
+    // the append-only links after async reads, and prove the same live input.
+    if (await prove() !== eventKey || (event === 'decision' && !(await currentDecision(trace, eventKey, root))) ||
+        (await traces.find(key, root))?.graph.links.length !== trace.graph.links.length) throw denied();
+    return { state: receipt.state, statusUpdate: event, answer: '', truncated: false };
+  }));
+}
+
 export function serveCoordination(host: PluginHost) {
   serveGrants(host);
   serveLeadNotices(host, async (binding, root) => {
@@ -488,8 +526,10 @@ export function serveCoordination(host: PluginHost) {
         milestone: ({ item, nonce }, ctx) => report('milestone', nonce, ctx, false, item),
         outcome: ({ item, nonce }, ctx) => report(item.outcome, nonce, ctx),
         followUp: ({ nonce }, ctx) => report('follow-up', nonce, ctx, true),
-        track: ({ grid, request }, ctx) =>
-          withGrant(grid, ctx, (binding, root) => transfer(binding, request, root)),
+        track: ({ grid, request, nonce }, ctx) =>
+          withGrant(grid, ctx, (binding, root) => nonce
+            ? trackStatus(binding, request, nonce, root)
+            : transfer(binding, request, root)),
       };
     },
     {

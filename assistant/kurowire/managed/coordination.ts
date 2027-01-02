@@ -12,6 +12,7 @@ import {
   str,
   ThingId,
 } from '@earendil-works/pi-roam/v1';
+import { drawnInput, type InputAuthor } from '@earendil-works/pi-roam/v1/harness';
 import { kurowirePlugin } from './plugin.ts';
 
 export const endpoints = {
@@ -63,6 +64,20 @@ export const Dispatch = obj({
   task: str({ min: 1, max: 4000 }),
   queueMinutes: opt(int({ min: 1, max: 10_080 })),
 });
+// Keep the old author so retained updates stay tool-free on downgrade.
+export const statusAuthor = 'Cross-grid status';
+export const statusEntry = { kind: kurowirePlugin.id('task-status'), data: 1 } as const;
+export const isStatusEntry = (entry: Parameters<typeof drawnInput>[0], author?: InputAuthor) =>
+  author?.kind === 'plugin' && author.plugin === kurowirePlugin.name && author.name === statusAuthor &&
+  entry?.kind === statusEntry.kind && drawnInput(entry)?.data === statusEntry.data;
+// Distinct from the legacy script tool: an older worker cannot replay an
+// interrupted direct read using its less-restricted script implementation.
+export const trackTaskTool = 'track_task';
+export const statusTrackCall = ({ grid, request }: Static<typeof Ticket>) => JSON.stringify(['track-status', grid, request]);
+export const StatusEvent = oneOf('complete', 'blocked', 'decision');
+export function isStatusEvent(event: string): event is Static<typeof StatusEvent> {
+  return event === 'complete' || event === 'blocked' || event === 'decision';
+}
 export const Outcome = obj({ outcome: oneOf('complete', 'blocked', 'decision', 'follow-up') });
 export const Milestone = obj({
   milestone: str({ min: 1, max: 32 }),
@@ -74,6 +89,7 @@ export type Milestone = Static<typeof Milestone>;
 export const reportCall = (action: string, item?: Milestone) =>
   JSON.stringify([action, item?.milestone, item?.outcome, item?.evidence, item?.next]);
 export const Receipt = obj({
+  statusUpdate: opt(StatusEvent),
   milestones: opt(arr(Milestone)),
   state: str(),
   answer: str(),
@@ -105,6 +121,6 @@ export const GridBridge = kurowirePlugin.remote('grid-bridge', {
     outcome: method(obj({ item: Outcome, nonce }), obj({})),
     followUp: method(obj({ nonce }), obj({})),
     cancel: method(Ticket, Receipt),
-    track: method(Ticket, Receipt),
+    track: method(obj({ grid: ThingId, request: Request, nonce: opt(nonce) }), Receipt),
   },
 });
